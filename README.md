@@ -19,6 +19,7 @@ A Git library written in Blood, designed after gitoxide's functions, with git 2.
 | `bgit.net` | clone, fetch, push, ls-remote, bundles, shallow repositories, over local processes, ssh, http and https |
 | `bgit.cli` | the program `bgit` |
 
+    blood pkg fetch                                         # once: the packages of package.lock
     blood check                                             # everything
     blood build bgit.cli.main --opt 3 --lto thin -o bin/bgit
     blood test                                              # unit and property tests
