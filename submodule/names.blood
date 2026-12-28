@@ -1,0 +1,190 @@
+/// The name that `git submodule status` shows for a commit.
+namespace bgit.submodule
+
+/// The tagger's date; 0 if there is none.
+priv fn tag_date(d: [u8]) -> u64 {
+    let at = std.bytes.find(d, 0, d.len(), b"\ntagger ")
+    if at >= d.len() { return 0 }
+    let e = std.bytes.find_byte(d, at + 1, d.len(), '\n')
+    let l = d[at + 1..e]
+    let g = std.bytes.rfind_byte(l, '>') ?? return 0
+    let s = std.bytes.find_byte(l, std.num.min<u64>(g + 2, l.len()), l.len(), ' ')
+    bgit.write.decimal(l[std.num.min<u64>(g + 2, s)..s]) ?? 0
+}
+
+/// A ref that gives names, as it is shown. `tagged` is the date that the tag has, or else that of its commit; `loose` if it is no tag, and
+/// `object` if it leads to the commit through a tag object, which then needs `^0`.
+priv struct Root { shown: Vec<u8>, at: u32, loose: bool, object: bool, tagged: i64 }
+/// Where a way leaves the line of first parents: `steps` commits back from the turn before (for the first one, from the ref) to parent `side`.
+@derive(Copy)
+priv struct Turn { before: u32, steps: u32, side: u32 }
+/// How a commit is reached: from ref `root`, through the turn `turn` (0 for none), then `steps` first parents back. `far` is the length.
+@derive(Copy)
+priv struct Way { root: u32, turn: u32, steps: u32, far: u64 }
+const UNNAMED: Way = Way { root: 0xffffffff, turn: 0, steps: 0, far: 0 }
+/// A turn counts as much as this many steps to first parents, and so do the first parents at the end of a way, however few they are.
+const SIDEWAYS: u64 = 65535
+@inline
+priv fn Way.cost(w: Way) -> u64 { if w.steps == 0 { w.far } else { w.far + SIDEWAYS } }
+
+/// Which refs give names: only tags, only those that fit one of the patterns `only`, none of those that fit `without`.
+pub struct NameOptions { pub tags: bool = false, pub only: Vec<Vec<u8>> = [], pub without: Vec<Vec<u8>> = [] }
+/// A name for each commit that a ref leads to: from a tag rather than from another ref, then the cheapest, then that of the older ref.
+/// `ways` has a place for each commit by its number, `others` the names of the objects that are no commits.
+pub struct Names { roots: Vec<Root>, turns: Vec<Turn>, ways: Vec<Way>, others: Map<Vec<u8>, Vec<u8>> }
+
+/// Whether a pattern fits the name of a ref: the whole, or what is left of it behind a slash.
+@derive(Copy, Eq)
+priv enum Fit { No, Whole, Rest }
+priv fn fit(pattern: [u8], name: [u8]) -> Fit {
+    if bgit.attr.wildmatch(pattern, name, 0) { return .Whole }
+    for i in 0..name.len() { if name[i] == '/' && bgit.attr.wildmatch(pattern, name[i + 1..name.len()], 0) { return .Rest } }
+    .No
+}
+
+
+/// How the ref `name` is shown; `None` if it is not to give names.
+priv fn shown(mut r: bgit.refs.Refs, name: [u8], o: NameOptions) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    if o.tags && !bgit.starts(name, 0, b"refs/tags/") { return .None }
+    if (o.without.any { p => fit(p, name) != .No }) { return .None }
+    let how = if o.only.len() == 0 { Fit.Whole } else { Fit.No }
+    for p in o.only { let x = fit(p, name); if x == .Rest || how == .No { how = x } }
+    if how == .No { return .None }
+    if how == .Rest { return .Some(r.first_short(name)) }
+    let cut: u64 = if bgit.starts(name, 0, b"refs/heads/") { 11 } else { 5 }
+    .Some(name[cut..name.len()].to_vec())
+}
+
+/// Where the ref leads: the commit, whether through tags, and the date of the innermost. `None` if there is no commit, or something is missing.
+priv fn root_of(mut g: bgit.rev.Store, f: bgit.Files, name: [u8], id: [u8; 20], move label: Vec<u8>) -> Option<Root> needs { std.os.Libc } {
+    let at = id
+    let through: Option<i64> = .None
+    while (g.kind(f, at) catch { _ => return .None }) == bgit.TAG {
+        let slot = g.load(f, at) catch { _ => return .None }
+        let d = g.cache.bytes(slot).to_vec()
+        if !std.bytes.starts_with(d, "object ") { return .None }
+        through = .Some(tag_date(d).to_i64())
+        at = bgit.parse_id(d, 7) catch { _ => return .None }
+    }
+    if (g.kind(f, at) catch { _ => return .None }) != bgit.COMMIT { return .None }
+    let n = g.commit(f, at) catch { _ => return .None }
+    .Some(Root { shown: move label, at: n, loose: !bgit.starts(name, 0, b"refs/tags/"), object: through.is_some(), tagged: through ?? g.commits.all[n.to_u64()].time })
+}
+
+/// Finds the names for all that the refs lead to. A way is taken over by a commit only if it is better than the one that it has at that
+/// moment, and first parents are followed first, to the end: with ways that cross each other the result depends on that order.
+pub fn Names.read(mut g: bgit.rev.Store, f: bgit.Files, mut r: bgit.refs.Refs, o: NameOptions) -> Names needs { std.os.Libc } fails { bgit.Fault } {
+    let n = Names { roots: [], turns: [Turn { before: 0, steps: 0, side: 0 }], ways: [], others: Map.new() }
+    let loose: Set<Vec<u8>> = Set.new()
+    for x in r.list(b"refs/")? {
+        if x.state != .Good { continue }
+        let .Some(label) = shown(mut r, x.name, o)? else { continue }
+        let kind = g.kind(f, x.id) catch { _ => continue }
+        let root = root_of(mut g, f, x.name, x.id, label.clone())
+        if kind != bgit.COMMIT {
+            // The first ref by name; for the tag of a commit rather one that is a tag.
+            let better = match root { .Some(y) => !y.loose && loose.contains(x.id.to_vec()), .None => false }
+            if better { let _ = loose.remove(x.id.to_vec()) }
+            if better || !n.others.contains(x.id.to_vec()) {
+                if root is .Some(y) { if y.loose { let _ = loose.insert(x.id.to_vec()) } }
+                n.others.insert(x.id.to_vec(), move label)
+            }
+        }
+        if root is .Some(y) { n.roots.push(y.clone()) }
+    }
+    // The sort keeps the order by name among equals.
+    n.roots.sort_by { (a: Root, b: Root) -> Ordering => if a.loose != b.loose { a.loose.cmp(b.loose) } else { a.tagged.cmp(b.tagged) } }
+    for i in 0..n.roots.len() { n.spread(mut g, f, i.to_u32())? }
+    n
+}
+/// What a commit is worth with a way, to be compared part by part; the smaller one is better.
+@derive(Copy)
+priv struct Worth { loose: bool, cost: u64, tagged: i64 }
+priv fn Worth.beats(a: Worth, b: Worth) -> bool { if a.loose != b.loose { b.loose } else if a.cost != b.cost { a.cost < b.cost } else { a.tagged < b.tagged } }
+@inline
+priv fn Names.worth(n: Names, w: Way) -> Worth { let r = n.roots[w.root.to_u64()]; Worth { loose: r.loose, cost: w.cost(), tagged: r.tagged } }
+
+/// Gives commit `c` the way `w` if that is better than what it has; whether it is.
+priv fn Names.offer(mut n: Names, c: u32, w: Way) -> bool {
+    let i = c.to_u64()
+    while n.ways.len() <= i { n.ways.push(UNNAMED) }
+    if n.ways[i].root != UNNAMED.root && !n.worth(w).beats(n.worth(n.ways[i])) { return false }
+    n.ways[i] = w
+    true
+}
+/// Names what ref `root` leads to, line by line. `starts` has the commits from which a line of first parents is still to be followed.
+priv fn Names.spread(mut n: Names, mut g: bgit.rev.Store, f: bgit.Files, root: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let first = n.roots[root.to_u64()].at
+    if !n.offer(first, Way { root, turn: 0, steps: 0, far: 0 }) { return }
+    let starts: Vec<u32> = [first]
+    while (try starts.pop()).ok() is .Some(c) { n.line(mut g, f, c, mut starts)? }
+}
+/// Goes from commit `c` down its first parents, as far as they are better off with the name that comes from there. Other parents that are
+/// become starts, the last merge being the next, and in it the parent with the lowest number.
+priv fn Names.line(mut n: Names, mut g: bgit.rev.Store, f: bgit.Files, c: u32, mut starts: Vec<u32>) needs { std.os.Libc } fails { bgit.Fault } {
+    let at = c
+    // A commit may have found a better way since it was noted.
+    let w = n.ways[at.to_u64()]
+    loop {
+        if !g.commits.all[at.to_u64()].loaded { g.commits.load(mut g.odb, f, at)? }
+        let up = g.parents(at)
+        if up.len() > 1 {
+            let kept = starts.len()
+            for i in 1..up.len() {
+                n.turns.push(Turn { before: w.turn, steps: w.steps, side: i.to_u32() + 1 })
+                let way = Way { root: w.root, turn: n.turns.len().to_u32() - 1, steps: 0, far: w.far + SIDEWAYS }
+                if n.offer(up[i], way) { starts.push(up[i]) } else { n.turns.truncate(n.turns.len() - 1) }
+            }
+            let end = starts.len()
+            for i in 0..(end - kept) / 2 { starts.swap(kept + i, end - 1 - i) }
+        }
+        if up.len() == 0 { return }
+        w.steps += 1
+        w.far += 1
+        if !n.offer(up[0], w) { return }
+        at = up[0]
+    }
+}
+priv fn Names.text(n: Names, w: Way) -> Vec<u8> {
+    let r = n.roots[w.root.to_u64()]
+    let v = r.shown.clone()
+    if w.turn == 0 && w.steps == 0 { if r.object { v.push_bytes(b"^0") }; return v }
+    let path: Vec<Turn> = []
+    let t = w.turn
+    while t != 0 { let x = n.turns[t.to_u64()]; path.push(x); t = x.before }
+    for i in 0..path.len() {
+        let x = path[path.len() - 1 - i]
+        if x.steps > 0 { v.push_bytes(std.bytes.of_str("~${x.steps}")) }
+        v.push_bytes(std.bytes.of_str("^${x.side}"))
+    }
+    if w.steps > 0 { v.push_bytes(std.bytes.of_str("~${w.steps}")) }
+    v
+}
+/// The name of an object: of a commit by the way to it, of others only if a ref names them.
+pub fn Names.of(n: Names, mut g: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    if g.kind(f, id)? != bgit.COMMIT { return n.others.get_cloned(id.to_vec()) }
+    let k = g.commit(f, id)?.to_u64()
+    if k >= n.ways.len() || n.ways[k].root == UNNAMED.root { return .None }
+    .Some(n.text(n.ways[k]))
+}
+
+/// The name of a commit from a tag that has it in its history, as `git describe --contains` gives it.
+pub fn name_after(mut g: bgit.rev.Store, f: bgit.Files, mut r: bgit.refs.Refs, id: [u8; 20]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let n = Names.read(mut g, f, mut r, NameOptions { tags: true })?
+    let .Some(v) = n.of(mut g, f, id)? else { return .None }
+    .Some(v[5..v.len()].to_vec())
+}
+
+/// As git tries it: a tag before, any tag before, a tag after, any ref or the short id. `None` if the commit is not there.
+pub fn name_of_commit(repo: bgit.Repo, cfg: bgit.config.Config, id: [u8; 20]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(repo.clone(), mut f, true) catch { _ => return .None }
+    if (try g.commit(f, id)).is_err() { return .None }
+    if (try g.describe(f, id, bgit.rev.DescribeOptions {})) is .Ok(v) { return .Some(v.clone()) }
+    if (try g.describe(f, id, bgit.rev.DescribeOptions { tags: true })) is .Ok(v) { return .Some(v.clone()) }
+    let r = bgit.refs.Refs.open(repo, cfg) catch { _ => return .None }
+    if (try name_after(mut g, f, mut r, id)) is .Ok(.Some(v)) { return .Some(v.clone()) }
+    if (try g.describe(f, id, bgit.rev.DescribeOptions { all: true, always: true })) is .Ok(v) { return .Some(v.clone()) }
+    .None
+}

@@ -1,0 +1,326 @@
+/// The command `git push`: its options, and its words on what happened.
+namespace bgit.net
+
+const TAKES_VALUE: [str; 6] = ["-o", "--push-option", "--repo", "--receive-pack", "--exec", "--recurse-submodules"]
+const PLAIN: [str; 25] = ["--all", "--branches", "--mirror", "--tags", "--follow-tags", "--no-follow-tags", "--prune", "--delete", "--force", "--no-force", "--dry-run", "--porcelain", "--quiet", "--verbose", "--set-upstream", "--atomic", "--no-atomic", "--thin", "--no-thin", "--verify", "--no-verify", "--progress", "--no-progress", "--no-force-with-lease", "--no-recurse-submodules"]
+const SHORT: [(str, str); 7] = [("n", "--dry-run"), ("f", "--force"), ("d", "--delete"), ("u", "--set-upstream"), ("q", "--quiet"), ("v", "--verbose"), ("4", "")]
+
+priv struct PushArgs { on: Set<str>, values: Vec<(str, Vec<u8>)>, words: Vec<Vec<u8>> }
+priv fn PushArgs.parse(args: [Vec<u8>]) -> PushArgs fails { bgit.Fault } {
+    let a = PushArgs { on: Set.new(), values: [], words: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let x = args[i].clone()
+        i += 1
+        if x.len() < 2 || x[0] != '-' { a.words.push(x); continue }
+        if x.eq(b"--") { while i < args.len() { a.words.push(args[i].clone()); i += 1 }; break }
+        let e = index_of(x, 0, '=')
+        let name = bgit.text(x[0..e])
+        if x[1] != '-' {
+            // Short options can stand together; `-o` takes what follows it.
+            let k: u64 = 1
+            while k < x.len() {
+                if x[k] == 'o' {
+                    if k + 1 < x.len() { a.values.push(("-o", x[k + 1..x.len()].to_vec())) } else if i < args.len() { a.values.push(("-o", args[i].clone())); i += 1 } else { fail bgit.fault("usage: switch `o' requires a value") }
+                    break
+                }
+                let long = ""
+                for s in SHORT { if s.0.byte(0) == x[k] { long = s.1.clone() } }
+                if long.len() == 0 { fail bgit.fault("unsupported: option -${quoted(x[k..k + 1])}") }
+                let _ = a.on.insert(long)
+                k += 1
+            }
+            continue
+        }
+        if name == "--force-with-lease" { a.values.push((name, if e < x.len() { x[e + 1..x.len()].to_vec() } else { [] })); continue }
+        let valued = false
+        for n in TAKES_VALUE { if n == name { valued = true } }
+        if valued {
+            if e < x.len() { a.values.push((name, x[e + 1..x.len()].to_vec())) } else if i < args.len() { a.values.push((name, args[i].clone())); i += 1 } else { fail bgit.fault("usage: option `${name[2..name.len()]}' requires a value") }
+            continue
+        }
+        let known = false
+        for n in PLAIN { if n == name && e == x.len() { known = true } }
+        if !known { fail bgit.fault("unsupported: option ${quoted(x)}") }
+        if name.starts_with("--no-") {
+            // The last of an option and its opposite counts.
+            let _ = a.on.remove("--${name[5..name.len()]}")
+            if name == "--no-force-with-lease" { a.values.retain({ v => v.0 != "--force-with-lease" }) }
+            let _ = a.on.insert(name)
+        } else { let _ = a.on.insert(if name == "--branches" { "--all" } else { name }) }
+    }
+    a
+}
+priv fn PushArgs.has(a: PushArgs, n: str) -> bool { a.on.contains(n) }
+priv fn PushArgs.all(a: PushArgs, x: str, y: str) -> Vec<Vec<u8>> { [v.1.clone() for v in a.values if v.0 == x || v.0 == y] }
+
+/// A ref name for people.
+priv fn pretty(n: [u8]) -> str {
+    for p in ["refs/heads/", "refs/tags/", "refs/remotes/"] { if bgit.starts(n, 0, p) { return bgit.text(n[p.len()..n.len()]) } }
+    bgit.text(n)
+}
+priv fn reason(r: PushRef) -> str {
+    match r.fate {
+        .NonFastForward => "non-fast-forward",
+        .FetchFirst => "fetch first",
+        .NeedsForce => "needs force",
+        .AlreadyExists => "already exists",
+        .Stale => "stale info",
+        .NoDelete => "remote does not support deleting refs",
+        .Atomic => "atomic push failed",
+        .Remote => bgit.text(r.note),
+        .Unknown => "remote failed to report status",
+        .Untouched | .UpToDate | .Ok => "",
+    }
+}
+
+/// `git push`'s table. `short` gives the short form of an id.
+priv struct Rows { porcelain: bool, width: u64, out: str }
+priv fn Rows.row(mut t: Rows, flag: str, summary: str, from: Option<Vec<u8>>, to: [u8], note: str) {
+    let why = if note.len() > 0 { " ($note)" } else { "" }
+    if t.porcelain {
+        let f = if from is .Some(x) { bgit.text(x) } else { "" }
+        t.out.push("$flag\t$f:${bgit.text(to)}\t$summary$why\n")
+        return
+    }
+    t.out.push(" $flag $summary")
+    let n = chars_count(summary)
+    while n < t.width { t.out.push(" "); n += 1 }
+    t.out.push(" ")
+    if from is .Some(x) { t.out.push("${pretty(x)} -> ") }
+    t.out.push("${pretty(to)}$why\n")
+}
+priv fn chars_count(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+priv fn table(rep: PushReport, porcelain: bool, verbose: bool, mut s: bgit.rev.Store, f: bgit.Files) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let long: u64 = 7
+    for r in rep.refs { for id in [r.old, r.new] { if id != ZERO { long = std.num.max<u64>(long, s.short(f, id, .None)?.len()) } } }
+    let t = Rows { porcelain, width: 2 * long + 3, out: "" }
+    for pass in 0..3u64 {
+        for r in rep.refs {
+            let turn: u64 = match r.fate { .Untouched => continue, .UpToDate => 0, .Ok => 1, _ => 2 }
+            if turn != pass || (pass == 0 && !verbose && !porcelain) { continue }
+            if t.out.len() == 0 { t.out = "To ${bgit.text(rep.url)}\n" }
+            let from: Option<Vec<u8>> = if !r.deletes() { r.peer } else if r.fate is .Ok | .NoDelete | .Remote | .Unknown { .None } else { .Some(b"(delete)".to_vec()) }
+            if r.fate is .UpToDate { t.row("=", "[up to date]", from, r.name, ""); continue }
+            if !(r.fate is .Ok) {
+                t.row("!", if r.fate is .Remote { "[remote rejected]" } else if r.fate is .Unknown { "[remote failure]" } else { "[rejected]" }, from, r.name, reason(r))
+                continue
+            }
+            let list = r.changed.clone()
+            if list.len() == 0 { list.push(Changed { name: r.name.clone(), old: r.old, new: r.new, forced: r.forced }) }
+            for c in list {
+                if r.deletes() { t.row("-", "[deleted]", .None, c.name, ""); continue }
+                if c.old == ZERO { t.row("*", if bgit.starts(c.name, 0, b"refs/tags/") { "[new tag]" } else if bgit.starts(c.name, 0, b"refs/heads/") { "[new branch]" } else { "[new reference]" }, from, c.name, ""); continue }
+                let a = s.short(f, c.old, .None)?
+                let b = s.short(f, c.new, .None)?
+                if c.forced { t.row("+", "$a...$b", from, c.name, "forced update") } else { t.row(" ", "$a..$b", from, c.name, "") }
+            }
+        }
+    }
+    t.out
+}
+
+/// What the server said on side band 2, in git's form: `remote: ` before each line, and spaces behind to cover an old one.
+pub fn remote_lines(d: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < d.len() {
+        let e = at
+        while e < d.len() && d[e] != '\n' && d[e] != '\r' { e += 1 }
+        out.push("remote: ${bgit.text(d[at..e])}")
+        if e > at { out.push("        ") }
+        if e > at && e == d.len() { out = out[0..out.len() - 8].clone() }
+        out.push(if e < d.len() && d[e] == '\r' { "\r" } else { "\n" })
+        at = e + 1
+    }
+    out
+}
+
+const NOTE: str = "See the 'Note about fast-forwards' in 'git push --help' for details."
+/// Git's advice after a refused push. `head` is the current branch in full.
+priv fn advice(cfg: bgit.config.Config, rep: PushReport, head: [u8]) -> str fails { bgit.Fault } {
+    let here = false
+    let other = false
+    let first = false
+    let exists = false
+    let needs = false
+    for r in rep.refs {
+        match r.fate { .NonFastForward => { if std.bytes.eq(r.name, head) { here = true } else { other = true } }, .FetchFirst => { first = true }, .AlreadyExists => { exists = true }, .NeedsForce => { needs = true }, _ => {} }
+    }
+    let (key, text) = if here { ("pushnonffcurrent", "Updates were rejected because the tip of your current branch is behind\nits remote counterpart. If you want to integrate the remote changes,\nuse 'git pull' before pushing again.\n$NOTE") }
+        else if other { ("pushnonffmatching", "Updates were rejected because a pushed branch tip is behind its remote\ncounterpart. If you want to integrate the remote changes, use 'git pull'\nbefore pushing again.\n$NOTE") }
+        else if exists { ("pushalreadyexists", "Updates were rejected because the tag already exists in the remote.") }
+        else if first { ("pushfetchfirst", "Updates were rejected because the remote contains work that you do not\nhave locally. This is usually caused by another repository pushing to\nthe same ref. If you want to integrate the remote changes, use\n'git pull' before pushing again.\n$NOTE") }
+        else if needs { ("pushneedsforce", "You cannot update a remote ref that points at a non-commit object,\nor update a remote ref to make it point at a non-commit object,\nwithout using the '--force' option.\n") } else { return "" }
+    if !(cfg.bool(b"advice.pushupdaterejected")? ?? true) || !(cfg.bool(std.bytes.of_str("advice.$key"))? ?? true) { return "" }
+    let out = ""
+    let lines: [u8] = text
+    let at: u64 = 0
+    while at < lines.len() { let from = at; let e = std.bytes.next_line(lines, mut at); out.push(if e > from { "hint: ${bgit.text(lines[from..e])}\n" } else { "hint:\n" }) }
+    out
+}
+
+/// `[OPTIONS] [REPOSITORY [REFSPEC...]]` as `git push`, in the folder `dir`. `out` and `err` get what git prints there. 1 if something was refused.
+pub fn push_command(args: [Vec<u8>], dir: [u8], connect: Connect, mut out: str, mut err: str) -> u8 needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads } fails { bgit.Fault } {
+    let a = PushArgs.parse(args)?
+    for x in ["--delete"] { for y in ["--all", "--mirror", "--tags"] { if a.has(x) && a.has(y) { fail bgit.fault("options '$x' and '$y/--branches/--mirror/--tags' cannot be used together") } } }
+    let repo = bgit.Repo.discover(dir)?
+    let cfg = bgit.config.Config.load(repo)?
+    cfg.check_format()?
+    let branch = current_branch(repo)?
+    let words = a.words.clone()
+    let quiet = a.has("--quiet")
+    let porcelain = a.has("--porcelain")
+    let given = if words.len() > 0 { words[0].clone() } else { let r = a.all("--repo", "--repo"); if r.len() > 0 { r[0].clone() } else { [] } }
+    let to = PushTarget.load(cfg, if given.len() > 0 { given } else { push_remote(cfg, branch)? })?
+    if given.len() == 0 && !cfg.has(bgit.config.name_of(b"remote", to.name, b"url")) && !cfg.has(bgit.config.name_of(b"remote", to.name, b"pushurl")) {
+        fail bgit.fault("No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n")
+    }
+    let opt = PushOptions {
+        all: a.has("--all"), mirror: a.has("--mirror") || (to.mirror && words.len() < 2), prune: a.has("--prune"), force: a.has("--force"), dry_run: a.has("--dry-run"),
+        atomic: a.has("--atomic"), thin: !a.has("--no-thin"), set_upstream: a.has("--set-upstream"), connect: connect.clone(),
+        follow_tags: a.has("--follow-tags") || (!a.has("--no-follow-tags") && (cfg.bool(b"push.followtags")? ?? false)),
+    }
+    if opt.all && opt.mirror { fail bgit.fault("options '--all' and '--mirror' cannot be used together") }
+    if (opt.all || opt.mirror) && words.len() > 1 { fail bgit.fault(if opt.all { "--all can't be combined with refspecs" } else { "--mirror can't be combined with refspecs" }) }
+    if a.has("--tags") && (opt.all || opt.mirror) { fail bgit.fault("options '--tags' and '${if opt.all { "--all" } else { "--mirror" }}' cannot be used together") }
+    if a.has("--delete") && words.len() < 2 { fail bgit.fault("--delete doesn't make sense without any refs") }
+    for v in cfg.vars { if v.name.eq(b"submodule.recurse") { opt.recurse = if v.bool()? { "on-demand" } else { "no" } } else if v.name.eq(b"push.recursesubmodules") { opt.recurse = recursion("push.recursesubmodules", v.value ?? b"true".to_vec())? } }
+    for v in a.all("--recurse-submodules", "--recurse-submodules") {
+        // What a push says to those of its submodules.
+        if v.eq(b"only-is-on-demand") { if opt.recurse == "only" { err.push("warning: recursing into submodule with push.recurseSubmodules=only; using on-demand instead\n"); opt.recurse = "on-demand" }; continue }
+        opt.recurse = recursion("recurse-submodules", v)?
+    }
+    if a.has("--no-recurse-submodules") { opt.recurse = "no" }
+    opt.verify = !a.has("--no-verify")
+    if cfg.has(b"push.gpgsign") { if cfg.bool(b"push.gpgsign")? ?? false { fail bgit.fault("unsupported: signed pushes") } }
+    if cfg.bool(b"push.useforceifincludes")? ?? false { fail bgit.fault("unsupported: the setting push.useForceIfIncludes") }
+    for v in a.all("--receive-pack", "--exec") { opt.connect.receive_pack = bgit.text(v) }
+    if a.all("--receive-pack", "--exec").len() == 0 { if cfg.string(bgit.config.name_of(b"remote", to.name, b"receivepack"))? is .Some(v) { opt.connect.receive_pack = bgit.text(v) } }
+    opt.words = a.all("-o", "--push-option")
+    if opt.words.len() == 0 { for v in cfg.all(b"push.pushoption") { let w = v.string()?; if w.len() == 0 { opt.words.clear() } else { opt.words.push(w) } } }
+    opt.pack.window = std.num.max<i64>(cfg.int(b"pack.window")? ?? 10, 0).to_u64()
+    opt.pack.depth = std.num.clamp<i64>(cfg.int(b"pack.depth")? ?? 50, 0, 4095).to_u64()
+    let level = cfg.int(b"pack.compression")? ?? (cfg.int(b"core.compression")? ?? -1)
+    if level < -1 || level > 9 { fail bgit.fault("bad pack compression level $level") }
+    if level >= 0 { opt.pack.level = level.to_u8() }
+
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(repo.clone(), mut f, true)?
+    for v in a.all("--force-with-lease", "") {
+        if v.len() == 0 { opt.lease_rest = true; continue }
+        let c = index_of(v, 0, ':')
+        let expect: Option<[u8; 20]> = .None
+        if c < v.len() {
+            let x: [u8] = v[c + 1..v.len()]
+            expect = .Some(if x.len() == 0 { ZERO } else { s.resolve(f, x) catch { _ => fail bgit.fault("cannot parse expected object name '${quoted(x)}'") } })
+        }
+        opt.leases.push(Lease { name: v[0..c].to_vec(), expect })
+    }
+    let store = bgit.refs.Refs.open(repo, cfg)?
+    let local: Vec<Vec<u8>> = [r.name.clone() for r in good_refs(mut store)?]
+    if a.has("--tags") { opt.refspecs.push(b"refs/tags/*".to_vec()) }
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w.eq(b"tag") {
+            if i == words.len() { fail bgit.fault("tag shorthand without <tag>") }
+            let n = b"refs/tags/".to_vec()
+            n.push_bytes(words[i])
+            i += 1
+            if a.has("--delete") { let v = b":".to_vec(); v.push_bytes(n); opt.refspecs.push(v) } else { let v = n.clone(); v.push(':'); v.push_bytes(n); opt.refspecs.push(v) }
+            continue
+        }
+        if a.has("--delete") {
+            if has(w, ':') || w.len() == 0 { fail bgit.fault("--delete only accepts plain target ref names") }
+            let v = b":".to_vec()
+            v.push_bytes(w)
+            opt.refspecs.push(v)
+        } else { opt.refspecs.push(mapped(cfg, to, w, local)?) }
+    }
+    if opt.refspecs.len() == 0 && !opt.all && !opt.mirror {
+        opt.refspecs = default_specs(cfg, to, branch)?
+        if to.push.len() == 0 && (cfg.bool(b"push.autosetupremote")? ?? false) {
+            let how = cfg.string(b"push.default")? ?? []
+            if branch is .Some(b) { if !how.eq(b"matching") && !cfg.has(bgit.config.name_of(b"branch", b, b"merge")) { opt.set_upstream = true } }
+        }
+    }
+    let head = if branch is .Some(b) { let v = b"refs/heads/".to_vec(); v.push_bytes(b); v } else { [] }
+    let who = signer(cfg)?
+    let code: u8 = 0
+    for shown in to.urls {
+        // A relative path starts at the top of the worktree.
+        let url = shown.clone()
+        if is_local_path(url) && url[0] != '/' { url = bgit.config.absolute(bgit.join(repo.workdir ?? repo.git_dir, url))? }
+        check_protocol(cfg, url)?
+        if a.has("--verbose") { err.push("Pushing to ${bgit.text(anonymous(shown))}\n") }
+        let r = try push(repo, cfg, to, url, who, opt)
+        match move r {
+            .Err(e) => {
+                if e.msg.starts_with("unsupported:") || e.msg.starts_with("the receiving end does not") || e.msg.starts_with("push options must") { fail e }
+                let ours = !(e.msg.starts_with("src refspec") || e.msg.starts_with("dst ref") || e.msg.starts_with("unable to delete") || e.msg.starts_with("The destination you provided"))
+                if ours { fail e }
+                err.push("error: ${e.msg}\n")
+                err.push("error: failed to push some refs to '${bgit.text(anonymous(shown))}'\n")
+                code = 1
+            },
+            .Ok(rep) => {
+                rep.url = anonymous(shown)
+                err.push(bgit.text(rep.said))
+                if rep.fault is .Some(e) { fail e.clone() }
+                if rep.stopped { code = 1; err.push("error: failed to push some refs to '${bgit.text(anonymous(shown))}'\n"); continue }
+                let bad = !rep.ok() || rep.nothing
+                err.push(remote_lines(rep.messages))
+                if opt.atomic {
+                    // The number is the place in git's own list of outcomes.
+                    for x in rep.refs {
+                        let n: u64 = match x.fate { .NonFastForward => 2, .AlreadyExists => 3, .NoDelete => 4, .FetchFirst => 5, .NeedsForce => 6, .Stale => 7, _ => 0 }
+                        if n > 0 { err.push("error: atomic push failed for ref ${bgit.text(x.name)}. status: $n\n\n"); break }
+                    }
+                }
+                for e in rep.errors { err.push("error: $e\n") }
+                if rep.nothing { err.push("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.\n") }
+                if !quiet || bad { let t = table(rep, porcelain, a.has("--verbose"), mut s, f)?; if porcelain { out.push(t) } else { err.push(t) } }
+                let said = ""
+                if opt.set_upstream { upstream(repo, rep, to, local, mut store, opt.dry_run, mut said)? }
+                if !quiet { out.push(said) }
+                if a.has("--verbose") && !opt.dry_run {
+                    for x in rep.refs { if x.fate is .Ok | .UpToDate && x.peer.is_some() { if tracking_of(to.fetch, x.name) is .Some(n) { err.push("updating local tracking ref '${bgit.text(n)}'\n") } } }
+                }
+                let moved = false
+                for x in rep.refs { if !(x.fate is .Untouched | .UpToDate) { moved = true } }
+                if porcelain { if rep.errors.len() == 0 { out.push("Done\n") } } else if !quiet && !bad && !moved { err.push("Everything up-to-date\n") }
+                if bad {
+                    code = 1
+                    err.push("error: failed to push some refs to '${bgit.text(anonymous(shown))}'\n")
+                    err.push(advice(cfg, rep, head)?)
+                }
+            },
+        }
+    }
+    code
+}
+
+priv fn recursion(name: str, d: [u8]) -> str fails { bgit.Fault } {
+    if bgit.config.parse_bool(d) is .Some(false) { return "no" }
+    for w in ["check", "on-demand", "only"] { if std.bytes.eq(d, w) { return w.clone() } }
+    fail bgit.fault("bad $name argument: ${quoted(d)}")
+}
+/// Notes in the configuration what the pushed branches track.
+priv fn upstream(repo: bgit.Repo, rep: PushReport, to: PushTarget, local: [Vec<u8>], mut store: bgit.refs.Refs, dry: bool, mut out: str) needs { std.os.Libc } fails { bgit.Fault } {
+    for r in rep.refs {
+        if !(r.fate is .Ok | .UpToDate) || r.deletes() { continue }
+        let .Some(name) = r.peer else { continue }
+        let n = name.clone()
+        if own_ref(n) { n = store.resolve(n)?.name }
+        if !bgit.starts(n, 0, b"refs/heads/") || !bgit.starts(r.name, 0, b"refs/heads/") { continue }
+        let b: [u8] = n[11..n.len()]
+        if dry { out.push("Would set upstream of '${bgit.text(b)}' to '${bgit.text(r.name[11..r.name.len()])}' of '${bgit.text(to.name)}'\n"); continue }
+        let file = bgit.join(repo.common, "config")
+        bgit.config.set(file, bgit.config.name_of(b"branch", b, b"remote"), to.name)?
+        bgit.config.set(file, bgit.config.name_of(b"branch", b, b"merge"), r.name)?
+        out.push("branch '${bgit.text(b)}' set up to track '${bgit.text(to.name)}/${bgit.text(r.name[11..r.name.len()])}'.\n")
+    }
+}

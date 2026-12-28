@@ -1,0 +1,187 @@
+/// `bisect`.
+namespace bgit.cli
+
+priv const BISECT: str = "git bisect [start|bad|new|good|old|terms|skip|next|reset|visualize|view|replay|log|run|help]"
+
+/// The same command line tool with other words.
+fn Cx.with(c: Cx, args: Vec<Vec<u8>>) -> Cx { Cx { git_dir: c.git_dir.clone(), work_tree: c.work_tree.clone(), dir: c.dir.clone(), args: args.clone(), out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() } }
+
+/// Goes back to where a bisection began, as `git checkout` with all it says.
+priv fn go_home(mut c: Cx, to: [u8], reset: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
+    let a: Vec<Vec<u8>> = if reset { [b"--ignore-other-worktrees".to_vec(), to.to_vec(), b"--".to_vec()] } else { [to.to_vec(), b"--".to_vec()] }
+    let x = c.with(a)
+    let r = try checkout(mut x)
+    c.out.push_bytes(x.out.view_of())
+    c.err.push_bytes(x.err.view_of())
+    match r { .Ok(n) => n == 0, .Err(e) => { c.err.push_str("${if e.msg.starts_with("error:") { "" } else { "fatal: " }}${e.msg}\n"); false } }
+}
+/// bisect reset [COMMIT]; false if it stopped.
+priv fn bisect_reset(mut c: Cx, p: Place, to: Option<Vec<u8>>) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
+    let k = begin(p)?
+    let r: Result<(Vec<u8>, bool, bool), bgit.Fault> = try {
+        if to is .Some(x) { (x.clone(), (try k.g.resolve_commit(k.f, x)).is_ok(), k.bisect_apart()) } else { (k.bisect_home()? ?? [], true, k.bisect_apart()) }
+    }
+    let _ = finish(mut c, p, move k, false, .Ok(0))?
+    let (home, good, apart) = match r { .Ok(x) => x.clone(), .Err(e) => fail e.clone() }
+    if home.len() == 0 { c.line("We are not bisecting."); return true }
+    if !good { c.err.push_str("error: '${t(home)}' is not a valid commit\n"); return false }
+    if !apart { if !go_home(mut c, home, true)? { c.err.push_str("error: could not check out original HEAD '${t(home)}'. Try 'git bisect reset <commit>'.\n"); return false } }
+    let j = begin(p)?
+    let d: Result<i32, bgit.Fault> = try { j.bisect_clean()?; 0 }
+    let _ = finish(mut c, p, move j, false, d)?
+    true
+}
+
+/// bisect start [--term-(bad|new)=WORD --term-(good|old)=WORD] [--no-checkout] [--first-parent] [BAD [GOOD...]] [--] [PATH...]
+/// bisect (bad|new) [REV] | (good|old) [REV...] | skip [REV|RANGE...] | terms [--term-good|--term-bad] | next | reset [COMMIT] | log | replay FILE | run COMMAND... | visualize
+fn bisect(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    if p.repo.workdir.is_none() { fail unsupported("bisect in a bare repository") }
+    if c.args.len() == 0 { fail bad_usage(BISECT) }
+    let cmd = t(c.args[0])
+    let args = c.args[1..c.args.len()].to_vec()
+    let wrong: str = match cmd {
+        "reset" => if args.len() > 1 { "'git bisect reset' requires either no argument or a commit" } else { "" },
+        "terms" => if args.len() > 1 { "'git bisect terms' requires 0 or 1 argument" } else { "" },
+        "next" => if args.len() > 0 { "'git bisect next' requires 0 arguments" } else { "" },
+        "replay" => if args.len() != 1 { "no logfile given" } else { "" },
+        "run" => if args.len() == 0 { "'git bisect run' failed: no command provided." } else { "" },
+        _ => "",
+    }
+    if wrong != "" { c.err.push_str("error: $wrong\n"); return 1 }
+    if cmd == "reset" { return if bisect_reset(mut c, p, if args.len() == 1 { Option<Vec<u8>>.Some(args[0].clone()) } else { Option<Vec<u8>>.None })? { 0 } else { 1 } }
+    if cmd == "log" {
+        let d = bgit.read_optional(bgit.join(p.repo.git_dir, "BISECT_LOG"))? ?? []
+        if d.len() == 0 { c.err.push_str("error: We are not bisecting.\n"); return 1 }
+        c.out.push_bytes(d)
+        return 0
+    }
+    if cmd == "run" { return bisect_run(mut c, p, args)? }
+    if cmd == "visualize" || cmd == "view" { return bisect_view(mut c, p, args)? }
+    let log: Vec<u8> = []
+    if cmd == "replay" {
+        let file = if bgit.starts(args[0], 0, b"/") { args[0].clone() } else { bgit.join(p.top()?, args[0]) }
+        log = bgit.read_optional(file)? ?? []
+        if log.len() == 0 { c.err.push_str("error: cannot read file '${t(args[0])}' for replaying\n"); return 1 }
+        if !bisect_reset(mut c, p, .None)? { return 1 }
+    }
+    let start: Option<bgit.merge.BisectStart> = .None
+    if cmd == "start" {
+        let j = begin(p)?
+        let r: Result<(Option<bgit.merge.BisectStart>, Option<Vec<u8>>), bgit.Fault> = try { (j.bisect_args(args)?, j.bisect_home()?) }
+        let _ = finish(mut c, p, move j, false, .Ok(0))?
+        let (x, home) = match r { .Ok(x) => x.clone(), .Err(e) => fail e.clone() }
+        let .Some(y) = x else { return 1 }
+        // From a bisection that is going on, back to where it began.
+        if home is .Some(h) { if !y.no_checkout { if !go_home(mut c, h, false)? { c.err.push_str("error: checking out '${t(h)}' failed. Try 'git bisect start <valid-branch>'.\n"); return 1 } } }
+        start = .Some(y.clone())
+    }
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try {
+        if start is .Some(x) { k.bisect_start(x)?.status()
+        } else if cmd == "replay" { k.bisect_replay(log)?.status() } else if cmd == "skip" { k.bisect_skip(args)?.status() } else if cmd == "next" { let w = k.terms()?; k.bisect_next(w)?.status() } else if cmd == "terms" { k.bisect_terms(if args.len() == 1 { Option<[u8]>.Some(args[0]) } else { Option<[u8]>.None })?.status() } else { k.bisect_state(c.args[0], args)?.status() }
+    }
+    code_of(finish(mut c, p, move k, false, r)?)
+}
+/// bisect run COMMAND...: the program tells about each commit by its exit status.
+priv fn bisect_run(mut c: Cx, p: Place, args: Vec<Vec<u8>>) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let line = bgit.merge.shell_quoted(args)
+    let _ = line.remove(0) catch { _ => 0u8 }
+    let first = true
+    let k = begin(p)?
+    let ready = try k.bisect_ready()
+    let n = finish(mut c, p, move k, false, match ready { .Ok(x) => .Ok(if x { 0 } else { 1 }), .Err(e) => .Err(e.clone()) })?
+    if n != 0 { return 1 }
+    loop {
+        let code = bisect_try(mut c, p, line)?
+        if first && (code == 126 || code == 127) {
+            first = false
+            // Is it the program that can't run at all? A good commit tells.
+            let j = begin(p)?
+            let back = try j.bisect_to_good()
+            let _ = finish(mut c, p, move j, false, .Ok(0))?
+            let way: Option<[u8; 20]> = match back { .Ok(x) => x, .Err(e) => fail e.clone() }
+            let there: i32 = -1
+            if way is .Some(id) {
+                there = bisect_try(mut c, p, line)?
+                let m = begin(p)?
+                let r = try m.bisect_back(id)
+                let _ = finish(mut c, p, move m, false, .Ok(0))?
+                match r { .Ok(x) => if !x { there = -1 }, .Err(e) => fail e.clone() }
+            }
+            if there < 0 || there >= 128 { c.err.push_str("error: unable to verify ${t(line)} on good revision\n"); return 1 }
+            if there == code { c.err.push_str("error: bogus exit code $there for good revision\n"); return 1 }
+        }
+        flush(mut c)?
+        let j = begin(p)?
+        let words = try j.terms()
+        let state: Option<Vec<u8>> = match words { .Ok(w) => bgit.merge.state_of(code, w), .Err(_) => .None }
+        let .Some(w) = state else {
+            let _ = finish(mut c, p, move j, false, .Ok(0))?
+            c.err.push_str("error: bisect run failed: exit code $code from ${t(line)} is < 0 or >= 128\n")
+            return if code < 0 { 1 } else { (0 - code & 255).to_u8() }
+        }
+        let r = try { j.bisect_state(w, [])? }
+        let _ = finish(mut c, p, move j, false, .Ok(0))?
+        bgit.write_final(bgit.join(p.repo.git_dir, "BISECT_RUN"), c.out.view_of())?
+        let v = match r { .Ok(x) => x, .Err(e) => fail e.clone() }
+        if v == .Going { continue }
+        if v == .Found { c.line("bisect found first bad commit"); return 0 }
+        if v == .TestBase { c.line("bisect run success"); return 0 }
+        c.err.push_str(if v == .OnlySkipped { "error: bisect run cannot continue any more\n" } else { "error: bisect run failed: 'git bisect ${t(w)}' exited with error code ${0 - v.status()}\n" })
+        return code_of(v.status())
+    }
+}
+/// Runs the program with the terminal of this one; its exit status, with 128 more for a signal.
+priv fn bisect_try(mut c: Cx, p: Place, line: [u8]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    c.line("running ${t(line)}")
+    flush(mut c)?
+    std.sys.Stdio.write_err_bytes(c.err) catch { _ => {} }
+    c.err.clear()
+    let top = p.top()?
+    if !std.bytes.is_valid_utf8(top) || !std.bytes.is_valid_utf8(line) { fail unsupported("a program whose name or folder is not UTF-8") }
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    // The line again is what the shell calls itself.
+    cmd.args.push(t(line))
+    cmd.args.push(t(line))
+    cmd.cwd = t(top)
+    let o = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run '${t(line)}': ${e.kind}") }
+    match std.sys.IoChild.close_exit(move k) catch { _ => std.sys.Exit.Unknown } { .Code(n) => n.to_i32(), .Signal(n) => 128 + n.to_i32(), .Unknown => -1 }
+}
+/// bisect visualize [LOG OPTIONS]: the commits in question, by `log`.
+priv fn bisect_view(mut c: Cx, p: Place, args: Vec<Vec<u8>>) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let k = begin(p)?
+    let r = try { if k.bisect_ready()? { k.bisect_range()? } else { (Vec<Vec<u8>>.new(), Vec<Vec<u8>>.new()) } }
+    let _ = finish(mut c, p, move k, false, .Ok(0))?
+    let (revs, paths) = match r { .Ok(x) => x.clone(), .Err(e) => fail e.clone() }
+    if revs.len() == 0 { return 1 }
+    let a = args.clone()
+    if a.len() > 0 { if a[0].eq(b"log") { let _ = a.remove(0) catch { _ => [] } } else if a[0].len() == 0 || a[0][0] != '-' { fail unsupported("bisect visualize with another program than log") } }
+    for x in revs { a.push(x.clone()) }
+    a.push(b"--".to_vec())
+    for x in paths { if !x.eq(b"--") { a.push(x.clone()) } }
+    let x = c.with(a)
+    let n = log(mut x)?
+    c.out.push_bytes(x.out.view_of())
+    c.err.push_bytes(x.err.view_of())
+    n
+}
+
+/// What `checkout` and `switch` say when HEAD, detached at `old`, goes elsewhere: where it was, or which commits nothing leads to now.
+fn Bench.leaving(mut b: Bench, f: bgit.Files, mut c: Cx, old: [u8; 20], new: Option<[u8; 20]>) needs { std.os.Libc } fails { bgit.Fault } {
+    let tips: Vec<bgit.rev.Tip> = [bgit.rev.Tip { id: old, exclude: false, path: .None }]
+    if new is .Some(x) { tips.push(bgit.rev.Tip { id: x, exclude: true, path: .None }) }
+    for r in b.t.refs.list(b"refs/")? { if (b.g.peel(f, r.id, bgit.COMMIT) catch { _ => .None }) is .Some(x) { tips.push(bgit.rev.Tip { id: x, exclude: true, path: .None }) } }
+    let w = b.g.walk(f, tips, bgit.rev.WalkOptions {})?
+    let lost: Vec<[u8; 20]> = []
+    while w.next(mut b.g, f)? is .Some(n) { lost.push(b.g.id_of(n)) }
+    let n = lost.len()
+    if n == 0 { c.err.push_str("Previous HEAD position was ${b.brief(f, old)?}\n"); return }
+    c.err.push_str("Warning: you are leaving $n commit${if n == 1 { "" } else { "s" }} behind, not connected to\nany of your branches:\n\n")
+    for i in 0..std.num.min<u64>(n, if n == 5 { 5 } else { 4 }) { c.err.push_str("  ${b.brief(f, lost[i])?}\n") }
+    if n > 5 { c.err.push_str(" ... and ${n - 4} more.\n") }
+    c.err.push_str("\n")
+    if b.p.cfg.bool(b"advice.detachedhead")? ?? true { c.err.push_str("If you want to keep ${if n == 1 { "it" } else { "them" }} by creating a new branch, this may be a good time\nto do so with:\n\n git branch <new-branch-name> ${b.g.short(f, old, .None)?}\n\n") }
+}

@@ -1,0 +1,120 @@
+/// Finding a repository.
+namespace bgit
+
+/// Where a repository keeps things. In a linked worktree `common` differs from `git_dir`.
+pub struct Repo { pub git_dir: Vec<u8>, pub common: Vec<u8>, pub workdir: Option<Vec<u8>> }
+
+/// Whether `d` looks like a git directory, by the rules of git: HEAD, objects and refs.
+pub fn is_git_dir(d: [u8]) -> bool needs { std.os.Libc } {
+    if !exists(join(d, "HEAD")) { return false }
+    let c = common_dir(d)
+    exists(join(c, "objects")) && exists(join(c, "refs"))
+}
+
+/// The shared directory of a linked worktree, or `git_dir` itself.
+pub fn common_dir(git_dir: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let d = read_file(join(git_dir, "commondir")) catch { _ => return git_dir.to_vec() }
+    let n = std.bytes.find_byte(d, 0, d.len(), '\n')
+    if n == 0 { return git_dir.to_vec() }
+    if d[0] == '/' { d[0..n].to_vec() } else { join(git_dir, d[0..n]) }
+}
+
+/// The git directory of the worktree at `top`: `.git` or what a `.git` file points to.
+pub fn git_dir_of(top: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let p = join(top, ".git")
+    let .Some(m) = stat(p) else { return .None }
+    if m.mode & FMT == DIR { return if is_git_dir(p) { .Some(p) } else { .None } }
+    let d = read_file(p) catch { _ => return .None }
+    if !starts(d, 0, b"gitdir: ") { return .None }
+    let n = d.len()
+    while n > 8 && (d[n - 1] == '\n' || d[n - 1] == '\r') { n -= 1 }
+    if n == 8 { return .None }
+    let q = if d[8] == '/' { d[8..n].to_vec() } else { join(top, d[8..n]) }
+    if is_git_dir(q) { .Some(q) } else { .None }
+}
+
+/// The repository that `path` is in, or that it is. `path` may be a worktree, a folder below one, or a git directory.
+pub fn Repo.discover(path: [u8]) -> Repo needs { std.os.Libc } fails { Fault } { Repo.discover_within(path, std.u64.MAX, false)? }
+/// The same, but goes at most `most` folders up, as GIT_CEILING_DIRECTORIES can want it, and with `across` also into other file systems.
+pub fn Repo.discover_within(path: [u8], most: u64, across: bool) -> Repo needs { std.os.Libc } fails { Fault } {
+    let left = most
+    let at = path.to_vec()
+    if at.len() == 0 { at = b".".to_vec() }
+    let .Some(start) = stat(at) else { fail fault("no such folder: ${text(path)}") }
+    let device = start.dev
+    let before = start.ino
+    loop {
+        if git_dir_of(at) is .Some(g) {
+            let common = common_dir(g)
+            return Repo { git_dir: g, common, workdir: .Some(at) }
+        }
+        if is_git_dir(at) {
+            let common = common_dir(at)
+            // `.git` itself was named: the worktree is the folder around it.
+            let n = at.len()
+            let workdir: Option<Vec<u8>> = if n >= 4 && at[n - 4..n].eq(b".git") && (n == 4 || at[n - 5] == '/') { .Some(parent(at)) } else { .None }
+            return Repo { git_dir: at, common, workdir }
+        }
+        if left == 0 { break }
+        left -= 1
+        at = join(at, "..")
+        let .Some(m) = stat(at) else { break }
+        // The root is its own parent. Like git, do not cross into another file system.
+        if m.dev != device && !across { break }
+        if m.ino == before && m.dev == device { break }
+        before = m.ino
+    }
+    fail fault("not a git repository: ${text(path)}")
+}
+
+/// Whether a name read from a symbolic ref stays below the git directory. `bgit.refs.valid_name` has all rules of git.
+priv fn stays_inside(n: [u8]) -> bool {
+    if !starts(n, 0, b"refs/") || n.len() < 6 { return false }
+    let from: u64 = 5
+    while from <= n.len() {
+        let end = std.bytes.find_byte(n, from, n.len(), '/')
+        if end == from || n[from] == '.' { return false }
+        from = end + 1
+    }
+    for c in n { if c < 33 || c == 127 { return false } }
+    true
+}
+
+/// The id a ref stands for, following symbolic refs through loose files and `packed-refs`; `None` if it does not exist.
+pub fn Repo.resolve(r: Repo, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { Fault } {
+    let at = name.to_vec()
+    for _ in 0..5 {
+        // Refs of one worktree live in its own folder; the shared ones in the common one.
+        let own = !starts(at, 0, b"refs/") || starts(at, 0, b"refs/bisect/") || starts(at, 0, b"refs/worktree/") || starts(at, 0, b"refs/rewritten/")
+        // `refs/heads/a` may be a folder while the ref is packed.
+        let file = join(if own { r.git_dir } else { r.common }, at)
+        if stat(file) is .Some(m) { if m.mode & FMT == DIR { return packed(r, at)? } }
+        let .Some(d) = read_optional(file)? else { return packed(r, at)? }
+        if !starts(d, 0, b"ref:") {
+            if d.len() > 40 && d[40] > ' ' { fail fault("damaged ref: ${text(at)}") }
+            return .Some(parse_id(d, 0)?)
+        }
+        let a: u64 = 4
+        while a < d.len() && (d[a] == ' ' || d[a] == '\t') { a += 1 }
+        let b = d.len()
+        while b > a && d[b - 1] <= ' ' { b -= 1 }
+        at = d[a..b].to_vec()
+        if !stays_inside(at) { fail fault("bad symbolic ref to ${text(at)}") }
+    }
+    fail fault("too many levels of symbolic refs")
+}
+priv fn packed(r: Repo, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { Fault } {
+    let .Some(d) = read_optional(join(r.common, "packed-refs"))? else { return .None }
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let end = std.bytes.next_line(d, mut at)
+        if end > from + 41 && d[from] != '#' && d[from] != '^' && d[from + 41..end].eq(name) { return .Some(parse_id(d, from)?) }
+    }
+    .None
+}
+
+/// The commit HEAD points to.
+pub fn head_id(r: Repo) -> [u8; 20] needs { std.os.Libc } fails { Fault } {
+    match r.resolve(b"HEAD")? { .Some(id) => id, .None => fail fault("HEAD has no commit yet") }
+}

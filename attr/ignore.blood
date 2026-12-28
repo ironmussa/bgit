@@ -1,0 +1,93 @@
+/// Ignore rules of a worktree: patterns given by hand, `.gitignore` of every folder, and the files outside.
+namespace bgit.attr
+
+/// Patterns of one file, for paths below the first `base` bytes (without the slash). `source` is its name as git tells it.
+priv struct RuleFile { source: Vec<u8>, text: Vec<u8>, pats: Vec<Pat>, base: u64 }
+/// Which pattern decided.
+@derive(Copy)
+pub struct Hit { file: u64, pat: u64 }
+/// What is known about a folder: its own patterns, whether a rule excludes it or a folder above, and the place of the folder above.
+priv struct Folder { file: Option<u64>, hit: Option<Hit>, up: Option<u64> }
+
+/// `name` is the file to read in every folder; without a name none is read. `fold` is `core.ignoreCase`.
+pub struct Rules { top: Vec<u8>, name: Vec<u8>, fold: bool, files: Vec<RuleFile>, given: Vec<u64>, outer: Vec<u64>, dirs: Vec<Folder>, places: Map<Vec<u8>, u64>, last: (Vec<u8>, u64) }
+
+/// `top` is the folder of the worktree.
+pub fn Rules.new(top: [u8], name: [u8], fold: bool) -> Rules { Rules { top: top.to_vec(), name: name.to_vec(), fold, files: [], given: [], outer: [], dirs: [], places: Map.new(), last: ([], 0) } }
+/// The rules that every command uses: `excludes` is `core.excludesFile`, `info` the file `info/exclude` with the name to tell.
+pub fn Rules.standard(mut r: Rules, excludes: Option<Vec<u8>>, info: [u8], info_name: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    r.name = b".gitignore".to_vec()
+    if excludes is .Some(p) { if bgit.read_optional(p)? is .Some(d) { r.outside(p, d) } }
+    if bgit.read_optional(info)? is .Some(d) { r.outside(info_name, d) }
+}
+/// Adds a file from outside; it counts more than those before, and less than the files of folders.
+pub fn Rules.outside(mut r: Rules, source: [u8], d: [u8]) { r.files.push(RuleFile { source: source.to_vec(), pats: lines(d), text: d.to_vec(), base: 0 }); r.outer.push(r.files.len() - 1) }
+/// Adds one pattern that counts more than all files.
+pub fn Rules.give(mut r: Rules, p: [u8]) { r.files.push(RuleFile { source: [], pats: [pattern(p, 0, p.len())], text: p.to_vec(), base: 0 }); r.given.push(r.files.len() - 1) }
+
+priv fn RuleFile.hit(x: RuleFile, path: [u8], name: u64, is_dir: bool, fold: bool) -> Option<u64> {
+    let i = x.pats.len()
+    while i > 0 { i -= 1; if matches(x.text, x.pats[i], path, name, x.base, is_dir, fold) { return .Some(i) } }
+    .None
+}
+/// The strongest pattern that matches `path` itself, in the folder at `place`.
+priv fn Rules.own(r: Rules, path: [u8], is_dir: bool, place: Option<u64>) -> Option<Hit> {
+    let name = base_at(path)
+    let k = r.given.len()
+    while k > 0 { k -= 1; let n = r.given[k]; if r.files[n].hit(path, name, is_dir, r.fold) is .Some(p) { return .Some(Hit { file: n, pat: p }) } }
+    let at = place
+    while at is .Some(d) {
+        if r.dirs[d].file is .Some(n) { if r.files[n].hit(path, name, is_dir, r.fold) is .Some(p) { return .Some(Hit { file: n, pat: p }) } }
+        at = r.dirs[d].up
+    }
+    k = r.outer.len()
+    while k > 0 { k -= 1; let n = r.outer[k]; if r.files[n].hit(path, name, is_dir, r.fold) is .Some(p) { return .Some(Hit { file: n, pat: p }) } }
+    .None
+}
+
+/// The place of the folder `dir`, with the folders above read first. Below an excluded folder nothing is read any more.
+priv fn Rules.place(mut r: Rules, dir: [u8]) -> u64 needs { std.os.Libc } {
+    if r.dirs.len() > 0 && std.bytes.eq(r.last.0, dir) { return r.last.1 }
+    if r.places.lookup(dir.to_vec()) is .Some(k) { r.last = (dir.to_vec(), k); return k }
+    let f = Folder { file: .None, hit: .None, up: .None }
+    if dir.len() > 0 {
+        let up = r.place(above(dir))
+        f.up = .Some(up)
+        f.hit = r.dirs[up].hit
+        if f.hit.is_none() { if r.own(dir, true, .Some(up)) is .Some(h) { if !r.negative(h) { f.hit = .Some(h) } } }
+    }
+    if f.hit.is_none() && r.name.len() > 0 {
+        let p = if dir.len() == 0 { r.name.clone() } else { bgit.join(dir, r.name) }
+        let q = bgit.join(r.top, p)
+        let plain = match bgit.lstat(q) { .Some(m) => m.mode & bgit.FMT == bgit.REG, .None => false }
+        if plain { if (try bgit.read_file(q)) is .Ok(d) { r.files.push(RuleFile { source: p, pats: lines(d), text: d.clone(), base: dir.len() }); f.file = .Some(r.files.len() - 1) } }
+    }
+    r.dirs.push(f)
+    let k = r.dirs.len() - 1
+    r.places.insert(dir.to_vec(), k)
+    r.last = (dir.to_vec(), k)
+    k
+}
+
+/// The pattern that decides about `path`, by itself or through a folder above it.
+pub fn Rules.find(mut r: Rules, path: [u8], is_dir: bool) -> Option<Hit> needs { std.os.Libc } {
+    let k = r.place(above(path))
+    if r.dirs[k].hit is .Some(h) { return .Some(h) }
+    r.own(path, is_dir, .Some(k))
+}
+/// Whether the pattern starts with `!`.
+pub fn Rules.negative(r: Rules, h: Hit) -> bool { r.files[h.file].pats[h.pat].flags & NEG != 0 }
+/// Whether `path` is excluded.
+pub fn Rules.excluded(mut r: Rules, path: [u8], is_dir: bool) -> bool needs { std.os.Libc } { match r.find(path, is_dir) { .Some(h) => !r.negative(h), .None => false } }
+/// Source, line and pattern, as `git check-ignore -v` shows them.
+pub fn Rules.describe(r: Rules, h: Hit) -> (Vec<u8>, u64, Vec<u8>) {
+    let x = r.files[h.file]
+    let p = x.pats[h.pat]
+    let line: u64 = 1
+    for i in 0..p.at.to_u64() { if x.text[i] == '\n' { line += 1 } }
+    let v: Vec<u8> = []
+    if p.flags & NEG != 0 { v.push('!') }
+    v.push_bytes(x.text[p.at.to_u64()..p.at.to_u64() + p.len.to_u64()])
+    if p.flags & DIRONLY != 0 { v.push('/') }
+    (x.source.clone(), line, v)
+}

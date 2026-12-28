@@ -1,0 +1,381 @@
+/// Finding the entries of a pack without an index, then resolving its deltas.
+namespace bgit.indexpack
+
+const MAX_SIZE: u64 = 0x7fffffff
+/// Never reserve more than this on the word of a header; larger objects grow as they inflate.
+const TRUST: u64 = 0x4000000
+const BLOCK: u64 = 0x100000
+
+/// Inflates the stream at `pack[at..end]`, which must give exactly `size` bytes; returns where it ends.
+@inline
+priv fn inflate(pack: [u8], at: u64, end: u64, size: u64, off: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) -> u64 fails { IndexError } {
+    let r = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[at..end], std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: std.num.min<u64>(size, TRUST) }, mut scratch, mut out) catch { _ => return inflate_wide(pack, at, end, size, off, mut scratch, mut out)? }
+    if r.written != size { fail .BadEntry { at: off } }
+    at + r.consumed
+}
+
+/// Second chance for a stream whose matches reach further back than the window its header declares. The library
+/// refuses it, but zlib (so Git) and gix accept any distance up to 32 KiB.
+@cold
+priv fn inflate_wide(pack: [u8], at: u64, end: u64, size: u64, off: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) -> u64 fails { IndexError } {
+    if end - at < 7 || pack[at] & 15 != 8 || pack[at] >= 0x78 || pack[at + 1] & 0x20 != 0 || std.bytes.load_u16_be(pack, at).to_u64() % 31 != 0 { fail .BadEntry { at: off } }
+    let from = out.len()
+    let r = std.compress.deflate.inflate_consumed_with_scratch_into(pack[at + 2..end - 4], std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: std.num.min<u64>(size, TRUST) }, std.compress.deflate.WINDOW, mut scratch, mut out) catch { _ => fail .BadEntry { at: off } }
+    let to = at + 2 + r.consumed
+    if r.written != size || std.compress.deflate.adler32(out[from..from + size]) != std.bytes.load_u32_be(pack, to) { fail .BadEntry { at: off } }
+    to + 4
+}
+
+/// Parses the entry at `off`, whose data must end by `end`, and returns where the next one starts.
+/// Objects that aren't deltas are hashed at once; delta data is kept while the budget lasts.
+priv fn parse_one(mut w: Work, pack: [u8], off: u64, end: u64, pend: Pending) -> u64 fails { IndexError } {
+    let at = off
+    if at >= end { fail .BadEntry { at: off } }
+    let c = pack[at]
+    at += 1
+    let kind = (c >> 4) & 7
+    let size = (c & 15).to_u64()
+    let sh: u64 = 4
+    while c & 0x80 != 0 {
+        if sh > 60 || at >= end { fail .BadEntry { at: off } }
+        c = pack[at]
+        at += 1
+        size |= (c & 0x7f).to_u64() << sh
+        sh += 7
+    }
+    let base: u64 = 0
+    if kind == 6 {
+        if at >= end { fail .BadEntry { at: off } }
+        c = pack[at]
+        at += 1
+        let v = (c & 0x7f).to_u64()
+        while c & 0x80 != 0 {
+            if at >= end || v > 0xffffffffffff { fail .BadEntry { at: off } }
+            c = pack[at]
+            at += 1
+            v = ((v + 1) << 7) | (c & 0x7f).to_u64()
+        }
+        if v == 0 || v > off - 12 { fail .BadEntry { at: off } }
+        base = off - v
+    } else if kind == 7 {
+        if end - at < 20 { fail .BadEntry { at: off } }
+        base = w.refs.len()
+        w.refs.push(id_at(pack, at))
+        at += 20
+    } else if kind == 0 || kind == 5 { fail .BadEntry { at: off } }
+    // DEFLATE never expands more than 1032 to 1.
+    if at >= end || size / 1032 > end - at { fail .BadEntry { at: off } }
+    if size > MAX_SIZE { fail .TooLarge { at: off } }
+    let e = Ent { off, data: at, end: 0, size, base, pos: 0, crc: 0, keep: NONE, kind, wanted: false }
+    if kind >= 6 {
+        if w.budget >= size {
+            let need = size + 400
+            if w.block.len() + need > w.room {
+                let full = std.mem.take(mut w.block)
+                if full.len() > 0 { w.blocks.push(move full) }
+                w.room = std.num.max<u64>(BLOCK, std.num.min<u64>(size, TRUST) + 400)
+                w.block.reserve_u8(w.room)
+            }
+            e.keep = w.blocks.len().to_u32()
+            e.pos = w.block.len()
+            e.end = inflate(pack, at, end, size, off, mut w.scratch, mut w.block)?
+            w.budget -= size
+        } else {
+            w.delta.clear()
+            w.delta.reserve_u8(std.num.min<u64>(size, TRUST) + 400)
+            e.end = inflate(pack, at, end, size, off, mut w.scratch, mut w.delta)?
+        }
+        if kind == 6 {
+            // A base usually stands just before its first delta: ask for it while it is still in memory.
+            let i = w.es.len()
+            let low = if i > RING { i - RING } else { 0 }
+            while i > low {
+                i -= 1
+                if w.es[i].off <= base { if w.es[i].off == base { w.es[i].wanted = true }; break }
+            }
+        }
+        e.crc = std.hash.crc32(pack[off..e.end])
+        w.es.push(e)
+        w.ids.push(Id { a: 0, b: 0, c: 0 })
+        return e.end
+    }
+    let buf = w.pool.pop() ?? []
+    buf.clear()
+    buf.reserve_u8(PRE + std.num.min<u64>(size, TRUST) + 400)
+    buf.resize_u8(PRE, 0)
+    e.end = inflate(pack, at, end, size, off, mut w.scratch, mut buf)?
+    buf.resize_u8(PRE + size + 72, 0)
+    e.crc = std.hash.crc32(pack[off..e.end])
+    e.pos = PRE
+    w.es.push(e)
+    w.ids.push(Id { a: 0, b: 0, c: 0 })
+    submit(mut w, move buf, size, kind, w.es.len() - 1, pack, pend)?
+    e.end
+}
+
+/// Guesses an entry boundary at or after `a`: the end of a valid zlib stream that starts before `b` and is
+/// followed by a valid entry. Parses that entry. The guess is only used if the entries before it lead there.
+priv fn sync(mut w: Work, pack: [u8], a: u64, b: u64, end: u64, pend: Pending) -> bool fails { IndexError } {
+    let tries: u64 = 0
+    let z = a
+    while z + 2 < b {
+        let y = z
+        z += 1
+        if pack[y] != 0x78 || pack[y + 1] & 0x20 != 0 || (0x7800 | pack[y + 1].to_u64()) % 31 != 0 { continue }
+        tries += 1
+        if tries > 2048 { return false }
+        w.delta.clear()
+        w.delta.reserve_u8(0x10000)
+        let used = { let r = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[y..end], std.compress.deflate.Options { max_out: 0x400000, max_blocks: std.u64.MAX, size_hint: 0x10000 }, mut w.scratch, mut w.delta) catch { _ => continue }; r.consumed }
+        let from = y + used
+        if from >= end { continue }
+        let first = w.es.len()
+        let to = parse_one(mut w, pack, from, end, pend) catch { IndexError.Collision => fail .Collision, IndexError.PackChecksum => fail .PackChecksum, _ => continue }
+        w.runs.push(Run { from, to, first, count: 1 })
+        w.pos = to
+        return true
+    }
+    false
+}
+
+/// First pass of one worker: parses the segments it draws from `turn`.
+pub fn scan(mut w: Work, pack: [u8], seg: u64, turn: std.sync.Atomic<u64>, pend: Pending) fails { IndexError } {
+    let end = pack.len() - 20
+    let last: u64 = std.u64.MAX
+    let good = false
+    loop {
+        let s = turn.fetch_add(1, std.sync.Ordering.Relaxed)
+        if s * seg >= end { break }
+        let b = std.num.min<u64>((s + 1) * seg, end)
+        if s == 0 {
+            w.pos = 12
+            w.runs.push(Run { from: 12, to: 12, first: 0, count: 0 })
+            good = true
+        } else if !(good && last + 1 == s) {
+            good = sync(mut w, pack, s * seg, b, end, pend)?
+        }
+        last = s
+        // An error here may only mean a wrong guess: whoever needs these bytes will parse them again.
+        while good && w.pos < b {
+            let to = parse_one(mut w, pack, w.pos, end, pend) catch { IndexError.Collision => fail .Collision, IndexError.PackChecksum => fail .PackChecksum, _ => { good = false; break } }
+            w.pos = to
+            let r = w.runs.len() - 1
+            w.runs[r].count += 1
+            w.runs[r].to = to
+        }
+    }
+}
+
+/// An entry of the whole pack, in pack order.
+@derive(Copy)
+pub struct Entry { off: u64, data: u64, end: u64, size: u64, pos: u64, crc: u32, keep: u32, child: u32, next: u32, src: u32, kind: u8, second: bool }
+
+pub struct Tree { es: Vec<Entry>, roots: Vec<u32>, plain: u64 }
+
+@derive(Copy, Eq, Ord)
+priv struct Wait { id: Id, ix: u32 }
+
+/// Entry number at pack offset `off`; `first[b]` is the first entry at or after `b << shift`.
+priv fn at_offset(es: [Entry], first: [u32], shift: u64, off: u64) -> Option<u64> {
+    let lo = first[off >> shift].to_u64()
+    let hi = first[(off >> shift) + 1].to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if es[mid].off < off { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < es.len() && es[lo].off == off { .Some(lo) } else { .None }
+}
+
+priv fn same_or_past(es: [Ent], r: Run, pos: u64) -> u64 {
+    let lo = r.first
+    let hi = r.first + r.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if es[mid].off < pos { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Follows the entries from the start of the pack through the runs of both workers, parsing what no run covers.
+/// The result is exactly what one sequential pass gives.
+pub fn stitch(mut w: Work, other: Work, pack: [u8], n: u64, pend: Pending) -> Vec<Entry> fails { IndexError } {
+    let end = pack.len() - 20
+    let es: Vec<Entry> = Vec.with_capacity<Entry>(std.num.min<u64>(n, end / 8 + 1))
+    // Both lists of runs are in pack order.
+    let i: u64 = 0
+    let j: u64 = 0
+    let pos: u64 = 12
+    while pos < end && es.len() < n {
+        while i < w.runs.len() && w.runs[i].to <= pos { i += 1 }
+        while j < other.runs.len() && other.runs[j].to <= pos { j += 1 }
+        let done = false
+        for side in 0..2 {
+            let second = side == 1
+            if second && j >= other.runs.len() || !second && i >= w.runs.len() { continue }
+            let r = if second { other.runs[j] } else { w.runs[i] }
+            if r.from > pos { continue }
+            let src: [Ent] = if second { other.es } else { w.es }
+            let k = same_or_past(src, r, pos)
+            if k >= r.first + r.count || src[k].off != pos { continue }
+            for x in k..r.first + r.count { let e = src[x]; es.push(entry(e, x, second)) }
+            pos = r.to
+            done = true
+            break
+        }
+        if done { continue }
+        pos = parse_one(mut w, pack, pos, end, pend)?
+        let x = w.es.len() - 1
+        es.push(entry(w.es[x], x, false))
+    }
+    if es.len() != n { fail .Unresolved { objects: n - std.num.min<u64>(n, es.len()) } }
+    if pos != end { fail .JunkAtEnd }
+    es
+}
+
+priv fn entry(e: Ent, x: u64, second: bool) -> Entry {
+    Entry { off: e.off, data: e.data, end: e.end, size: e.size, pos: e.pos, crc: e.crc, keep: e.keep, child: NONE, next: NONE, src: x.to_u32(), kind: e.kind, second }
+}
+
+/// Joins deltas to their bases. Ref-deltas on a delta stay in `pend` until that base is hashed.
+pub fn link(move es: Vec<Entry>, w: Work, other: Work, mut pend: Pending) -> Tree fails { IndexError } {
+    let n = es.len()
+    let far = if n > 0 { es[n - 1].off } else { 0 }
+    let shift: u64 = 0
+    while far >> shift > n * 2 { shift += 1 }
+    let first: Vec<u32> = Vec.filled<u32>((far >> shift) + 2, n.to_u32())
+    let b: u64 = 0
+    for i in 0..n { while b <= es[i].off >> shift { first[b] = i.to_u32(); b += 1 } }
+    let waits: Vec<Wait> = []
+    let plain: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        let e = es[i]
+        if e.kind < 6 { plain += 1; continue }
+        let raw = if e.second { other.es[e.src.to_u64()].base } else { w.es[e.src.to_u64()].base }
+        if e.kind == 7 { waits.push(Wait { id: if e.second { other.refs[raw] } else { w.refs[raw] }, ix: i.to_u32() }); continue }
+        let .Some(at) = at_offset(es, first, shift, raw) else { fail .BadEntry { at: e.off } }
+        es[i].next = es[at].child
+        es[at].child = i.to_u32()
+    }
+    if waits.len() > 0 {
+        waits.sort_unstable()
+        let ids: Vec<Id> = []
+        let heads: Vec<u32> = []
+        for x in waits {
+            let k = ids.len()
+            if k == 0 || ids[k - 1] != x.id { ids.push(x.id); heads.push(x.ix) } else { es[x.ix.to_u64()].next = heads[k - 1]; heads[k - 1] = x.ix }
+        }
+        // Bases that aren't deltas are known by now.
+        for i in 0..n {
+            let e = es[i]
+            if e.kind >= 6 { continue }
+            let id = if e.second { other.ids[e.src.to_u64()] } else { w.ids[e.src.to_u64()] }
+            let .Some(g) = find_pending(ids, id) else { continue }
+            if heads[g] == NONE { continue }
+            let t = heads[g].to_u64()
+            while es[t].next != NONE { t = es[t].next.to_u64() }
+            es[t].next = e.child
+            es[i].child = heads[g]
+            heads[g] = NONE
+        }
+        for g in 0..ids.len() {
+            if heads[g] == NONE { continue }
+            pend.ids.push(ids[g])
+            pend.heads.push(heads[g])
+            pend.taken.push(std.sync.Atomic.new<bool>(false))
+        }
+    }
+    let roots: Vec<u32> = []
+    for i in 0..n { if es[i].kind < 6 && es[i].child != NONE { roots.push(i.to_u32()) } }
+    Tree { es, roots, plain }
+}
+
+/// What both workers kept from the first pass.
+pub struct Kept { blocks: Vec<Vec<u8>>, blocks2: Vec<Vec<u8>>, roots: Vec<Vec<u8>>, roots2: Vec<Vec<u8>> }
+
+/// Size of the object that `d[from..]` builds, without building it.
+priv fn delta_total(d: [u8], from: u64) -> u64 {
+    let i = from
+    let sum: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c & 0x80 == 0 { i += c.to_u64(); sum += c.to_u64(); continue }
+        for b in 0..4 { if (c >> b.to_u8()) & 1 != 0 { i += 1 } }
+        let size: u64 = 0
+        for b in 0..3 { if (c >> (4 + b).to_u8()) & 1 != 0 { if i < d.len() { size |= d[i].to_u64() << (8 * b) }; i += 1 } }
+        sum += if size == 0 { 0x10000 } else { size }
+    }
+    sum
+}
+
+/// Resolves every delta below the bases on the stack.
+priv fn drain(mut w: Work, pack: [u8], t: Tree, kept: Kept, pend: Pending) fails { IndexError } {
+    while w.stack.len() > 0 {
+        let top = w.stack.len() - 1
+        let ci = w.stack[top].next
+        if ci == NONE {
+            let f = w.stack.pop() catch { _ => break }
+            if !f.hashed { let size = f.size; let kind = f.kind; let tag = GLOBAL | f.tag.to_u64(); submit(mut w, move f.buf, size, kind, tag, pack, pend)? }
+            else if f.from == NONE { w.pool.push(move f.buf) }
+            continue
+        }
+        let c = t.es[ci.to_u64()]
+        w.stack[top].next = c.next
+        let kind = w.stack[top].kind
+        if c.keep == NONE {
+            w.delta.clear()
+            w.delta.reserve_u8(std.num.min<u64>(c.size, TRUST) + 400)
+            let _ = inflate(pack, c.data, c.end, c.size, c.off, mut w.scratch, mut w.delta)?
+        }
+        let out = w.pool.pop() ?? []
+        let rs: u64 = 0
+        {
+            let data: [u8] = if c.keep == NONE { w.delta } else if c.second { kept.blocks2[c.keep.to_u64()][c.pos..c.pos + c.size] } else { kept.blocks[c.keep.to_u64()][c.pos..c.pos + c.size] }
+            let from = w.stack[top].from
+            let whole: [u8] = if from == NONE { w.stack[top].buf } else if t.es[w.stack[top].tag.to_u64()].second { kept.roots2[from.to_u64()] } else { kept.roots[from.to_u64()] }
+            let base = whole[PRE..PRE + w.stack[top].size]
+            let (bs, i) = bgit.delta_size(data, 0) catch { _ => fail .BadEntry { at: c.off } }
+            let (size, j) = bgit.delta_size(data, i) catch { _ => fail .BadEntry { at: c.off } }
+            if bs != base.len() { fail .BadEntry { at: c.off } }
+            if size > MAX_SIZE { fail .TooLarge { at: c.off } }
+            // Check a large claim before making room for it.
+            if size > TRUST && delta_total(data, j) != size { fail .BadEntry { at: c.off } }
+            rs = size
+            if out.len() < PRE + rs + 72 { out.resize_u8(PRE + rs + 72, 0) }
+            try { bgit.delta_apply(base, mut out.items.slice_mut(PRE, PRE + rs), data, j)? } catch { _ => fail .BadEntry { at: c.off } }
+        }
+        if c.child == NONE { submit(mut w, move out, rs, kind, GLOBAL | ci.to_u64(), pack, pend)? } else { w.stack.push(Frame { buf: out, from: NONE, size: rs, next: c.child, tag: ci, kind, hashed: false }) }
+    }
+}
+
+/// Second pass of one worker: whole delta trees, taking roots from the shared counter.
+pub fn resolve(mut w: Work, pack: [u8], t: Tree, kept: Kept, turn: std.sync.Atomic<u64>, pend: Pending) fails { IndexError } {
+    let nr = t.roots.len()
+    loop {
+        let from = turn.fetch_add(64, std.sync.Ordering.Relaxed)
+        if from >= nr { break }
+        for r in from..std.num.min<u64>(from + 64, nr) {
+            let e = t.es[t.roots[r].to_u64()]
+            let buf: Vec<u8> = []
+            if e.keep == NONE {
+                buf = w.pool.pop() ?? []
+                buf.clear()
+                buf.reserve_u8(PRE + std.num.min<u64>(e.size, TRUST) + 400)
+                buf.resize_u8(PRE, 0)
+                let _ = inflate(pack, e.data, e.end, e.size, e.off, mut w.scratch, mut buf)?
+            }
+            w.stack.push(Frame { buf, from: e.keep, size: e.size, next: e.child, tag: t.roots[r], kind: e.kind, hashed: true })
+            drain(mut w, pack, t, kept, pend)?
+        }
+    }
+    // Objects still in the lanes may be the base of ref-deltas.
+    loop {
+        drain(mut w, pack, t, kept, pend)?
+        if !busy(w) { break }
+        step(mut w, pack, pend)?
+    }
+    w.q.finish()
+    if w.q.hits.len() > 0 { fail .Collision }
+}

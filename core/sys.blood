@@ -1,0 +1,154 @@
+/// Errors, bytes and small helpers over `std.os`: whole files, links, metadata and byte paths.
+namespace bgit
+
+/// Why a run stopped.
+@derive(Show)
+pub struct Fault { pub msg: str }
+
+pub fn fault(msg: str) -> Fault { Fault { msg: msg.clone() } }
+
+pub fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+pub fn join(a: [u8], b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(a.len() + b.len() + 1)
+    v.push_bytes(a)
+    if a.len() > 0 && a[a.len() - 1] != '/' { v.push('/') }
+    v.push_bytes(b)
+    v
+}
+
+pub const FMT: u32 = 0o170000
+pub const DIR: u32 = 0o040000
+pub const REG: u32 = 0o100000
+pub const LNK: u32 = 0o120000
+
+/// The fields of `struct stat` that git looks at.
+@derive(Copy)
+pub struct Meta { mode: u32, size: u64, mtime: i64, ctime: i64, ino: u64, dev: u64, uid: u32, gid: u32 }
+
+@inline
+pub fn meta(st: std.sys.CStat) -> Meta {
+    Meta {
+        mode: std.sys.stat_mode(st).to_u32(), size: std.sys.stat_size(st).to_u64(), mtime: std.sys.stat_mtime(st).sec, ctime: std.sys.stat_ctime(st).sec,
+        ino: std.sys.stat_ino(st), dev: std.sys.stat_dev(st), uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st),
+    }
+}
+
+pub fn stat(p: [u8]) -> Option<Meta> needs { std.os.Libc } {
+    try { Option.Some(meta(std.os.stat_bytes(p)?)) } catch { std.os.Errno { .. } => Option.None }
+}
+
+/// Like `stat`, but describes a symbolic link itself.
+pub fn lstat(p: [u8]) -> Option<Meta> needs { std.os.Libc } {
+    try { Option.Some(meta(std.os.lstat_bytes(p)?)) } catch { std.os.Errno { .. } => Option.None }
+}
+
+priv fn slurp_fd(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let m = meta(fd.fstat()?)
+    if m.mode & FMT == DIR { fail std.os.Errno { code: std.os.EISDIR } }
+    out.reserve(m.size + 1)
+    loop { if out.read_from_fd(fd, 1)? == 0 { break } }
+}
+
+priv fn slurp(move fd: std.os.Fd) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    defer std.os.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    slurp_fd(fd, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A whole file named from the current directory.
+pub fn read_file(p: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } { slurp(std.os.open_bytes(p, std.os.O_RDONLY, 0)?)? }
+
+/// A whole file below `dir`, refusing a symbolic link in the last component.
+pub fn read_file_at(dir: std.os.BorrowedDirFd, p: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } { slurp(dir.open_at_bytes(p, std.os.O_RDONLY | std.os.o_nofollow(), 0)?)? }
+
+/// The target of the link `name` in `dir`. std can only name a link as UTF-8 text; another name fails with EILSEQ.
+pub fn read_link(dir: std.os.BorrowedDirFd, name: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let s = std.bytes.to_str(name) catch { _ => fail std.os.Errno { code: 84 } }
+    let v: Vec<u8> = Vec.zeroed_u8(4097)
+    let n = dir.readlinkat(s, mut v.slice_mut(0, 4097))?
+    v.truncate(n)
+    v
+}
+
+/// The target of the link at `p`.
+pub fn read_link_at(p: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let k = p.len()
+    while k > 0 && p[k - 1] != '/' { k -= 1 }
+    let at = if k == 0 { b".".to_vec() } else { p[0..k].to_vec() }
+    let d = std.os.DirFd.open_dir_bytes(at)?
+    defer std.os.DirFd.close_quiet(move d)
+    read_link(d.borrow_dir(), p[k..p.len()])?
+}
+
+pub fn exec_ok(p: [u8]) -> bool needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let ok = cwd.access_bytes(p, std.os.X_OK)
+    let _ = std.os.DirFd.into_raw(move cwd)
+    ok
+}
+
+pub fn fault_io(what: str, p: [u8], e: std.os.Errno) -> Fault { Fault { msg: "$what ${text(p)}: errno ${e.code}" } }
+
+pub fn exists(p: [u8]) -> bool needs { std.os.Libc } { stat(p).is_some() }
+
+/// A whole file, or `None` when it (or a folder above it) does not exist.
+pub fn read_optional(p: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+    try { Option.Some(read_file(p)?) } catch { e => if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { Option.None } else { fail fault_io("cannot read", p, e) } }
+}
+
+/// The names in a folder without `.` and `..`, in the order the system gives them.
+pub fn list_names(dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.DirFd.open_dir_bytes(dir)?
+    defer std.os.DirFd.close_quiet(move fd)
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let cur = std.os.DirCursor.new()
+    let out: Vec<Vec<u8>> = []
+    while cur.next(fd, mut buf, 8192)? is .Some(e) {
+        let n = buf.view_range(e.name_off, e.name_off + e.name_len)
+        if !n.eq(b".") && !n.eq(b"..") { out.push(n.to_vec()) }
+    }
+    out
+}
+
+@inline
+pub fn be32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).swap_bytes().to_u64() }
+@inline
+pub fn be64(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at).swap_bytes() }
+@inline
+pub fn starts(d: [u8], at: u64, w: [u8]) -> bool { at + w.len() <= d.len() && d[at..at + w.len()].eq(w) }
+
+pub fn hex(id: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in id { b.push_byte("0123456789abcdef".byte((x >> 4).to_u64())); b.push_byte("0123456789abcdef".byte((x & 15).to_u64())) }
+    text(b.view_of())
+}
+
+/// The folder part of a path: `a/b` gives `a`, `b` gives `.`, `/b` gives `/`.
+pub fn parent(p: [u8]) -> Vec<u8> {
+    let n = p.len()
+    while n > 1 && p[n - 1] == '/' { n -= 1 }
+    while n > 0 && p[n - 1] != '/' { n -= 1 }
+    if n == 0 { return b".".to_vec() }
+    while n > 1 && p[n - 1] == '/' { n -= 1 }
+    p[0..n].to_vec()
+}
+
+/// Creates a folder and the missing ones above it.
+pub fn make_dirs(p: [u8]) needs { std.os.Libc } fails { Fault } {
+    let code = mkdir_code(p)
+    if code == 0 || code == std.os.EEXIST { return }
+    if code == std.os.ENOENT {
+        let up = parent(p)
+        if up.len() < p.len() { make_dirs(up)? }
+        code = mkdir_code(p)
+        if code == 0 || code == std.os.EEXIST { return }
+    }
+    fail fault("cannot create folder ${text(p)}: errno $code")
+}
+priv fn mkdir_code(p: [u8]) -> i32 needs { std.os.Libc } { try { std.os.mkdir_bytes(p, 0o777)?; 0 } catch { e => e.code } }
+
+pub fn rename(from: [u8], to: [u8]) needs { std.os.Libc } fails { std.os.Errno } { std.os.rename_bytes(from, to)? }
+pub fn remove(p: [u8]) needs { std.os.Libc } fails { std.os.Errno } { std.os.unlink_bytes(p)? }
+pub fn write_fd(fd: std.os.Fd, d: [u8]) needs { std.os.Libc } fails { std.os.Errno } { std.os.write_all(fd, d)? }

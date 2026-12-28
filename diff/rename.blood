@@ -1,0 +1,307 @@
+/// Renames and copies: files of a comparison that are gone, and with copies those that stay, as origins of files that are new. The way
+/// to find them follows gitoxide's rename tracker.
+namespace bgit.diff
+
+pub struct RenameOptions {
+    /// Look for copies too: `-C` among changed files, with `harder` (`-C -C`) among all files.
+    pub copies: bool = false,
+    pub harder: bool = false,
+    /// The least similarity out of `MAX_SCORE`; that itself finds only equal files.
+    pub least: u32 = 30000,
+    /// Give up on comparing contents when there are more pairs than the square of this; 0 for no limit.
+    pub limit: u64 = 1000,
+    /// Count the last line when it has no newline. Git does so from 2.44 on.
+    pub count_tail: bool = false,
+}
+/// What the limit has prevented.
+@derive(Copy, Eq, Show)
+pub enum Skipped { Nothing, Unchanged, Contents }
+
+/// Reads a least similarity: `50%`, or what stands behind a decimal point, so that `5` is 50 %. Nothing is 0.
+pub fn parse_score(t: [u8]) -> Option<u32> {
+    let percent = t.len() > 0 && t[t.len() - 1] == '%'
+    let d = t[0..if percent { t.len() - 1 } else { t.len() }]
+    let dot = std.bytes.find_byte(d, 0, d.len(), '.')
+    // The digits as one number, and the power of ten that it is divided by.
+    let n: u64 = 0
+    let by: u64 = 1
+    let kept: u64 = 0
+    for i in 0..d.len() {
+        if i == dot { n = if percent { n } else { 0 }; if !percent { kept = 0; by = 1 }; continue }
+        if d[i] < '0' || d[i] > '9' { return .None }
+        if kept == 5 { continue }
+        n = n * 10 + (d[i] - '0').to_u64()
+        kept += 1
+        if i > dot || !percent { by *= 10 }
+    }
+    if percent { by *= 100 }
+    .Some(if n >= by { MAX_SCORE } else { (n * MAX_SCORE.to_u64() / by).to_u32() })
+}
+
+/// How many bytes of a file are in pieces with hash `hash`.
+@derive(Copy, Eq, Ord)
+priv struct Span { hash: u32, count: u32 }
+/// What is known of a file: the size, then the signature.
+pub struct Known { size: Option<u64>, spans: Option<Vec<Span>> }
+pub fn Known.new() -> Known { Known { size: .None, spans: .None } }
+
+/// A file that may be the origin of others. `used` is how often it is taken, counting the file itself if it stays.
+priv struct Source { pair: u64, used: u32, known: Known }
+priv struct Target { pair: u64, from: Option<u64>, score: u32, known: Known }
+
+priv struct Finder { sources: Vec<Source>, targets: Vec<Target>, measure: Measure }
+/// Measures how much files have in common; keep one for many files.
+pub struct Measure { counts: Vec<u32>, tail: bool }
+pub fn Measure.new(tail: bool) -> Measure { Measure { counts: [], tail } }
+
+/// How many different hashes pieces have.
+const BASE: u32 = 107927
+
+/// Cuts a content into pieces that end with a line or after 64 bytes, and tells how many bytes have which hash, by rising hashes. The
+/// order of the pieces does not show. In a text a carriage return before the line end is left out. `counts` is all zeros between calls.
+@overflow(wrap)
+fn sign(d: [u8], mut counts: Vec<u32>, tail: bool) -> Vec<Span> {
+    if counts.len() == 0 { counts = Vec.filled<u32>(BASE.to_u64(), 0) }
+    let text = !is_binary(d)
+    let used: Vec<u32> = []
+    let x: u32 = 0
+    let y: u32 = 0
+    let n: u32 = 0
+    let last = d.len()
+    for i in 0..last {
+        let c = d[i]
+        if c == '\r' && text && i + 1 < last && d[i + 1] == '\n' { continue }
+        let was = x
+        x = ((x << 7) ^ (y >> 25)) + c.to_u32()
+        y = (y << 7) ^ (was >> 25)
+        n += 1
+        if n < 64 && c != '\n' { continue }
+        count_piece(mut counts, mut used, (x + y * 0x61) % BASE, n)
+        x = 0
+        y = 0
+        n = 0
+    }
+    if tail && n > 0 { count_piece(mut counts, mut used, (x + y * 0x61) % BASE, n) }
+    used.sort()
+    let v: Vec<Span> = Vec.with_capacity<Span>(used.len())
+    for h in used { v.push(Span { hash: h, count: counts[h.to_u64()] }); counts[h.to_u64()] = 0 }
+    v
+}
+@inline
+priv fn count_piece(mut counts: Vec<u32>, mut used: Vec<u32>, h: u32, n: u32) {
+    let i = h.to_u64()
+    if counts[i] == 0 { used.push(h) }
+    counts[i] += n
+}
+/// How many bytes two files have in common.
+priv fn shared(a: [Span], b: [Span]) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let n: u64 = 0
+    while i < a.len() && j < b.len() {
+        let p = a[i]
+        let q = b[j]
+        if p.hash == q.hash { n += std.num.min<u32>(p.count, q.count).to_u64() }
+        if p.hash <= q.hash { i += 1 }
+        if q.hash <= p.hash { j += 1 }
+    }
+    n
+}
+/// A NUL in the first 8000 bytes.
+pub fn is_binary(d: [u8]) -> bool { let n = std.num.min<u64>(d.len(), 8000); std.bytes.find_byte(d, 0, n, 0) < n }
+
+priv fn know_size(mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20], mut k: Known) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    if k.size is .Some(n) { return n }
+    let h = s.odb.need(f, id, 0)?
+    let n = s.odb.size(f, mut s.cache, h)?
+    k.size = .Some(n)
+    n
+}
+priv fn know_spans(mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20], mut k: Known, mut counts: Vec<u32>, tail: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    if k.spans.is_some() { return }
+    let h = s.odb.need(f, id, 0)?
+    let i = s.odb.load(f, mut s.cache, h, bgit.BLOB, bgit.NOPIN)?
+    k.spans = .Some(sign(s.cache.bytes(i), mut counts, tail))
+}
+priv fn regular(m: u32) -> bool { m & bgit.FMT == bgit.REG }
+
+/// The similarity of two files out of `MAX_SCORE`; 0 where their sizes alone rule out `least`.
+pub fn Measure.score(mut x: Measure, mut s: bgit.rev.Store, f: bgit.Files, a: [u8; 20], b: [u8; 20], mut ka: Known, mut kb: Known, least: u32) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    let m = know_size(mut s, f, a, mut ka)?
+    let n = know_size(mut s, f, b, mut kb)?
+    let most = std.num.max<u64>(m, n)
+    if n == 0 || std.num.min<u64>(m, n) * MAX_SCORE.to_u64() < most * least.to_u64() { return 0 }
+    know_spans(mut s, f, a, mut ka, mut x.counts, x.tail)?
+    know_spans(mut s, f, b, mut kb, mut x.counts, x.tail)?
+    if ka.spans is .Some(v) { if kb.spans is .Some(w) { return (shared(v, w) * MAX_SCORE.to_u64() / most).to_u32() } }
+    0
+}
+priv fn Finder.score(mut x: Finder, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<Pair>, i: u64, j: u64, least: u32) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    let p = pairs[x.sources[i].pair]
+    let q = pairs[x.targets[j].pair]
+    if !regular(p.old.mode) || !regular(q.new.mode) { return 0 }
+    x.measure.score(mut s, f, p.old.id, q.new.id, mut x.sources[i].known, mut x.targets[j].known, least)?
+}
+priv fn Finder.take(mut x: Finder, i: u64, j: u64, score: u32) {
+    x.sources[i].used += 1
+    x.targets[j].from = .Some(i)
+    x.targets[j].score = score
+}
+
+pub fn base_of(p: [u8]) -> [u8] {
+    let i = p.len()
+    while i > 0 && p[i - 1] != '/' { i -= 1 }
+    p[i..p.len()]
+}
+priv fn same_base(pairs: Vec<Pair>, a: u64, b: u64) -> bool { base_of(pairs[a].old.path).eq(base_of(pairs[b].new.path)) }
+
+@derive(Copy)
+pub struct Candidate { source: u64, target: u64, score: u32, name: bool, some: bool }
+/// Whether `a` is a worse candidate than `b`.
+pub fn worse(a: Candidate, b: Candidate) -> bool {
+    if !a.some || !b.some { return !a.some && b.some }
+    if a.score != b.score { a.score < b.score } else { !a.name && b.name }
+}
+
+pub const NOBODY: Candidate = Candidate { source: 0, target: 0, score: 0, name: false, some: false }
+/// Puts `c` in the place of the worst of the best, if it is better than that.
+pub fn offer(mut best: [Candidate; 4], c: Candidate) {
+    let k: u64 = 0
+    for i in 1u64..4 { if worse(best[i], best[k]) { k = i } }
+    if worse(best[k], c) { best[k] = c }
+}
+/// Sorts by falling worth; equal ones stay in their order.
+pub fn rank(mut all: Vec<Candidate>) { all.sort_by { (a: Candidate, b: Candidate) -> Ordering => if worse(b, a) { Ordering.Less } else if worse(a, b) { Ordering.Greater } else { Ordering.Equal } } }
+
+/// Gives new files their origin where there is one, and takes away the pairs of files that moved and of files that are the same.
+pub fn find_renames(mut s: bgit.rev.Store, f: bgit.Files, mut pairs: Vec<Pair>, o: RenameOptions) -> Skipped needs { std.os.Libc } fails { bgit.Fault } {
+    let x = Finder { sources: [], targets: [], measure: Measure.new(o.count_tail) }
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if p.old.mode == 0 { if p.new.mode != 0 { x.targets.push(Target { pair: i, from: .None, score: 0, known: Known.new() }) } } else if p.new.mode == 0 { x.sources.push(Source { pair: i, used: 0, known: Known.new() }) } else if o.copies { x.sources.push(Source { pair: i, used: 1, known: Known.new() }) }
+    }
+    let skipped = Skipped.Nothing
+    if x.targets.len() > 0 && x.sources.len() > 0 {
+        x.match_equal(pairs, o.copies)
+        if o.least < MAX_SCORE {
+            if !o.copies { x.match_names(mut s, f, pairs, o.least)? }
+            skipped = x.match_contents(mut s, f, pairs, o)?
+        }
+    }
+    x.apply(mut pairs)
+    skipped
+}
+
+/// Files with the same content.
+priv fn Finder.match_equal(mut x: Finder, pairs: Vec<Pair>, copies: bool) {
+    // The sources by their ids; those with the same id in the order of the list.
+    let by_id: Vec<u64> = []
+    for i in 0..x.sources.len() { by_id.push(i) }
+    let list = std.mem.take(mut x.sources)
+    by_id.sort_by { (a: u64, b: u64) -> Ordering => { let c = std.bytes.cmp(pairs[list[a].pair].old.id, pairs[list[b].pair].old.id); if c == Ordering.Equal { a.cmp(b) } else { c } } }
+    x.sources = move list
+    for j in 0..x.targets.len() {
+        let t = x.targets[j].pair
+        let id = pairs[t].new.id
+        // The first source with that id or a greater one.
+        let low: u64 = 0
+        let high = by_id.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if std.bytes.cmp(pairs[x.sources[by_id[mid]].pair].old.id, id) == Ordering.Less { low = mid + 1 } else { high = mid }
+        }
+        let best: Option<u64> = .None
+        let worth: u64 = 0
+        for k in low..by_id.len() {
+            let i = by_id[k]
+            let q = x.sources[i].pair
+            if pairs[q].old.id != id || k - low >= 100 { break }
+            if x.sources[i].used > 0 && !copies { continue }
+            if !alike(pairs[q].old.mode, pairs[t].new.mode) { continue }
+            let w = 1 + (if x.sources[i].used == 0 { 1u64 } else { 0u64 }) + (if same_base(pairs, q, t) { 1u64 } else { 0u64 })
+            if w > worth { best = .Some(i); worth = w }
+            if w == 3 { break }
+        }
+        if best is .Some(i) { x.take(i, j, MAX_SCORE) }
+    }
+}
+/// Whether files with these modes can come from each other.
+priv fn alike(a: u32, b: u32) -> bool { a == b || (regular(a) && regular(b)) }
+
+/// Files that alone have their name on both sides, if they are more alike than others need to be.
+priv fn Finder.match_names(mut x: Finder, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<Pair>, least: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let enough = least + (MAX_SCORE - least) / 2
+    // The one target of a name; `None` where there are several.
+    let targets: Map<Vec<u8>, Option<u64>> = Map.new()
+    for j in 0..x.targets.len() { if x.targets[j].from.is_none() { let n = base_of(pairs[x.targets[j].pair].new.path).to_vec(); let first = !targets.contains(n); targets.insert(n, if first { .Some(j) } else { .None }) } }
+    let sources: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..x.sources.len() { if x.sources[i].used == 0 { let n = base_of(pairs[x.sources[i].pair].old.path).to_vec(); let k = 1 + (if sources.get_view(n) is .Some(c) { c.to_owned() } else { 0 }); sources.insert(n, k) } }
+    for i in 0..x.sources.len() {
+        if x.sources[i].used > 0 { continue }
+        let n = base_of(pairs[x.sources[i].pair].old.path).to_vec()
+        if sources.get_view(n) is .Some(c) { if c.to_owned() != 1 { continue } }
+        let j: u64 = 0
+        if targets.get_view(n) is .Some(t) { if t.to_owned() is .Some(k) { j = k } else { continue } } else { continue }
+        let score = x.score(mut s, f, pairs, i, j, enough)?
+        if score >= enough { x.take(i, j, score) }
+    }
+}
+
+/// The best pairs of all others by their contents.
+priv fn Finder.match_contents(mut x: Finder, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<Pair>, o: RenameOptions) -> Skipped needs { std.os.Libc } fails { bgit.Fault } {
+    let open: Vec<u64> = []
+    for j in 0..x.targets.len() { if x.targets[j].from.is_none() { open.push(j) } }
+    let from: Vec<u64> = []
+    for i in 0..x.sources.len() { if o.copies || x.sources[i].used == 0 { from.push(i) } }
+    if open.len() == 0 || from.len() == 0 { return .Nothing }
+    let skipped = Skipped.Nothing
+    if above(open.len(), from.len(), o.limit) {
+        if !o.harder { return .Contents }
+        from.retain { i => !unchanged(pairs[x.sources[i].pair]) }
+        if above(open.len(), from.len(), o.limit) { return .Contents }
+        skipped = .Unchanged
+    }
+    let all: Vec<Candidate> = []
+    for j in open {
+        let best: [Candidate; 4] = [NOBODY; 4]
+        for i in from {
+            let score = x.score(mut s, f, pairs, i, j, o.least)?
+            offer(mut best, Candidate { source: i, target: j, score, name: same_base(pairs, x.sources[i].pair, x.targets[j].pair), some: true })
+        }
+        for c in best { if c.some && c.score >= o.least { all.push(c) } }
+    }
+    rank(mut all)
+    // Sources that nothing has come from yet go first.
+    for c in all { if x.targets[c.target].from.is_none() && x.sources[c.source].used == 0 { x.take(c.source, c.target, c.score) } }
+    if o.copies { for c in all { if x.targets[c.target].from.is_none() { x.take(c.source, c.target, c.score) } } }
+    skipped
+}
+/// Whether there are too many pairs to compare.
+priv fn above(a: u64, b: u64, limit: u64) -> bool { limit > 0 && limit < 0xffffffff && a * b > limit * limit }
+
+/// Writes down what was found.
+priv fn Finder.apply(x: Finder, mut pairs: Vec<Pair>) {
+    // How many are still to come from each source; the last one that comes from a deleted file is what became of it.
+    let left: Vec<u32> = []
+    let used: Vec<bool> = Vec.filled<bool>(pairs.len(), false)
+    for a in x.sources {
+        let gone = pairs[a.pair].new.mode == 0
+        left.push(if gone { a.used } else { 0 })
+        if gone && a.used > 0 { used[a.pair] = true }
+    }
+    for t in x.targets {
+        let .Some(i) = t.from else { continue }
+        let old = pairs[x.sources[i].pair].old.clone_of()
+        pairs[t.pair].old = move old
+        pairs[t.pair].score = t.score
+        pairs[t.pair].status = if left[i] == 1 { 'R' } else { 'C' }
+        if left[i] > 0 { left[i] -= 1 }
+    }
+    let kept: Vec<Pair> = []
+    let k: u64 = 0
+    for p in move std.mem.take(mut pairs) {
+        if !used[k] && !(p.status == 0 && unchanged(p)) { kept.push(p) }
+        k += 1
+    }
+    pairs = kept
+}

@@ -1,0 +1,482 @@
+/// Operations on a worktree and its index: add, remove, commit.
+namespace bgit.write
+
+/// `a//b/./c/` becomes `a/b/c`, and `.` the empty path. Fails for absolute paths and those with `..`.
+pub fn tidy_path(p: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    if p.len() == 0 { fail oops("empty string is not a valid path") }
+    if p[0] == '/' { fail oops("unsupported: absolute path ${bgit.text(p)}") }
+    let v: Vec<u8> = []
+    let from: u64 = 0
+    while from < p.len() {
+        let s = std.bytes.find_byte(p, from, p.len(), '/')
+        let part = p[from..s]
+        from = s + 1
+        if part.len() == 0 || std.bytes.eq(part, ".") { continue }
+        if std.bytes.eq(part, "..") { fail oops("unsupported: path with .. in it: ${bgit.text(p)}") }
+        if v.len() > 0 { v.push('/') }
+        v.push_bytes(part)
+    }
+    v
+}
+
+// ---- ignore rules ----
+
+/// The ignore rules of the worktree, as every command uses them.
+pub fn rules_of(w: Worktree) -> bgit.attr.Rules needs { std.os.Libc } fails { bgit.Fault } {
+    let r = bgit.attr.Rules.new(w.top, b".gitignore", w.set.fold)
+    let info = bgit.join(w.common, "info/exclude")
+    r.standard(w.set.excludes, info, if std.bytes.eq(w.git_dir, w.common) { b".git/info/exclude".to_vec() } else { info.clone() })?
+    r
+}
+/// Whether the ignore rules exclude `path`, itself or through a folder above it.
+pub fn is_ignored(mut w: Worktree, path: [u8], is_dir: bool) -> bool needs { std.os.Libc } fails { bgit.Fault } { let r = rules_of(w)?; r.excluded(path, is_dir) }
+
+// ---- add ----
+
+/// Adds one existing file, link or repository; what is known to be unchanged is not read.
+priv fn add_file(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, path: [u8], m: Seen) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let kind = m.mode & bgit.FMT
+    if kind != bgit.REG && kind != bgit.LNK && kind != bgit.DIR { fail oops("${bgit.text(path)}: can only add regular files, symbolic links or git-directories") }
+    let (i, hit) = if w.set.fold { let o = known_as(mut w, ix, path); ix.find(o, 0) } else { ix.find(path, 0) }
+    if hit && verdict(w, ix, ix.entries[i], path, m) == .Same { ix.entries[i].fresh = true; if w.set.fold { w.note_added(ix, ix.path(ix.entries[i]).to_vec()) }; return }
+    if !path_ok(path, m.mode) { fail oops("invalid path '${bgit.text(path)}'") }
+    let e = Entry.new(new_mode(w, ix, path, m.mode), [0; 20], m.st)
+    if kind == bgit.DIR {
+        let .Some(id) = sub_head(w, path) else { fail oops("'${bgit.text(path)}/' does not have a commit checked out") }
+        e.id = id
+    } else { e.id = store_file(mut w, ix, mut s, f, mut c, path, m)? }
+    let name = if w.set.fold { known_as(mut w, ix, path) } else { path.to_vec() }
+    if w.set.fold && !std.bytes.eq(name, path) { if w.names is .Some(n) { if n.added.contains(name) { fail oops("will not add file alias '${bgit.text(path)}' ('${bgit.text(name)}' already exists in index)") } } }
+    if ix.put(name, e, true, true) != .Done { fail oops("unable to add '${bgit.text(path)}' to index") }
+    if w.names is .Some(_) { let n = std.mem.take(mut w.names) ?? names_of(ix); n.learn(name); w.names = .Some(n); w.note_added(ix, name) }
+}
+priv fn Worktree.note_added(mut w: Worktree, ix: Index, name: [u8]) { let n = std.mem.take(mut w.names) ?? names_of(ix); n.added.insert(name.to_vec(), true); w.names = .Some(n) }
+/// Writes the blob of a file or link.
+priv fn store_file(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, path: [u8], m: Seen) -> [u8; 20] needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = try content_of(mut w, ix, mut s, f, path, m, true)
+    if r is .Err(e) { if !answer(mut w, ix, mut s, f, mut c, .None, true)? { fail e.clone() } } else { return s.write(f, bgit.BLOB, r?)? }
+    s.write(f, bgit.BLOB, content_of(mut w, ix, mut s, f, path, m, true)?)?
+}
+
+// ---- names without case ----
+
+/// With `core.ignoreCase`: the paths and folders of the index by their small letters. The folder that came first gives the name.
+/// `added` are those that were added since the start.
+priv struct Names { added: Map<Vec<u8>, bool> = Map.new(), paths: Map<Vec<u8>, Vec<u8>> = Map.new(), dirs: Map<Vec<u8>, Vec<u8>> = Map.new() }
+
+priv fn small(d: [u8]) -> Vec<u8> { let v = d.to_vec(); for i in 0..v.len() { v[i] = bgit.attr.small_letter(v[i]) }; v }
+priv fn Names.learn(mut n: Names, path: [u8]) {
+    let low = small(path)
+    for i in 0..path.len() { if path[i] == '/' { let k = low[0..i].to_vec(); if n.dirs.get_view(k).is_none() { n.dirs.insert(k, path[0..i].to_vec()) } } }
+    n.paths.insert(low, path.to_vec())
+}
+/// The name under which the index has the file `path`, or would get it.
+priv fn known_as(mut w: Worktree, ix: Index, path: [u8]) -> Vec<u8> {
+    if ix.find(path, 0).1 { return path.to_vec() }
+    let n = std.mem.take(mut w.names) ?? names_of(ix)
+    let low = small(path)
+    let v = path.to_vec()
+    let found = false
+    if n.paths.lookup(low) is .Some(p) { if ix.find(p, 0).1 { v = p.clone(); found = true } }
+    if !found {
+        let d = folder_of(path)
+        while d.len() > 0 {
+            if n.dirs.lookup(low[0..d.len()].to_vec()) is .Some(x) { if ix.below(ix.first_below(x), x) { v = x.clone(); v.push_bytes(path[d.len()..path.len()]); break } }
+            d = folder_of(d)
+        }
+    }
+    w.names = .Some(n)
+    v
+}
+priv fn names_of(ix: Index) -> Names { let n = Names {}; for e in ix.entries { n.learn(ix.path(e)) }; n }
+
+/// The mode for a file, where `core.fileMode` or `core.symlinks` off means that the index knows better.
+priv fn new_mode(w: Worktree, ix: Index, path: [u8], mode: u32) -> u32 {
+    if mode & bgit.FMT == bgit.REG && (!w.set.file_mode || !w.set.symlinks) {
+        if ix.any_stage(path) is .Some(e) {
+            if !w.set.symlinks && e.mode & bgit.FMT == bgit.LNK { return e.mode }
+            if !w.set.file_mode && e.mode & bgit.FMT == bgit.REG { return e.mode }
+        }
+        if !w.set.file_mode { return bgit.REG | 0o644 }
+    }
+    tidy_mode(mode)
+}
+
+/// Like `git add -A -- <path>`, but a file named outright is added even if ignored. A folder stands for everything in it that is not
+/// ignored, and the empty path for the whole worktree; a path that is gone from the worktree is removed.
+pub fn add(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, path: [u8]) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if path.len() == 0 { return add_below(mut w, mut ix, mut s, f, mut c, path)? }
+    for k in 0..path.len() {
+        if path[k] != '/' { continue }
+        let (i, hit) = ix.find(path[0..k], 0)
+        if hit && ix.entries[i].mode == GITLINK { fail oops("Pathspec '${bgit.text(path)}' is in submodule '${bgit.text(path[0..k])}'") }
+        if bgit.lstat(full(w, path[0..k])) is .Some(m) { if m.mode & bgit.FMT == bgit.LNK { fail oops("pathspec '${bgit.text(path)}' is beyond a symbolic link") } }
+    }
+    let tracked = ix.any_stage(path)
+    let .Some(m) = see(mut w, path)? else {
+        if tracked is .None { if !ix.below(ix.first_below(path), path) { fail oops("pathspec '${bgit.text(path)}' did not match any files") } }
+        if skipped(ix, path) { return }
+        if tracked.is_some() { let _ = ix.remove(path) }
+        return add_below(mut w, mut ix, mut s, f, mut c, path)?
+    }
+    if tracked is .Some(e) {
+        if e.skip { fail oops("'${bgit.text(path)}' is outside of the sparse checkout") }
+        if e.valid { return }
+    }
+    if m.mode & bgit.FMT == bgit.DIR {
+        let repo = bgit.git_dir_of(full(w, path)).is_some()
+        if tracked is .Some(e) { if e.mode == GITLINK && !repo { return } }
+        if !repo || ix.below(ix.first_below(path), path) {
+            if tracked.is_some() { let _ = ix.remove(path) }
+            return add_below(mut w, mut ix, mut s, f, mut c, path)?
+        }
+    }
+    add_file(mut w, mut ix, mut s, f, mut c, path, m)?
+}
+
+priv fn skipped(ix: Index, path: [u8]) -> bool { match ix.any_stage(path) { .Some(e) => e.valid || e.skip, .None => false } }
+
+/// Brings what is tracked and named by `specs` up to date. It is no error if that is nothing.
+pub fn add_named(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, mut specs: bgit.attr.Specs) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } { add_known(mut w, mut ix, mut s, f, mut c, [], mut specs)? }
+/// Brings what is tracked below `dir` up to date, as `git add -u`.
+pub fn add_tracked(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, dir: [u8]) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let all = bgit.attr.Specs.parse([], [], [], false)?
+    add_known(mut w, mut ix, mut s, f, mut c, dir, mut all)?
+}
+priv fn add_known(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, dir: [u8], mut specs: bgit.attr.Specs) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let known: Vec<Vec<u8>> = []
+    let i = ix.first_below(dir)
+    while ix.below(i, dir) {
+        let e = ix.entries[i]
+        i += 1
+        if e.valid || e.skip || (known.len() > 0 && std.bytes.eq(known[known.len() - 1], ix.path(e))) { continue }
+        let p = ix.path(e).to_vec()
+        if !specs.is_empty() { let a = attributes_for(specs, mut w, ix, mut s, f, p); if !specs.matches(p, e.mode == GITLINK, a) { continue } }
+        known.push(p)
+    }
+    for p in known {
+        let .Some(m) = see(mut w, p)? else { let _ = ix.remove(p); continue }
+        if m.mode & bgit.FMT == bgit.DIR && sub_head(w, p) is .None {
+            let link = match ix.any_stage(p) { .Some(e) => e.mode == GITLINK, .None => false }
+            if !link { let _ = ix.remove(p) }
+            continue
+        }
+        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+    }
+}
+
+priv fn add_below(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, dir: [u8]) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !is_real(mut w, dir) { return add_tracked(mut w, mut ix, mut s, f, mut c, dir)? }
+    let rules = rules_of(w)?
+    for k in 1..dir.len() + 1 { if (k == dir.len() || dir[k] == '/') && rules.excluded(dir[0..k], true) { fail oops("The following paths are ignored by one of your .gitignore files:\n${bgit.text(dir[0..k])}") } }
+    let here = b":(top,literal)".to_vec()
+    here.push_bytes(dir)
+    let specs = bgit.attr.Specs.parse([here], [], [], false)?
+    // What is new is found before anything changes: a file whose name differs only in case from one in the index is not new.
+    let found = Walk.run(mut w, ix, mut s, f, WalkOptions {}, rules, specs)?
+    add_tracked(mut w, mut ix, mut s, f, mut c, dir)?
+    for x in found.found {
+        let p: [u8] = if x[x.len() - 1] == '/' { x[0..x.len() - 1] } else { x[0..x.len()] }
+        let .Some(m) = look(full(w, p))? else { continue }
+        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+    }
+}
+
+/// What `git add` is about: `new` paths, `ignored` ones that a pathspec names and that are left out, and `hidden` pathspecs that only meet
+/// entries without a file.
+pub struct Wanted { pub new: Vec<Vec<u8>>, pub ignored: Vec<Vec<u8>>, pub hidden: Vec<Vec<u8>> }
+/// Finds what pathspecs mean for `git add`; nothing changes. Without pathspecs all is meant. With `update` only what is tracked counts, with
+/// `force` ignored files too. Fails if a pathspec meets nothing.
+pub fn look_specs(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut specs: bgit.attr.Specs, update: bool, force: bool) -> Wanted needs { std.os.Libc } fails { bgit.Fault } {
+    for x in specs.list { if !x.exclude { reachable(w, ix, x.text, x.given)? } }
+    let rules = if force { bgit.attr.Rules.new(w.top, b"", w.set.fold) } else { rules_of(w)? }
+    let r = Wanted { new: [], ignored: [], hidden: [] }
+    if !update {
+        let v = Walk.run(mut w, ix, mut s, f, WalkOptions { named: true }, rules, specs)?
+        r.new = std.mem.take(mut v.found)
+        r.ignored = std.mem.take(mut v.ignored)
+        for x in r.new { let a = attributes_for(specs, mut w, ix, mut s, f, x); let _ = specs.matches(x, false, a) }
+    }
+    if specs.is_empty() { return r }
+    let left = [false for _ in specs.list]
+    for e in ix.entries {
+        let p = ix.path(e).to_vec()
+        let before = specs.seen.clone()
+        let a = attributes_for(specs, mut w, ix, mut s, f, p)
+        if specs.matches(p, e.mode == GITLINK, a) && e.skip { for i in 0..before.len() { if before[i] == 0 && specs.seen[i] != 0 { left[i] = true } }; specs.seen = before }
+    }
+    for i in 0..specs.list.len() {
+        let x = specs.list[i]
+        if x.exclude || specs.seen[i] != 0 || x.text.len() == 0 { continue }
+        if left[i] { r.hidden.push(x.given.clone()); continue }
+        if x.glob || x.icase || bgit.lstat(full(w, x.text)).is_none() { fail oops("pathspec '${bgit.text(x.given)}' did not match any files") }
+    }
+    r
+}
+/// Brings what is tracked and named by `specs` up to date and adds the paths `new`.
+pub fn add_wanted(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, mut specs: bgit.attr.Specs, new: [Vec<u8>]) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    add_known(mut w, mut ix, mut s, f, mut c, [], mut specs)?
+    for x in new {
+        let p: [u8] = if x[x.len() - 1] == '/' { x[0..x.len() - 1] } else { x[0..x.len()] }
+        let .Some(m) = look(full(w, p))? else { continue }
+        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+    }
+}
+/// Fails if `path` goes through a submodule or a link.
+priv fn reachable(w: Worktree, ix: Index, path: [u8], given: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    for k in 0..path.len() {
+        if path[k] != '/' { continue }
+        let (i, hit) = ix.find(path[0..k], 0)
+        if hit && ix.entries[i].mode == GITLINK && k + 1 < path.len() { fail oops("Pathspec '${bgit.text(given)}' is in submodule '${bgit.text(path[0..k])}'") }
+        if bgit.lstat(full(w, path[0..k])) is .Some(m) { if m.mode & bgit.FMT == bgit.LNK { fail oops("pathspec '${bgit.text(given)}' is beyond a symbolic link") } }
+    }
+}
+
+// ---- update-index ----
+
+/// `git update-index [--add] [--remove] [--replace] <path>`.
+pub fn update_path(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, path: [u8], add: bool, remove: bool, replace: bool) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !path_ok(path, 0) { fail oops("Invalid path '${bgit.text(path)}'") }
+    if skipped(ix, path) { return }
+    let .Some(m) = see(mut w, path)? else {
+        if !remove { fail oops("${bgit.text(path)}: does not exist and --remove not passed") }
+        let _ = ix.remove(path)
+        return
+    }
+    let (i, hit) = ix.find(path, 0)
+    if m.mode & bgit.FMT == bgit.DIR && !(hit && ix.entries[i].mode == GITLINK) && sub_head(w, path) is .None { fail oops("${bgit.text(path)}: is a directory - add files inside instead") }
+    if hit {
+        if is_current(mut w, ix, mut s, f, ix.entries[i], path, m) { return }
+        if answer(mut w, ix, mut s, f, mut c, .None, false)? { if is_current(mut w, ix, mut s, f, ix.entries[i], path, m) { return } }
+    }
+    // Find out first, so that a refused path writes no object.
+    let e = Entry.new(new_mode(w, ix, path, m.mode), [0; 20], m.st)
+    if e.mode == GITLINK {
+        let .Some(id) = sub_head(w, path) else { return }
+        e.id = id
+    } else { e.id = store_file(mut w, ix, mut s, f, mut c, path, m)? }
+    put_or_fail(mut ix, path, e, add, replace)?
+}
+
+/// `git update-index [--add] [--replace] --cacheinfo <mode>,<id>,<path>`. Like git, does not ask whether the object exists.
+pub fn update_entry(mut ix: Index, path: [u8], mode: u32, id: [u8; 20], add: bool, replace: bool) fails { bgit.Fault } { put_or_fail(mut ix, path, Entry.new(tidy_mode(mode), id, NO_STAT), add, replace)? }
+
+priv fn put_or_fail(mut ix: Index, path: [u8], e: Entry, add: bool, replace: bool) fails { bgit.Fault } {
+    match ix.put(path, e, add, replace) {
+        .Done => {},
+        .Absent => fail oops("${bgit.text(path)}: cannot add to the index - missing --add option?"),
+        .Clash => fail oops("'${bgit.text(path)}' appears as both a file and as a directory"),
+        .BadPath => fail oops("Invalid path '${bgit.text(path)}'"),
+    }
+}
+
+// ---- rm ----
+
+/// The paths that pathspecs mean for `git rm`. One that meets nothing is an error unless `lenient`; so is a folder without `recursive`.
+/// Entries without a file count only with `sparse`; pathspecs that meet nothing but such go to `hidden`.
+pub fn rm_list(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut specs: bgit.attr.Specs, recursive: bool, lenient: bool, sparse: bool, mut hidden: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Vec<u8>> = []
+    let left = [false for _ in specs.list]
+    for e in ix.entries {
+        let p = ix.path(e).to_vec()
+        let a = attributes_for(specs, mut w, ix, mut s, f, p)
+        if e.skip && !sparse {
+            let k = specs.clone()
+            for i in 0..k.seen.len() { k.seen[i] = 0 }
+            if k.matches(p, e.mode == GITLINK, a) { for i in 0..k.seen.len() { if k.seen[i] != 0 { left[i] = true } } }
+            continue
+        }
+        if specs.matches(p, e.mode == GITLINK, a) && (out.len() == 0 || !std.bytes.eq(out[out.len() - 1], p)) { out.push(p) }
+    }
+    for i in 0..specs.list.len() {
+        let given = bgit.text(specs.list[i].given)
+        if specs.seen[i] == 0 { if lenient { continue }; if left[i] { hidden.push(specs.list[i].given.clone()); continue }; fail oops("pathspec '$given' did not match any files") }
+        if !recursive && specs.seen[i] == bgit.attr.BELOW { fail oops("not removing '$given' recursively without -r") }
+    }
+    out
+}
+
+/// Finds what `git rm` would remove and checks that nothing gets lost: `head` is the tree of HEAD. With `cached` the files stay;
+/// `force` skips the check; a folder needs `recursive`. Takes the entries out of the index and returns their paths; the caller
+/// removes the files with `delete_files` and saves the index.
+pub fn rm(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, head: Option<[u8; 20]>, paths: [Vec<u8>], cached: bool, force: bool, recursive: bool) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<Vec<u8>> = []
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    for p in paths {
+        if ix.any_stage(p) is .Some(_) { if seen.get_view(p).is_none() { seen.insert(p.clone(), true); out.push(p.clone()) }; continue }
+        let i = ix.first_below(p)
+        if !ix.below(i, p) { fail oops("pathspec '${bgit.text(p)}' did not match any files") }
+        if !recursive { fail oops("not removing '${bgit.text(p)}' recursively without -r") }
+        while ix.below(i, p) {
+            let q = ix.path(ix.entries[i]).to_vec()
+            if seen.get_view(q).is_none() { seen.insert(q.clone(), true); out.push(q) }
+            i += 1
+        }
+    }
+    for p in out {
+        let .Some(e) = ix.any_stage(p) else { continue }
+        if e.mode == GITLINK && w.links { continue }
+        if e.mode == GITLINK && !cached && see(mut w, p)?.is_some() { fail oops("unsupported: removing the worktree of submodule ${bgit.text(p)}") }
+        if !force && e.stage == 0 { check_loss(mut w, ix, mut s, f, mut c, head, p, e, cached)? }
+    }
+    for p in out { let _ = ix.remove(p) }
+    out.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    out
+}
+
+priv fn check_loss(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, head: Option<[u8; 20]>, p: [u8], e: Entry, cached: bool) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let .Some(m) = see(mut w, p)? else { return }
+    if m.mode & bgit.FMT == bgit.DIR && e.mode != GITLINK { return }
+    let local = is_modified(mut w, ix, mut s, f, e, p, m)
+    if answer(mut w, ix, mut s, f, mut c, .None, false)? { local = is_modified(mut w, ix, mut s, f, e, p, m) }
+    let staged = true
+    if head is .Some(t) { if tree_lookup(mut s, f, t, p)? is .Some(x) { staged = tidy_mode(x.0) != e.mode || x.1 != e.id } }
+    if local && staged {
+        if !cached || !e.ita { fail oops("the following file has staged content different from both the file and the HEAD:\n    ${bgit.text(p)}\n(use -f to force removal)") }
+    } else if !cached {
+        if staged { fail oops("the following file has changes staged in the index:\n    ${bgit.text(p)}\n(use --cached to keep the file, or -f to force removal)") }
+        if local { fail oops("the following file has local modifications:\n    ${bgit.text(p)}\n(use --cached to keep the file, or -f to force removal)") }
+    }
+}
+
+/// Deletes files of the worktree and the folders this leaves empty.
+pub fn delete_files(mut w: Worktree, paths: [Vec<u8>]) needs { std.os.Libc } fails { bgit.Fault } {
+    for p in paths {
+        if !is_real(mut w, folder_of(p)) { continue }
+        let q = full(w, p)
+        std.os.unlink_bytes(q) catch { e => { if e.code != std.os.ENOENT && e.code != std.os.ENOTDIR && e.code != std.os.EISDIR { fail bgit.fault_io("cannot remove", q, e) } } }
+        let d = folder_of(p)
+        while d.len() > 0 && !std.bytes.eq(d, w.stay) {
+            let gone: bool = try { std.os.rmdir_bytes(full(w, d))?; true } catch { _ => false }
+            if !gone { break }
+            d = folder_of(d)
+        }
+    }
+}
+
+// ---- commit ----
+
+/// `message` is `None` to take the one a merge left in MERGE_MSG. `encoding` is `i18n.commitEncoding`.
+pub struct CommitOptions { pub message: Option<Vec<u8>> = .None, pub cleanup: Cleanup = .Whitespace, pub author: Signature, pub committer: Signature, pub allow_empty: bool = false, pub allow_empty_message: bool = false, pub encoding: Vec<u8> = [] }
+
+/// First half of a commit: brings the index up to date and returns its tree. Save the index then, as git does even when the commit
+/// comes to nothing afterwards.
+pub fn commit_tree_of(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter) -> [u8; 20] needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if ix.unmerged() is .Some(p) { fail oops("Committing is not possible because you have unmerged files: ${bgit.text(p)}") }
+    ix.refresh_with(mut w, mut s, f, mut c)?
+    write_tree(mut ix, mut s, f)?
+}
+
+/// Second half: creates the commit for `tree`, with `head` as parent and the heads of a merge in progress as further ones.
+/// The caller then moves the branch and calls `clear_state`.
+pub fn commit(w: Worktree, mut s: Store, mut f: bgit.Files, head: Option<[u8; 20]>, tree: [u8; 20], o: CommitOptions) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let parents: Vec<[u8; 20]> = []
+    let merge = bgit.read_optional(bgit.join(w.git_dir, "MERGE_HEAD"))?
+    let before = EMPTY_TREE
+    if head is .Some(h) { parents.push(h); before = Commit.parse(s.read(f, h, bgit.COMMIT)?)?.tree()? }
+    if merge is .Some(d) { no_signed_tag(d, mut s, f)?; if head.is_none() { fail oops("a merge without a HEAD commit") }; merge_parents(w, d, mut s, mut f, mut parents)? }
+    else if tree == before && !o.allow_empty { fail oops("nothing to commit") }
+    let text: Vec<u8> = []
+    if o.message is .Some(m) { text = m.clone() } else {
+        let a = bgit.read_optional(bgit.join(w.git_dir, "MERGE_MSG"))?
+        let b = bgit.read_optional(bgit.join(w.git_dir, "SQUASH_MSG"))?
+        if a is .None && b is .None { fail oops("no commit message") }
+        if b is .Some(x) { text.push_bytes(x) }
+        if a is .Some(x) { text.push_bytes(x) }
+    }
+    text = clean_message(text, o.cleanup)
+    if !o.allow_empty_message && message_is_empty(text, o.cleanup) { fail oops("Aborting commit due to empty commit message.") }
+    let n = NewCommit { tree, parents, author: o.author.clone(), committer: o.committer.clone(), encoding: o.encoding.clone(), message: text }
+    s.write(f, bgit.COMMIT, n.write()?)?
+}
+
+/// `commit` makes no `mergetag` headers; for them see `bgit.sign.merge_headers`.
+priv fn no_signed_tag(d: [u8], mut s: Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let at: u64 = 0
+    while at + 40 <= d.len() {
+        let id = bgit.parse_id(d, at) catch { _ => return }
+        if s.kind(f, id)? == bgit.TAG { let x = s.read(f, id, bgit.TAG)?; if std.bytes.find(x, 0, x.len(), b"\n-----BEGIN ") < x.len() { fail oops("unsupported: a commit that concludes the merge of a signed tag") } }
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+    }
+}
+
+/// The parents of a commit that concludes a merge on top of `head`.
+pub fn parents_of_merge(w: Worktree, mut s: Store, mut f: bgit.Files, head: [u8; 20]) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<[u8; 20]> = [head]
+    if bgit.read_optional(bgit.join(w.git_dir, "MERGE_HEAD"))? is .Some(d) { merge_parents(w, d, mut s, mut f, mut v)? }
+    v
+}
+/// Adds the commits of MERGE_HEAD, and leaves out the parents that others contain unless the merge asked for `no-ff`.
+priv fn merge_parents(w: Worktree, d: [u8], mut s: Store, mut f: bgit.Files, mut parents: Vec<[u8; 20]>) needs { std.os.Libc } fails { bgit.Fault } {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let id = bgit.parse_id(d, at) catch { _ => fail oops("Corrupt MERGE_HEAD file") }
+        // A merged tag stands there itself.
+        while end >= at + 40 && s.kind(f, id)? == bgit.TAG {
+            let d2 = s.read(f, id, bgit.TAG)?
+            id = Tag.parse(d2)?.object()?
+        }
+        if end < at + 40 || s.kind(f, id)? != bgit.COMMIT { fail oops("Corrupt MERGE_HEAD file") }
+        parents.push(id)
+        at = end + 1
+    }
+    if bgit.read_optional(bgit.join(w.git_dir, "MERGE_MODE"))? is .Some(m) { if std.bytes.eq(m, "no-ff") { return } }
+    let uniq = once(parents)
+    let cs = bgit.Commits.open(w.common, s.odb, mut f, true)?
+    let nums: Vec<u32> = []
+    for p in uniq { nums.push(cs.find(mut s.odb, f, p, 0)?) }
+    let keep: Vec<[u8; 20]> = []
+    for i in 0..uniq.len() {
+        let others: Vec<u32> = []
+        for k in 0..nums.len() { if k != i { others.push(nums[k]) } }
+        if !reaches(mut cs, mut s.odb, f, others, nums[i])? { keep.push(uniq[i]) }
+    }
+    parents = keep
+}
+
+/// Moves the branch that HEAD names, or a detached HEAD, from `old` to the new commit `id`, with `message` in the reflogs.
+pub fn move_head(r: bgit.Repo, cfg: bgit.config.Config, mut s: Store, f: bgit.Files, old: Option<[u8; 20]>, id: [u8; 20], message: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let refs = bgit.refs.Refs.open(r, cfg)?
+    let e = bgit.refs.Edit.set(b"HEAD", id, match old { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing })
+    refs.apply([e], bgit.refs.Note { who: bgit.refs.committer(cfg)?, message: .Some(message.to_vec()) }, mut s.odb, f, mut s.cache)?
+}
+
+/// `commit (initial): <first line>`, `commit (merge): ...` or `commit: ...`, as git writes it to the reflog.
+pub fn commit_note(git_dir: [u8], head: Option<[u8; 20]>, message: [u8]) -> Vec<u8> needs { std.os.Libc } { note_for(git_dir, head, false, message) }
+/// The same, also for a commit that replaces the last one.
+pub fn note_for(git_dir: [u8], head: Option<[u8; 20]>, amend: bool, message: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let v = b"commit".to_vec()
+    let same = { let a = bgit.read_file(bgit.join(git_dir, "REBASE_HEAD")) catch { _ => [] }; let b = bgit.read_file(bgit.join(git_dir, "CHERRY_PICK_HEAD")) catch { _ => [] }; a.len() > 40 && b.len() > 40 && a[0..40].eq(b[0..40]) && bgit.exists(bgit.join(git_dir, "rebase-merge")) }
+    let how = if head.is_none() { " (initial)" } else if amend { " (amend)" } else if same { " (rebase)" } else if bgit.exists(bgit.join(git_dir, "MERGE_HEAD")) { " (merge)" } else if bgit.exists(bgit.join(git_dir, "CHERRY_PICK_HEAD")) { " (cherry-pick)" } else { "" }
+    push_text(mut v, how)
+    v.push_bytes(b": ")
+    v.push_bytes(message[0..std.bytes.find_byte(message, 0, message.len(), '\n')])
+    v
+}
+
+/// Brings the paths that `specs` name from the files into `ix`; what is gone is removed. `base` is HEAD's tree, whose files count as
+/// known, too. Gives the paths, and the pathspecs that name nothing; if there are such, `ix` stays as it is.
+pub fn take_paths(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, base: Option<[u8; 20]>, mut specs: bgit.attr.Specs) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let names: Set<Vec<u8>> = Set.new()
+    let v: Vec<Vec<u8>> = []
+    for e in ix.entries { let p = ix.path(e).to_vec(); if !names.contains(p) { let _ = names.insert(p.clone()); if specs.matches(p, false, .None) && !e.skip { v.push(p) } } }
+    if base is .Some(t) { let old = read_tree(mut s, f, t, ix.version)?; for e in old.entries { let p = old.path(e).to_vec(); if !names.contains(p) && specs.matches(p, false, .None) { v.push(p) } } }
+    let lost = specs.all_unmet()
+    if lost.len() > 0 { return ([], lost) }
+    for p in v { update_path(mut w, mut ix, mut s, f, mut c, p, true, true, true)? }
+    (v, [])
+}
+
+/// Removes what a merge, cherry-pick or revert left, once its commit is on the branch.
+pub fn clear_state(git_dir: [u8]) needs { std.os.Libc } {
+    let picked = bgit.exists(bgit.join(git_dir, "CHERRY_PICK_HEAD")) || bgit.exists(bgit.join(git_dir, "REVERT_HEAD"))
+    for n in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "AUTO_MERGE"] { remove_quiet(bgit.join(git_dir, n)) }
+    if !picked { return }
+    // The last commit of a series ends the series.
+    let q = bgit.join(git_dir, "sequencer")
+    let todo = bgit.read_file(bgit.join(q, "todo")) catch { _ => return }
+    if std.bytes.find_byte(todo, 0, todo.len(), '\n') + 1 < todo.len() { return }
+    for n in (bgit.list_names(q) catch { _ => [] }) { remove_quiet(bgit.join(q, n)) }
+    std.os.rmdir_bytes(q) catch { _ => {} }
+}

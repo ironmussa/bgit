@@ -1,0 +1,242 @@
+/// Which local refs go to which refs of the server: the rules of `git push`. No input or output here.
+namespace bgit.net
+
+/// A refspec for pushing. `matching` is `:`. An empty `src` deletes `dst`; without `dst` it is the name that `src` has here.
+pub struct PushSpec { pub force: bool = false, pub negative: bool = false, pub glob: bool = false, pub matching: bool = false, pub src: Vec<u8> = [], pub dst: Option<Vec<u8>> = .None }
+
+priv fn has(d: [u8], c: u8) -> bool { index_of(d, 0, c) < d.len() }
+
+pub fn PushSpec.parse(raw: [u8]) -> PushSpec fails { bgit.Fault } {
+    let s = PushSpec {}
+    if fill_push(mut s, raw) { s } else { fail bgit.fault("invalid refspec '${quoted(raw)}'") }
+}
+priv fn fill_push(mut s: PushSpec, raw: [u8]) -> bool {
+    let a: u64 = 0
+    if raw.len() > 0 && raw[0] == '+' { s.force = true; a = 1 } else if raw.len() > 0 && raw[0] == '^' { s.negative = true; a = 1 }
+    let b = raw.len()
+    for i in a..raw.len() { if raw[i] == ':' { b = i } }
+    let lhs: [u8] = raw[a..b]
+    s.src = if lhs.eq(b"@") { b"HEAD".to_vec() } else { lhs.to_vec() }
+    s.glob = has(lhs, '*')
+    if s.negative {
+        if b < raw.len() || lhs.len() == 0 || is_hex_id(lhs) { return false }
+        return valid_ref(s.src, s.glob)
+    }
+    if b == raw.len() { return lhs.len() > 0 && valid_ref(s.src, s.glob) }
+    let rhs: [u8] = raw[b + 1..raw.len()]
+    if lhs.len() == 0 && rhs.len() == 0 { s.matching = true; return true }
+    if has(rhs, '*') != s.glob || !valid_ref(rhs, s.glob) { return false }
+    s.dst = .Some(rhs.to_vec())
+    // Without a star, the source may be any expression for an object.
+    !s.glob || valid_ref(s.src, true)
+}
+
+/// What became of a ref on the server, or why it was not sent.
+@derive(Copy, Eq, Show)
+pub enum Fate {
+    /// Not part of this push.
+    Untouched,
+    UpToDate, Ok,
+    NonFastForward, FetchFirst, NeedsForce, AlreadyExists, Stale,
+    /// The server can't delete.
+    NoDelete,
+    /// All refs were to change together, and another one can't.
+    Atomic,
+    /// The server refused; `note` has its reason.
+    Remote,
+    /// Sent, and the server said nothing about it.
+    Unknown,
+}
+pub fn Fate.good(f: Fate) -> bool { f is .Untouched | .UpToDate | .Ok }
+
+/// What the server did, if that was something else than asked.
+pub struct Changed { pub name: Vec<u8>, pub old: [u8; 20], pub new: [u8; 20], pub forced: bool }
+
+/// A ref of the server. `peer` is what goes there: the name of a local ref or the expression that was given, empty to delete.
+pub struct PushRef {
+    pub name: Vec<u8>, pub old: [u8; 20], pub new: [u8; 20], pub peer: Option<Vec<u8>> = .None,
+    pub force: bool = false, pub forced: bool = false, pub fate: Fate = .Untouched, pub note: Vec<u8> = [], pub changed: Vec<Changed> = [],
+    /// What `--force-with-lease` expects there.
+    pub expect: Option<[u8; 20]> = .None,
+}
+pub fn PushRef.deletes(r: PushRef) -> bool { r.peer.is_some() && r.new == ZERO }
+
+/// A name on this side, with its object, and the ref it leads to through symbolic ones: empty if it is no ref at all.
+/// `kind` is the type of the object, 0 if nobody looked.
+pub struct Source { pub name: Vec<u8>, pub id: [u8; 20], pub real: Vec<u8>, pub kind: u8 = 0 }
+
+const RULES: [(str, str); 6] = [("", ""), ("refs/", ""), ("refs/tags/", ""), ("refs/heads/", ""), ("refs/remotes/", ""), ("refs/remotes/", "/HEAD")]
+/// Whether the full `name` can be written as `short`.
+pub fn short_for(short: [u8], name: [u8]) -> bool {
+    for r in RULES {
+        if name.len() == r.0.len() + short.len() + r.1.len() && bgit.starts(name, 0, r.0) && bgit.starts(name, r.0.len(), short) && bgit.starts(name, r.0.len() + short.len(), r.1) { return true }
+    }
+    false
+}
+
+/// How the refspecs are to be used.
+pub struct Matching { pub all: bool = false, pub mirror: bool = false, pub prune: bool = false }
+
+/// Where in `names` the ref is that `short` stands for; several places if that is not clear. A name that is written out from its first or second folder on,
+/// a branch and a tag come before what a short name reaches otherwise, such as remote-tracking refs.
+pub fn find_names(names: [Vec<u8>], short: [u8]) -> Vec<u64> {
+    let sure: Vec<u64> = []
+    let maybe: Vec<u64> = []
+    for i in 0..names.len() {
+        let n: [u8] = names[i]
+        if !short_for(short, n) { continue }
+        let cut = n.len() - short.len()
+        let written = cut == 0 || (cut == 5 && std.bytes.ends_with(n, short))
+        if written || bgit.starts(n, 0, b"refs/heads/") || bgit.starts(n, 0, b"refs/tags/") { sure.push(i) } else { maybe.push(i) }
+    }
+    if sure.len() > 0 { sure } else { maybe }
+}
+
+/// One thing to do: `to` on the server gets `id`, which is `peer` here. Without a peer it goes away.
+priv struct Pair { peer: Vec<u8>, id: [u8; 20], to: Vec<u8>, force: bool }
+/// What is on the left of a refspec for one ref. `real` is empty if no ref stands behind it.
+priv struct Left { peer: Vec<u8>, id: [u8; 20], real: Vec<u8>, kind: u8 }
+
+
+/// Git's hint for a target that could be anything.
+priv fn unqualified(src: [u8], dst: [u8], kind: u8) -> str {
+    let what = if kind == bgit.COMMIT { "create a new branch" } else if kind == bgit.TAG { "create a new tag" } else if kind == bgit.TREE { "tag a new tree" } else if kind == bgit.BLOB { "tag a new blob" } else { return "" }
+    let folder = if kind == bgit.COMMIT { "heads" } else { "tags" }
+    "\nhint: The <src> part of the refspec is a ${bgit.text(bgit.kind_name(kind))} object.\nhint: Did you mean to $what by pushing to\nhint: '${quoted(src)}:refs/$folder/${quoted(dst)}'?"
+}
+
+/// Finds the left side of `x`; the error if there is none or more than one.
+priv fn left_of(x: PushSpec, local: [Source], names: [Vec<u8>], named: Option<Source>) -> Result<Left, str> {
+    if x.src.len() == 0 { return .Ok(Left { peer: [], id: ZERO, real: [], kind: 0 }) }
+    let kind: u8 = if named is .Some(n) { n.kind } else { 0 }
+    let hits = find_names(names, x.src)
+    if hits.len() > 1 { return .Err("src refspec ${quoted(x.src)} matches more than one") }
+    if hits.len() == 1 {
+        let l = local[hits[0]]
+        return .Ok(Left { peer: l.name.clone(), id: l.id, real: l.real.clone(), kind })
+    }
+    match named {
+        .Some(n) => .Ok(Left { peer: x.src.clone(), id: n.id, real: n.real.clone(), kind }),
+        .None => .Err("src refspec ${quoted(x.src)} does not match any"),
+    }
+}
+
+/// The full name on the server for the right side of `x`; the error if it cannot be told.
+priv fn right_of(x: PushSpec, l: Left, theirs: [Vec<u8>]) -> Result<Vec<u8>, str> {
+    let dst = x.dst.clone() ?? l.real.clone()
+    let hits = find_names(theirs, dst)
+    if hits.len() > 1 { return .Err("dst refspec ${quoted(dst)} matches more than one") }
+    if hits.len() == 1 { return .Ok(theirs[hits[0]].clone()) }
+    if bgit.starts(dst, 0, b"refs/") { return .Ok(dst) }
+    if x.src.len() == 0 { return .Err("unable to delete '${quoted(dst)}': remote ref does not exist") }
+    // A new ref goes to the folder that the source is in, if that says what it is.
+    for home in ["refs/heads/", "refs/tags/"] {
+        if bgit.starts(l.real, 0, home) { let v = std.bytes.of_str(home); v.push_bytes(dst); return .Ok(v) }
+    }
+    let why = "The destination you provided is not a full refname (i.e.,\nstarting with \"refs/\"). We tried to guess what you meant by:\n\n"
+    why.push("- Looking for a ref that matches '${quoted(dst)}' on the remote side.\n- Checking if the <src> being pushed ('${quoted(l.peer)}')\n")
+    why.push("  is a ref in \"refs/{heads,tags}/\". If so we add a corresponding\n  refs/{heads,tags}/ prefix on the remote side.\n\n")
+    why.push("Neither worked, so we gave up. You must fully qualify the ref.")
+    why.push(unqualified(l.peer, dst, l.kind))
+    .Err(why)
+}
+
+priv fn failed(errors: [str]) fails { bgit.Fault } { if errors.len() > 0 { fail bgit.fault(std.text.join(errors.to_vec(), "\nerror: ")) } }
+
+/// The pairs of the refspecs that name one ref each. All that is wrong with them is told together.
+priv fn single_pairs(local: [Source], names: [Vec<u8>], theirs: [Vec<u8>], specs: [PushSpec], named: [Option<Source>]) -> Vec<Pair> fails { bgit.Fault } {
+    let errors: Vec<str> = []
+    let lefts: Vec<(u64, Left)> = []
+    for i in 0..specs.len() {
+        if specs[i].negative || specs[i].glob || specs[i].matching { continue }
+        match left_of(specs[i], local, names, named[i]) { .Ok(l) => lefts.push((i, l)), .Err(e) => errors.push(e) }
+    }
+    failed(errors)?
+    let out: Vec<Pair> = []
+    let taken: Set<Vec<u8>> = Set.new()
+    // A ref that one refspec makes can be meant by the short name in the next.
+    let known = theirs.to_vec()
+    for x in lefts {
+        let s = specs[x.0]
+        if s.dst.is_none() && x.1.real.len() == 0 { fail bgit.fault("${quoted(s.src)} cannot be resolved to branch") }
+        match right_of(s, x.1, known) {
+            .Ok(to) => { if taken.insert(to.clone()) { if !known.contains(to) { known.push(to.clone()) }; out.push(Pair { peer: x.1.peer.clone(), id: x.1.id, to, force: s.force }) } else { errors.push("dst ref ${quoted(to)} receives from more than one src") } },
+            .Err(e) => errors.push(e),
+        }
+    }
+    failed(errors)?
+    out
+}
+
+/// The refspecs that say what happens to many refs: patterns as (left, right, force), and whether `:` is among them.
+priv struct Broad { globs: Vec<(Vec<u8>, Vec<u8>, bool)>, matching: Option<bool>, prune: bool }
+priv fn broad_of(specs: [PushSpec], m: Matching) -> Broad {
+    let b = Broad { globs: [], matching: .None, prune: m.prune || m.mirror }
+    // The options are patterns too.
+    if m.mirror { b.globs.push((b"refs/*".to_vec(), b"refs/*".to_vec(), false)) } else if m.all { b.globs.push((b"refs/heads/*".to_vec(), b"refs/heads/*".to_vec(), false)) }
+    for s in specs {
+        if s.negative { continue }
+        if s.matching { if b.matching.is_none() { b.matching = .Some(s.force) } } else if s.glob { b.globs.push((s.src.clone(), s.dst.clone() ?? s.src.clone(), s.force)) }
+    }
+    b
+}
+
+/// Where the first pattern that fits sends the local ref `name`; `:` counts only if none does, and for branches that the server has.
+priv fn Broad.send(b: Broad, name: [u8], there: Map<Vec<u8>, u64>) -> Option<(Vec<u8>, bool)> {
+    for g in b.globs { if glob_map(g.0, name, g.1) is .Some(to) { return .Some((to, g.2)) } }
+    let .Some(force) = b.matching else { return .None }
+    if bgit.starts(name, 0, b"refs/heads/") && there.contains(name.to_vec()) { .Some((name.to_vec(), force)) } else { .None }
+}
+/// The local ref that would go to `name` on the server, by the first pattern that leads there.
+priv fn Broad.origin(b: Broad, name: [u8]) -> Option<Vec<u8>> {
+    for g in b.globs { if glob_map(g.1, name, g.0) is .Some(from) { return .Some(from) } }
+    if b.matching.is_some() && bgit.starts(name, 0, b"refs/heads/") { .Some(name.to_vec()) } else { .None }
+}
+
+/// Whether a negative refspec names the target `name`.
+priv fn denied(specs: [PushSpec], name: [u8]) -> bool {
+    specs.any({ s => s.negative && (if s.glob { glob_map(s.src, name, b"").is_some() } else { std.bytes.eq(s.src, name) }) })
+}
+
+/// Sets `peer`, `new` and `force` in `refs`, the refs of the server, as `specs` say for the refs in `local`, and adds the ones that are to be made.
+/// `named[i]` is what the left side of `specs[i]` is if it is no short name of a ref. On an error `refs` stays as it was.
+///
+/// First every refspec becomes pairs, those that name one ref before those with a pattern; then the pairs are attached.
+pub fn match_push(mut refs: Vec<PushRef>, local: [Source], specs: [PushSpec], named: [Option<Source>], m: Matching) fails { bgit.Fault } {
+    let names: Vec<Vec<u8>> = [l.name.clone() for l in local]
+    let theirs: Vec<Vec<u8>> = [r.name.clone() for r in refs]
+    let pairs = single_pairs(local, names, theirs, specs, named)?
+    let at: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..theirs.len() { at.insert(theirs[i].clone(), i) }
+    let broad = broad_of(specs, m)
+    if broad.globs.len() > 0 || broad.matching.is_some() {
+        let taken: Set<Vec<u8>> = Set.new()
+        for p in pairs { let _ = taken.insert(p.to.clone()) }
+        for l in local {
+            let .Some(x) = broad.send(l.name, at) else { continue }
+            if taken.insert(x.0.clone()) { pairs.push(Pair { peer: l.name.clone(), id: l.id, to: x.0.clone(), force: x.1 }) }
+        }
+        if broad.prune {
+            let mine: Set<Vec<u8>> = Set.new()
+            for n in names { let _ = mine.insert(n.clone()) }
+            for t in theirs {
+                if taken.contains(t) { continue }
+                if broad.origin(t) is .Some(from) { if !mine.contains(from) { pairs.push(Pair { peer: [], id: ZERO, to: t.clone(), force: false }) } }
+            }
+        }
+    }
+    for p in pairs {
+        if denied(specs, p.to) { continue }
+        let i = at.get_cloned(p.to) ?? refs.len()
+        if i == refs.len() {
+            at.insert(p.to.clone(), i)
+            refs.push(PushRef { name: p.to.clone(), old: ZERO, new: ZERO })
+        }
+        refs[i].peer = .Some(p.peer.clone())
+        refs[i].new = p.id
+        refs[i].force = p.force
+    }
+}
+
+/// One `--force-with-lease=<name>[:<expect>]`: `expect` is `None` to take the remote-tracking ref, zero for a ref that must not exist.
+pub struct Lease { pub name: Vec<u8>, pub expect: Option<[u8; 20]> }

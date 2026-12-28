@@ -1,0 +1,117 @@
+/// A pack from a stranger that comes on an open connection: nothing but the pack itself tells where it ends.
+namespace bgit.net
+
+/// Why a pack was refused: `said` is for the user, `why` for the report.
+struct Refusal { said: str, why: str }
+/// What came: the pack's name in the quarantine, `None` for one without objects, and how many objects it announced.
+struct Intake { name: Option<Vec<u8>>, count: u64, closed: bool, bad: Option<Refusal> }
+
+@derive(Copy, Eq, Show)
+priv enum Look { Whole, Partial, Damaged }
+/// The entry at `at` of a pack that may not be all there, and its size.
+priv fn look_at(pack: [u8], at: u64) -> (Look, u64) {
+    if at >= pack.len() { return (.Partial, 0) }
+    let p = at
+    let kind = (pack[p] >> 4) & 7
+    let size = (pack[p] & 15).to_u64()
+    let shift: u64 = 4
+    if kind == 0 || kind == 5 { return (.Damaged, 0) }
+    while pack[p] & 128 != 0 {
+        p += 1
+        if shift > 57 { return (.Damaged, 0) }
+        if p >= pack.len() { return (.Partial, 0) }
+        size |= (pack[p] & 127).to_u64() << shift
+        shift += 7
+    }
+    p += 1
+    if size > 0x7fffffff { return (.Damaged, 0) }
+    if kind == 7 { p += 20 } else if kind == 6 {
+        let k: u64 = 0
+        while p < pack.len() && pack[p] & 128 != 0 { p += 1; k += 1; if k > 9 { return (.Damaged, size) } }
+        p += 1
+    }
+    // For a large one it is not worth the memory: its size alone limits how much may come.
+    if p >= pack.len() || size > 67108864 { return (.Partial, size) }
+    let out: Vec<u8> = []
+    let z = std.compress.deflate.InflateScratch.new()
+    let r = try std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[p..pack.len()], std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: std.num.min<u64>(size, 1048576) }, mut z, mut out)
+    match r { .Ok(x) => (if x.written == size { .Whole } else { .Damaged }, size), .Err(e) => (if e is .Truncated { .Partial } else { .Damaged }, size) }
+}
+
+/// Takes a pack into the quarantine and indexes it. `most` is the largest size, or 0; `few` is below how many objects git would unpack it, which only changes
+/// what the report says. A pack that breaks the rules is a `Refusal`; a fault is trouble on this side or a client that fell silent.
+fn Quarantine.take(q: Quarantine, mut e: Ear, most: u64, few: u64, links: bool, mut o: bgit.Odb, f: bgit.Files) -> Intake needs { Peer, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+    let r = Intake { name: .None, count: 0, closed: false, bad: .None }
+    let head = e.rest()
+    let tmp = std.bytes.Bytes.new()
+    while head.len() < 12 {
+        tmp.clear()
+        if Peer.hear(mut tmp)? == 0 { r.bad = .Some(Refusal { said: "", why: "eof before pack header was fully read" }); return r }
+        head.push_bytes(tmp.view_of())
+    }
+    if !bgit.starts(head, 0, b"PACK") { r.bad = .Some(Refusal { said: "", why: "protocol error (pack signature mismatch detected)" }); return r }
+    if bgit.be32(head, 4) != 2 && bgit.be32(head, 4) != 3 { r.bad = .Some(Refusal { said: "", why: "protocol error (pack version unsupported)" }); return r }
+    r.count = bgit.be32(head, 8)
+    let why = if r.count < few { "unpack-objects abnormal exit" } else { "index-pack abnormal exit" }
+    let path = bgit.join(q.dir, "pack/tmp_pack")
+    let fd = std.os.open_bytes(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o444) catch { x => fail bgit.fault_io("cannot create", path, x) }
+    let g = bgit.indexpack.Growing.new(IndexOptions {}.budget, links)
+    let got = try {
+        let said = stream(mut e, head, r.count, most, fd, mut g)?
+        if said.len() == 0 { std.sys.Fs.sync(fd, .Stable) catch { _ => fail bgit.fault("cannot write the pack to the disk") } }
+        said
+    }
+    std.os.close_quiet(move fd)
+    let said = got?
+    if said.len() > 0 { r.bad = .Some(Refusal { said: "fatal: $said\n", why }); return r }
+    match (try q.finish(path, .Some(move g), IndexOptions {}, mut o, f)) {
+        .Ok(x) => { if x is .Some(y) { r.name = .Some(y.name.clone()); r.closed = y.closed } },
+        .Err(x) => { r.bad = .Some(Refusal { said: "fatal: ${x.msg}\n", why }) },
+    }
+    r
+}
+
+/// Copies the pack to `fd` up to its last byte; tells what is wrong with it if that can be seen on the way.
+priv fn stream(mut e: Ear, head: [u8], n: u64, most: u64, fd: std.os.Fd, mut g: bgit.indexpack.Growing) -> str needs { Peer, std.os.Libc } fails { bgit.Fault } {
+    let total: u64 = 0
+    let next = head.to_vec()
+    // Where the last look ended, how much was there then, and how much there was when a look failed.
+    let looked: u64 = 0
+    let tail: u64 = 0
+    if n >= 0xffffffff { return "bad pack: too many objects" }
+    loop {
+        if most > 0 && total + next.len() > most { return "pack exceeds maximum allowed size" }
+        bgit.write_fd(fd, next) catch { x => fail bgit.fault("cannot write the pack: errno ${x.code}") }
+        total += next.len()
+        // The end can only be seen by going through the pack. That is done now and then, and when the client seems to wait for an answer.
+        while total >= 32 && total != looked {
+            let from = g.w.runs[0].to
+            if !g.wants(total) {
+                if !Peer.quiet(0) { break }
+                if total - from > 65536 && total - from < tail * 2 && !Peer.quiet(200) { break }
+                g.need = 0
+            }
+            let m = std.os.mmap_ro_fd(fd.borrow(), total) catch { x => fail bgit.fault("cannot map the pack: errno ${x.code}") }
+            let r = try g.advance(m.view_of())
+            looked = total
+            let at = g.w.runs[0].to
+            tail = total - at
+            let state = (Look.Whole, 0u64)
+            if r.is_ok() && g.w.runs[0].count < n { state = look_at(m.view_of(), at) }
+            std.ReadMap.close(move m) catch { _ => {} }
+            if r is .Err(_) { return "SHA-1 collision attack detected" }
+            if g.w.runs[0].count == n {
+                if total == at + 20 { return "" }
+                if total > at + 20 { return "bad pack: junk at the end" }
+                g.need = 0
+                break
+            }
+            // Compressed data is never much larger than what it stands for.
+            if state.0 is .Damaged || tail > state.1 * 2 + 1048576 { return "bad pack: the entry at offset $at is damaged" }
+        }
+        e.tmp.clear()
+        if Peer.hear(mut e.tmp)? == 0 { return if total < 32 { "early EOF" } else { "" } }
+        next.clear()
+        next.push_bytes(e.tmp.view_of())
+    }
+}

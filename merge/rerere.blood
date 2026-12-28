@@ -1,0 +1,350 @@
+/// `git rerere`: remembers how conflicts were resolved and does it again. For each conflict `rr-cache/<id>/` has the file with the
+/// conflict (`preimage`) and resolved (`postimage`), with a number for further ones of the same id; `MERGE_RR` lists what is open now.
+namespace bgit.merge
+
+/// A conflict: its id, and which of the recorded ones it is, if that is known.
+struct Known { path: Vec<u8>, id: str, variant: Option<u64> }
+/// The open conflicts by path, and for each id what its variants have: 1 a postimage, 2 a preimage.
+struct Records { open: Vec<Known>, have: Map<str, Vec<u8>>, dir: Vec<u8> }
+const BOTH: u8 = 3
+
+/// Whether resolutions are recorded: by `rerere.enabled`, or if there is a folder for them; it is made if needed.
+fn Work.recording(k: Work) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let dir = bgit.join(k.t.repo.common, "rr-cache")
+    if !(k.t.cfg.bool(b"rerere.enabled")? ?? is_folder(dir)) { return false }
+    if !is_folder(dir) { bgit.make_dirs(dir)? }
+    true
+}
+priv fn is_folder(p: [u8]) -> bool needs { std.os.Libc } { match bgit.stat(p) { .Some(m) => m.mode & bgit.FMT == bgit.DIR, .None => false } }
+
+priv fn Records.file(r: Records, id: str, name: str, variant: u64) -> Vec<u8> { bgit.join(r.dir, if variant == 0 { "$id/$name" } else { "$id/$name.$variant" }) }
+priv fn Records.state(r: Records, id: str, i: u64) -> u8 { if r.have.get_view(id) is .Some(v) { if i < v.len() { return v[i] } }; 0 }
+priv fn Records.set(mut r: Records, id: str, i: u64, x: u8) {
+    let v: Vec<u8> = if r.have.get_view(id) is .Some(w) { w.to_owned() } else { [] }
+    while v.len() <= i { v.push(0) }
+    v[i] = x
+    r.have.insert(id.clone(), v)
+}
+priv fn Records.count(r: Records, id: str) -> u64 { if r.have.get_view(id) is .Some(v) { v.len() } else { 0 } }
+priv fn Records.find(r: Records, path: [u8]) -> Option<u64> { for i in 0..r.open.len() { if std.bytes.eq(r.open[i].path, path) { return .Some(i) } }; .None }
+priv fn Records.put(mut r: Records, x: Known) {
+    if r.find(x.path) is .Some(i) { r.open[i] = x.clone(); return }
+    let i = r.open.len()
+    while i > 0 && std.bytes.cmp(r.open[i - 1].path, x.path) is .Greater { i -= 1 }
+    r.open.push(x.clone())
+    let n = r.open.len() - 1
+    while n > i { r.open[n] = r.open[n - 1].clone(); n -= 1 }
+    r.open[i] = x.clone()
+}
+priv fn Records.drop_variant(mut r: Records, id: str, i: u64) needs { std.os.Libc } {
+    for n in ["postimage", "preimage"] { std.os.unlink_bytes_quiet(r.file(id, n, i)) }
+    r.set(id, i, 0)
+}
+
+priv fn Work.records(k: Work) -> Records needs { std.os.Libc } fails { bgit.Fault } {
+    let r = Records { open: [], have: Map.new(), dir: bgit.join(k.t.repo.common, "rr-cache") }
+    let d = k.read("MERGE_RR")? ?? []
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), 0)
+        let l = d[at..e]
+        at = e + 1
+        let bad = bgit.fault("corrupt MERGE_RR")
+        if l.len() < 42 { fail bad }
+        for c in l[0..40] { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { fail bad } }
+        let tab = std.bytes.find_byte(l, 40, l.len(), '\t')
+        if tab == l.len() || (tab > 40 && l[40] != '.') { fail bad }
+        let i: u64 = 0
+        if tab > 40 { let .Some(n) = bgit.write.decimal(l[41..tab]) else { fail bad }; if n > 100000 { fail bad }; i = n }
+        let id = bgit.text(l[0..40])
+        r.scan(id)
+        r.put(Known { path: l[tab + 1..l.len()].to_vec(), id, variant: .Some(i) })
+    }
+    r
+}
+priv fn Work.save_records(k: Work, r: Records) needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    for x in r.open {
+        let i = x.variant ?? 0
+        v.push_bytes(std.bytes.of_str(if i == 0 { "${x.id}\t" } else { "${x.id}.$i\t" }))
+        v.push_bytes(x.path)
+        v.push(0)
+    }
+    k.write("MERGE_RR", v)?
+}
+
+priv fn fence(mut v: Vec<u8>, c: u8, n: u64) { for _ in 0..n { v.push(c) }; v.push('\n') }
+/// Whether `l` is a marker of `n` times `c`: a blank has to follow, for the outer ones a space.
+priv fn is_marker(l: [u8], c: u8, n: u64) -> bool {
+    if l.len() <= n { return c != '<' && c != '>' && l.len() == n && fence_only(l, c) }
+    fence_only(l[0..n], c) && (l[n] == ' ' || (c != '<' && c != '>' && bgit.write.is_space(l[n])))
+}
+priv fn fence_only(l: [u8], c: u8) -> bool { for x in l { if x != c { return false } }; true }
+
+/// A conflict that has begun; `part` is where its lines go: 0 our side, 1 the base, 2 their side.
+priv struct Opened { sides: [Vec<u8>; 2], part: u8 }
+/// The text `d` with its conflicts in the form that does not depend on who merges what: without labels and base, the sides in order; and the id of all
+/// conflicts, if there are any. Markers have `n` characters. An error where the markers do not fit together.
+fn recorded_form(d: [u8], n: u64) -> Result<(Vec<u8>, Option<str>), str> {
+    let out: Vec<u8> = []
+    let sum: Vec<u8> = []
+    let open: Vec<Opened> = []
+    let some = false
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+        let l = d[at..e]
+        at = e
+        if is_marker(l, '<', n) { open.push(Opened { sides: [[], []], part: 0 }); continue }
+        let k = open.len()
+        if k == 0 { out.push_bytes(l); continue }
+        if is_marker(l, '|', n) { if open[k - 1].part != 0 { return .Err("a base out of place") }; open[k - 1].part = 1; continue }
+        if is_marker(l, '=', n) { if open[k - 1].part == 2 { return .Err("a middle out of place") }; open[k - 1].part = 2; continue }
+        if !is_marker(l, '>', n) { open[k - 1].take(l); continue }
+        if open[k - 1].part != 2 { return .Err("an end out of place") }
+        let c = open[k - 1].sides.clone()
+        open.truncate(k - 1)
+        let (a, b): (u64, u64) = if std.bytes.cmp(c[1], c[0]) == .Less { (1, 0) } else { (0, 1) }
+        let v: Vec<u8> = []
+        fence(mut v, '<', n)
+        v.push_bytes(c[a])
+        fence(mut v, '=', n)
+        v.push_bytes(c[b])
+        fence(mut v, '>', n)
+        if k > 1 { open[k - 2].take(v); continue }
+        out.push_bytes(v)
+        some = true
+        for i in [a, b] { sum.push_bytes(c[i]); sum.push(0) }
+    }
+    if open.len() > 0 { return .Err("a conflict without an end") }
+    if !some { return .Ok((out, .None)) }
+    .Ok((out, .Some(bgit.hex(bgit.sha1(sum) catch { _ => return .Err("too large") }))))
+}
+priv fn Opened.take(mut c: Opened, d: [u8]) { if c.part == 0 { c.sides[0].push_bytes(d) } else if c.part == 2 { c.sides[1].push_bytes(d) } }
+
+/// The recorded form of the file `path`; the reason is told if there is none.
+priv fn Work.conflicts_in(mut k: Work, path: [u8]) -> Option<(Vec<u8>, Option<str>)> needs { std.os.Libc } fails { bgit.Fault } {
+    let (_, n) = k.m.o.rules.of(mut k.g, k.f, path, false)?
+    let d = bgit.read_file(bgit.join(k.t.w.top, path)) catch { e => {
+        let why = if e.code == std.os.ENOENT { "No such file or directory" } else if e.code == std.os.EISDIR { "Is a directory" } else { "errno ${e.code}" }
+        k.put(true, (if e.code == std.os.EISDIR { say("error: could not parse conflict hunks in '").b(path).t("'\n") } else { say("error: could not open '").b(path).t("': $why\n") }).v.clone())
+        return .None
+    } }
+    match recorded_form(d, n) {
+        .Ok(x) => .Some(x.clone()),
+        .Err(_) => { k.put(true, say("error: could not parse conflict hunks in '").b(path).t("'\n").v.clone()); .None },
+    }
+}
+/// Writes over a file, and makes it if needed.
+priv fn write_over(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let fd = std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666) catch { e => fail bgit.fault_io("could not write", p, e) }
+    let r: Result<bool, std.os.Errno> = try { bgit.write_fd(fd, d)?; true }
+    std.os.close(move fd) catch { _ => {} }
+    if r is .Err(e) { fail bgit.fault_io("could not write", p, e) }
+}
+
+
+/// Reads which variants a conflict has.
+priv fn Records.scan(mut r: Records, id: str) needs { std.os.Libc } {
+    if r.have.contains(id) { return }
+    r.have.insert(id.clone(), [])
+    for name in (bgit.list_names(bgit.join(r.dir, id)) catch { _ => return }) {
+        for w in [("postimage", 1u8), ("preimage", 2u8)] {
+            if !bgit.starts(name, 0, std.bytes.of_str(w.0)) { continue }
+            let rest = name[w.0.len()..name.len()]
+            let i: u64 = 0
+            if rest.len() > 0 { if rest[0] != '.' { continue }; let .Some(n) = bgit.write.decimal(rest[1..rest.len()]) else { continue }; if n > 100000 { continue }; i = n }
+            r.set(id, i, r.state(id, i) | w.1)
+        }
+    }
+}
+priv fn Records.remove(mut r: Records, path: [u8]) { r.open.retain({ x => !std.bytes.eq(x.path, path) }) }
+
+/// Drops what was recorded of an open conflict, unless it has a resolution.
+priv fn Records.drop_open(mut r: Records, x: Known) needs { std.os.Libc } {
+    let i = x.variant ?? 0
+    if r.state(x.id, i) & 1 != 0 { return }
+    r.drop_variant(x.id, i)
+    // It only goes if nothing else is in it.
+    std.os.rmdir_bytes(bgit.join(r.dir, x.id)) catch { _ => {} }
+}
+
+/// The paths in conflict: those with a file on both sides, which can be recorded, and all others.
+priv fn sorted_conflicts(ix: bgit.write.Index) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let out: (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+    let i: u64 = 0
+    while i < ix.entries.len() {
+        if ix.entries[i].stage == 0 { i += 1; continue }
+        let path = ix.path(ix.entries[i]).to_vec()
+        let files: u8 = 0
+        while i < ix.entries.len() && std.bytes.eq(ix.path(ix.entries[i]), path) { let e = ix.entries[i]; if e.stage > 1 && regular(e.mode) { files += e.stage }; i += 1 }
+        if files == 5 { out.0.push(path) } else { out.1.push(path) }
+    }
+    out
+}
+
+/// What a recorded resolution makes of the conflict `now`, which is also written down: nothing if it does not fit.
+priv fn Records.resolve(r: Records, id: str, i: u64, now: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    write_over(r.file(id, "thisimage", i), now)?
+    let .Some(before) = bgit.read_optional(r.file(id, "preimage", i))? else { return .None }
+    let .Some(after) = bgit.read_optional(r.file(id, "postimage", i))? else { return .None }
+    let m = FileMerger.new(.Myers)
+    let out: Vec<u8> = []
+    if m.merge(before, now, after, FileOptions { level: 2, names: [[], [], []] }, mut out)? > 0 { return .None }
+    // It was of use, which counts when old ones are thrown away.
+    write_over(r.file(id, "postimage", i), after)?
+    .Some(out)
+}
+
+/// Applies resolutions of conflicts that are known, notes new conflicts, and keeps what the user has made of those noted before. `auto` is whether to
+/// stage resolved files, if not as configured.
+pub fn Work.rerere(mut k: Work, auto: Option<bool>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !k.recording()? { return }
+    let r = k.records()?
+    let ix = bgit.write.read_index(k.t.repo.git_dir, 2)?
+    for path in sorted_conflicts(ix).0 {
+        let old = r.find(path)
+        let form = k.conflicts_in(path)?
+        let now: Option<(Vec<u8>, str)> = .None
+        if form is .Some(x) { let .Some(id) = x.1.clone() else { continue }; now = .Some((x.0.clone(), id)) }
+        if old is .Some(i) {
+            // The conflict is another one now, or nobody can tell any more what it was.
+            let x = r.open[i].clone()
+            if now is .Some(n) { if n.1 == x.id { continue } }
+            if x.variant is .Some(v) { if r.state(x.id, v) & 1 == 0 { r.drop_variant(x.id, v) } }
+            r.remove(path)
+        }
+        let .Some(n) = now else { continue }
+        r.scan(n.1)
+        r.put(Known { path: path.clone(), id: n.1.clone(), variant: .None })
+    }
+    let stage = auto ?? k.t.cfg.bool(b"rerere.autoupdate")? ?? false
+    let ready: Vec<Vec<u8>> = []
+    for x in r.open.clone() {
+        let .Some(f) = k.conflicts_in(x.path)? else { continue }
+        if x.variant is .Some(i) {
+            if f.1.is_none() {
+                write_over(r.file(x.id, "postimage", i), f.0)?
+                r.set(x.id, i, r.state(x.id, i) | 1)
+                r.remove(x.path)
+                k.put(true, say("Recorded resolution for '").b(x.path).t("'.\n").v.clone())
+                continue
+            }
+        }
+        let now = f.0.clone()
+        bgit.make_dirs(bgit.join(r.dir, x.id))?
+        let done = false
+        for i in 0..r.count(x.id) {
+            if r.state(x.id, i) != BOTH { continue }
+            let .Some(v) = r.resolve(x.id, i, now)? else { continue }
+            write_over(bgit.join(k.t.w.top, x.path), v)?
+            done = true
+            break
+        }
+        if done {
+            r.remove(x.path)
+            if stage { ready.push(x.path.clone()) } else { k.put(true, say("Resolved '").b(x.path).t("' using previous resolution.\n").v.clone()) }
+            continue
+        }
+        let i: u64 = 0
+        if x.variant is .Some(v) { i = v } else { while r.state(x.id, i) != 0 { i += 1 } }
+        write_over(r.file(x.id, "preimage", i), now)?
+        r.set(x.id, i, 2)
+        r.put(Known { path: x.path.clone(), id: x.id.clone(), variant: .Some(i) })
+        k.put(true, say("Recorded preimage for '").b(x.path).t("'\n").v.clone())
+    }
+    if ready.len() > 0 { k.stage_files(ready)? }
+    k.save_records(r)?
+}
+/// Takes files into the index.
+priv fn Work.stage_files(mut k: Work, paths: Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    k.look_again()
+    let e = bgit.write.Edit.open(k.t.repo.git_dir, k.t.w.set.index_version)?
+    let c = bgit.attr.Converter.new(k.t.w.set.convert.clone())
+    let r = try { for p in paths { bgit.write.update_path(mut k.t.w, mut e.ix, mut k.w.s, k.w.f, mut c, p, true, false, true)? } }
+    bgit.attr.Converter.close(move c)
+    if r is .Err(x) { bgit.write.Edit.abort(move e); fail x.clone() }
+    bgit.write.Edit.save(move e, .Some(k.t.w.clone()), k.t.w.set.skip_hash, mut k.w.s, k.w.f)?
+    k.look_again()
+    for p in paths { k.put(true, say("Staged '").b(p).t("' using previous resolution.\n").v.clone()) }
+}
+
+/// Paths that are noted: `rerere status`.
+pub fn Work.rerere_status(k: Work) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } { if k.recording()? { [x.path.clone() for x in k.records()?.open] } else { [] } }
+/// Paths with conflicts that are still to be resolved: `rerere remaining`.
+pub fn Work.rerere_remaining(k: Work) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    if !k.recording()? { return [] }
+    let r = k.records()?
+    let ix = bgit.write.read_index(k.t.repo.git_dir, 2)?
+    for p in sorted_conflicts(ix).1 { r.put(Known { path: p.clone(), id: "", variant: .None }) }
+    let v: Vec<Vec<u8>> = []
+    for x in r.open { let (_, hit) = ix.find(x.path, 0); if !hit { v.push(x.path.clone()) } }
+    v
+}
+/// The changes to the noted files since the conflict, as `rerere diff` prints them.
+pub fn Work.rerere_diff(mut k: Work) needs { std.os.Libc } fails { bgit.Fault } {
+    if !k.recording()? { return }
+    let r = k.records()?
+    let p = bgit.diff.Patcher.new(bgit.diff.PatchOptions { indent: false })
+    for x in r.open {
+        let a = bgit.read_optional(r.file(x.id, "preimage", x.variant ?? 0))?
+        let b: Option<Vec<u8>> = try { Option.Some(bgit.read_file(bgit.join(k.t.w.top, x.path))?) } catch { _ => Option.None }
+        if a.is_none() || b.is_none() { fail bgit.fault("unable to generate diff for '${k.shown("rr-cache/${x.id}")}'") }
+        let out = std.bytes.Bytes.new()
+        k.put(false, say("--- a/").b(x.path).t("\n+++ b/").b(x.path).t("\n").v.clone())
+        p.hunks(a ?? [], b ?? [], mut out)?
+        k.put(false, out.view_of().to_vec())
+    }
+}
+/// Forgets the open conflicts, and what was recorded of them without a resolution.
+pub fn Work.rerere_clear(mut k: Work) needs { std.os.Libc } fails { bgit.Fault } {
+    if !k.recording()? { return }
+    let r = k.records()?
+    for x in r.open.clone() { r.drop_open(x) }
+    k.drop("MERGE_RR")
+}
+/// Takes the conflict of `path` from the index, drops its resolution and notes it as open again.
+priv fn Work.forget_one(mut k: Work, mut r: Records, ix: bgit.write.Index, path: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let v: [Ver; 3] = [NOTHING; 3]
+    for e in ix.entries { if e.stage > 0 && std.bytes.eq(ix.path(e), path) { v[e.stage.to_u64() - 1] = Ver { mode: e.mode, id: e.id } } }
+    let (_, size) = k.m.o.rules.of(mut k.g, k.f, path, false)?
+    let d: [Vec<u8>; 3] = [blob(mut k.g, k.f, v[0])?, blob(mut k.g, k.f, v[1])?, blob(mut k.g, k.f, v[2])?]
+    let text: Vec<u8> = []
+    if !bgit.diff.is_binary(d[0]) && !bgit.diff.is_binary(d[1]) && !bgit.diff.is_binary(d[2]) {
+        let m = FileMerger.new(.Myers)
+        let _ = m.merge(d[0], d[1], d[2], FileOptions { level: 2, marker: size, names: [b"ours".to_vec(), [], b"theirs".to_vec()] }, mut text)?
+    }
+    let found: Option<(Vec<u8>, str)> = .None
+    if recorded_form(text, size) is .Ok(x) { if x.1 is .Some(id) { found = .Some((x.0.clone(), id.clone())) } }
+    let .Some(f) = found else { k.put(true, say("error: could not parse conflict hunks in '").b(path).t("'\n").v.clone()); return }
+    r.scan(f.1)
+    for i in 0..r.count(f.1) {
+        if r.state(f.1, i) != BOTH || r.resolve(f.1, i, f.0)?.is_none() { continue }
+        std.os.unlink_bytes(r.file(f.1, "postimage", i)) catch { e => { k.put(true, say("error: cannot unlink '").b(r.file(f.1, "postimage", i)).t("': errno ${e.code}\n").v.clone()); return } }
+        write_over(r.file(f.1, "preimage", i), f.0)?
+        r.set(f.1, i, 2)
+        k.put(true, say("Updated preimage for '").b(path).t("'\n").v.clone())
+        r.put(Known { path: path.to_vec(), id: f.1.clone(), variant: .Some(i) })
+        k.put(true, say("Forgot resolution for '").b(path).t("'\n").v.clone())
+        return
+    }
+    k.put(true, say("error: no remembered resolution for '").b(path).t("'\n").v.clone())
+}
+/// Forgets the recorded resolutions of conflicts now in the index, or that were in it before they were resolved.
+pub fn Work.rerere_forget(mut k: Work, mut specs: bgit.attr.Specs) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !k.recording()? { return }
+    let r = k.records()?
+    let ix = bgit.write.read_index(k.t.repo.git_dir, 2)?
+    for u in ix.undo.clone() {
+        let a = bgit.write.attributes_for(specs, mut k.t.w, ix, mut k.w.s, k.w.f, u.path)
+        if !specs.matches(u.path, false, a) { continue }
+        if ix.find(u.path, 0).1 { let _ = ix.remove(u.path) } else if ix.any_stage(u.path).is_some() { continue }
+        for i in 0u64..3 { if u.modes[i] != 0 { let e = bgit.write.Entry.new(u.modes[i], u.ids[i], bgit.write.NO_STAT); e.stage = i.to_u8() + 1; let _ = ix.put(u.path, e, true, true) } }
+    }
+    for path in sorted_conflicts(ix).0 {
+        let a = bgit.write.attributes_for(specs, mut k.t.w, ix, mut k.w.s, k.w.f, path)
+        if !specs.matches(path, false, a) { continue }
+        k.forget_one(mut r, ix, path)?
+    }
+    k.save_records(r)?
+}

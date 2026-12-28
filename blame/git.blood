@@ -1,0 +1,419 @@
+/// Blame as git does it: which commit each line of a file comes from, starting anywhere, with boundaries. The rules
+/// that it follows stand in NOTES.md, each with the experiment in cli/blame_test.py (section `rules`) that shows it in what git prints.
+namespace bgit.blame
+
+/// How to look for the origin of lines.
+pub struct Dig {
+    pub first_parent: bool = false,
+    /// White space does not count (`-w`).
+    pub white: bool = false,
+    pub minimal: bool = false,
+    /// `diff.indentHeuristic`.
+    pub indent: bool = true,
+    /// Commits before this time are the end of the search.
+    pub since: Option<i64> = .None,
+    /// So are these commits and all behind them.
+    pub hidden: Vec<u32> = [],
+    /// Changes of these commits should not count (`--ignore-rev`). For lines that would be theirs git guesses which older lines are most like them, and how it does
+    /// that is not known here: then the search fails.
+    pub ignored: Vec<u32> = [],
+    /// Go from old to new instead, along these commits and their numbers of children (`--reverse`).
+    pub children: Option<Map<u32, Vec<u32>>> = .None,
+}
+/// Lines that were settled together: `done[from..to]` are of `commit`, at path number `name`. `before` is the parent that was compared, and its path.
+@derive(Copy)
+pub struct Settled { pub commit: u32, pub name: u32, pub from: u64, pub to: u64, pub before: Option<(u32, u32)> }
+
+/// Why a search ended at a commit.
+pub const INSIDE: u8 = 0
+/// It has no parents.
+pub const ROOT: u8 = 1
+/// It is outside of what was asked for.
+pub const LIMIT: u8 = 2
+
+@derive(Copy)
+struct Next { time: i64, order: u64, commit: u32 }
+@derive(Copy)
+struct Origin { found: Found, name: u32 }
+
+/// The text conversions of the drivers in the configuration, which git applies to all versions of a file.
+pub struct Convert { pub drivers: bgit.diff.Drivers, pub top: Vec<u8>, pub tmp: Vec<u8>, pub done: Map<Vec<u8>, [u8; 20]> = Map.new() }
+
+pub struct Digger {
+    /// Empty or one.
+    pub convert: Vec<Convert> = [],
+    pub trees: Trees, vs: Versions, differ: bgit.diff.Differ, o: Dig,
+    loose: bgit.diff.Lines, loose_of: Vec<u32>, a: Vec<u32>, b: Vec<u32>,
+    hunks: Hunks, buf: Hunks, rest: Hunks, shifts: Vec<i64>, from: Vec<Origin>,
+    queue: Vec<Next>, pushed: u64,
+    marks: Vec<u8>, far: Vec<Next>, late: u64,
+    /// Whether hunks at several paths wait.
+    mixed: bool,
+    /// An entry that is known already.
+    known: Option<(u32, u32, Found)>,
+    /// The commit that stands for what is not committed, and its version of the file.
+    draft: Option<u32>, draft_found: Found, staged: Option<bgit.write.Index>,
+    /// The file as it is blamed, and where its lines start; one more for the end.
+    pub text: Vec<u8>, pub starts: Vec<u32>,
+    pub done: Hunks, pub settled: Vec<Settled>,
+    /// Our own work: versions of the file that were read, how many pairs were compared, and commits that were looked at.
+    pub blobs: u64, pub patches: u64, pub commits: u64, near: Vec<u32>,
+}
+
+pub fn Digger.new(file: [u8], move o: Dig) -> Digger {
+    let differ = bgit.diff.Differ.new(if o.minimal { .Minimal } else { .Myers }, .Git)
+    differ.indent = o.indent
+    Digger {
+        trees: Trees.new(file), vs: Versions.new(), differ, o, loose: bgit.diff.Lines.new(), loose_of: [], a: [], b: [],
+        hunks: Hunks.new(), buf: Hunks.new(), rest: Hunks.new(), shifts: [], from: [], queue: [], pushed: 0, marks: [], far: [], late: 0, mixed: false, known: .None,
+        draft: .None, draft_found: NOTHING, staged: .None, text: [], starts: [], done: Hunks.new(), settled: [], blobs: 0, patches: 0, commits: 0, near: [],
+    }
+}
+
+// ---- the queue: the latest first, equal dates in the order they came ----
+
+@inline @overflow(wrap)
+priv fn sooner(a: Next, b: Next) -> bool { a.time > b.time || (a.time == b.time && a.order < b.order) }
+@overflow(wrap)
+priv fn put(mut h: Vec<Next>, it: Next) {
+    let at = h.len()
+    h.push(it)
+    while at > 0 { let up = (at - 1) / 2; if !sooner(it, h[up]) { break }; h[at] = h[up]; at = up }
+    h[at] = it
+}
+@overflow(wrap)
+priv fn take(mut h: Vec<Next>) -> u32 {
+    let top = h[0].commit
+    let n = h.len() - 1
+    let last = h[n]
+    h.truncate(n)
+    if n == 0 { return top }
+    let at: u64 = 0
+    loop {
+        let kid = 2 * at + 1
+        if kid >= n { break }
+        if kid + 1 < n && sooner(h[kid + 1], h[kid]) { kid += 1 }
+        if !sooner(h[kid], last) { break }
+        h[at] = h[kid]
+        at = kid
+    }
+    h[at] = last
+    top
+}
+@inline
+priv fn time_at(mut s: bgit.rev.Store, f: bgit.Files, c: u32) -> i64 needs { std.os.Libc } fails { bgit.Fault } {
+    s.commits.load(mut s.odb, f, c)?
+    s.commits.all[c.to_u64()].time
+}
+priv fn Digger.meet(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    g.pushed += 1
+    let time = time_at(mut s, f, c)?
+    put(mut g.queue, Next { time: if g.o.children.is_some() { 0 - time } else { time }, order: g.pushed, commit: c })
+}
+
+// ---- where the search ends ----
+
+const HID: u8 = 1
+/// So many commits that are older than needed are looked at, as dates can be wrong.
+const PATIENCE: u64 = 64
+priv fn Digger.hide(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let i = c.to_u64()
+    while g.marks.len() <= i { g.marks.push(0) }
+    if g.marks[i] & HID != 0 { return }
+    g.marks[i] |= HID
+    put(mut g.far, Next { time: time_at(mut s, f, c)?, order: 0, commit: c })
+}
+/// `ROOT` or `LIMIT` if no parent of `c` is to be asked.
+pub fn Digger.edge(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    let time = time_at(mut s, f, c)?
+    while g.far.len() > 0 && (g.far[0].time >= time || g.late < PATIENCE) {
+        g.late = if g.far[0].time >= time { 0 } else { g.late + 1 }
+        let x = take(mut g.far)
+        let start = s.commits.all[x.to_u64()].parents.to_u64()
+        for k in 0..s.commits.all[x.to_u64()].nparents.to_u64() { let p = s.commits.pool[start + k]; g.hide(mut s, f, p)? }
+    }
+    if c.to_u64() < g.marks.len() { if g.marks[c.to_u64()] & HID != 0 { return LIMIT } }
+    if g.o.since is .Some(t) { if time < t { return LIMIT } }
+    if s.commits.all[c.to_u64()].nparents == 0 { ROOT } else { INSIDE }
+}
+
+// ---- versions of the file ----
+
+/// Something that no lines come from.
+const OTHER: u32 = 1
+priv fn is_file(m: u32) -> bool { m > OTHER && m != DIR && m & bgit.FMT != MODULE }
+priv fn Digger.entry(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, name: u32) -> Found needs { std.os.Libc } fails { bgit.Fault } {
+    if g.draft == Option.Some(c) { return g.draft_found }
+    if g.known is .Some(k) { if k.0 == c && k.1 == name { return k.2 } }
+    s.commits.load(mut s.odb, f, c)?
+    let x = g.trees.lookup(mut s.odb, f, s.commits.all[c.to_u64()].tree, name)? ?? NOTHING
+    if is_file(x.mode) { x } else { NOTHING }
+}
+/// How many lines at the end of both versions git does not even look at: what they share there, in pieces of 1024 bytes, but for the line where that begins.
+@overflow(wrap)
+priv fn tail(l: bgit.diff.Lines, x: bgit.diff.Version, y: bgit.diff.Version) -> u64 {
+    let a = x.toks.view_of()
+    let b = y.toks.view_of()
+    let k = bgit.diff.suffix_toks(a, b)
+    let starts = x.starts.view_of()
+    let size = starts[a.len()].to_u64()
+    let same = size - starts[a.len() - k].to_u64()
+    if k < a.len() && k < b.len() {
+        let p = l.line(a[a.len() - k - 1])
+        let q = l.line(b[b.len() - k - 1])
+        let i: u64 = 0
+        while i < p.len() && i < q.len() && p[p.len() - 1 - i] == q[q.len() - 1 - i] { i += 1 }
+        same += i
+    }
+    same -= same % 1024
+    if same == 0 { return 0 }
+    a.len() - bgit.diff.count_upto(starts[0..a.len()], 0, size - same)
+}
+/// Appends the numbers of the lines `toks` without their white space.
+@overflow(wrap)
+priv fn Digger.loosen(mut g: Digger, at: u64, old: bool) {
+    let n = g.vs.lines.num()
+    let one: Vec<u8> = []
+    while g.loose_of.len() < n {
+        one.clear()
+        bgit.diff.loose(mut one, g.vs.lines.line(g.loose_of.len().to_u32()), .All)
+        g.loose_of.push(g.loose.intern(one))
+    }
+    let out: Vec<u32> = if old { std.mem.take(mut g.a) } else { std.mem.take(mut g.b) }
+    out.clear()
+    for t in g.vs.recent[at].v.toks.view_of() { out.push(g.loose_of[t.to_u64()]) }
+    if old { g.a = move out } else { g.b = move out }
+}
+/// The number of the blob to compare for `x`, the file at commit `c`: its content, or what the text conversion for its path makes of that, which then is an object in
+/// memory. What is not committed was converted before.
+priv fn Digger.shown(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, x: Origin) -> u32 needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    if g.convert.len() > 0 && g.draft != Option.Some(c) {
+        let path = g.trees.names[x.name.to_u64()].clone()
+        let d = g.convert[0].drivers.of(mut s, f, path, x.found.mode)?
+        if d.textconv.len() > 0 {
+            let what = d.textconv.clone()
+            what.push_bytes(x.found.id)
+            if g.convert[0].done.lookup(what) is .Some(id) { return s.odb.need(f, id, 0)? }
+            let h = s.odb.need(f, x.found.id, 0)?
+            let i = s.odb.load(f, mut g.trees.cache, h, bgit.BLOB, bgit.NOPIN)?
+            let text = bgit.diff.converted(d.textconv, path, g.trees.cache.bytes(i), g.convert[0].top, g.convert[0].tmp)?
+            let id = bgit.object_id(bgit.BLOB, text)?
+            s.odb.give(id, bgit.BLOB, text)
+            g.convert[0].done.insert(what, id)
+            return s.odb.need(f, id, 0)?
+        }
+    }
+    s.odb.need(f, x.found.id, 0)?
+}
+/// Leaves the changes from `old` to `new` in `g.differ`.
+priv fn Digger.compare(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, new: Origin, parent: u32, old: Origin) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let hn = g.shown(mut s, f, c, new)?
+    let ho = g.shown(mut s, f, parent, old)?
+    for h in [hn, ho] { if g.vs.find(h) == NO_VERSION { g.blobs += 1 } }
+    let n = g.vs.get(mut s.odb, f, mut g.trees.cache, hn, NO_VERSION)?
+    let o = g.vs.get(mut s.odb, f, mut g.trees.cache, ho, n)?
+    g.patches += 1
+    let cut = tail(g.vs.lines, g.vs.recent[o].v, g.vs.recent[n].v)
+    if g.o.white { g.loosen(o, true); g.loosen(n, false) }
+    let x = g.vs.recent[o].v.toks.view_of()
+    let y = g.vs.recent[n].v.toks.view_of()
+    let i = x.len() - cut
+    let j = y.len() - cut
+    if g.o.white { g.differ.diff_as(g.loose, g.a[0..i], g.b[0..j], g.vs.lines, x[0..i], y[0..j]) } else { g.differ.diff(g.vs.lines, x[0..i], y[0..j]) }
+}
+
+// ---- renames ----
+
+/// The files that only one side has: `old` of `parent`, `new` of `c`.
+priv fn Digger.pairs(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, parent: u32) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    let old = s.commits.all[parent.to_u64()].tree
+    if g.draft != Option.Some(c) {
+        let v = bgit.diff.trees(mut s, f, .Some(old), .Some(s.commits.all[c.to_u64()].tree), bgit.diff.TreeOptions {})?
+        v.retain { p => p.old.mode == 0 || p.new.mode == 0 }
+        return v
+    }
+    // What will be committed is in the index, but for the file itself.
+    let all = bgit.diff.trees(mut s, f, .None, .Some(old), bgit.diff.TreeOptions {})?
+    let before: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..all.len() { before.insert(all[i].new.path.clone(), i) }
+    let now: Set<Vec<u8>> = Set.new()
+    let file = g.trees.names[0].clone()
+    let out: Vec<bgit.diff.Pair> = []
+    if g.staged is .Some(ix) {
+        for e in ix.entries {
+            let path = ix.path(e).to_vec()
+            if !now.insert(path.clone()) || before.contains(path) { continue }
+            let mine = path.eq(file)
+            out.push(bgit.diff.Pair { old: bgit.diff.Side { mode: 0, id: NOTHING.id, path: [] }, new: bgit.diff.Side { mode: if mine { g.draft_found.mode } else { e.mode }, id: if mine { g.draft_found.id } else { e.id }, path }, status: 'A', score: 0 })
+        }
+    }
+    for p in all { if !now.contains(p.new.path) { out.push(bgit.diff.Pair { old: bgit.diff.Side { mode: p.new.mode, id: p.new.id, path: p.new.path.clone() }, new: bgit.diff.Side { mode: 0, id: NOTHING.id, path: [] }, status: 'D', score: 0 }) } }
+    out.sort_by { (a: bgit.diff.Pair, b: bgit.diff.Pair) -> Ordering => std.bytes.cmp(if a.new.mode != 0 { a.new.path } else { a.old.path }, if b.new.mode != 0 { b.new.path } else { b.old.path }) }
+    out
+}
+/// Where the file at path `name`, which `parent` does not have, came from.
+priv fn Digger.renamed(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, parent: u32, name: u32) -> Option<Origin> needs { std.os.Libc } fails { bgit.Fault } {
+    s.commits.load(mut s.odb, f, parent)?
+    let v = g.pairs(mut s, f, c, parent)?
+    let path = g.trees.names[name.to_u64()].clone()
+    // Git looks for the origin of this file alone, so one that would fit another new file better counts too.
+    v.retain { p => p.new.mode == 0 || p.new.path.view_of().eq(path) }
+    let _ = bgit.diff.find_renames(mut s, f, mut v, bgit.diff.RenameOptions {})?
+    for p in v {
+        if p.new.mode == 0 || p.old.mode == 0 || !p.new.path.view_of().eq(path) { continue }
+        return .Some(Origin { found: Found { mode: p.old.mode, id: p.old.id }, name: if p.old.path.view_of().eq(g.trees.names[0]) { 0 } else { g.trees.name(p.old.path) } })
+    }
+    .None
+}
+
+// ---- the search ----
+
+/// Takes `c` as the commit to start from; false if it does not have the file.
+pub fn Digger.start(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let x = g.entry(mut s, f, c, 0)?
+    if x.mode == 0 { return false }
+    let h = g.shown(mut s, f, c, Origin { found: x, name: 0 })?
+    g.blobs += 1
+    let n = g.vs.get(mut s.odb, f, mut g.trees.cache, h, NO_VERSION)?
+    g.starts = g.vs.recent[n].v.starts.view_of().to_vec()
+    let i = s.odb.load(f, mut g.trees.cache, h, bgit.BLOB, bgit.NOPIN)?
+    g.text = g.trees.cache.bytes(i).to_vec()
+    true
+}
+/// `d`, a content of the file that is not committed, after its text conversion; `draft_of` wants it so.
+pub fn Digger.converted(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, d: [u8], mode: u32) -> Vec<u8> needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    if g.convert.len() == 0 { return d.to_vec() }
+    let path = g.trees.names[0].clone()
+    let by = g.convert[0].drivers.of(mut s, f, path, mode)?.textconv
+    if by.len() == 0 { d.to_vec() } else { bgit.diff.converted(by, path, d, g.convert[0].top, g.convert[0].tmp)? }
+}
+/// Makes a commit of `d`, a content of the file that is not committed, on top of `parents`. The index tells about renames.
+pub fn Digger.draft_of(mut g: Digger, mut s: bgit.rev.Store, d: [u8], mode: u32, parents: [u32], now: i64, move staged: Option<bgit.write.Index>) -> u32 fails { bgit.Fault } {
+    let id = bgit.object_id(bgit.BLOB, d)?
+    s.odb.give(id, bgit.BLOB, d)
+    let c = s.virtual_commit(NOTHING.id, parents)
+    s.commits.all[c.to_u64()].time = now
+    g.draft = .Some(c)
+    g.draft_found = Found { mode, id }
+    g.staged = move staged
+    c
+}
+@inline
+pub fn Digger.count(g: Digger) -> u64 { if g.starts.len() == 0 { 0 } else { g.starts.len() - 1 } }
+pub fn Digger.line(g: Digger, i: u64) -> [u8] from { g } { g.text[g.starts[i].to_u64()..g.starts[i + 1].to_u64()] }
+
+/// Finds the commits of the lines `parts` (from, to), which must be in order. The result is in `done` and `settled`.
+pub fn Digger.run(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, first: u32, parts: [(u64, u64)]) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    for p in parts { if p.1 > p.0 { g.hunks.add(first, Hunk { blamed: p.0.to_u32(), src: p.0.to_u32(), len: (p.1 - p.0).to_u32(), name: 0 }) } }
+    for c in g.o.hidden.clone() { g.hide(mut s, f, c)? }
+    g.meet(mut s, f, first)?
+    while g.queue.len() > 0 && !g.hunks.at.is_empty() {
+        let c = take(mut g.queue)
+        loop {
+            let i = g.hunks.first(c)
+            if i == g.hunks.at.len() { break }
+            let name = g.hunks.h[i].name
+            if g.mixed {
+                g.mixed = false
+                for h in g.hunks.h { if h.name != name { g.mixed = true; break } }
+                if g.mixed { g.hunks.extract(mut g.rest, c, name) }
+            }
+            g.step(mut s, f, c, name)?
+            for k in 0..g.rest.at.len() { g.hunks.add(g.rest.at[k], g.rest.h[k]) }
+            g.rest.at.clear()
+            g.rest.h.clear()
+        }
+    }
+}
+priv fn Digger.settle(mut g: Digger, c: u32, name: u32, before: Option<(u32, u32)>) {
+    let from = g.done.at.len()
+    g.hunks.extract(mut g.done, c, ANY)
+    if g.done.at.len() > from { g.settled.push(Settled { commit: c, name, from, to: g.done.at.len(), before }) }
+}
+/// The hunks of `x` for `--incremental`, by their place in the commit and then by that in the file.
+pub fn Digger.told(g: Digger, x: Settled) -> Vec<Hunk> {
+    let v: Vec<Hunk> = []
+    for i in x.from..x.to { v.push(g.done.h[i]) }
+    v.sort_by { (a: Hunk, b: Hunk) -> Ordering => if a.src != b.src { a.src.cmp(b.src) } else { a.blamed.cmp(b.blamed) } }
+    v
+}
+/// Gives all hunks of `c` to `parent`, at path `name` there.
+priv fn Digger.hand_over(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, name: u32, parent: u32, x: Origin) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.name != name { for i in 0..g.hunks.at.len() { if g.hunks.at[i] == c { g.hunks.h[i].name = x.name } }; g.mixed = true }
+    g.hunks.pass(c, parent)
+    g.known = .Some((parent, x.name, x.found))
+    g.meet(mut s, f, parent)?
+}
+/// Reads into `g.from` the version that each of `g.near` has of the file at path `name`, or with `moved`, for those without that path, the file that it was there. Stops at the
+/// first that is equal to `ours`, and gives its place.
+priv fn Digger.equal(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, name: u32, ours: Found, moved: bool) -> Option<u64> needs { std.os.Libc } fails { bgit.Fault } {
+    if !moved { g.from.clear() }
+    for k in 0..g.near.len() {
+        let x = Origin { found: NOTHING, name }
+        if moved {
+            if g.from[k].found.mode != 0 { continue }
+            let parent = g.near[k]
+            if g.renamed(mut s, f, c, parent, name)? is .Some(y) { x = y }
+            g.from[k] = x
+        } else {
+            let parent = g.near[k]
+            x.found = g.entry(mut s, f, parent, name)?
+            // A link has nothing to do with a file at its path, and then nothing else has either.
+            if x.found.mode != 0 && x.found.mode & bgit.FMT != ours.mode & bgit.FMT { x.found.mode = OTHER }
+            g.from.push(x)
+        }
+        if is_file(x.found.mode) && x.found.id == ours.id { return .Some(k) }
+    }
+    .None
+}
+/// Moves the hunks of `c`, all at path `name`, to its parents or to `done`.
+/// 1. A parent with an equal file takes all: the first that has it at the same path, or else the first that has it at another.
+/// 2. Without one, every parent in turn takes the lines that its version has too, wherever that version is.
+/// 3. The rest is from `c`.
+priv fn Digger.step(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, name: u32) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    g.commits += 1
+    g.near.clear()
+    if g.o.children is .Some(m) { if m.get_view(c) is .Some(v) { for x in v { g.near.push(x) } } } else if g.edge(mut s, f, c)? == INSIDE {
+        let start = s.commits.all[c.to_u64()].parents.to_u64()
+        for k in 0..(if g.o.first_parent { 1 } else { s.commits.all[c.to_u64()].nparents.to_u64() }) { g.near.push(s.commits.pool[start + k]) }
+    }
+    if g.near.len() == 0 { g.settle(c, name, .None); return }
+    let ours = g.entry(mut s, f, c, name)?
+    if ours.mode == 0 { fail bgit.fault("the file is lost in history") }
+    let heir = g.equal(mut s, f, c, name, ours, false)?
+    if heir.is_none() { heir = g.equal(mut s, f, c, name, ours, true)? }
+    if heir is .Some(k) { let parent = g.near[k]; let x = g.from[k]; g.hand_over(mut s, f, c, name, parent, x)?; return }
+    let before: Option<(u32, u32)> = .None
+    for k in 0..g.near.len() {
+        let x = g.from[k]
+        if !is_file(x.found.mode) { continue }
+        let parent = g.near[k]
+        if before.is_none() { before = .Some((parent, x.name)); g.known = .Some((parent, x.name, x.found)) }
+        g.compare(mut s, f, c, Origin { found: ours, name }, parent, x)?
+        g.hunks.apply(mut g.buf, g.differ.changes, mut g.shifts, c, parent, if x.name == name { ANY } else { x.name })
+        if x.name != name { g.mixed = true }
+        g.meet(mut s, f, parent)?
+        if g.hunks.first(c) == g.hunks.at.len() { return }
+    }
+    if g.o.ignored.len() > 0 && before.is_some() && g.o.ignored.contains(c) { fail bgit.fault("unsupported: ignoring commit ${bgit.hex(s.id_of(c))}, which lines of the file come from") }
+    g.settle(c, name, before)
+}
+
+/// The lines in the order of the file, where neighbours that are also neighbours in their commit are one.
+pub fn Digger.joined(g: Digger) -> Hunks {
+    let order: Vec<u64> = []
+    for i in 0..g.done.at.len() { order.push((g.done.h[i].blamed.to_u64() << 32) | i) }
+    order.sort_u64()
+    let out = Hunks.new()
+    for x in order {
+        let i = x & 0xffffffff
+        let h = g.done.h[i]
+        let n = out.at.len()
+        if n > 0 {
+            let l = out.h[n - 1]
+            if out.at[n - 1] == g.done.at[i] && l.name == h.name && l.blamed + l.len == h.blamed && l.src + l.len == h.src { out.h[n - 1].len += h.len; continue }
+        }
+        out.add(g.done.at[i], h)
+    }
+    out
+}

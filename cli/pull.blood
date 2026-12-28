@@ -1,0 +1,241 @@
+/// `pull`: a fetch, and then a merge or a rebase onto what came.
+namespace bgit.cli
+
+const PULL: str = "-v|--verbose -q|--quiet --progress --no-progress --recurse-submodules? --no-recurse-submodules -r|--rebase? --no-rebase -n --stat --no-stat --summary --no-summary --log? --no-log --signoff --no-signoff --squash --no-squash --commit --no-commit --edit --no-edit --cleanup: --ff --no-ff --ff-only --verify --no-verify --verify-signatures --no-verify-signatures --autostash --no-autostash -s|--strategy: -X|--strategy-option: -S|--gpg-sign? --no-gpg-sign --allow-unrelated-histories --all --no-all -a|--append --no-append --upload-pack: -f|--force -t|--tags --no-tags -p|--prune --no-prune -j|--jobs: --dry-run -k|--keep --set-upstream --depth: --shallow-since: --shallow-exclude: --deepen: --unshallow --update-shallow --refmap: -4|--ipv4 -6|--ipv6 -o|--server-option: --negotiation-tip: --show-forced-updates --no-show-forced-updates"
+/// The options that go on to the fetch, and to the merge, as they are.
+const TO_FETCH: [str; 24] = ["--all", "-a", "--no-append", "--upload-pack", "-f", "-t", "--no-tags", "-p", "--no-prune", "-j", "--dry-run", "-k", "--set-upstream", "--depth", "--shallow-since", "--shallow-exclude", "--deepen", "--unshallow", "--update-shallow", "--refmap", "-4", "-6", "-o", "--negotiation-tip"]
+const TO_MERGE: [str; 16] = ["-n", "--stat", "--no-stat", "--summary", "--no-summary", "--signoff", "--no-signoff", "--squash", "--no-squash", "--commit", "--no-commit", "--edit", "--no-edit", "--verify", "--no-verify", "--allow-unrelated-histories"]
+
+fn pull(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    if env("GIT_REFLOG_ACTION").len() > 0 { return pull_as(mut c)? }
+    // The reflogs show the whole command.
+    let v = b"pull".to_vec()
+    for x in c.args { v.push(' '); v.push_bytes(x) }
+    let patch = std.sys.EnvPatch.set_bytes(std.sys.EnvPatch.new(), b"GIT_REFLOG_ACTION", v) catch { _ => fail bgit.fault("cannot set the environment") }
+    provide { std.sys.Env.Overlay(move patch) } { pull_as(mut c)? }
+}
+/// The ids in FETCH_HEAD that are for merging.
+priv fn fetched(p: Place) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<[u8; 20]> = []
+    for l in lines_of(bgit.read_optional(bgit.join(p.repo.git_dir, "FETCH_HEAD"))? ?? [], '\n') {
+        if l.len() < 42 || !l[40..42].eq(b"\t\t") { continue }
+        v.push(bgit.parse_id(l, 0) catch { _ => continue })
+    }
+    v
+}
+/// Runs another command with these words in the same place; its fault is told here. Gives the exit code.
+priv fn Cx.take(mut c: Cx, k: Cx, r: Result<u8, bgit.Fault>) -> u8 fails { bgit.Fault } {
+    c.out.push_bytes(k.out.view_of())
+    c.err.push_bytes(k.err.view_of())
+    match r {
+        .Ok(n) => n,
+        .Err(e) => { if e.msg.starts_with("unsupported:") { fail e.clone() }; if e.msg.starts_with("usage: ") { c.err.push_str("error: ${e.msg[7..e.msg.len()]}\n"); 129 } else { c.err.push_str("fatal: ${e.msg}\n"); 128 } },
+    }
+}
+priv fn hints(mut c: Cx, s: str) { for l in s.split("\n") { c.err.push_str("hint: $l\n") } }
+priv fn rebase_kind(what: str, d: [u8]) -> str fails { bgit.Fault } { let .Some(w) = rebase_word(d) else { fail bgit.fault("invalid value for '$what': '${t(d)}'") }; w }
+
+priv fn pull_as(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, PULL)?
+    let p = Place.open(c)?
+    let _ = p.top()?
+    let cfg = p.cfg
+    let branch = p.current()?
+    let sign: Vec<Vec<u8>> = []
+    for g in o.got { if g.0 == "-S" { let w = b"-S".to_vec(); w.push_bytes(g.1); sign = [w] } else if g.0 == "--no-gpg-sign" { sign = [b"--no-gpg-sign".to_vec()] } }
+    // How to bring the two together.
+    let ff = ""
+    let kind: Option<str> = .None
+    for g in o.got {
+        if g.0 == "--ff" || g.0 == "--no-ff" || g.0 == "--ff-only" { ff = g.0.clone() }
+        if g.0 == "--no-rebase" { kind = .Some("") }
+        if g.0 == "-r" { if g.1.len() == 0 { kind = .Some("true") } else if rebase_word(g.1) is .Some(w) { kind = .Some(w) } else { c.err.push_str("error: invalid value for '--rebase': '${t(g.1)}'\n"); return 129 } }
+    }
+    if ff.len() == 0 {
+        if cfg.var(b"pull.ff") is .Some(v) {
+            let d = v.value.clone() ?? b"true".to_vec()
+            if bgit.config.parse_bool(d) is .Some(b) { ff = if b { "--ff" } else { "--no-ff" } } else if d.eq(b"only") { ff = if kind.is_some() { "--ff" } else { "--ff-only" } } else { fail bgit.fault("invalid value for 'pull.ff': '${t(d)}'") }
+        }
+    }
+    let open = false
+    if kind.is_none() {
+        let own: Vec<u8> = if branch is .Some(b) { bgit.config.name_of(b"branch", b, b"rebase") } else { [] }
+        if own.len() > 0 && cfg.has(own) { if cfg.var(own) is .Some(v) { kind = .Some(rebase_kind(t(own), v.value.clone() ?? b"true".to_vec())?) } } else if cfg.var(b"pull.rebase") is .Some(v) { kind = .Some(rebase_kind("pull.rebase", v.value.clone() ?? b"true".to_vec())?) } else { open = true }
+    }
+    let how = kind ?? ""
+    let hide = either(o, "--autostash", "--no-autostash")
+    if hide.is_none() && how.len() > 0 { hide = .Some(cfg.bool(b"rebase.autostash")? ?? false) }
+    let subs = if cfg.bool(b"submodule.recurse")? ?? false { "yes" } else { "no" }
+    let subs_said = ""
+    for g in o.got { if g.0 == "--recurse-submodules" { subs_said = if g.1.len() == 0 { "yes" } else { recurse_word("recurse-submodules", g.1)? } } else if g.0 == "--no-recurse-submodules" { subs_said = "no" } }
+    if subs_said.len() > 0 { subs = subs_said.clone() }
+    // Is this a moment for it?
+    let advice = cfg.bool(b"advice.resolveconflict")? ?? true
+    if bgit.write.read_index(p.repo.git_dir, 2)?.unmerged().is_some() {
+        c.err.push_str("error: Pulling is not possible because you have unmerged files.\n")
+        if advice { hints(mut c, "Fix them up in the work tree, and then use 'git add/rm <file>'\nas appropriate to mark resolution and make a commit.") }
+        fail bgit.fault("Exiting because of an unresolved conflict.")
+    }
+    if bgit.exists(bgit.join(p.repo.git_dir, "MERGE_HEAD")) {
+        c.err.push_str("error: You have not concluded your merge (MERGE_HEAD exists).\n")
+        if advice { hints(mut c, "Please, commit your changes before merging.") }
+        fail bgit.fault("Exiting because of unfinished merge.")
+    }
+    let store = p.refs()?
+    let old = store.id(b"HEAD")?
+    let words = o.words.clone()
+    let fork: Option<[u8; 20]> = .None
+    if how.len() > 0 {
+        if old.is_none() { if bgit.write.read_index(p.repo.git_dir, 2)?.entries.len() > 0 { fail bgit.fault("Updating an unborn branch with changes added to the index.") } } else if hide != .Some(true) {
+            let k = begin(p)?
+            let r = try k.clean_for("pull with rebase", "Please commit or stash them.", true)
+            let clean = r is .Ok(true)
+            let n = finish(mut c, p, move k, false, match r { .Ok(_) => .Ok(0), .Err(e) => .Err(e.clone()) })?
+            if n != 0 || !clean { return 128 }
+        }
+        // Where the branch left the other one, seen before the fetch moves that.
+        if old is .Some(h) { if branch is .Some(b) { if tracking(p, b, words)? is .Some(up) {
+            let f = bgit.Files.new()
+            defer bgit.Files.close(move f)
+            let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+            fork = fork_point(mut s, f, p, up, h) catch { _ => .None }
+        } } }
+    }
+
+    let k = c.with([b"--update-head-ok".to_vec()])
+    for g in o.got {
+        if g.0 == "-v" || g.0 == "-q" || g.0 == "--progress" || g.0 == "--no-progress" || TO_FETCH.any({ x => x == g.0 }) {
+            let w = std.bytes.of_str(g.0)
+            if g.1.len() > 0 { if g.0.len() > 2 { w.push('=') }; w.push_bytes(g.1) }
+            k.args.push(w)
+        }
+    }
+    if subs_said.len() > 0 { k.args.push(std.bytes.of_str("--recurse-submodules=$subs_said")) }
+    for w in words { k.args.push(w.clone()) }
+    c.say()?
+    let r = try fetch(mut k)
+    if c.take(k, r)? != 0 { return 1 }
+    if o.has("--dry-run") { return 0 }
+
+    let now = store.id(b"HEAD")?
+    if old is .Some(a) { if now is .Some(b) { if a != b {
+        c.err.push_str("warning: fetch updated the current branch head.\nfast-forwarding your working tree from\ncommit ${bgit.hex(a)}.\n")
+        let k = begin(p)?
+        let r = try k.follow(a, b)
+        let went = r is .Ok(true)
+        let _ = finish(mut c, p, move k, false, match r { .Ok(_) => .Ok(0), .Err(e) => .Err(e.clone()) })?
+        if !went { fail bgit.fault("Cannot fast-forward your working tree.\nAfter making sure that you saved anything precious from\n$$ git diff ${bgit.hex(a)}\noutput, run\n$$ git reset --hard\nto recover.") }
+    } } }
+    let heads = fetched(p)?
+    if heads.len() == 0 { no_candidates(mut c, p, branch, words, how.len() > 0)?; return 1 }
+    let quiet: Vec<Vec<u8>> = []
+    for g in o.got { if g.0 == "-q" { quiet = [b"-q".to_vec()] } else if g.0 == "-v" { quiet = [] } }
+    let joining = c.with(quiet.clone())
+    for g in o.got { if TO_MERGE.any({ x => x == g.0 }) { joining.args.push(std.bytes.of_str(g.0)) } else if g.0 == "--cleanup" || g.0 == "-s" || g.0 == "-X" { joining.args.push(std.bytes.of_str(g.0)); joining.args.push(g.1.clone()) } }
+    if either(o, "--log", "--no-log") is .Some(b) { joining.args.push(std.bytes.of_str(if !b { "--no-log" } else if (o.get("--log") ?? []).len() > 0 { "--log=${t(o.get("--log") ?? [])}" } else { "--log" })) }
+    if either(o, "--verify-signatures", "--no-verify-signatures") is .Some(b) { joining.args.push(std.bytes.of_str(if b { "--verify-signatures" } else { "--no-verify-signatures" })) }
+    joining.args.append_cloned(sign)
+    if hide is .Some(b) { joining.args.push(std.bytes.of_str(if b { "--autostash" } else { "--no-autostash" })) }
+    let .Some(head) = old else {
+        if heads.len() > 1 { fail bgit.fault("Cannot merge multiple branches into empty head.") }
+        let k = c.with([b"FETCH_HEAD".to_vec()])
+        c.say()?
+        let r = try merge(mut k)
+        return if c.take(k, r)? == 0 { 0 } else { 1 }
+    }
+    if heads.len() > 1 {
+        if how.len() > 0 { fail bgit.fault("Cannot rebase onto multiple branches.") }
+        if ff == "--ff-only" { fail bgit.fault("Cannot fast-forward to multiple branches.") }
+    }
+    // How do the two histories lie to each other?
+    let can = heads.len() == 1
+    let has = true
+    let upstream = heads[0]
+    {
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+        let a = s.commit(f, now ?? head)?
+        let .Some(to) = s.peel(f, heads[0], bgit.COMMIT)? else { fail bgit.fault("FETCH_HEAD is no commit") }
+        upstream = to
+        let bases = s.merge_bases(f, a, [s.commit(f, to)?])?
+        if !bases.contains(a) { can = false }
+        for h in heads { let .Some(x) = s.peel(f, h, bgit.COMMIT)? else { fail bgit.fault("FETCH_HEAD has something that is no commit") }; let b = s.commit(f, x)?; if b != a && !s.is_ancestor(f, b, a)? { has = false } }
+        // A fork point below the merge base says nothing new.
+        if fork is .Some(x) { let y = s.commit(f, x)?; let below = false; for z in bases { if z == y || s.is_ancestor(f, y, z)? { below = true } }; if !below { upstream = x } }
+    }
+    let apart = !can && !has
+    if ff == "--ff-only" {
+        if apart {
+            if cfg.bool(b"advice.diverging")? ?? true { hints(mut c, "Diverging branches can't be fast-forwarded, you need to either:\n\n\tgit merge --no-ff\n\nor:\n\n\tgit rebase\n\nDisable this message with \"git config advice.diverging false\"") }
+            fail bgit.fault("Not possible to fast-forward, aborting.")
+        }
+        how = ""
+    }
+    if ff.len() == 0 && open && apart {
+        hints(mut c, "You have divergent branches and need to specify how to reconcile them.\nYou can do so by running one of the following commands sometime before\nyour next pull:\n\n  git config pull.rebase false  # merge\n  git config pull.rebase true   # rebase\n  git config pull.ff only       # fast-forward only\n\nYou can replace \"git config\" with \"git config --global\" to set a default\npreference for all repositories. You can also pass --rebase, --no-rebase,\nor --ff-only on the command line to override the configured default per\ninvocation.")
+        fail bgit.fault("Need to specify how to reconcile divergent branches.")
+    }
+    if how.len() > 0 && subs != "no" {
+        let h = Subs.open(p)?
+        if h.mods.list.len() > 0 && h.changed(mut c, [now ?? head], [upstream])?.len() > 0 { fail bgit.fault("cannot rebase with locally recorded submodule modifications") }
+    }
+    let code: u8 = 0
+    c.say()?
+    if how.len() > 0 && !can {
+        let k = c.with(quiet)
+        if how == "interactive" { k.args.push(b"--interactive".to_vec()) } else if how == "merges" { k.args.push(b"--rebase-merges".to_vec()) }
+        if hide is .Some(b) { k.args.push(std.bytes.of_str(if b { "--autostash" } else { "--no-autostash" })) }
+        for g in o.got { if g.0 == "-n" || g.0 == "--stat" || g.0 == "--no-stat" || g.0 == "--signoff" { k.args.push(std.bytes.of_str(g.0)) } else if g.0 == "-s" || g.0 == "-X" { k.args.push(std.bytes.of_str(g.0)); k.args.push(g.1.clone()) } }
+        k.args.append_cloned(sign)
+        for x in [b"--onto".to_vec(), std.bytes.of_str(bgit.hex(heads[0])), std.bytes.of_str(bgit.hex(upstream))] { k.args.push(x.clone()) }
+        let r = try rebase(mut k)
+        code = c.take(k, r)?
+    } else {
+        if how.len() > 0 { ff = "--ff-only" }
+        if ff.len() > 0 { joining.args.push(std.bytes.of_str(ff)) }
+        joining.args.push(b"FETCH_HEAD".to_vec())
+        let r = try merge(mut joining)
+        code = c.take(joining, r)?
+    }
+    if code != 0 || subs == "no" { return code }
+    // As in git, the submodules follow in the same way.
+    let k = c.with([b"update".to_vec(), b"--recursive".to_vec(), if how.len() > 0 { b"--rebase".to_vec() } else { b"--checkout".to_vec() }])
+    for x in quiet { k.args.push(x.clone()) }
+    c.say()?
+    let r = try submodule_command(mut k)
+    c.take(k, r)?
+}
+
+/// The local ref that follows what is pulled: by the first refspec, or the upstream of the branch if that is of this remote.
+priv fn tracking(p: Place, branch: [u8], words: [Vec<u8>]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if words.len() > 1 {
+        let s = bgit.net.Spec.parse(words[1])?.src
+        for x in ["refs/heads/", "heads/"] { if bgit.starts(s, 0, x) { s = s[x.len()..s.len()].to_vec(); break } }
+        for x in ["refs/", "tags/", "remotes/"] { if bgit.starts(s, 0, x) { return .None } }
+        return .Some(if words[0].eq(b".") { bgit.join(b"refs/heads", s) } else { bgit.join(bgit.join(b"refs/remotes", words[0]), s) })
+    }
+    if words.len() == 1 && !words[0].eq(bgit.net.fetch_remote(p.cfg, .Some(branch.to_vec()))?) { return .None }
+    bgit.worktree.upstream(p.cfg, branch)?
+}
+
+/// Why nothing that was fetched is for merging.
+priv fn no_candidates(mut c: Cx, p: Place, branch: Option<Vec<u8>>, words: [Vec<u8>], rebasing: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let which = if rebasing { "Please specify which branch you want to rebase against.\n" } else { "Please specify which branch you want to merge with.\n" }
+    let remote: Option<Vec<u8>> = .None
+    if branch is .Some(b) { remote = p.cfg.string(bgit.config.name_of(b"branch", b, b"remote"))? }
+    let see = "See git-pull(1) for details.\n\n    git pull <remote> <branch>\n\n"
+    if words.len() > 1 {
+        c.err.push_str(if rebasing { "There is no candidate for rebasing against among the refs that you just fetched.\n" } else { "There are no candidates for merging among the refs that you just fetched.\n" })
+        c.err.push_str("Generally this means that you provided a wildcard refspec which had no\nmatches on the remote end.\n")
+        return
+    }
+    let .Some(b) = branch else { c.err.push_str("You are not currently on a branch.\n$which$see"); return }
+    if words.len() == 1 && remote != .Some(words[0].clone()) {
+        c.err.push_str("You asked to pull from the remote '${t(words[0])}', but did not specify\na branch. Because this is not the default configured remote\nfor your current branch, you must specify a branch on the command line.\n")
+        return
+    }
+    if p.cfg.string(bgit.config.name_of(b"branch", b, b"merge"))? is .Some(m) { c.err.push_str("Your configuration specifies to merge with the ref '${t(m)}'\nfrom the remote, but no such ref was fetched.\n"); return }
+    let all = p.cfg.subsections(b"remote")
+    c.err.push_str("There is no tracking information for the current branch.\n$which${see}If you wish to set tracking information for this branch you can do so with:\n\n    git branch --set-upstream-to=${if all.len() == 1 { t(all[0]) } else { "<remote>" }}/<branch> ${t(b)}\n\n")
+}

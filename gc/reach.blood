@@ -1,0 +1,148 @@
+/// What must stay: the places where a repository names objects, and everything they lead to.
+namespace bgit.gc
+
+/// Times are seconds since 1970. An object is old if its time is not after the limit: with `NEVER` none is, with `NOW` all are.
+pub const NEVER: i64 = 0
+pub const NOW: i64 = 9223372036854775807
+
+/// `never`, `false`, `now`, `all`, or a date in any of git's forms.
+pub fn expiry(d: [u8], now: i64) -> i64 needs { std.sys.Clock } fails { bgit.Fault } {
+    let l = bgit.config.lower(d)
+    if l.eq(b"never") || l.eq(b"false") { return NEVER }
+    if l.eq(b"now") || l.eq(b"all") { return NOW }
+    let .Some(x) = bgit.pretty.approxidate(d, now) else { fail bgit.fault("malformed expiration date '${bgit.text(d)}'") }
+    x
+}
+
+@derive(Copy, Eq)
+pub enum From { Ref, Reflog, Index }
+/// A place that names an object; `path` is its path if it comes from an index.
+pub struct Root { pub id: [u8; 20], pub path: Vec<u8>, pub from: From }
+
+/// The git folders of all worktrees, the common one first.
+pub fn git_dirs(common: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let v: Vec<Vec<u8>> = [common.to_vec()]
+    let linked = bgit.join(common, "worktrees")
+    for n in (bgit.list_names(linked) catch { _ => [] }) { v.push(bgit.join(linked, n)) }
+    v
+}
+
+/// The roots of a repository: all refs, and of every worktree its own refs, `HEAD`, reflogs and index with what is noted for undoing.
+/// More than git looks at in one point: refs like `refs/bisect/bad` of the other worktrees count too.
+/// Anything that can't be read is a failure, since what it names would be lost.
+pub fn roots(repo: bgit.Repo, cfg: bgit.config.Config) -> Vec<Root> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let out: Vec<Root> = []
+    for d in git_dirs(repo.common) {
+        let main = d.eq(repo.common)
+        let one = bgit.Repo { git_dir: d.clone(), common: repo.common.clone(), workdir: .None }
+        let r = bgit.refs.Refs.open(one, cfg)?
+        for x in r.list(b"refs/")? {
+            if !main && !bgit.starts(x.name, 0, b"refs/bisect/") && !bgit.starts(x.name, 0, b"refs/worktree/") && !bgit.starts(x.name, 0, b"refs/rewritten/") { continue }
+            if x.state is .Good { out.push(Root { id: x.id, path: [], from: .Ref }) } else if x.target.is_none() { fail bgit.fault("bad ref ${bgit.text(x.name)}") }
+        }
+        // A folder without HEAD is no worktree any more, and git gives a new one zeros for a moment.
+        if bgit.lstat(bgit.join(d, "HEAD")).is_some() { if r.resolve(b"HEAD")?.id is .Some(id) { if id != [0; 20] { out.push(Root { id, path: [], from: .Ref }) } } }
+        logs(bgit.join(d, "logs"), mut out, 0)?
+        let ix = bgit.write.read_index(d, 2)?
+        for e in ix.entries { if e.mode & bgit.FMT != 0o160000 { out.push(Root { id: e.id, path: ix.path(e).to_vec(), from: .Index }) } }
+        for n in ix.tree { if n.count >= 0 { out.push(Root { id: n.id, path: [], from: .Index }) } }
+        for u in ix.undo { for i in 0u64..3 { let k = u.modes[i] & bgit.FMT; if k == bgit.REG || k == bgit.LNK { out.push(Root { id: u.ids[i], path: u.path.clone(), from: .Index }) } } }
+    }
+    out
+}
+priv fn logs(dir: [u8], mut out: Vec<Root>, depth: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 1000 { fail bgit.fault("folders too deep: ${bgit.text(dir)}") }
+    let names = bgit.list_names(dir) catch { e => { if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return }; fail bgit.fault_io("cannot read", dir, e) } }
+    for n in names {
+        let path = bgit.join(dir, n)
+        let .Some(m) = bgit.stat(path) else { continue }
+        if m.mode & bgit.FMT == bgit.DIR { logs(path, mut out, depth + 1)?; continue }
+        let d = bgit.read_file(path) catch { e => { if e.code == std.os.ENOENT { continue }; fail bgit.fault_io("cannot read", path, e) } }
+        let l = bgit.refs.Reflog { data: d }
+        let at: u64 = 0
+        while l.next(mut at) is .Some(e) { for id in [e.old, e.new] { if id != [0; 20] { out.push(Root { id, path: [], from: .Reflog }) } } }
+    }
+}
+
+/// A set of objects that grows by following what they name.
+pub struct Reach { marks: Vec<u8>, todo: Vec<(u32, u8)>, shallow: bgit.pack.Ids, history: bool, pub count: u64 }
+
+/// With `history`, only commits and the tags on them are followed.
+pub fn Reach.new(common: [u8], history: bool) -> Reach needs { std.os.Libc } fails { bgit.Fault } {
+    let r = Reach { marks: [], todo: [], shallow: bgit.pack.Ids.new(), history, count: 0 }
+    let d = bgit.read_optional(bgit.join(common, "shallow"))? ?? []
+    let at: u64 = 0
+    while at < d.len() { let from = at; let end = std.bytes.next_line(d, mut at); if end > from { let _ = r.shallow.insert(bgit.parse_id(d[from..end], 0)?, 0) } }
+    r
+}
+@inline
+pub fn Reach.has(r: Reach, h: u32) -> bool { h.to_u64() < r.marks.len() && r.marks[h.to_u64()] != 0 }
+/// Whether `h` is new, which it no longer is after this.
+@inline
+pub fn Reach.mark(mut r: Reach, h: u32) -> bool {
+    let i = h.to_u64()
+    if i >= r.marks.len() { r.marks.resize_u8(i + i / 4 + 1024, 0) }
+    if r.marks[i] != 0 { return false }
+    r.marks[i] = 1
+    r.count += 1
+    true
+}
+/// Adds `id` and what it leads to. With `loose`, objects that are not there are passed over; without, a missing one is a failure.
+pub fn Reach.add(mut r: Reach, id: [u8; 20], loose: bool, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    r.see(id, 0, 0, loose, mut o, f)?
+    while r.todo.len() > 0 {
+        let x = r.todo[r.todo.len() - 1]
+        r.todo.truncate(r.todo.len() - 1)
+        let kind = if x.1 == 0 { o.kind(f, mut c, x.0)? } else { x.1 }
+        if kind == bgit.BLOB || (r.history && kind == bgit.TREE) { continue }
+        let s = o.load(f, mut c, x.0, kind, bgit.NOPIN)?
+        let d = c.bytes(s).to_vec()
+        if kind == bgit.TREE {
+            let at: u64 = 0
+            while at < d.len() {
+                let e = bgit.rev.entry(d, at)?
+                at = e.end + 21
+                if e.mode == 0o160000 { continue }
+                r.see(d, e.end + 1, if e.mode == bgit.DIR { bgit.TREE } else { bgit.BLOB }, loose, mut o, f)?
+            }
+        } else if kind == bgit.TAG {
+            let t = bgit.rev.parse_tag(d)?
+            r.see(t.target, 0, t.kind, loose, mut o, f)?
+        } else {
+            if !bgit.starts(d, 0, b"tree ") { fail bgit.fault("bad commit") }
+            if !r.history { r.see(bgit.parse_id(d, 5)?, 0, bgit.TREE, loose, mut o, f)? }
+            if r.shallow.len() > 0 && r.shallow.has(o.id_of(f, x.0)) { continue }
+            let at: u64 = 46
+            while bgit.starts(d, at, b"parent ") { r.see(bgit.parse_id(d, at + 7)?, 0, bgit.COMMIT, loose, mut o, f)?; at += 48 }
+        }
+    }
+}
+priv fn Reach.see(mut r: Reach, d: [u8], at: u64, kind: u8, loose: bool, mut o: bgit.Odb, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(h) = o.find(f, d, at) else {
+        // Nobody can delete a file that is not there.
+        if loose || kind == bgit.BLOB { return }
+        fail bgit.fault("object ${bgit.hex(d[at..at + 20])} not found")
+    }
+    if r.mark(h) && kind != bgit.BLOB { r.todo.push((h, kind)) }
+}
+
+/// Everything that the roots lead to. Reflogs may name what is long gone, as in git.
+pub fn Reach.add_roots(mut r: Reach, list: [Root], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    for x in list { if x.from == .Reflog && o.find(f, x.id, 0).is_none() { continue }; r.add(x.id, false, mut o, f, mut c)? }
+}
+
+/// The objects of the repository that are not old, with what they lead to: something that is being made may need them soon.
+pub fn Reach.add_recent(mut r: Reach, limit: i64, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    if limit == NOW { return }
+    for d in o.dirs.clone() {
+        for x in loose_objects(d).0 { if x.mtime > limit { r.add(x.id, true, mut o, f, mut c)? } }
+        let q = Packs.open(d)?
+        let bad = try { for k in 0..q.list.len() {
+            let p = q.list[k]
+            if p.times.is_none() && p.mtime <= limit { continue }
+            for i in 0..p.n { if q.time(k, i) > limit { r.add(q.id(k, i), true, mut o, f, mut c)? } }
+        } }
+        Packs.close(move q)
+        if bad is .Err(e) { fail e.clone() }
+    }
+}

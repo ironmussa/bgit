@@ -1,0 +1,226 @@
+/// Objects and packs.
+namespace bgit.cli
+
+/// hash-object [-t TYPE] [-w] [--no-filters | --path=PATH] (--stdin | --stdin-paths | FILE)...
+fn hash_object(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-t: -w --stdin --stdin-paths --no-filters --path:")?
+    let lines = o.has("--stdin-paths")
+    let bad = if lines && o.has("--stdin") { "Can't use --stdin-paths with --stdin" } else if lines && o.words.len() > 0 { "Can't specify files with --stdin-paths" }
+        else if lines && o.has("--path") { "Can't use --stdin-paths with --path" } else if o.has("--path") && o.has("--no-filters") { "Can't use --path with --no-filters" } else { "" }
+    if bad.len() > 0 { fail bad_usage(bad) }
+    let .Some(kind) = bgit.kind_of(o.get("-t") ?? b"blob".to_vec()) else { fail bgit.fault("invalid object type \"${t(o.get("-t") ?? [])}\"") }
+    let write = o.has("-w")
+    let place: Option<Place> = match (try Place.open(c)) { .Ok(p) => .Some(p), .Err(e) => { if write || !e.msg.starts_with("not a git repository") { fail e }; .None } }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let items: Vec<(bool, Vec<u8>)> = []
+    if o.has("--stdin") { items.push((true, stdin()?)) }
+    for w in o.words { items.push((false, w.clone())) }
+    if lines { for l in lines_of(stdin()?, '\n') { if l.len() > 0 { items.push((false, l.clone())) } } }
+    let s: Option<bgit.write.Store> = .None
+    let w: Option<bgit.write.Worktree> = .None
+    if place is .Some(p) {
+        p.writable()?
+        s = .Some(p.store(mut f)?)
+        w = .Some(bgit.write.Worktree.new(p.repo.workdir ?? p.repo.git_dir, p.repo, p.settings()?))
+    }
+    let v = bgit.attr.Converter.new(if w is .Some(x) { x.set.convert.clone() } else { bgit.attr.Options {} })
+    let r = try {
+        for x in items {
+            let d = if x.0 { x.1.clone() } else { bgit.read_file(c.path(x.1)) catch { e => fail bgit.fault_io("could not open", x.1, e) } }
+            // A file is stored as `add` would store it, by the attributes of its path. The index has no say here.
+            let named: Option<Vec<u8>> = match o.get("--path") { .Some(q) => .Some(q.clone()), .None => if x.0 { .None } else { .Some(x.1.clone()) } }
+            if kind == bgit.BLOB && !o.has("--no-filters") {
+                if named is .Some(q) { if place is .Some(p) { d = as_added(p, mut w, mut s, f, mut v, q, d, write)? } }
+            }
+            check_object(kind, d)?
+            let id: [u8; 20] = [0; 20]
+            if write { if s is .Some(_) { id = put(mut s, f, kind, d)? } } else { id = bgit.object_id(kind, d)? }
+            c.id_line(id)
+        }
+    }
+    bgit.attr.Converter.close(move v)
+    if w is .Some(x) { c.tell(mut x.notes.clone()) }
+    if r is .Err(e) { fail e.clone() }
+    0
+}
+priv fn put(mut s: Option<bgit.write.Store>, f: bgit.Files, kind: u8, d: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let old: Option<bgit.write.Store> = std.mem.replace(mut s, move Option.None)
+    let .Some(x) = move old else { fail bgit.fault("no repository") }
+    let id = x.write(f, kind, d)?
+    s = .Some(move x)
+    id
+}
+priv fn as_added(p: Place, mut w: Option<bgit.write.Worktree>, mut s: Option<bgit.write.Store>, f: bgit.Files, mut v: bgit.attr.Converter, path: [u8], d: [u8], write: bool) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let old: Option<bgit.write.Store> = std.mem.replace(mut s, move Option.None)
+    let .Some(x) = move old else { return d.to_vec() }
+    let .Some(y) = std.mem.take(mut w) else { return d.to_vec() }
+    let inner = p.lexical(path) catch { _ => path.to_vec() }
+    let r = try bgit.write.converted(mut y, bgit.write.Index.new(2), mut x, f, mut v, inner, d, write)
+    s = .Some(move x)
+    w = .Some(y)
+    r?
+}
+/// Refuses content that is no such object.
+priv fn check_object(kind: u8, d: [u8]) fails { bgit.Fault } {
+    if kind == bgit.TREE { let _ = bgit.write.parse_tree(d)? } else if kind == bgit.TAG { let _ = bgit.write.Tag.parse(d)? } else if kind == bgit.COMMIT {
+        let x = bgit.write.Commit.parse(d)?
+        for k in ["author", "committer"] {
+            let .Some(v) = x.rec.get(k) else { fail bgit.fault("corrupt commit: no $k line") }
+            bgit.write.check_ident(v)?
+        }
+    }
+}
+
+/// mktree [-z] [--missing]
+fn mktree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-z --missing")?
+    o.count(0, 0)?
+    let p = Place.open(c)?
+    p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    c.id_line(s.write(f, bgit.TREE, bgit.write.mktree(stdin()?, mut s, f, c.args)?)?)
+    0
+}
+
+/// mktag [--strict]
+fn mktag(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--strict")?
+    o.count(0, 0)?
+    let p = Place.open(c)?
+    p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let d = stdin()?
+    let x = bgit.write.check_tag(d)?
+    if s.kind(f, x.object()?)? != x.kind()? { fail bgit.fault("tag on stdin did not refer to a valid object") }
+    c.id_line(s.write(f, bgit.TAG, d)?)
+    0
+}
+
+/// commit-tree TREE [-p PARENT]... [-m TEXT | -F FILE]... [-S[KEY] | --no-gpg-sign]
+fn commit_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-p: -m: -F: -S|--gpg-sign? --no-gpg-sign")?
+    o.count(1, 1)?
+    let p = Place.open(c)?
+    p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let r = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let tree_id = r.resolve(f, o.words[0]) catch { _ => fail bgit.fault("not a valid object name ${t(o.words[0])}") }
+    if r.kind(f, tree_id)? != bgit.TREE { fail bgit.fault("${bgit.hex(tree_id)} is not a valid 'tree' object") }
+    let parents: Vec<[u8; 20]> = []
+    for x in o.all("-p") {
+        let id = r.resolve(f, x) catch { _ => fail bgit.fault("not a valid object name ${t(x)}") }
+        if r.kind(f, id)? != bgit.COMMIT { fail bgit.fault("${bgit.hex(id)} is not a valid 'commit' object") }
+        parents.push(id)
+    }
+    let message = match c.message(o, false)? { .Some(m) => m, .None => stdin()? }
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let s = p.store(mut g)?
+    let n = bgit.write.NewCommit { tree: tree_id, parents: bgit.write.once(parents), author: p.person(true)?, committer: p.person(false)?, encoding: p.cfg.string(b"i18n.commitencoding")? ?? [], message }
+    // `commit.gpgSign` is not for this command.
+    let key: Option<Vec<u8>> = .None
+    for x in o.got { if x.0 == "-S" { key = .Some(x.1.clone()) } else if x.0 == "--no-gpg-sign" { key = .None } }
+    let .Some(d) = c.sign_commit(p, n.write()?, key)? else { return 1 }
+    c.id_line(s.write(g, bgit.COMMIT, d)?)
+    0
+}
+
+priv fn threads_of(o: Opts) -> u64 needs { std.os.Libc } fails { bgit.Fault } { match o.number("--threads")? { .Some(1) => 1, .Some(_) => 2, .None => std.num.min<u64>(std.os.cpu_count(), 2) } }
+
+/// index-pack [-o INDEX] [--threads=N] [--[no-]rev-index] PACK
+fn index_pack(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-o: --threads: --rev-index --no-rev-index")?
+    o.count(1, 1)?
+    let from = c.path(o.words[0])
+    let to: Vec<u8> = []
+    if o.get("-o") is .Some(x) { to = c.path(x) } else {
+        if !std.bytes.ends_with(from, ".pack") { fail bgit.fault("packfile name '${t(o.words[0])}' does not end with '.pack'") }
+        to = from[0..from.len() - 4].to_vec()
+        to.push_bytes(b"idx")
+    }
+    let cfg = match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? }
+    let reverse = cfg.bool(b"pack.writereverseindex")? ?? true
+    if cfg.has(b"pack.indexversion") { if cfg.int(b"pack.indexversion")? != .Some(2) { fail unsupported("pack.indexVersion other than 2") } }
+    for g in o.got { if g.0 == "--rev-index" { reverse = true } else if g.0 == "--no-rev-index" { reverse = false } }
+    let threads = threads_of(o)?
+    if reverse && !std.bytes.ends_with(to, ".idx") { fail bgit.fault("packfile index name '${t(to)}' does not end with '.idx'") }
+    try { bgit.indexpack.only_index(std.path.OsPath.from_bytes(from), std.path.OsPath.from_bytes(to), threads)? } catch {
+        std.sys.IoError { kind, path } => fail bgit.fault("cannot index '$path': $kind"),
+        e => fail bgit.fault(bgit.indexpack.reason(e)),
+    }
+    let m = std.os.mmap_ro_bytes(to) catch { e => fail bgit.fault_io("cannot map", to, e) }
+    defer { std.ReadMap.close(move m) catch { _ => {} } }
+    let idx = m.view_of()
+    if reverse {
+        let rev = to[0..to.len() - 3].to_vec()
+        rev.push_bytes(b"rev")
+        write_whole(rev, reverse_index(idx)?)?
+    }
+    c.line(bgit.hex(idx[idx.len() - 40..idx.len() - 20]))
+    0
+}
+/// The `.rev` file for an index of version 2: the places in it, in the order of the pack.
+priv fn reverse_index(idx: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let n = bgit.be32(idx, 8 + 255 * 4)
+    let small = 1032 + n * 24
+    let all: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(n)
+    for i in 0..n {
+        let x = bgit.be32(idx, small + i * 4)
+        if x & 0x80000000 != 0 { x = bgit.be64(idx, small + n * 4 + (x & 0x7fffffff) * 8) }
+        all.push((x, i.to_u32()))
+    }
+    all.sort_unstable_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => a.0.cmp(b.0) }
+    let v: Vec<u8> = Vec.with_capacity_u8(n * 4 + 52)
+    v.push_bytes(b"RIDX")
+    v.push_u32_be(1)
+    v.push_u32_be(1)
+    for x in all { v.push_u32_be(x.1) }
+    v.push_bytes(idx[idx.len() - 40..idx.len() - 20])
+    let sum = bgit.sha1(v)?
+    v.push_bytes(sum)
+    v
+}
+/// Puts `d` in place of the file `p`, read-only as git's pack files.
+priv fn write_whole(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let tmp = p.to_vec()
+    bgit.write.push_text(mut tmp, ".tmp-${std.perf.now_ns()}")
+    let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o444)?) } catch { e => .Err(e.code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("cannot create ${t(tmp)}: errno $code") }
+    let code: i32 = try { bgit.write_fd(fd, d)?; 0 } catch { e => e.code }
+    std.os.close_quiet(move fd)
+    if code == 0 { code = try { bgit.rename(tmp, p)?; 0 } catch { e => e.code } }
+    if code != 0 { std.os.unlink_bytes_quiet(tmp); fail bgit.fault("cannot write ${t(p)}: errno $code") }
+}
+
+/// verify-pack INDEX...
+fn verify_pack(mut c: Cx) -> u8 needs { std.os.Libc, std.tasks.Tasks } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "")?
+    o.count(1, std.u64.MAX)?
+    let bad: u8 = 0
+    for w in o.words {
+        let stem = c.path(w)
+        if std.bytes.ends_with(stem, ".idx") { stem.truncate(stem.len() - 4) } else if std.bytes.ends_with(stem, ".pack") { stem.truncate(stem.len() - 5) }
+        let why = verify_one(stem)
+        if why is .Some(x) { c.err.push_str("error: ${t(stem)}.pack: $x\n"); bad = 1 }
+    }
+    bad
+}
+priv fn verify_one(stem: [u8]) -> Option<str> needs { std.os.Libc, std.tasks.Tasks } {
+    let a = stem.to_vec()
+    a.push_bytes(b".idx")
+    let b = stem.to_vec()
+    b.push_bytes(b".pack")
+    let im: Result<std.ReadMap, i32> = try { .Ok(std.os.mmap_ro_bytes(a)?) } catch { e => .Err(e.code) }
+    let idx = match move im { .Ok(m) => m, .Err(code) => return .Some("cannot open the index: errno $code") }
+    defer { std.ReadMap.close(move idx) catch { _ => {} } }
+    let pm: Result<std.ReadMap, i32> = try { .Ok(std.os.mmap_ro_bytes(b)?) } catch { e => .Err(e.code) }
+    let pack = match move pm { .Ok(m) => m, .Err(code) => return .Some("cannot open the pack: errno $code") }
+    defer { std.ReadMap.close(move pack) catch { _ => {} } }
+    try { bgit.verify.verify_pack(pack.view_of(), idx.view_of(), std.num.min<u64>(std.os.cpu_count(), 2))?; Option.None } catch { e => Option.Some("$e") }
+}

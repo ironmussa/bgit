@@ -1,0 +1,222 @@
+/// The commands: each takes the words behind its name, appends its output to `out` and gives the exit code. A fault means 128.
+namespace bgit.net
+
+priv struct Args { v: Vec<Vec<u8>>, flags: Vec<(Vec<u8>, Vec<u8>)>, rest: Vec<Vec<u8>> }
+
+/// Options that take a value, as `--name value`.
+const VALUED: [str; 7] = ["--idle-ms", "--origin", "--branch", "--upload-pack", "--max-pack", "--threads", "-C"]
+
+priv fn Args.parse(v: Vec<Vec<u8>>) -> Args fails { bgit.Fault } {
+    let a = Args { v: v.clone(), flags: [], rest: [] }
+    let i: u64 = 0
+    while i < v.len() {
+        let x = v[i].clone()
+        i += 1
+        if x.len() < 2 || x[0] != '-' { a.rest.push(x); continue }
+        if std.bytes.eq(x, b"--") { while i < v.len() { a.rest.push(v[i].clone()); i += 1 }; break }
+        let valued = false
+        for n in VALUED { if std.bytes.eq(x, std.bytes.of_str(n)) { valued = true } }
+        if valued {
+            if i == v.len() { fail bgit.fault("option ${quoted(x)} needs a value") }
+            a.flags.push((x, v[i].clone()))
+            i += 1
+        } else { a.flags.push((x, [])) }
+    }
+    a
+}
+priv fn Args.get(a: Args, n: str) -> Option<Vec<u8>> {
+    for x in a.flags { if std.bytes.eq(x.0, std.bytes.of_str(n)) { return .Some(x.1.clone()) } }
+    .None
+}
+priv fn Args.has(a: Args, n: str) -> bool { a.get(n).is_some() }
+priv fn number(v: Option<Vec<u8>>, or: u64) -> u64 fails { bgit.Fault } {
+    let .Some(d) = v else { return or }
+    std.num.parse_u64(bgit.text(d)) catch { _ => fail bgit.fault("not a number: ${quoted(d)}") }
+}
+
+/// What `cfg` and the environment say about http, https and logins.
+pub fn with_http(move c: Connect, cfg: bgit.config.Config) -> Connect needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    c.unaudited_tls = tls_allowed(cfg)?
+    let r = try ca_file(cfg)
+    if r is .Err(e) { c.tls_fault = e.msg.clone() }
+    c.askpass = askpass_of(cfg)?
+    c.config = .Some(cfg.clone())
+    c.proxies = proxies_of()
+    c
+}
+/// The configuration of the repository around `dir`, or the user's.
+pub fn config_at(dir: [u8]) -> bgit.config.Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = try bgit.Repo.discover(dir)
+    match r { .Ok(x) => bgit.config.Config.load(x)?, .Err(_) => bgit.config.Config.load_global()? }
+}
+
+priv fn connect_of(a: Args) -> Connect needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let c = with_http(Connect { v2: !a.has("--v0") }, config_at(a.get("-C") ?? b".".to_vec())?)?
+    if std.sys.Env.var_bytes("GIT_SSH_COMMAND") is .Some(s) { c.ssh_command = .Some(s.view_of().to_vec()) } else if std.sys.Env.var_bytes("GIT_SSH") is .Some(p) { c.ssh_command = .Some(shell_quote(p.view_of())) }
+    if std.sys.Env.var("GIT_SSH_VARIANT") is .Some(v) { c.ssh_variant = v }
+    c.idle_ms = number(a.get("--idle-ms"), c.idle_ms)?
+    if a.get("--upload-pack") is .Some(u) { c.upload_pack = bgit.text(u) }
+    c
+}
+priv fn index_of_args(a: Args) -> IndexOptions fails { bgit.Fault } { IndexOptions { threads: number(a.get("--threads"), 2)? } }
+
+/// Where a local path leads: absolute, as git stores it.
+priv fn full_url(u: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { if bgit.exists(u) || is_local_path(u) { bgit.config.absolute(u)? } else { u.to_vec() } }
+
+/// Who signs the reflogs. Like git, a fetch or clone works without a configured name.
+priv fn signer(cfg: bgit.config.Config) -> Vec<u8> needs { std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    bgit.refs.committer(cfg) catch { e => {
+        if !e.msg.starts_with("no committer identity") { fail e }
+        let user = std.sys.Env.var("USER") ?? "unknown"
+        std.bytes.of_str("$user <$user@localhost> ${std.sys.Clock.wall().ns / 1000000000} +0000")
+    } }
+}
+
+priv fn current_branch(r: bgit.Repo) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = bgit.read_optional(bgit.join(r.git_dir, "HEAD"))? ?? []
+    if !bgit.starts(d, 0, b"ref: refs/heads/") { return .None }
+    let e = d.len()
+    while e > 16 && d[e - 1] <= ' ' { e -= 1 }
+    .Some(d[16..e].to_vec())
+}
+
+/// `[--symref] [--v0] [--upload-pack PROG] [--idle-ms N] URL`
+pub fn ls_remote_command(args: Vec<Vec<u8>>, mut out: std.bytes.Bytes) -> u8 needs { Wire, std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let a = Args.parse(args)?
+    let r = a.rest
+    if r.len() != 1 { fail bgit.fault("usage: ls-remote [--symref] URL") }
+    let cfg = bgit.config.Config.load_global()?
+    let l = ls_remote(rewritten(cfg, r[0])?, connect_of(a)?)?
+    for x in l.refs {
+        if a.has("--symref") {
+            if x.symref is .Some(s) {
+                out.push_str("ref: ")
+                out.push_bytes(s)
+                out.push_byte('\t')
+                out.push_bytes(x.name)
+                out.push_byte('\n')
+            }
+        }
+        out.push_str("${bgit.hex(x.id)}\t")
+        out.push_bytes(x.name)
+        out.push_byte('\n')
+        if x.peeled is .Some(p) {
+            out.push_str("${bgit.hex(p)}\t")
+            out.push_bytes(x.name)
+            out.push_str("^{}\n")
+        }
+    }
+    return 0
+}
+
+/// `[--bare|--mirror] [--no-checkout] [--no-tags] [--origin NAME] [--branch NAME] URL [DIR]`, and the options of a connection as above.
+pub fn clone_command(args: Vec<Vec<u8>>, mut out: std.bytes.Bytes) -> u8 needs { Wire, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
+    let a = Args.parse(args)?
+    let r = a.rest
+    if r.len() != 1 && r.len() != 2 { fail bgit.fault("usage: clone [--bare|--mirror] [--no-checkout] [--no-tags] [--origin NAME] [--branch NAME] URL [DIR]") }
+    let cfg = bgit.config.Config.load_global()?
+    let bare = a.has("--bare") || a.has("--mirror")
+    let url = rewritten(cfg, full_url(r[0])?)?
+    let o = CloneOptions {
+        bare: a.has("--bare"), mirror: a.has("--mirror"), no_checkout: a.has("--no-checkout"), no_tags: a.has("--no-tags"), branch: a.get("--branch"),
+        connect: connect_of(a)?, index: index_of_args(a)?, max_pack: number(a.get("--max-pack"), 0)?, checkout: bgit.worktree.CheckoutOptions.of(cfg)?,
+    }
+    if a.get("--origin") is .Some(n) { o.origin = n }
+    if cfg.string(b"init.defaultbranch")? is .Some(b) { o.default_branch = b }
+    let rep = clone(url, if r.len() == 2 { r[1].clone() } else { clone_dir(r[0], bare)? }, signer(cfg)?, o)?
+    out.push_bytes(rep.git_dir)
+    out.push_byte('\n')
+    return 0
+}
+
+/// `[-C DIR] [--tags|--no-tags] [--prune] [--force] [--update-head-ok] [REMOTE [REFSPEC...]]`. 1 if a ref was refused.
+pub fn fetch_command(args: Vec<Vec<u8>>, mut out: std.bytes.Bytes) -> u8 needs { Wire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
+    let a = Args.parse(args)?
+    let r = a.rest
+    let here = a.get("-C") ?? b".".to_vec()
+    let repo = bgit.Repo.discover(here)?
+    let cfg = bgit.config.Config.load(repo)?
+    cfg.check_format()?
+    let branch = current_branch(repo)?
+    let name: Vec<u8> = b"origin".to_vec()
+    if r.len() > 0 { name = r[0].clone() } else if branch is .Some(b) { name = cfg.string(bgit.config.name_of(b"branch", b, b"remote"))? ?? name }
+    let rem = Remote.load(cfg, name, branch)?
+    let o = FetchOptions {
+        force: a.has("--force"), update_head_ok: a.has("--update-head-ok"), connect: connect_of(a)?, index: index_of_args(a)?,
+        max_pack: number(a.get("--max-pack"), 0)?,
+    }
+    for i in 1..std.num.max<u64>(r.len(), 1) { o.refspecs.push(r[i].clone()) }
+    if a.has("--tags") { o.tags = .Some(.All) } else if a.has("--no-tags") { o.tags = .Some(.None) }
+    if a.has("--prune") { o.prune = .Some(true) }
+    // The command line as git has it, without the options that are only ours.
+    let skip = false
+    for x in args {
+        if skip { skip = false; continue }
+        let own = false
+        for n in ["-C", "--idle-ms", "--max-pack", "--threads"] { if std.bytes.eq(x, std.bytes.of_str(n)) { own = true } }
+        if own { skip = true; continue }
+        if std.bytes.eq(x, b"--v0") { continue }
+        o.action.push(' ')
+        // A URL may have a password in it.
+        o.action.push_bytes(anonymous(x))
+    }
+    let rep = fetch(repo, cfg, rem, signer(cfg)?, o)?
+    for u in rep.updates {
+        if u.outcome is .UpToDate { continue }
+        out.push_str("${u.outcome} ")
+        out.push_bytes(u.src)
+        out.push_str(" -> ")
+        out.push_bytes(u.dst)
+        out.push_byte('\n')
+    }
+    return if rep.rejected() { 1 } else { 0 }
+}
+
+priv fn run(a: Args, mut out: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
+    let r = a.rest
+    let cmd = if r.len() > 0 { bgit.text(r[0]) } else { "" }
+    provide { Wire.Live, Gate.Plain } {
+        if cmd == "url" && r.len() == 2 {
+            let u = Url.parse(r[1])?
+            out.push_str("${u.scheme}\n")
+            out.push_bytes(u.host)
+            out.push_str("\n${u.port}\n")
+            out.push_bytes(u.path)
+            out.push_byte('\n')
+            return 0
+        }
+        if cmd == "refspec" && r.len() == 2 { let _ = Spec.parse(r[1])?; return 0 }
+        if cmd == "dirname" && r.len() == 2 { out.push_bytes(clone_dir(r[1], a.has("--bare"))?); out.push_byte('\n'); return 0 }
+        // The words around the name of the command, options before it included.
+        let words: Vec<Vec<u8>> = []
+        let named = false
+        for x in a.v { if !named && r.len() > 0 && std.bytes.eq(x, r[0]) { named = true } else { words.push(x.clone()) } }
+        if cmd == "ls-remote" { return ls_remote_command(words, mut out)? }
+        if cmd == "clone" { return clone_command(words, mut out)? }
+        if cmd == "push" {
+            let o = ""
+            let e = ""
+            // `--idle-ms` may stand first, for tests.
+            let how = connect_of(Args.parse(if words.len() > 1 && std.bytes.eq(words[0], b"--idle-ms") { [words[0].clone(), words[1].clone()] } else { [] })?)?
+            if words.len() > 1 && std.bytes.eq(words[0], b"--idle-ms") { let rest: Vec<Vec<u8>> = []; for i in 2..words.len() { rest.push(words[i].clone()) }; words = rest }
+            let r = try push_command(words, b".", how, mut o, mut e)
+            std.sys.Stdio.write_err_bytes(e) catch { _ => {} }
+            out.push_str(o)
+            return match r { .Ok(c) => c, .Err(x) => fail x.clone() }
+        }
+        if cmd == "fetch" { return fetch_command(words, mut out)? }
+    }
+    fail bgit.fault("usage: net ls-remote|clone|fetch|push|url|refspec|dirname ...")
+}
+
+/// usage: net ls-remote|clone|fetch|push|url|refspec|dirname ...
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Threads, std.sys.Random } {
+    let args = [b.view_of().to_vec() for b in std.os.args_bytes()]
+    let out = std.bytes.Bytes.new()
+    // A folder given with -C counts for the option too; what is wrong with the file is told when it is needed.
+    let roots: Option<Vec<u8>> = provide { std.os.Libc } { try { ca_file(config_at(b".")?)? } catch { _ => .None } }
+    let code: u8 = provide { std.os.Libc, CaFile(roots), http.tls.Live, http.DnsLookup, std.tasks.PoolTasks } {
+        try { run(Args.parse(args)?, mut out)? } catch { e => { std.sys.Stdio.eprintln("error: ${e.msg}"); 128 } }
+    }
+    try { std.sys.Stdio.write_out(out)?; code } catch { _ => 128 }
+}

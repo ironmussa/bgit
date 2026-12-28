@@ -1,0 +1,322 @@
+/// `git status --porcelain=v1 -z --no-renames`.
+namespace bgit.status
+
+/// What `status` found, for the caller and for a superproject.
+/// `numbers` is `core.quotePath`: whether quoted names have bytes above 127 as numbers.
+pub struct Report { text: std.bytes.Bytes, tracked: bool, untracked: bool, notes: Vec<str>, numbers: bool, pub subs: Vec<SubState> }
+/// How a checked-out submodule differs from what the index says of it: another commit, changes in tracked files, untracked files.
+pub struct SubState { pub path: Vec<u8>, pub commits: bool, pub modified: bool, pub untracked: bool }
+/// Other sides to compare than the usual ones: `untracked` replaces the configured mode, `base` HEAD (inner `None` for no commit at all),
+/// `index` the index file of the repository, `ignore` what is configured about submodules, `git_dir` the repository where it is not the one of `.git` in the worktree.
+pub struct Ask { pub untracked: Option<u8> = .None, pub base: Option<Option<[u8; 20]>> = .None, pub index: Option<Vec<u8>> = .None, pub ignore: Option<Vec<u8>> = .None, pub git_dir: Option<Vec<u8>> = .None }
+
+/// Everything the threads share. A linear value, such as a file map or a descriptor, cannot be in it, so the index is
+/// read instead of mapped and each thread opens the worktree itself.
+struct Plan { data: Vec<u8>, ix: Index, cfg: Cfg, path: Vec<u8>, gitdir: Vec<u8>, common: Vec<u8>, jobs: Vec<Job>, turn: std.sync.Atomic<u64>, low: std.Set<Vec<u8>>, low_dirs: std.Set<Vec<u8>> }
+
+priv fn one(p: Plan) -> Result<Out, bgit.Fault> needs { std.os.Libc } {
+    let r: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(p.path)?) } catch { std.os.Errno { code } => .Err(code) }
+    let root = match move r { .Ok(fd) => fd, .Err(code) => return .Err(bgit.fault("cannot open the worktree: errno $code")) }
+    defer std.os.DirFd.close_quiet(move root)
+    let c = Ctx { data: p.data, ix: p.ix, cfg: p.cfg, root: root.borrow_dir(), path: p.path, gitdir: p.gitdir, common: p.common, jobs: p.jobs, low: p.low, low_dirs: p.low_dirs }
+    let w = Work.new(c)
+    let done = try w.run(c, p.turn)
+    let out = Work.close(move w)
+    match done { .Ok(_) => .Ok(out), .Err(e) => .Err(e) }
+}
+
+/// Runs the plan on `threads` threads, the calling one included. These are plain threads: on a short job the workers of
+/// `std.tasks.PoolTasks` mostly shared a CPU with the caller for the first milliseconds.
+priv fn run_plan(p: std.sync.Shared<Plan>, threads: u64) -> Vec<Result<Out, bgit.Fault>> needs { std.os.Libc, std.sys.Threads } {
+    let hs = Vec.new_linear<std.sys.Thread<Result<Out, bgit.Fault>>>()
+    for _ in 1..std.num.min<u64>(threads, p.with { x => x.jobs.len() }) {
+        match std.sys.Thread.spawn(p.share(), { move q =>
+            let r = q.with { x => one(x) }
+            std.sync.Shared.release(move q)
+            r
+        }) {
+            .Ok(h) => Vec.push_linear(mut hs, move h),
+            // Fewer threads do the same work.
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
+        }
+    }
+    let outs: Vec<Result<Out, bgit.Fault>> = []
+    outs.push(p.with { x => one(x) })
+    Vec.drain_with(move hs) { move h => outs.push(std.sys.Thread.join(move h)) }
+    outs
+}
+
+/// The work list: the largest directories first, so that no thread is left alone with one at the end.
+priv fn plan(ix: Index, sum: bool, threads: u64) -> Vec<Job> {
+    let jobs: Vec<Job> = Vec.with_capacity<Job>(ix.dirs.len() + 16)
+    if sum { jobs.push(.Sum) }
+    jobs.push(.Head)
+    let big: Vec<(u32, u32)> = []
+    for i in 0..ix.dirs.len() { if ix.dirs[i].kids >= 128 { big.push((NONE - ix.dirs[i].kids, i.to_u32())) } }
+    big.sort()
+    for k in 0..big.len() {
+        let i = big[k].1
+        let d = ix.dirs[i.to_u64()]
+        if threads < 2 || d.kids <= 1024 { jobs.push(.Dir { d: i }); continue }
+        jobs.push(.List { d: i })
+        let a = d.kid
+        while a < d.kid + d.kids {
+            let b = std.num.min<u32>(a + 512, d.kid + d.kids)
+            jobs.push(.Files { d: i, a, b })
+            a = b
+        }
+    }
+    for i in 0..ix.dirs.len() { if ix.dirs[i].kids < 128 { jobs.push(.Dir { d: i.to_u32() }) } }
+    jobs
+}
+
+/// Runs `status` for the worktree at `top`; `force` replaces the configured untracked mode.
+pub fn status_of(top: [u8], threads: u64, force: Option<u8>, depth: u64) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    status_with(top, threads, Ask { untracked: force }, depth)?
+}
+pub fn status_with(top: [u8], threads: u64, ask: Ask, depth: u64) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let home: Option<Vec<u8>> = if ask.git_dir.is_some() { ask.git_dir.clone() } else { git_dir(top) }
+    let .Some(gitdir) = home else { fail bgit.fault("not a git worktree: ${bgit.text(top)}") }
+    let common = common_dir(gitdir)
+    let cfg = load(gitdir, common)?
+    if ask.untracked is .Some(u) { cfg.untracked = u }
+    if ask.ignore is .Some(x) { cfg.sub_ignore = .Some(x.clone()) }
+    cfg.base = ask.base
+    // Submodules record their worktree; only the obvious value is supported.
+    if ask.git_dir.is_none() { if cfg.worktree is .Some(p) {
+        let q = if std.bytes.starts_with(p, "/") { p.clone() } else { bgit.join(gitdir, p) }
+        let same = false
+        if bgit.stat(q) is .Some(a) { if bgit.stat(top) is .Some(b) { same = a.ino == b.ino && a.dev == b.dev } }
+        if !same { fail bgit.fault("unsupported: core.worktree names another directory") }
+    } }
+    let (data, mtime) = read_index(ask.index.clone() ?? bgit.join(gitdir, "index")) catch { std.os.Errno { code } => fail bgit.fault("cannot open the index: errno $code") }
+    let ix = if mtime is .Some(t) { Index.parse(data, t)? } else { Index.empty() }
+    let jobs = plan(ix, mtime.is_some() && !cfg.skip_hash, threads)
+    cfg.convert.top = top.to_vec()
+    let low: std.Set<Vec<u8>> = std.Set.new()
+    let low_dirs: std.Set<Vec<u8>> = std.Set.new()
+    if cfg.fold {
+        for e in ix.ents { let _ = low.insert(lower(ix.path(data, e))) }
+        for d in ix.dirs { let _ = low_dirs.insert(lower(ix.dir_path(data, d))) }
+    }
+    let p = std.sync.Shared.new(move Plan { data, ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs })
+    let outs = run_plan(p, threads)
+    match std.sync.Shared.try_unwrap(move p) {
+        .Ok(p) => gather(p, move outs, threads, depth)?,
+        .Err(p) => { std.sync.Shared.release(move p); fail bgit.fault("a thread did not end") },
+    }
+}
+
+/// Reads the index; no time means there is none.
+priv fn read_index(p: [u8]) -> (Vec<u8>, Option<i64>) needs { std.os.Libc } fails { std.os.Errno } {
+    let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(p, std.os.O_RDONLY, 0)?) } catch { std.os.Errno { code } => .Err(code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(code) => { if code == std.os.ENOENT { return ([], .None) }; fail std.os.Errno { code } } }
+    defer std.os.close_quiet(move fd)
+    let m = bgit.meta(fd.fstat()?)
+    let b = std.bytes.Bytes.with_capacity(m.size + 1)
+    while b.read_from_fd(fd, 1)? > 0 {}
+    (std.bytes.Bytes.into_vec(move b), .Some(m.mtime))
+}
+
+/// Joins what the threads found.
+priv fn gather(p: Plan, move outs: Vec<Result<Out, bgit.Fault>>, threads: u64, depth: u64) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let data: [u8] = p.data
+    let all = Out { changes: [], untracked: [], real: [], failed: [], subs: [], staged: [], deleted: [], filtered: [], notes: [], states: [] }
+    for r in move outs {
+        match move r {
+            .Err(e) => fail e,
+            .Ok(o) => {
+                all.changes.append_copy(o.changes)
+                all.real.append_copy(o.real)
+                all.failed.append_copy(o.failed)
+                all.subs.append_copy(o.subs)
+                all.staged.append_copy(o.staged)
+                all.filtered.append_copy(o.filtered)
+                all.notes.append_cloned(o.notes)
+                Vec.append_move(mut all.untracked, move o.untracked)
+                Vec.append_move(mut all.deleted, move o.deleted)
+            },
+        }
+    }
+    if all.filtered.len() > 0 { filtered(p, mut all)? }
+    if all.real.len() != p.ix.dirs.len() - 1 || all.failed.len() > 0 { drop_lost(data, p.ix, p.path, mut all)? }
+    if all.subs.len() > 0 { submodules(p.path, p.cfg, data, p.ix, mut all, threads, depth)? }
+    let r = report(data, p.ix, mut all)
+    r.numbers = p.cfg.numbers
+    r
+}
+
+/// Compares the files that go through filter programs.
+priv fn filtered(p: Plan, mut all: Out) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = bgit.attr.Converter.new(p.cfg.convert.clone())
+    let r = try with_filters(p, mut v, mut all)
+    all.notes.append_cloned(v.notes)
+    bgit.attr.Converter.close(move v)
+    if r is .Err(e) { fail e.clone() }
+}
+priv fn with_filters(p: Plan, mut v: bgit.attr.Converter, mut all: Out) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let data: [u8] = p.data
+    let user: Option<Vec<u8>> = p.cfg.attributes.clone()
+    let a = bgit.attr.Attributes.new(p.common, .Some(b"/etc/gitattributes".to_vec()), user, p.cfg.fold)
+    let s = Objects.new(p.common)
+    defer Objects.close(move s)
+    for i in all.filtered {
+        let e = p.ix.ents[i.to_u64()]
+        let path = p.ix.path(data, e)
+        while a.missing(path) is .Some(f) {
+            let t: Option<Vec<u8>> = try { .Some(plain(bgit.join(p.path, f))?) } catch { _ => .None }
+            if t.is_none() {
+                let k = p.ix.lookup(data, f)
+                if k != NONE && p.ix.ents[k.to_u64()].flags & STAGES == 0 { let x: Vec<u8> = []; let _ = s.read(id_of(data, p.ix.ents[k.to_u64()]), mut x)?; t = .Some(x) }
+            }
+            a.put(f, t)
+        }
+        let c = a.conv(path, p.cfg.convert.ends)
+        let d = plain(bgit.join(p.path, path)) catch { _ => { all.changes.push(Change { ent: i, code: 'M' }); continue } }
+        d = v.clean(c, path, move d, false)?
+        let keep = false
+        if bgit.attr.wants_old(c.ends, d) { let x: Vec<u8> = []; let _ = s.read(id_of(data, e), mut x)?; keep = bgit.attr.has_crlf(x) }
+        d = v.finish(c, path, move d, keep, false)?
+        let h = bgit.object_id(bgit.BLOB, d)?
+        if !std.bytes.eq(h, id_of(data, e)) { all.changes.push(Change { ent: i, code: 'M' }) }
+    }
+}
+priv fn plain(p: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let r: Result<Vec<u8>, std.os.Errno> = try bgit.read_file_at(cwd.borrow_dir(), p)
+    let _ = std.os.DirFd.into_raw(move cwd)
+    match move r { .Ok(d) => d, .Err(e) => fail e }
+}
+
+/// A tracked directory counts only when it and every one above it are real directories.
+priv fn drop_lost(data: [u8], ix: Index, top: [u8], mut all: Out) needs { std.os.Libc } fails { bgit.Fault } {
+    let root = std.os.DirFd.open_dir_bytes(top) catch { std.os.Errno { code } => fail bgit.fault("cannot open the worktree: errno $code") }
+    defer std.os.DirFd.close_quiet(move root)
+    let ok: Vec<bool> = Vec.filled<bool>(ix.dirs.len(), false)
+    ok[0] = true
+    for k in 0..all.real.len() { ok[all.real[k].to_u64()] = true }
+    for k in 0..all.failed.len() { if all.failed[k] == 0 { fail bgit.fault("cannot open the worktree") }; ok[all.failed[k].to_u64()] = false }
+    for d in 1..ok.len() { ok[d] = ok[d] && ok[ix.dirs[d].up.to_u64()] }
+    all.changes.retain { x => ok[ix.ents[x.ent.to_u64()].dir.to_u64()] }
+    all.untracked.retain { x => ok[x.dir.to_u64()] }
+    all.subs.retain { x => ok[ix.ents[x.to_u64()].dir.to_u64()] }
+    for d in 0..ok.len() {
+        if ok[d] { continue }
+        let x = ix.dirs[d]
+        for k in x.kid..x.kid + x.kids {
+            let i = ix.kids[k.to_u64()]
+            let e = ix.ents[i.to_u64()]
+            if e.flags & (STAGES | VALID | SKIP) != 0 { continue }
+            // Like git, leave out what lstat cannot answer, such as a path through a link to itself.
+            let code: i32 = try { let _ = root.fstatat_bytes(ix.path(data, e), std.os.AT_SYMLINK_NOFOLLOW)?; 0 } catch { std.os.Errno { code } => code }
+            if code == 0 || code == std.os.ENOENT || code == std.os.ENOTDIR { all.changes.push(Change { ent: i, code: 'D' }) } else { std.os.write_stderr("cannot stat a tracked file: errno $code\n") }
+        }
+    }
+}
+
+/// A checked-out submodule is modified when its HEAD moved or its own status is not empty.
+priv fn submodules(top: [u8], cfg: Cfg, data: [u8], ix: Index, mut all: Out, threads: u64, depth: u64) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    if depth > 32 { fail bgit.fault("submodules nest too deeply") }
+    let m = modules(top)?
+    for k in 0..all.subs.len() {
+        let i = all.subs[k]
+        let e = ix.ents[i.to_u64()]
+        let path = ix.path(data, e)
+        let ignore: Vec<u8> = std.bytes.of_str("none")
+        for a in 0..m.len() {
+            if !std.bytes.eq(m[a].path, path) { continue }
+            if m[a].ignore.len() > 0 { ignore = m[a].ignore.clone() }
+            for b in 0..cfg.subs.len() { if std.bytes.eq(cfg.subs[b].name, m[a].name) && cfg.subs[b].ignore.len() > 0 { ignore = cfg.subs[b].ignore.clone() } }
+            break
+        }
+        if cfg.sub_ignore is .Some(g) { ignore = g.clone() }
+        if std.bytes.eq(ignore, "all") { continue }
+        let sub = bgit.join(top, path)
+        let .Some(g) = git_dir(sub) else { continue }
+        let .Some(id) = (head(g, common_dir(g)) catch { _ => .None }) else { continue }
+        let x = SubState { path: path.to_vec(), commits: !std.bytes.eq(id, id_of(data, e)), modified: false, untracked: false }
+        if !std.bytes.eq(ignore, "dirty") {
+            let mode = if std.bytes.eq(ignore, "untracked") || cfg.untracked == NO { NO } else { NORMAL }
+            let r = status_of(sub, threads, .Some(mode), depth + 1) catch { y => fail bgit.fault("in submodule '${bgit.text(path)}': ${y.msg}") }
+            x.modified = r.modified()
+            x.untracked = r.untracked || r.subs.any({ y => y.untracked })
+        }
+        if x.commits || x.modified || x.untracked { all.changes.push(Change { ent: i, code: 'M' }); all.states.push(x) }
+    }
+}
+
+/// Whether something else changed than untracked files within submodules.
+priv fn Report.modified(r: Report) -> bool {
+    if !r.tracked { return false }
+    let d = r.text.view_of()
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), 0)
+        if d[at] != '?' && d[at] != '!' && !r.subs.any({ x => x.untracked && !x.commits && !x.modified && std.bytes.eq(x.path, d[at + 3..e]) }) { return true }
+        at = e + 1
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Row { ent: u32, del: u32, x: u8, y: u8 }
+
+priv fn row_path(data: [u8], ix: Index, all: Out, r: Row) -> [u8] from { data, ix, all } { if r.ent != NONE { ix.path(data, ix.ents[r.ent.to_u64()]) } else { all.deleted[r.del.to_u64()] } }
+
+priv fn report(data: [u8], ix: Index, mut all: Out) -> Report {
+    let rows: Vec<Row> = []
+    for k in 0..all.staged.len() { rows.push(Row { ent: all.staged[k].ent, del: 0, x: all.staged[k].code, y: ' ' }) }
+    for k in 0..all.changes.len() { rows.push(Row { ent: all.changes[k].ent, del: 0, x: ' ', y: all.changes[k].code }) }
+    for k in 0..all.deleted.len() { rows.push(Row { ent: NONE, del: k.to_u32(), x: 'D', y: ' ' }) }
+    if ix.unmerged {
+        // Bit n - 1 stands for stage n: base, ours, theirs.
+        let xs: [u8] = b" DAUUDAU"
+        let ys: [u8] = b" DUDAUAU"
+        for i in 0..ix.ents.len() {
+            let s = ((ix.ents[i].flags >> 4) & 7).to_u64()
+            if s != 0 { rows.push(Row { ent: i.to_u32(), del: 0, x: xs[s], y: ys[s] }) }
+        }
+    }
+    rows.sort_unstable_by { (a: Row, b: Row) -> Ordering => if a.ent != NONE && b.ent != NONE { a.ent.cmp(b.ent) } else { std.bytes.cmp(row_path(data, ix, all, a), row_path(data, ix, all, b)) } }
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < rows.len() {
+        let r = rows[k]
+        let p = row_path(data, ix, all, r)
+        let x = r.x
+        let y = r.y
+        k += 1
+        if k < rows.len() && std.bytes.eq(row_path(data, ix, all, rows[k]), p) {
+            let other = rows[k]
+            x = std.num.max<u8>(x, other.x)
+            y = std.num.max<u8>(y, other.y)
+            k += 1
+        }
+        out.push_byte(x)
+        out.push_byte(y)
+        out.push_byte(' ')
+        out.push_bytes(p)
+        out.push_byte(0)
+    }
+    all.untracked.sort_unstable_by { (a: Found, b: Found) -> Ordering => std.bytes.cmp(a.path, b.path) }
+    for j in 0..all.untracked.len() {
+        out.push_str("?? ")
+        out.push_bytes(all.untracked[j].path)
+        out.push_byte(0)
+    }
+    Report { text: out, tracked: rows.len() > 0, untracked: all.untracked.len() > 0, notes: std.mem.take(mut all.notes), numbers: true, subs: std.mem.take(mut all.states) }
+}
+
+/// usage: bstatus WORKTREE [THREADS]
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Threads, std.sys.Process } fails { std.sys.IoError } {
+    let a = std.os.args()
+    if a.len() == 0 || a.len() > 2 { std.sys.Stdio.eprintln("usage: bstatus WORKTREE [THREADS]"); return 2 }
+    provide { std.os.Libc, std.tasks.PoolTasks } {
+        let threads = if a.len() < 2 { std.num.min<u64>(std.tasks.Tasks.width(), 8) } else { std.num.parse_u64(a[1]) catch { _ => 0 } }
+        if threads < 1 || threads > 64 { std.sys.Stdio.eprintln("error: bad thread count"); return 2 }
+        let r = status_of(a[0], threads, .None, 0) catch { e => { std.sys.Stdio.eprintln("error: ${e.msg}"); return 1 } }
+        for n in r.notes { std.sys.Stdio.eprintln(n) }
+        std.sys.Stdio.write_out(r.text)?
+    }
+    0
+}

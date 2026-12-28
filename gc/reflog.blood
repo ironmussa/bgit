@@ -1,0 +1,189 @@
+/// `git reflog expire`: forgets old entries of reflogs.
+namespace bgit.gc
+
+pub struct ExpireOptions {
+    /// Entries before these times go; the second is for those that the ref does not lead to. Without one, the configuration decides.
+    pub total: Option<i64> = .None,
+    pub unreachable: Option<i64> = .None,
+    /// Mend the old value of an entry whose predecessor went.
+    pub rewrite: bool = false,
+    /// Set the ref to the newest entry that is left.
+    pub update_ref: bool = false,
+    pub dry: bool = false,
+}
+/// The times of one ref.
+struct Limits { total: i64, unreachable: i64 }
+
+priv fn setting(cfg: bgit.config.Config, name: [u8], now: i64) -> Option<i64> needs { std.sys.Clock } fails { bgit.Fault } {
+    let .Some(v) = cfg.string(name)? else { return .None }
+    .Some(expiry(v, now) catch { _ => fail bgit.fault("'${bgit.text(v)}' for '${bgit.text(name)}' is not a valid timestamp") })
+}
+priv fn limits(cfg: bgit.config.Config, name: [u8], o: ExpireOptions, now: i64) -> Limits needs { std.sys.Clock } fails { bgit.Fault } {
+    let l = Limits { total: 0, unreachable: 0 }
+    let found = false
+    for s in cfg.subsections(b"gc") {
+        let a = bgit.config.name_of(b"gc", s, b"reflogexpire")
+        let b = bgit.config.name_of(b"gc", s, b"reflogexpireunreachable")
+        if !(cfg.has(a) || cfg.has(b)) || !bgit.config.wildmatch(s, name, false) { continue }
+        l = Limits { total: setting(cfg, a, now)? ?? NEVER, unreachable: setting(cfg, b, now)? ?? NEVER }
+        found = true
+        break
+    }
+    // A stash is not forgotten unless someone says so.
+    if !found && !name.eq(b"refs/stash") { l = Limits { total: setting(cfg, b"gc.reflogexpire", now)? ?? now - 90 * 86400, unreachable: setting(cfg, b"gc.reflogexpireunreachable", now)? ?? now - 30 * 86400 } }
+    Limits { total: o.total ?? l.total, unreachable: o.unreachable ?? l.unreachable }
+}
+
+/// The names of all reflogs, each with the git folder it is in; the shared ones only once.
+pub fn all_logs(common: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.os.Libc } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for d in git_dirs(common) { names_in(bgit.join(d, "logs"), d, [], mut out, 0) }
+    out
+}
+priv fn names_in(dir: [u8], top: [u8], name: [u8], mut out: Vec<(Vec<u8>, Vec<u8>)>, depth: u64) needs { std.os.Libc } {
+    let l = bgit.list_names(dir) catch { _ => return }
+    l.sort()
+    for n in l {
+        let full = if name.len() == 0 { n.clone() } else { bgit.join(name, n) }
+        let p = bgit.join(dir, n)
+        let .Some(m) = bgit.stat(p) else { continue }
+        if m.mode & bgit.FMT == bgit.DIR { if depth < 1000 { names_in(p, top, full, mut out, depth + 1) } } else if bgit.refs.valid_name(full, true, false) { out.push((top.to_vec(), full)) }
+    }
+}
+
+/// Which commits the ref, or for `HEAD` any ref, leads to; made when the first old entry asks.
+priv struct Tips { on: bool, reach: Option<Reach> }
+
+/// Expires the reflog of the ref `name` as the worktree with the git folder `git_dir` sees it. Returns how many entries went.
+/// Holds the locks of the ref and of the log, so nothing that is added meanwhile gets lost.
+pub fn expire(repo: bgit.Repo, cfg: bgit.config.Config, git_dir: [u8], name: [u8], o: ExpireOptions, now: i64, mut odb: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> u64 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let l = limits(cfg, name, o, now)?
+    let one = bgit.Repo { git_dir: git_dir.to_vec(), common: repo.common.clone(), workdir: .None }
+    let r = bgit.refs.Refs.open(one, cfg)?
+    let own = name.eq(b"HEAD") || !bgit.starts(name, 0, b"refs/") || bgit.starts(name, 0, b"refs/bisect/") || bgit.starts(name, 0, b"refs/worktree/") || bgit.starts(name, 0, b"refs/rewritten/")
+    let dir: [u8] = if own { git_dir } else { repo.common }
+    let lock = bgit.Lock.take(bgit.join(dir, name))?
+    let done = try {
+        let at = r.resolve(name)?
+        let log = bgit.join(bgit.join(dir, "logs"), name)
+        let d = bgit.read_optional(log)? ?? []
+        let head = std.bytes.ends_with(name, "HEAD") && !bgit.starts(name, 0, b"refs/")
+        let (v, last, n) = filter(repo, mut r, d, l, o, head, at.id, mut odb, f, mut c)?
+        if !v.eq(d) && !o.dry {
+            let k = bgit.Lock.take(log)?
+            let w = try k.write(v)
+            if w is .Err(e) { let x = e.clone(); bgit.Lock.rollback(move k); fail x }
+            let move_ref = o.update_ref && !at.symbolic && last != [0; 20]
+            if move_ref { let t = try lock.write(std.bytes.of_str("${bgit.hex(last)}\n")); if t is .Err(e) { let x = e.clone(); bgit.Lock.rollback(move k); fail x } }
+            bgit.Lock.commit(move k)?
+            (n, move_ref)
+        } else { (n, false) }
+    }
+    match move done {
+        .Err(e) => { bgit.Lock.rollback(move lock); fail e },
+        .Ok(x) => { if x.1 { bgit.Lock.commit(move lock)? } else { bgit.Lock.rollback(move lock) }; x.0 },
+    }
+}
+
+/// The rest of a line as git writes it anew: with a tab before the message even if there is none.
+priv fn line(d: [u8], mut out: Vec<u8>) { out.push_bytes(d); if std.bytes.find_byte(d, 0, d.len(), '\t') == d.len() { out.truncate(out.len() - 1); out.push_bytes(b"\t\n") } }
+
+/// The lines that stay, the id of the last of them, and how many go.
+priv fn filter(repo: bgit.Repo, mut r: bgit.refs.Refs, d: [u8], l: Limits, o: ExpireOptions, head: bool, at: Option<[u8; 20]>, mut odb: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> (Vec<u8>, [u8; 20], u64) needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<u8> = []
+    let last: [u8; 20] = [0; 20]
+    let gone: u64 = 0
+    let reach: Option<Reach> = .None
+    // Whether everything before the second limit goes: the ref is no commit, or the limits leave nothing to look at.
+    let always = l.unreachable <= l.total
+    let tips: Vec<[u8; 20]> = []
+    if !always && l.unreachable != NEVER {
+        if head { for x in r.list(b"refs/")? { if x.state is .Good { tips.push(x.id) } }; if at is .Some(id) { tips.push(id) } } else {
+            let good = false
+            if at is .Some(id) { if commit_of(id, mut odb, f, mut c)?.is_some() { tips.push(id); good = true } }
+            always = !good
+        }
+    } else if l.unreachable == NEVER { always = false }
+    let log = bgit.refs.Reflog { data: d.to_vec() }
+    let p: u64 = 0
+    while log.next(mut p) is .Some(e) {
+        let old = if o.rewrite { last } else { e.old }
+        let go = e.time < l.total
+        if !go && e.time < l.unreachable {
+            if always { go = true } else {
+                if reach.is_none() {
+                    let x = Reach.new(repo.common, true)?
+                    for id in tips { if odb.find(f, id, 0).is_some() { x.add(id, true, mut odb, f, mut c)? } }
+                    reach = .Some(x)
+                }
+                for id in [old, e.new] {
+                    if id == [0; 20] { continue }
+                    let .Some(k) = commit_of(id, mut odb, f, mut c)? else { continue }
+                    if reach is .Some(x) { if !x.has(k) { go = true } }
+                }
+            }
+        }
+        if go { gone += 1; continue }
+        last = e.new
+        // The line as it was, but for the old value.
+        let end = p
+        let from = end - 1
+        while from > 0 && d[from - 1] != '\n' { from -= 1 }
+        out.push_bytes(std.bytes.of_str(bgit.hex(old)))
+        line(d[from + 40..end], mut out)
+    }
+    (out, last, gone)
+}
+/// The number of the commit that `id` is or a tag stands for.
+priv fn commit_of(id: [u8; 20], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let x = id
+    loop {
+        let .Some(h) = o.find(f, x, 0) else { return .None }
+        let s = o.load_any(f, mut c, h, bgit.NOPIN) catch { _ => return .None }
+        if c.kinds[s] == bgit.COMMIT { return .Some(h) }
+        if c.kinds[s] != bgit.TAG { return .None }
+        x = (bgit.rev.parse_tag(c.bytes(s)) catch { _ => return .None }).target
+    }
+}
+
+/// `git reflog delete`: removes the entry `at`, counted from the newest, which is 0.
+pub fn delete_entry(repo: bgit.Repo, git_dir: [u8], name: [u8], at: u64, rewrite: bool, update_ref: bool, dry: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let own = !bgit.starts(name, 0, b"refs/") || bgit.starts(name, 0, b"refs/bisect/") || bgit.starts(name, 0, b"refs/worktree/") || bgit.starts(name, 0, b"refs/rewritten/")
+    let dir: [u8] = if own { git_dir } else { repo.common }
+    let lock = bgit.Lock.take(bgit.join(dir, name))?
+    let done = try {
+        let log = bgit.join(bgit.join(dir, "logs"), name)
+        let d = bgit.read_optional(log)? ?? []
+        let l = bgit.refs.Reflog { data: d }
+        let n: u64 = 0
+        let p: u64 = 0
+        while l.next(mut p).is_some() { n += 1 }
+        let out: Vec<u8> = []
+        let last: [u8; 20] = [0; 20]
+        p = 0
+        let i = n
+        while l.next(mut p) is .Some(e) {
+            i -= 1
+            if i == at { continue }
+            let from = p - 1
+            while from > 0 && l.data[from - 1] != '\n' { from -= 1 }
+            out.push_bytes(std.bytes.of_str(bgit.hex(if rewrite { last } else { e.old })))
+            line(l.data[from + 40..p], mut out)
+            last = e.new
+        }
+        let symbolic = bgit.starts(bgit.read_optional(bgit.join(dir, name))? ?? [], 0, b"ref:")
+        if dry { false } else {
+            let k = bgit.Lock.take(log)?
+            let w = try k.write(out)
+            if w is .Err(e) { let x = e.clone(); bgit.Lock.rollback(move k); fail x }
+            let move_ref = update_ref && !symbolic && last != [0; 20]
+            if move_ref { let t = try lock.write(std.bytes.of_str("${bgit.hex(last)}\n")); if t is .Err(e) { let x = e.clone(); bgit.Lock.rollback(move k); fail x } }
+            bgit.Lock.commit(move k)?
+            move_ref
+        }
+    }
+    match move done {
+        .Err(e) => { bgit.Lock.rollback(move lock); fail e },
+        .Ok(x) => { if x { bgit.Lock.commit(move lock)? } else { bgit.Lock.rollback(move lock) } },
+    }
+}

@@ -1,0 +1,450 @@
+/// commit
+namespace bgit.cli
+
+const COMMIT: str = "-a|--all -q|--quiet -v|--verbose -m|--message: -F|--file: -C|--reuse-message: -c|--reedit-message: --fixup: --squash: -e|--edit --no-edit --allow-empty --allow-empty-message --author: --date: --reset-author --cleanup: -n|--no-verify --verify -s|--signoff --no-signoff -t|--template: --status --no-status --amend --no-post-rewrite -o|--only -i|--include -p|--patch --interactive --trailer: --dry-run --short --porcelain --long -z|--null -b|--branch --no-branch --ahead-behind --no-ahead-behind -u|--untracked-files? -S|--gpg-sign? --no-gpg-sign --pathspec-from-file: --pathspec-file-nul"
+
+/// What waits to be committed besides the usual.
+@derive(Copy, Eq)
+enum Whence { Usual, Merge, Pick, Rebase }
+priv fn whence(git: [u8]) -> Whence needs { std.os.Libc } fails { bgit.Fault } {
+    if bgit.exists(bgit.join(git, "MERGE_HEAD")) { return .Merge }
+    let .Some(a) = bgit.read_optional(bgit.join(git, "CHERRY_PICK_HEAD"))? else { return .Usual }
+    if bgit.exists(bgit.join(git, "rebase-merge")) { if bgit.read_optional(bgit.join(git, "REBASE_HEAD"))? is .Some(b) { if a.eq(b) { return .Rebase } } }
+    .Pick
+}
+
+/// What a commit is to be made of, once the options are read.
+struct Making {
+    o: Opts, git: Vec<u8>, whence: Whence, head: Option<[u8; 20]>, amend: bool, edit: bool, how: bgit.editor.Cleanup, comment: Option<u8>
+    author: bgit.write.Signature, dated: bool, committer: bgit.write.Signature, verbose: u64
+    /// The commit with the message to take, and the words that go before it.
+    from: Option<[u8; 20]>, words: Option<Vec<u8>>, template: Option<Vec<u8>>
+}
+
+/// `@SECONDS ZONE`
+priv fn moment(s: bgit.write.Signature) -> Vec<u8> fails { bgit.Fault } {
+    let l = s.line()?
+    let v = b"@".to_vec()
+    v.push_bytes(l[(std.bytes.rfind_byte(l, '>') ?? 0) + 2..l.len()])
+    v
+}
+fn put_file(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let l = bgit.Lock.take(p)?
+    let r = try l.write(d)
+    if r is .Err(x) { bgit.Lock.rollback(move l); fail x.clone() }
+    bgit.Lock.commit(move l)?
+}
+/// A file of the git dir as git names it for hooks: relative in the usual place, else absolute.
+fn seen_as(p: Place, name: str) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if p.repo.workdir is .Some(top) { if std.bytes.eq(p.repo.git_dir, bgit.join(top, ".git")) { return bgit.join(b".git", name) } }
+    bgit.join(bgit.config.absolute(p.repo.git_dir)?, name)
+}
+/// Opens a file in the user's editor; what the program has printed so far is shown before. `more` goes into its environment.
+fn Cx.edit(mut c: Cx, p: Place, line: Option<Vec<u8>>, file: [u8], more: [(str, Vec<u8>)]) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let tell = std.sys.Stdio.is_tty(2) && (p.cfg.bool(b"advice.waitingforeditor")? ?? true) && line != .Some(b":".to_vec()) && line.is_some()
+    if tell { c.err.push_str("hint: Waiting for your editor to close the file...${if bgit.editor.dumb() { "\n" } else { " " }}") }
+    c.say()?
+    let dir = p.repo.workdir.clone() ?? p.repo.git_dir.clone()
+    bgit.editor.open(line, file, dir, more)?
+    if tell && !bgit.editor.dumb() { c.err.push_str("\r\x1b[K") }
+}
+/// The author that `--author` means: `Name <mail>`, or who made the last commit where a part of that fits.
+priv fn author_like(p: Place, a: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    if a.any({ x => x == '>' }) { return a.to_vec() }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let tips: Vec<bgit.rev.Tip> = []
+    for r in bgit.rev.refs(p.repo, b"refs/")? { if g.odb.find(f, r.id, 0).is_some() { tips.push(bgit.rev.Tip { id: r.id, exclude: false, path: .None }) } }
+    if p.repo.resolve(b"HEAD")? is .Some(h) { tips.push(bgit.rev.Tip { id: h, exclude: false, path: .None }) }
+    let map = bgit.pretty.Mailmap.load(p.repo, p.cfg, mut g, f)?
+    let m = bgit.history.Match.new()
+    m.add('a', a, .Basic, true)?
+    m.map = map.clone()
+    let w = bgit.history.History.start(mut g, f, tips, [], bgit.history.Options { words: .Some(m) })?
+    if w.next(mut g, f)? is .Some(n) {
+        let id = g.id_of(n)
+        let l = bgit.pretty.Look { map }
+        let x = bgit.pretty.Commit.load(mut g, f, id, [])?
+        return l.expand(mut g, f, x, b"%aN <%aE>", bgit.pretty.Extra {})?
+    }
+    fail bgit.fault("--author '${t(a)}' is not 'Name <email>' and matches no existing author")
+}
+priv fn apart(o: Opts, names: [(str, str)]) fails { bgit.Fault } {
+    let v: Vec<str> = []
+    for n in names { if o.has(n.0) { v.push(n.1.clone()) } }
+    if v.len() > 1 { fail bgit.fault("options '${std.text.join(v[0..v.len() - 1].to_vec(), "', '")}'${if v.len() > 2 { "," } else { "" }} and '${v[v.len() - 1]}' cannot be used together") }
+}
+priv fn named_commit(mut g: bgit.rev.Store, f: bgit.Files, w: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let id = g.resolve(f, w) catch { _ => fail bgit.fault("could not lookup commit '${t(w)}'") }
+    let .Some(x) = (g.peel(f, id, bgit.COMMIT) catch { _ => .None }) else { fail bgit.fault("could not lookup commit '${t(w)}'") }
+    x
+}
+
+/// Reads options and settings, and refuses what doesn't go together.
+priv fn Making.of(p: Place, o: Opts, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files) -> Making needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let git = p.repo.git_dir.clone()
+    for n in ["-p", "--interactive", "--trailer", "--pathspec-from-file", "--pathspec-file-nul"] { if o.has(n) { fail unsupported("commit $n") } }
+    let refs = p.refs()?
+    let head = refs.id(b"HEAD")?
+    let w = whence(git)?
+    let amend = o.has("--amend")
+    let named: Option<Vec<u8>> = match o.get("--author") { .Some(a) => .Some(author_like(p, a)?), .None => .None }
+    if o.has("--reset-author") && o.has("--author") { fail bgit.fault("options '--reset-author' and '--author' cannot be used together") }
+    if amend && head.is_none() { fail bgit.fault("You have nothing to amend.") }
+    if amend && w != .Usual { fail bgit.fault("You are in the middle of a ${if w == .Merge { "merge" } else if w == .Rebase { "rebase" } else { "cherry-pick" }} -- cannot amend.") }
+    apart(o, [("--squash", "--squash"), ("--fixup", "--fixup")])?
+    apart(o, [("-C", "-C"), ("-c", "-c"), ("-F", "-F"), ("--fixup", "--fixup")])?
+    apart(o, [("-m", "-m"), ("-c", "-c"), ("-C", "-C"), ("-F", "-F")])?
+    let edit = !(o.has("-F") || o.has("-m") || o.has("-C"))
+    let from: Option<[u8; 20]> = .None
+    for n in ["-C", "-c"] { if o.get(n) is .Some(x) { from = .Some(named_commit(mut g, f, x)?) } }
+    if amend && from.is_none() && !o.has("--fixup") { from = head }
+    let renew = o.has("--reset-author")
+    if renew && from.is_none() && w != .Pick && w != .Rebase { fail bgit.fault("--reset-author can be used only with -C, -c or --amend.") }
+    let words: Option<Vec<u8>> = .None
+    if o.get("--squash") is .Some(x) {
+        let id = named_commit(mut g, f, x)?
+        let same = false
+        for n in ["-C", "-c"] { if o.get(n) == .Some(x.clone()) { same = true } }
+        if amend && x.eq(b"HEAD") && !o.has("-C") && !o.has("-c") { same = true }
+        words = .Some(if same { b"squash! ".to_vec() } else { let l = bgit.pretty.Look {}; let x = bgit.pretty.Commit.load(mut g, f, id, [])?; l.expand(mut g, f, x, b"squash! %s%n%n", bgit.pretty.Extra {})? })
+    }
+    apart(o, [("-i", "-i/--include"), ("-o", "-o/--only"), ("-a", "-a/--all")])?
+    if o.get("--fixup") is .Some(x) {
+        let k: u64 = 0
+        while k < x.len() && ((x[k] >= 'a' && x[k] <= 'z') || (x[k] >= 'A' && x[k] <= 'Z')) { k += 1 }
+        let kind = if k > 0 && k < x.len() && x[k] == ':' { t(x[0..k]) } else { "" }
+        if kind != "" && kind != "amend" && kind != "reword" { fail bgit.fault("unknown option: --fixup=${t(x)}") }
+        let id = named_commit(mut g, f, if kind == "" { x.clone() } else { x[k + 1..x.len()].to_vec() })?
+        let l = bgit.pretty.Look {}
+        let m = bgit.pretty.Commit.load(mut g, f, id, [])?
+        if kind == "" {
+            edit = false
+            let v = l.expand(mut g, f, m, b"fixup! %s%n%n", bgit.pretty.Extra {})?
+            for q in o.all("-m") { if v[v.len() - 1] != '\n' { v.push('\n') }; v.push_bytes(q); if q.len() > 0 && q[q.len() - 1] != '\n' { v.push('\n') } }
+            words = .Some(v)
+        } else {
+            if o.has("-m") { fail bgit.fault("options '-m' and '--fixup:${t(x)}' cannot be used together") }
+            if kind == "reword" {
+                if w != .Usual { fail bgit.fault("You are in the middle of a ${if w == .Merge { "merge" } else { "cherry-pick" }} -- cannot reword.") }
+                if o.words.len() > 0 { fail bgit.fault("reword option of '--fixup' and path '${t(o.words[0])}' cannot be used together") }
+                if o.has("-a") || o.has("-i") || o.has("-o") { fail bgit.fault("reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together") }
+            }
+            let v = l.expand(mut g, f, m, b"amend! %s%n%n", bgit.pretty.Extra {})?
+            v.push_bytes(l.expand(mut g, f, m, if bgit.starts(m.message(), 0, b"amend!") { b"%b" } else { b"%B" }, bgit.pretty.Extra {})?)
+            words = .Some(v)
+        }
+    }
+    for x in o.got { if x.0 == "-e" { edit = true } else if x.0 == "--no-edit" { edit = false } }
+    let how = bgit.editor.Cleanup.of(match o.get("--cleanup") { .Some(x) => .Some(x), .None => p.cfg.string(b"commit.cleanup")? }, edit)?
+    if o.has("-a") && o.words.len() > 0 { fail bgit.fault("paths '${t(o.words[0])} ...' with -a does not make sense") }
+
+    let template: Option<Vec<u8>> = .None
+    if from.is_none() && !o.has("-F") && !o.has("-m") && !o.has("--fixup") {
+        if o.get("-t") is .Some(x) { template = .Some(x) } else if p.cfg.path(b"commit.template")? is .Some(x) { template = .Some(if p.repo.workdir is .Some(top) { if x.len() > 0 && x[0] != '/' { bgit.config.absolute(bgit.join(top, x))? } else { x } } else { x }) }
+    }
+    // Who, and when.
+    let me = p.person(true)?
+    let author = me.clone()
+    let dated = o.has("--date")
+    let whose: Option<[u8; 20]> = if renew { .None } else { from }
+    if (w == .Pick || w == .Rebase) && !renew { if bgit.read_optional(bgit.join(git, "CHERRY_PICK_HEAD"))? is .Some(d) { whose = .Some(bgit.parse_id(d, 0)?) } }
+    if whose is .Some(id) {
+        dated = true
+        let .Some(a) = bgit.write.Commit.parse(s.read(f, id, bgit.COMMIT)?)?.author() else { fail bgit.fault("commit '${bgit.hex(id)}' has malformed author line") }
+        author = a
+    }
+    if named is .Some(a) {
+        let l = a.clone()
+        l.push_bytes(b" 0 +0000")
+        let .Some(x) = bgit.write.Signature.parse(l) else { fail bgit.fault("malformed --author parameter") }
+        author.name = x.name.clone()
+        author.mail = x.mail.clone()
+    }
+    if o.get("--date") is .Some(d) {
+        let l = b"x <x> ".to_vec()
+        l.push_bytes(near_date(d)?)
+        if d.len() > 0 { if bgit.write.Signature.parse(l) is .Some(x) { author.time = x.time; author.zone = x.zone } }
+    }
+    let verbose = o.all("-v").len()
+    if verbose == 0 { if p.cfg.var(b"commit.verbose") is .Some(v) { verbose = if v.value is .Some(x) { match bgit.write.decimal(x) { .Some(n) => n, .None => if v.bool()? { 1 } else { 0 } } } else { 1 } } }
+    Making { o: o.clone(), git, whence: w, head, amend, edit, how, comment: .None, author, dated, committer: p.person(false)?, verbose, from, words, template }
+}
+
+/// The message to start with, and what the hook `prepare-commit-msg` is told about it.
+priv fn Making.start(m: Making, mut c: Cx, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files) -> (Vec<u8>, Vec<Vec<u8>>, bool) needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    let args: Vec<Vec<u8>> = []
+    let has_cut = false
+    let plain = false
+    let fix = m.o.has("--fixup")
+    if m.words is .Some(w) { v.push_bytes(w) }
+    let merge = bgit.read_optional(bgit.join(m.git, "MERGE_MSG"))?
+    let squash = bgit.read_optional(bgit.join(m.git, "SQUASH_MSG"))?
+    if fix { args = [b"message".to_vec()] }
+    else if m.o.has("-m") || m.o.has("-F") { v.push_bytes(c.message(m.o, true)? ?? []); args = [b"message".to_vec()] }
+    else if m.from is .Some(id) {
+        let x = bgit.pretty.Commit.load(mut g, f, id, [])?
+        let d = x.message()
+        v.push_bytes(d[bgit.pretty.skip_blank(d, 0)..d.len()])
+        args = [b"commit".to_vec(), m.o.get("-C") ?? (m.o.get("-c") ?? b"HEAD".to_vec())]
+    } else if merge is .Some(d) {
+        if squash is .Some(q) { v.push_bytes(q) }
+        has_cut = m.how == .Scissors && bgit.editor.cut_at(d, m.comment ?? '#') < d.len()
+        v.push_bytes(d)
+        args = [if squash.is_some() { b"squash".to_vec() } else { b"merge".to_vec() }]
+    } else if squash is .Some(d) { v.push_bytes(d); args = [b"squash".to_vec()] }
+    else if m.template is .Some(x) {
+        v.push_bytes(bgit.read_file(c.path(x)) catch { e => fail bgit.fault_io("could not read", x, e) })
+        args = [b"template".to_vec()]
+        plain = true
+    } else if m.whence == .Merge { args = [b"merge".to_vec()] } else if m.whence != .Usual { args = [b"commit".to_vec(), b"CHERRY_PICK_HEAD".to_vec()] }
+    if m.o.has("--squash") { args = [b"message".to_vec(), []] }
+    if !plain && m.how != .Verbatim { v = bgit.write.strip_space(v, .None) }
+    let sign = false
+    for x in m.o.got { if x.0 == "-s" { sign = true } else if x.0 == "--no-signoff" { sign = false } }
+    if sign { let who = m.committer.name.clone(); who.push_bytes(b" <"); who.push_bytes(m.committer.mail); who.push('>'); bgit.editor.sign_off(mut v, who, false, m.comment ?? '#') }
+    let _ = s
+    (v, args, has_cut)
+}
+
+/// The comments below the message: what is expected, who the author is, and the status.
+priv fn Making.advice(m: Making, p: Place, has_cut: bool, mut out: std.bytes.Bytes) fails { bgit.Fault } {
+    let k = bgit.report.Style { comment: .Some(m.comment ?? '#'), hints: false }
+    let ch = t([m.comment ?? '#'])
+    let cut: Vec<u8> = []
+    if m.how == .Scissors && !has_cut { bgit.editor.cut_line(mut cut, m.comment ?? '#') }
+    if m.whence != .Usual {
+        out.push_bytes(cut)
+        k.line(mut out, "", "\nIt looks like you may be committing a ${if m.whence == .Merge { "merge" } else { "cherry-pick" }}.\nIf this is not correct, please run\n\tgit update-ref -d ${if m.whence == .Merge { "MERGE_HEAD" } else { "CHERRY_PICK_HEAD" }}\nand try again.\n")
+    }
+    out.push_byte('\n')
+    let empty = m.o.has("--allow-empty-message")
+    if m.how == .Strip { k.text(mut out, std.bytes.of_str("Please enter the commit message for your changes. Lines starting\nwith '$ch' will be ignored${if empty { ".\n" } else { ", and an empty message aborts the commit.\n" }}")) }
+    else if m.how == .Scissors { if m.whence == .Usual { out.push_bytes(cut) } }
+    else { k.text(mut out, std.bytes.of_str("Please enter the commit message for your changes. Lines starting\nwith '$ch' will be kept; you may remove them yourself if you want to.\n${if empty { "" } else { "An empty message aborts the commit.\n" }}")) }
+    let first = true
+    if !m.author.name.eq(m.committer.name) || !m.author.mail.eq(m.committer.mail) { k.line(mut out, "", "\nAuthor:    ${t(m.author.name)} <${t(m.author.mail)}>"); first = false }
+    if m.dated { k.line(mut out, "", "${if first { "\n" } else { "" }}Date:      ${bgit.pretty.plain_date(m.author.time ?? 0, m.author.zone.to_i64())}") }
+    k.line(mut out, "", "")
+    let _ = p
+}
+
+/// commit [-a | -i | -o] [-q] [-v] [-s] [--amend] [-m TEXT... | -F FILE | -C COMMIT | -c COMMIT | --fixup=[amend:|reword:]COMMIT | --squash=COMMIT] [-e]
+/// [--author=WHO] [--date=DATE] [--reset-author] [--cleanup=MODE] [-t FILE] [--allow-empty] [-n] [--dry-run] [PATHSPEC...]
+fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, COMMIT)?
+    let p = Place.open(c)?
+    let w = p.files()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let m = Making.of(p, o, mut s, mut g, f)?
+    let git = m.git.clone()
+    let only = o.has("-o") || (o.words.len() > 0 && !o.has("-i"))
+    let fix = o.has("--fixup") && !(o.get("--fixup") ?? []).any({ x => x == ':' })
+    let empty = o.has("--allow-empty") || (o.has("--fixup") && !fix)
+    if o.words.len() == 0 && (o.has("-i") || (o.has("-o") && !empty && (!m.amend || o.has("--fixup")))) { fail bgit.fault("No paths with --include/--only does not make sense.") }
+    let form: Option<Form> = .None
+    for x in o.got { if x.0 == "--short" { form = .Some(.Short) } else if x.0 == "--porcelain" { form = .Some(.Porcelain) } else if x.0 == "--long" { form = .Some(.Long) } }
+    if o.has("-z") { if form.is_none() { form = .Some(.Porcelain) } else if form == .Some(.Long) { fail bgit.fault("options '--long' and '-z' cannot be used together") } }
+    let dry = o.has("--dry-run") || form.is_some()
+    if only && m.whence != .Usual { fail bgit.fault("cannot do a partial commit during a ${if m.whence == .Merge { "merge" } else if m.whence == .Pick { "cherry-pick" } else { "rebase" }}.") }
+    let base: Option<[u8; 20]> = match m.head { .Some(h) => .Some(bgit.write.Commit.parse(s.read(f, h, bgit.COMMIT)?)?.tree()?), .None => .None }
+
+    // The index that is committed. As it is, it is saved at once, even if the commit then comes to nothing. Else it waits under its lock, and
+    // what looks at it before sees a copy: of all, or with paths of HEAD with these paths.
+    let partial = only || (o.has("--fixup") && !fix && bgit.starts(o.get("--fixup") ?? [], 0, b"reword"))
+    let waits = partial || o.has("-a") || (o.has("-i") && o.words.len() > 0)
+    let name = if waits { "next-index-${std.os.current_pid()}.lock" } else { "index" }
+    let side = bgit.join(git, name)
+    let e = bgit.write.Edit.open(git, w.set.index_version)?
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let unknown: Vec<Vec<u8>> = []
+    let sees = bgit.write.Index.new(w.set.index_version)
+    let r = try {
+        let specs = p.specs(o.words, false)?
+        if waits && !partial { if o.has("-a") { bgit.write.add_tracked(mut w, mut e.ix, mut s, f, mut v, [])? } else { let q = p.specs(o.words, false)?; bgit.write.add_named(mut w, mut e.ix, mut s, f, mut v, mut q)? } }
+        if partial {
+            // No paths at all: what HEAD has, whatever stands in the index.
+            if o.words.len() > 0 { unknown = bgit.write.take_paths(mut w, mut e.ix, mut s, f, mut v, base, mut specs)?.1 }
+            if unknown.len() == 0 {
+                sees = bgit.write.read_tree(mut s, f, base ?? bgit.write.EMPTY_TREE, w.set.index_version)?
+                let again = p.specs(o.words, false)?
+                let some = o.words.len() > 0
+                // Files that are new in the index count here, too.
+                for x in e.ix.entries { let q = e.ix.path(x).to_vec(); if some && x.stage == 0 && !x.skip && again.matches(q, false, .None) { bgit.write.update_path(mut w, mut sees, mut s, f, mut v, q, true, true, true)? } }
+                for x in sees.entries.clone() { let q = sees.path(x).to_vec(); if some && again.matches(q, false, .None) && !e.ix.find(q, 0).1 { let _ = sees.remove(q) } }
+            }
+        }
+        if unknown.len() == 0 && !(dry && e.ix.unmerged().is_some()) { let _ = bgit.write.commit_tree_of(mut w, mut e.ix, mut s, f, mut v)? }
+        if partial && unknown.len() == 0 { sees.refresh_with(mut w, mut s, f, mut v)? }
+        if waits && unknown.len() == 0 { put_file(side, if partial { sees.write(w.set.skip_hash)? } else { e.ix.write(w.set.skip_hash)? })? }
+    }
+    bgit.attr.Converter.close(move v)
+    c.tell(mut w.notes)
+    if unknown.len() > 0 { bgit.write.Edit.abort(move e); for x in unknown { c.err.push_str("error: pathspec '${t(x)}' did not match any file(s) known to git\n") }; return 1 }
+    if r is .Err(x) {
+        // git names the conflicts before it gives up.
+        let last: Vec<u8> = []
+        if x.msg.contains("unmerged files") { for y in e.ix.entries { if y.stage != 0 && !e.ix.path(y).eq(last) { last = e.ix.path(y).to_vec(); c.out.push_str("U\t"); c.out.push_bytes(last); c.out.push_byte('\n') } } }
+        bgit.write.Edit.abort(move e)
+        std.os.unlink_bytes_quiet(bgit.join(git, if waits { name } else { "next-index-0" }))
+        if x.msg.contains("unmerged files") {
+            c.err.push_str("error: Committing is not possible because you have unmerged files.\n")
+            if p.cfg.bool(b"advice.resolveconflict")? ?? true { c.err.push_str("hint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\n") }
+            fail bgit.fault("Exiting because of an unresolved conflict.")
+        }
+        fail x.clone()
+    }
+    if dry {
+        bgit.write.Edit.abort(move e)
+        let r2 = try dry_run(mut c, p, mut w, mut s, mut g, f, m, form ?? .Long, if waits { .Some(side.clone()) } else { .None })
+        if waits { std.os.unlink_bytes_quiet(side) }
+        return match r2 { .Ok(yes) => if yes { 0 } else { 1 }, .Err(x) => fail x }
+    }
+    let h = p.hooked() catch { x => { bgit.write.Edit.abort(move e); if waits { std.os.unlink_bytes_quiet(side) }; fail x } }
+    let held: Option<bgit.write.Edit> = if waits { .Some(move e) } else { c.save_index(p, move e, .Some(w.clone()), w.set.skip_hash, mut s, f)?; .None }
+    let done = try commit_rest(mut c, p, mut w, mut s, mut g, mut f, m, mut h, name, empty)
+    if move held is .Some(e2) {
+        // A hook may have changed the copy.
+        if done.is_ok() && !partial { let now: Option<Vec<u8>> = bgit.read_optional(side) catch { _ => .None }; if (try bgit.write.Index.parse(now ?? [])) is .Ok(x) { e2.ix = x.clone(); e2.ix.changed = true } }
+        std.os.unlink_bytes_quiet(side)
+        if done.is_err() { bgit.write.Edit.abort(move e2) } else { c.save_index(p, move e2, .Some(w.clone()), w.set.skip_hash, mut s, f)? }
+    }
+    let id: [u8; 20] = match done {
+        .Ok(x) => x,
+        .Err(x) => {
+            if x.msg.is_empty() { return 1 }
+            if x.msg.starts_with("Aborting commit") { c.err.push_str("${x.msg}\n"); return 1 }
+            fail x
+        },
+    }
+    let text = bgit.write.Commit.parse(s.read(f, id, bgit.COMMIT)?)?.message()
+    let note = bgit.write.note_for(git, m.head, m.amend, text)
+    let action = env("GIT_REFLOG_ACTION")
+    if action.len() > 0 { let colon = std.bytes.find_byte(note, 0, note.len(), ':'); action.push_bytes(note[colon..note.len()]); note = action }
+    let refs = p.refs()?
+    // What the hook refuses is told as it is.
+    c.change(p, mut refs, [bgit.refs.Edit.set(b"HEAD", id, match m.head { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing })], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: .Some(note) }, mut s.odb, f, mut s.cache)?
+    bgit.write.clear_state(git)
+    rerere_after(mut c, p)?
+    let _ = c.hook(mut h, "post-commit", [], hook_env(p, m, "index", m.edit)?)?
+    if m.amend && !o.has("--no-post-rewrite") {
+        if p.cfg.has(b"notes.rewriteref") || env("GIT_NOTES_REWRITE_REF").len() > 0 { c.err.push_str("warning: unsupported: notes.rewriteRef, the notes were not copied\n") }
+        if h.has("post-rewrite") { c.say()?; let _ = h.run("post-rewrite", [b"amend".to_vec()], std.bytes.of_str("${bgit.hex(m.head ?? id)} ${bgit.hex(id)}\n"), hook_env(p, m, "index", m.edit)?)?; c.tell(mut h.notes) }
+    }
+    if !o.has("-q") { summary(mut c, p, id, m.head.is_none(), m.dated)? }
+    autostash_after(mut c, p)?
+    0
+}
+priv fn hook_env(p: Place, m: Making, index: str, edited: bool) -> Vec<(str, Vec<u8>)> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let v: Vec<(str, Vec<u8>)> = [("GIT_AUTHOR_NAME", m.author.name.clone()), ("GIT_AUTHOR_EMAIL", m.author.mail.clone()), ("GIT_AUTHOR_DATE", moment(m.author)?), ("GIT_INDEX_FILE", seen_as(p, index)?)]
+    if !edited { v.push(("GIT_EDITOR", b":".to_vec())) }
+    v
+}
+/// The report that a commit tells, of the index at `index`.
+priv fn commit_request(p: Place, m: Making, form: Form, index: Option<Vec<u8>>, mut s: bgit.write.Store, f: bgit.Files) -> Request needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let q = Request.of(p, m.o, form)?
+    q.options.index = index.clone()
+    if m.verbose > 0 { q.options.details = true }
+    q.verbose = m.verbose
+    if m.amend { if m.head is .Some(h) { let up = bgit.write.Commit.parse(s.read(f, h, bgit.COMMIT)?)?.parents()?; q.options.base = .Some(if up.len() > 0 { .Some(up[0]) } else { .None }) } }
+    q
+}
+priv fn commit_style(p: Place, m: Making, form: Form) -> bgit.report.Style needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let k = status_style(p, m.o, form == .Long || form == .Short)?
+    if form == .Porcelain { k.folder = [] }
+    k.template = true
+    k.amend = m.amend
+    k
+}
+priv fn dry_run(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, m: Making, form: Form, index: Option<Vec<u8>>) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let q = commit_request(p, m, form, index, mut s, f)?
+    write_status(mut c, p, mut w, mut s, mut g, f, q, commit_style(p, m, form)?, m.o, form, form != .Porcelain && !m.o.has("-z"))?
+}
+
+/// The hooks, the message and the commit. An empty Fault is a stop that has been explained. `name` is the index that hooks see.
+priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, mut f: bgit.Files, given: Making, mut h: bgit.hooks.Hooks, name: str, empty: bool) -> [u8; 20] needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { bgit.Fault } {
+    let m = given.clone()
+    let git = m.git.clone()
+    let at = bgit.join(git, name)
+    let index: Option<Vec<u8>> = if name == "index" { .None } else { .Some(at.clone()) }
+    let ix = bgit.write.Index.parse(bgit.read_optional(at)? ?? []) catch { _ => bgit.write.Index.new(w.set.index_version) }
+    let first = bgit.write.write_tree(mut ix, mut s, f)?
+    let more = hook_env(p, m, name, m.edit)?
+    if !m.o.has("-n") && h.find("pre-commit").is_some() { if c.hook(mut h, "pre-commit", [], more)? != 0 { fail bgit.fault("") } }
+
+    if p.cfg.string(b"core.commentchar")? is .Some(x) { if !bgit.config.lower(x).eq(b"auto") { m.comment = .Some(bgit.editor.comment_char(p.cfg, [])?) } }
+    let (text, args, has_cut) = m.start(mut c, mut s, mut g, f)?
+    if m.comment.is_none() { m.comment = .Some(bgit.editor.comment_char(p.cfg, text)?) }
+    let mark = m.comment ?? '#'
+    let file = bgit.join(git, "COMMIT_EDITMSG")
+    let parents: Vec<[u8; 20]> = []
+    if m.head is .Some(x) { parents = if m.amend { bgit.write.Commit.parse(s.read(f, x, bgit.COMMIT)?)?.parents()? } else { bgit.write.parents_of_merge(w, mut s, mut f, x)? } }
+    let before: Option<[u8; 20]> = if m.amend { if parents.len() > 0 { .Some(parents[0]) } else { .None } } else { m.head }
+    let ready = false
+    let told = false
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(text)
+    let status = p.cfg.bool(b"commit.status")? ?? true
+    for x in m.o.got { if x.0 == "--status" { status = true } else if x.0 == "--no-status" { status = false } }
+    if m.edit && status {
+        m.advice(p, has_cut, mut b)?
+        let q = commit_request(p, m, .Long, index.clone(), mut s, f)?
+        let r = bgit.report.collect(p.repo, mut w, mut s, mut g, f, q.options)?
+        let k = commit_style(p, m, .Porcelain)?
+        k.folder = if p.cfg.bool(b"status.relativepaths")? ?? true { p.prefix.clone() } else { [] }
+        k.hints = false
+        k.quiet = true
+        k.comment = .Some(mark)
+        if p.cfg.bool(b"status.showstash")? ?? false { k.stash = .Some(stashes(p)?) }
+        k.quick = !(p.cfg.bool(b"status.aheadbehind")? ?? true)
+        for x in m.o.got { if x.0 == "--ahead-behind" { k.quick = false } else if x.0 == "--no-ahead-behind" { k.quick = true } }
+        let where_ = standing(p, mut g, f, true, k.quick)?
+        r.long(k, where_, m.whence == .Usual, mut g, f, mut b)?
+        ready = r.committable(where_.state.merge)
+        if m.verbose > 0 { verbose(mut b, p, mut w, mut s, mut g, f, r, ready, k, m.verbose > 1, m.verbose > 1 && r.changed_later(), true)? }
+        r.closing(k, where_.state.merge, mut b)
+        told = true
+    }
+    if !told {
+        // Submodules and files that only have a name don't count.
+        ready = if before is .Some(x) { bgit.write.Commit.parse(s.read(f, x, bgit.COMMIT)?)?.tree()? != first } else { ix.entries.any({ x => !x.ita }) }
+    }
+    put_file(file, b.view_of())?
+    if !ready && m.whence != .Merge && !empty && !(m.amend && parents.len() > 1) {
+        let q = commit_request(p, m, .Long, index, mut s, f)?
+        let _ = write_status(mut c, p, mut w, mut s, mut g, f, q, commit_style(p, m, .Long)?, m.o, .Long, true)?
+        if m.amend { c.err.push_str("You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".\n") }
+        else if m.whence != .Usual { c.err.push_str("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n${if m.whence == .Pick { "Otherwise, please use 'git cherry-pick --skip'\n" } else { "Otherwise, please use 'git rebase --skip'\n" }}") }
+        fail bgit.fault("")
+    }
+    let now = bgit.write.Index.parse(bgit.read_optional(at)? ?? []) catch { _ => bgit.write.Index.new(w.set.index_version) }
+    let tree = bgit.write.write_tree(mut now, mut s, f)?
+
+    let word = seen_as(p, "COMMIT_EDITMSG")?
+    let list: Vec<Vec<u8>> = [word.clone()]
+    for x in args { list.push(x.clone()) }
+    if c.hook(mut h, "prepare-commit-msg", list, more)? != 0 { fail bgit.fault("") }
+    if m.edit {
+        let done = try c.edit(p, bgit.editor.command(p.cfg)?, file, more)
+        if done is .Err(x) { c.err.push_str("error: ${x.msg}\nPlease supply the message using either -m or -F option.\n"); fail bgit.fault("") }
+    }
+    if !m.o.has("-n") { if c.hook(mut h, "commit-msg", [word], more)? != 0 { fail bgit.fault("") } }
+    let last = bgit.editor.clean(bgit.read_file(file) catch { x => fail bgit.fault_io("could not read commit message", file, x) }, m.how, mark, m.verbose > 0)
+    if !m.o.has("--allow-empty-message") {
+        if bgit.editor.is_empty(last, m.how) { fail bgit.fault("Aborting commit due to empty commit message.") }
+        if m.template is .Some(x) { let y = bgit.read_optional(c.path(x))? ?? []; if bgit.editor.untouched(last, y, m.how, mark) { fail bgit.fault("Aborting commit; you did not edit the message.") } }
+        if m.o.has("--fixup") && bgit.starts(last, 0, b"amend! ") { let k = std.bytes.find(last, 0, last.len(), b"\n\n"); if bgit.editor.is_empty(last[k..last.len()], m.how) { fail bgit.fault("Aborting commit due to empty commit message body.") } }
+    }
+    let n = bgit.write.NewCommit { tree, parents, author: m.author.clone(), committer: m.committer.clone(), encoding: p.cfg.string(b"i18n.commitencoding")? ?? [], message: last }
+    if m.amend { if m.head is .Some(x) {
+        // What else stood in the header stays, but for the signature.
+        for y in bgit.write.Commit.parse(s.read(f, x, bgit.COMMIT)?)?.rec.headers { if !["tree", "parent", "author", "committer", "encoding", "gpgsig", "gpgsig-sha256"].any({ q => std.bytes.eq(y.key, q) }) { n.extra.push(y.clone()) } }
+    } } else if m.whence == .Merge { n.extra = bgit.sign.merge_headers(git, mut s, f)? }
+    let .Some(d) = c.sign_commit(p, n.write()?, signing(p, m.o)?)? else { fail bgit.fault("failed to write commit object") }
+    s.write(f, bgit.COMMIT, d)?
+}

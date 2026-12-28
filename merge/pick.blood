@@ -1,0 +1,466 @@
+/// Applying one commit, or its reverse, to HEAD, and making commits.
+namespace bgit.merge
+
+/// Which command drives the picking.
+@derive(Copy, Eq, Show)
+pub enum Action { Pick, Revert, Rebase }
+pub fn Action.name(a: Action) -> str { match a { .Pick => "cherry-pick", .Revert => "revert", .Rebase => "rebase" } }
+
+pub struct PickOptions {
+    pub action: Action = .Pick, pub no_commit: bool = false, pub edit: Option<bool> = .None,
+    pub allow_empty: bool = false, pub allow_empty_message: bool = false, pub keep_redundant: bool = false, pub drop_redundant: bool = false,
+    pub sign_off: bool = false, pub origin: bool = false, pub allow_ff: bool = false, pub mainline: u64 = 0,
+    /// Strategy options (`-X`), and how to clean messages if that was said.
+    pub xopts: Vec<Vec<u8>> = [], pub strategy: Option<Vec<u8>> = .None, pub cleanup: Option<bgit.write.Cleanup> = .None,
+    pub quiet: bool = false, pub verbose: bool = false,
+    /// Whether what is resolved as recorded goes to the index; `None` leaves that to the configuration.
+    pub rerere: Option<bool> = .None,
+    /// Whether commits are signed, and with which key; empty for the usual one.
+    pub sign: Option<Vec<u8>> = .None,
+    /// For `rebase --root`: the empty commit that stands for no commit at all.
+    pub squash_onto: Option<[u8; 20]> = .None, pub reschedule: bool = false,
+    fixups: Vec<u8> = [], fixup_count: u64 = 0,
+    /// The start of the reflog message of the last step.
+    note: str = "",
+}
+pub fn cleanup_named(v: [u8]) -> bgit.write.Cleanup fails { bgit.Fault } {
+    if v.eq(b"verbatim") { .Verbatim } else if v.eq(b"whitespace") { .Whitespace } else if v.eq(b"strip") || v.eq(b"default") { .Strip } else if v.eq(b"scissors") { fail bgit.fault("unsupported: --cleanup=scissors") } else { fail bgit.fault("Invalid cleanup mode ${bgit.text(v)}") }
+}
+
+/// The commands of a todo list that are supported.
+@derive(Copy, Eq, Show)
+pub enum Cmd { Pick, Revert, Edit, Reword, Fixup, Squash, Exec, Break, Label, Reset, Merge, UpdateRef, Noop, Drop, Comment }
+fn Cmd.name(c: Cmd) -> str { match c { .Pick => "pick", .Revert => "revert", .Edit => "edit", .Reword => "reword", .Fixup => "fixup", .Squash => "squash", .Exec => "exec", .Break => "break", .Label => "label", .Reset => "reset", .Merge => "merge", .UpdateRef => "update-ref", .Noop => "noop", .Drop => "drop", .Comment => "" } }
+fn Cmd.letter(c: Cmd) -> str { match c { .Pick => "p", .Edit => "e", .Reword => "r", .Fixup => "f", .Squash => "s", .Exec => "x", .Break => "b", .Label => "l", .Reset => "t", .Merge => "m", .UpdateRef => "u", .Drop => "d", _ => "" } }
+fn Cmd.melds(c: Cmd) -> bool { c == .Fixup || c == .Squash }
+fn Cmd.idle(c: Cmd) -> bool { c == .Noop || c == .Drop || c == .Comment }
+
+/// Refuses to go on with conflicts in the index; `what` is "Merging" or the like.
+fn Work.error_unmerged(mut k: Work, what: str) {
+    k.err("error: $what is not possible because you have unmerged files.\n")
+    if k.advises("resolveconflict") { k.hint("Fix them up in the work tree, and then use 'git add/rm <file>'\nas appropriate to mark resolution and make a commit.") }
+}
+fn Work.advises(k: Work, name: str) -> bool { k.t.cfg.bool(std.bytes.of_str("advice.$name")) catch { _ => .None } ?? true }
+/// Refuses to apply a commit on top of what is in the index: conflicts, or changes that are not in HEAD.
+fn Work.error_dirty(mut k: Work, a: Action, ix: bgit.write.Index) {
+    if ix.unmerged().is_some() { k.error_unmerged(match a { .Pick => "Cherry-picking", .Revert => "Reverting", .Rebase => "Rebasing" }); return }
+    k.err("error: your local changes would be overwritten by ${a.name()}.\n")
+    if k.advises("commitbeforemerge") { k.hint("commit your changes or stash them to proceed.") }
+}
+
+/// The name for reflogs: GIT_REFLOG_ACTION, or the command.
+fn Work.action(k: Work, a: str) -> str { if k.t.action is .Some(x) { bgit.text(x) } else { a.clone() } }
+
+const NOT_SIGNED: str = "failed to write commit object"
+/// Writes a commit object with these texts as they are, signed if `sign` has a key. Fails with `NOT_SIGNED`, with the reasons told, if that is not possible.
+fn Work.make(mut k: Work, tree: [u8; 20], parents: Vec<[u8; 20]>, author: [u8], extra: Vec<bgit.write.Header>, message: [u8], sign: Option<Vec<u8>>) -> [u8; 20] needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if std.bytes.find_byte(message, 0, message.len(), 0) < message.len() { fail bgit.fault("a NUL byte in commit log message not allowed.") }
+    let r = bgit.write.Record { headers: [], body: .Some(message.to_vec()), open: false }
+    r.add(b"tree", std.bytes.of_str(bgit.hex(tree)))
+    for p in parents { r.add(b"parent", std.bytes.of_str(bgit.hex(p))) }
+    r.add(b"author", author)
+    r.add(b"committer", bgit.refs.committer(k.t.cfg)?)
+    for h in extra { r.headers.push(h.clone()) }
+    let d = r.write()
+    if sign is .Some(key) {
+        let t = bgit.sign.Tool.of(k.t.repo, k.t.cfg)?
+        let x = try t.sign_commit(d, if key.len() > 0 { .Some(key.clone()) } else { .None })
+        k.put(true, t.told.clone())
+        let .Some(y) = x? else { fail bgit.fault(NOT_SIGNED) }
+        d = y
+    }
+    k.w.s.write(k.w.f, bgit.COMMIT, d)?
+}
+/// The signature that `git commit` would make without being told.
+fn Work.usual_sign(k: Work) -> Option<Vec<u8>> fails { bgit.Fault } { bgit.sign.wanted(k.t.cfg, [])? }
+fn first_line(d: [u8]) -> [u8] { d[0..std.bytes.find_byte(d, 0, d.len(), '\n')] }
+fn Work.move_head(mut k: Work, old: Option<[u8; 20]>, new: [u8; 20], note: str, message: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let n = std.bytes.of_str(note)
+    if message.len() > 0 { n.push_bytes(b": "); n.push_bytes(first_line(message)) }
+    k.apply([bgit.refs.Edit.set(b"HEAD", new, match old { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing })], n)?
+}
+
+/// How a commit is to be made. The message comes from `message` or else from MERGE_MSG, the author from `author`, the commit that is amended or
+/// picked, or the user. `source` is what prepare-commit-msg is told about the message. `inner` is for commits that a command makes by itself: fewer
+/// hooks, errors in its own name, and AUTO_MERGE stays. `quiet` leaves out the summary, and without `dated` it does not
+/// have the date of a given author.
+struct Committing {
+    message: Option<Vec<u8>>, edit: bool, cleanup: bgit.write.Cleanup, sign: Option<Vec<u8>>, amend: bool = false, allow_empty: bool = false, allow_empty_message: bool = false,
+    author: Option<Vec<u8>> = .None, note: Option<str> = .None, verify: bool = false, source: str = "merge", inner: bool = false, quiet: bool = false, dated: bool = true, parents: Option<Vec<[u8; 20]>> = .None,
+}
+/// The exit status for a commit that `inner` could not make: the reason is told, and the step can be tried again.
+const NOT_MADE: i32 = -1
+
+/// Makes a commit of the index. The result is 0, or the exit status that `git commit` has if there is none; the reasons are told.
+fn Work.git_commit(mut k: Work, o: Committing) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let ix = bgit.write.read_index(k.t.repo.git_dir, k.t.w.set.index_version)?
+    if ix.unmerged().is_some() {
+        for p in bgit.worktree.unmerged_paths(ix) { k.put(false, say("U\t").b(p).t("\n").v.clone()) }
+        k.error_unmerged("Committing")
+        fail bgit.fault("Exiting because of an unresolved conflict.")
+    }
+    let head = k.id(b"HEAD")?
+    let old: Option<Item> = if o.amend { if head is .Some(h) { .Some(k.load(h)?) } else { fail bgit.fault("You have nothing to amend.") } } else { .None }
+    let merging = !o.amend && o.parents.is_none() && k.has("MERGE_HEAD")
+    let picked: Option<[u8; 20]> = if o.inner { .None } else { k.id(b"CHERRY_PICK_HEAD")? }
+    let author = o.author.clone()
+    if author.is_none() { if old is .Some(c) { author = c.author.clone() } else if picked is .Some(x) { author = k.load(x)?.author } }
+    // Hooks of commands that work by themselves see the environment as it is.
+    let who = k.author.clone()
+    if author is .Some(a) { who = a.clone() }
+    let more = k.around(o.edit, if o.inner { .None } else { .Some(who.clone()) })?
+    if o.verify { if k.hook("pre-commit", [], b"", more)? != 0 { return 1 } }
+    let tree = k.save_tree()?
+    let parents: Vec<[u8; 20]> = if o.parents is .Some(p) { p.clone() } else if old is .Some(c) { c.parents.clone() } else if head is .Some(h) { [h] } else { [] }
+    if merging { parents = k.merge_parents(parents)? }
+    if !o.allow_empty && parents.len() <= 1 && !merging && tree == k.tree(if parents.len() > 0 { .Some(parents[0]) } else { .None })? {
+        if o.amend {
+            k.err("You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".\n")
+            k.log.push(Line.Status)
+        } else { k.tell_empty(picked.is_some()) }
+        return 1
+    }
+    let text = o.message ?? (k.read("MERGE_MSG")? ?? [])
+    let .Some(message) = k.final_message(o, text, more)? else { return if o.inner { NOT_MADE } else { 1 } }
+    // Only `git commit` looks at this; picks that make their commits themselves take any message.
+    if !o.inner && !o.allow_empty_message && bgit.write.message_is_empty(message, o.cleanup) { k.err("Aborting commit due to empty commit message.\n"); return 1 }
+    let extra: Vec<bgit.write.Header> = if old is .Some(c) { k.extra_headers(c.id)? } else if merging { bgit.sign.merge_headers(k.t.repo.git_dir, mut k.w.s, k.w.f)? } else { [] }
+    let made = try k.make(tree, parents, who, extra, message, o.sign.clone())
+    let id: [u8; 20] = match made {
+        .Ok(x) => x,
+        .Err(e) => { if e.msg != NOT_SIGNED || !o.inner { fail e.clone() }; k.err("error: $NOT_SIGNED\n"); return NOT_MADE },
+    }
+    let note = o.note ?? k.action(if head.is_none() { "commit (initial)" } else if o.amend { "commit (amend)" } else if merging { "commit (merge)" } else if picked.is_some() { "commit (cherry-pick)" } else { "commit" })
+    let branch = k.t.head()?.branch
+    k.move_head(head, id, if message.len() == 0 { "$note:" } else { note }, message)?
+    if !o.inner {
+        k.rerere(.None)?
+        let records = k.read("MERGE_RR")?
+        k.t.clear_state()
+        if records is .Some(d) { k.write("MERGE_RR", d)? }
+    }
+    k.after_commit(if o.amend { head } else { .None }, id, more)?
+    if !o.quiet { k.log.push(Line.Commit { id, root: parents.len() == 0, dated: o.amend || picked.is_some() || o.inner || (o.dated && o.author.is_some()), branch }) }
+    if merging { k.apply_autostash()? }
+    0
+}
+/// The message as hooks and editor leave it, cleaned up. `None`, with the reasons told, if one of them did not agree.
+priv fn Work.final_message(mut k: Work, o: Committing, given: [u8], more: Vec<(str, Vec<u8>)>) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let before = if o.inner { bgit.write.clean_message(given, o.cleanup) } else { given.to_vec() }
+    let wanted = o.edit || k.has_hook("prepare-commit-msg") || (o.verify && k.has_hook("commit-msg"))
+    if !wanted && o.inner { return .Some(before) }
+    let file = "COMMIT_EDITMSG"
+    let v = before.clone()
+    if v.len() > 0 && v[v.len() - 1] != '\n' { v.push('\n') }
+    // Where comments stay in the message, no advice goes into it.
+    if o.edit && o.cleanup == .Strip { v.push_bytes(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n") }
+    k.write(file, v)?
+    let args: Vec<Vec<u8>> = [k.seen(file)?]
+    for w in o.source.split(" ") { args.push(std.bytes.of_str(w)) }
+    if k.hook("prepare-commit-msg", args, b"", more)? != 0 { if o.inner { k.err("error: 'prepare-commit-msg' hook failed\n") }; return .None }
+    if o.edit {
+        let r = try k.edit(file, false)
+        if r is .Err(e) { if e.msg.starts_with("unsupported:") { fail e.clone() }; k.err("error: ${e.msg}\nPlease supply the message using either -m or -F option.\n"); return .None }
+    }
+    if o.verify { if k.hook("commit-msg", [k.seen(file)?], b"", more)? != 0 { return .None } }
+    .Some(bgit.write.clean_message(k.read(file)? ?? [], o.cleanup))
+}
+priv fn Work.has_hook(k: Work, name: str) -> bool needs { std.os.Libc } { if k.t.hooks is .Some(h) { h.has(name) } else { true } }
+priv fn Work.tell_empty(mut k: Work, picking: bool) {
+    if picking {
+        k.err("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'\n")
+    }
+    k.log.push(Line.Status)
+}
+/// The parents of a merge in progress. Those that others contain are left out unless it is a `--no-ff` merge.
+fn Work.merge_parents(mut k: Work, move v: Vec<[u8; 20]>) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = k.read("MERGE_HEAD")? ?? []
+    let at: u64 = 0
+    while at < d.len() {
+        let id = bgit.parse_id(d, at) catch { _ => fail bgit.fault("could not read MERGE_HEAD") }
+        v.push(k.g.peel(k.f, id, bgit.COMMIT)? ?? id)
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+    }
+    if k.read("MERGE_MODE")? is .Some(m) { if m.eq(b"no-ff") { return v } }
+    k.independent(v)?
+}
+fn Work.independent(mut k: Work, v: Vec<[u8; 20]>) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let ns: Vec<u32> = []
+    for id in v { let n = k.g.commit(k.f, id)?; if !ns.contains(n) { ns.push(n) } }
+    let keep = k.g.independent(k.f, ns.clone())?
+    let out: Vec<[u8; 20]> = []
+    for n in ns { if keep.contains(n) { out.push(k.g.id_of(n)) } }
+    out
+}
+/// Headers that an amended commit keeps.
+priv fn Work.extra_headers(mut k: Work, id: [u8; 20]) -> Vec<bgit.write.Header> needs { std.os.Libc } fails { bgit.Fault } {
+    let c = bgit.write.Commit.parse(k.w.s.read(k.w.f, id, bgit.COMMIT)?)?
+    let out: Vec<bgit.write.Header> = []
+    for h in c.rec.headers {
+        let known = false
+        for n in ["tree", "parent", "author", "committer", "encoding", "gpgsig", "gpgsig-sha256"] { if std.bytes.eq(h.key, std.bytes.of_str(n)) { known = true } }
+        if !known { out.push(h.clone()) }
+    }
+    out
+}
+/// Writes the trees of the index and remembers them in it.
+fn Work.save_tree(mut k: Work) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let e = bgit.write.Edit.open(k.t.repo.git_dir, k.t.w.set.index_version)?
+    let r = try bgit.write.write_tree(mut e.ix, mut k.w.s, k.w.f)
+    match r {
+        .Ok(id) => { bgit.write.Edit.save(move e, .Some(k.t.w.clone()), k.t.w.set.skip_hash, mut k.w.s, k.w.f)?; id },
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
+    }
+}
+
+/// Applies the options for merges.
+fn Work.set_strategy(mut k: Work, o: PickOptions) fails { bgit.Fault } {
+    if o.strategy is .Some(s) { if !s.eq(b"ort") { fail bgit.fault("unsupported: the merge strategy ${bgit.text(s)}") } }
+    for x in o.xopts { if !k.m.o.strategy_option(x)? { fail bgit.fault("unknown strategy option: -X${bgit.text(x)}") } }
+}
+
+/// What a step of a sequence does; `last` says that no other `squash` or `fixup` follows.
+struct Step { cmd: Cmd, id: [u8; 20], last: bool = false }
+
+/// What came of a step. `Refused`: it could not even begin, or its commit could not be made, and it may be tried again. `Stopped` has the exit
+/// status of a commit that the user has to look at; `Dropped` is one that nothing was left of.
+@derive(Copy, Eq, Show)
+enum Fate { Done, Dropped, Conflict, Stopped { code: i32 }, Refused }
+
+/// Names what the index has in conflict, one line for each version, and no more than ten.
+fn Work.tell_stages(mut k: Work, ix: bgit.write.Index) {
+    let n: u64 = 0
+    for e in ix.entries {
+        if e.stage == 0 { continue }
+        if n == 10 { k.err("...\n"); return }
+        k.put(true, say("").b(ix.path(e)).t(": unmerged (${bgit.hex(e.id)})\n").v.clone())
+        n += 1
+    }
+}
+
+/// Where a commit is applied: HEAD, and the tree that counts as ours. `root` says that what is made there has no parent.
+@derive(Copy)
+priv struct Spot { head: Option<[u8; 20]>, tree: [u8; 20], root: bool }
+priv fn Work.place(mut k: Work, o: PickOptions) -> Option<Spot> needs { std.os.Libc } fails { bgit.Fault } {
+    let head = k.id(b"HEAD")?
+    let ix = bgit.write.read_index(k.t.repo.git_dir, k.t.w.set.index_version)?
+    let bad = ix.unmerged().is_some()
+    let tree = bgit.write.EMPTY_TREE
+    if !bad {
+        tree = k.tree(head)?
+        if o.no_commit || k.staged(ix, tree)?.len() > 0 { let there = k.save_tree()?; if !o.no_commit { bad = there != tree }; tree = there }
+    }
+    if bad && o.no_commit { k.tell_stages(ix); k.err("error: your index file is unmerged.\n"); return .None }
+    if bad { k.error_dirty(o.action, ix); return .None }
+    .Some(Spot { head, tree, root: head.is_none() || head == o.squash_onto })
+}
+
+/// The change to apply as two trees with the names for markers; `parent` is the commit that it is measured against.
+priv struct Change3 { parent: Option<[u8; 20]>, from: [u8; 20], to: [u8; 20], from_name: Vec<u8>, to_name: Vec<u8>, empty: bool }
+priv fn Work.change_of(mut k: Work, c: Item, back: bool, o: PickOptions) -> Option<Change3> needs { std.os.Libc } fails { bgit.Fault } {
+    let n = c.parents.len()
+    if n > 1 && o.mainline == 0 { k.err("error: commit ${bgit.hex(c.id)} is a merge but no -m option was given.\n"); return .None }
+    if n > 0 && o.mainline > n { k.err("error: commit ${bgit.hex(c.id)} does not have parent ${o.mainline}\n"); return .None }
+    let parent: Option<[u8; 20]> = if n == 0 { .None } else { .Some(c.parents[if o.mainline > 0 { o.mainline - 1 } else { 0 }]) }
+    let old = k.tree(parent)?
+    let name = say("${k.short(c.id)?} (").b(c.subject).t(")").v
+    let before = if parent.is_some() { say("parent of ").b(name).v } else { b"(empty tree)".to_vec() }
+    let empty = old == c.tree
+    .Some(if back { Change3 { parent, from: c.tree, to: old, from_name: name, to_name: before, empty } } else { Change3 { parent, from: old, to: c.tree, from_name: before, to_name: name, empty } })
+}
+
+/// Applies a commit and commits the result. `reread` is set if the user could change the todo list meanwhile.
+fn Work.pick(mut k: Work, step: Step, mut o: PickOptions, mut reread: bool) -> Fate needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(at) = k.place(o)? else { return .Refused }
+    let c = k.load(step.id)?
+    let .Some(d) = k.change_of(c, step.cmd == .Revert, o)? else { return .Refused }
+    let rebase = o.action == .Rebase
+    let back = step.cmd == .Revert
+    if rebase { k.write_author(c)? }
+    if step.cmd.melds() { return k.pick_into(step, c, d, at, mut o, mut reread)? }
+    if o.allow_ff && !back && (d.parent == at.head || (d.parent.is_none() && at.root)) {
+        if !k.go(if at.head.is_some() { .Some(at.tree) } else { .None }, c.tree, o.action.name())? { return .Refused }
+        k.move_head(at.head, c.id, "${k.action(o.action.name())}: fast-forward", b"")?
+        if rebase { o.note = "${k.action("rebase")} (${step.cmd.name()})" }
+        if step.cmd != .Reword { return .Done }
+        o.note = "${k.action("rebase")} (reword)"
+        reread = true
+        let r = k.git_commit(Committing { message: .Some(c.message.clone()), edit: true, cleanup: o.cleanup ?? .Strip, sign: o.sign.clone(), amend: true, allow_empty_message: true, note: .Some(o.note.clone()), verify: true, source: "commit HEAD" })?
+        return if r == 0 { .Done } else { .Stopped { code: r } }
+    }
+    let text = if back { revert_text(c, d.parent) } else { c.message.clone() }
+    if o.origin { text = with_origin(text, c.id) }
+    if o.sign_off { text = sign_off(text, k.committer_name()?, false) }
+    let .Some(r) = k.apply_change(d, at, o)? else { return .Refused }
+    let edit = step.cmd == .Reword || (o.edit ?? false)
+    let how = o.cleanup ?? (if edit { .Strip } else if o.origin || o.sign_off { .Whitespace } else { .Verbatim })
+    if !r.clean || o.no_commit {
+        // As it is: what is to be cleaned is cleaned when the user commits.
+        let v = text.clone()
+        if !r.clean { v.push_bytes(conflict_note(paths_of(r))) }
+        k.write("MERGE_MSG", v)?
+        if back { k.mark("REVERT_HEAD", c.id)? } else if o.action == .Pick && !o.no_commit { k.mark("CHERRY_PICK_HEAD", c.id)? }
+        if r.clean { return .Done }
+        if rebase && !back { k.announce(c, v)?; k.drop("CHERRY_PICK_HEAD") }
+        k.tell_conflict(c, back, o)?
+        return .Conflict
+    }
+    let keep = d.empty && o.allow_empty
+    if r.tree == at.tree && !keep {
+        if !d.empty && o.drop_redundant {
+            k.put(true, say("dropping ${bgit.hex(c.id)} ").b(c.subject).t(" -- patch contents already upstream\n").v.clone())
+            k.drop("AUTO_MERGE")
+            k.drop("MERGE_MSG")
+            return .Dropped
+        }
+        if !o.keep_redundant || d.empty { return k.stop_empty(c, back, text, o)? }
+        keep = true
+    }
+    if edit { k.write("MERGE_MSG", text)?; if o.action == .Pick { k.mark("CHERRY_PICK_HEAD", c.id)? }; reread = true } else if !back { k.announce(c, bgit.write.clean_message(text, how))? }
+    o.note = if rebase { "${k.action("rebase")} (${step.cmd.name()})" } else { k.action(o.action.name()) }
+    let n = k.git_commit(Committing {
+        message: .Some(text.clone()), edit, cleanup: how, sign: o.sign.clone(), allow_empty: keep, allow_empty_message: o.allow_empty_message, author: if back { .None } else { c.author.clone() },
+        note: .Some(o.note.clone()), source: if edit { "merge" } else { "message" }, inner: !edit, quiet: rebase && !edit, parents: .Some(if at.root { [] } else if at.head is .Some(h) { [h] } else { [] }),
+    })?
+    if n == NOT_MADE { k.write("MERGE_MSG", bgit.write.clean_message(text, how))?; if !back { k.mark("CHERRY_PICK_HEAD", c.id)? }; if rebase { k.mark("REBASE_HEAD", c.id)? }; return .Refused }
+    if n != 0 { return .Stopped { code: n } }
+    k.drop("MERGE_MSG")
+    k.drop("CHERRY_PICK_HEAD")
+    k.drop("REVERT_HEAD")
+    .Done
+}
+/// The merge that applies a change, put into index and files. `None`, with the reasons told, if something is in the way.
+priv fn Work.apply_change(mut k: Work, d: Change3, at: Spot, o: PickOptions) -> Option<Merged> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    // Each commit is merged for itself.
+    k.m.trees = .None
+    let x = try k.m.merge_trees(mut k.g, k.f, mut k.w, d.from, at.tree, d.to, [b"HEAD".to_vec(), d.from_name.clone(), d.to_name.clone()])
+    if x is .Err(e) { if e.msg == NO_MERGE { for l in std.mem.take(mut k.m.said) { k.put(l.0, l.1.clone()) }; k.err("error: $NO_MERGE\n"); return .None } }
+    let r = x?
+    if k.land(r, at.tree, o.action != .Rebase || !r.clean)? { .Some(r) } else { .None }
+}
+priv fn paths_of(r: Merged) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for x in r.conflicts { if v.len() == 0 || !v[v.len() - 1].eq(x.path) { v.push(x.path.clone()) } }
+    v
+}
+priv fn Work.tell_conflict(mut k: Work, c: Item, back: bool, o: PickOptions) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let name = o.action.name()
+    k.put(true, say("error: could not ${if back { "revert" } else { "apply" }} ${k.short(c.id)?}... ").b(c.subject).t("\n").v.clone())
+    if o.action == .Rebase { k.hint(RESOLVE) } else if o.no_commit { k.hint("after resolving the conflicts, mark the corrected paths\nwith 'git add <paths>' or 'git rm <paths>'") } else {
+        k.hint("After resolving the conflicts, mark them with\n\"git add/rm <pathspec>\", then run\n\"git $name --continue\".\nYou can instead skip this commit with \"git $name --skip\".\nTo abort and get back to the state before \"git $name\",\nrun \"git $name --abort\".")
+    }
+    k.rerere(o.rerere)?
+}
+/// A hook that watches refs learns which commit is applied; without one nobody would see the file.
+priv fn Work.announce(mut k: Work, c: Item, text: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if k.t.hooks is .Some(h) { if h.has("reference-transaction") { k.write("MERGE_MSG", text)?; k.mark("CHERRY_PICK_HEAD", c.id)? } }
+}
+/// A commit without a change that nobody asked to keep or to drop: the user decides.
+priv fn Work.stop_empty(mut k: Work, c: Item, back: bool, text: [u8], o: PickOptions) -> Fate needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.write("MERGE_MSG", text)?
+    // A pick that waits below a revert is told of as well.
+    if back { if k.has("CHERRY_PICK_HEAD") { k.tell_no_change(o) }; k.log.push(Line.Status) } else {
+        k.mark("CHERRY_PICK_HEAD", c.id)?
+        k.tell_no_change(o)
+        k.log.push(Line.Status)
+    }
+    .Stopped { code: 1 }
+}
+priv fn Work.tell_no_change(mut k: Work, o: PickOptions) { k.err("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git ${if o.action == .Rebase { "rebase" } else { "cherry-pick" }} --skip'\n") }
+
+/// `squash` and `fixup`: applies the commit and puts HEAD and the result together. The messages are collected in the files of the state; the last
+/// step of the chain makes the message of them.
+priv fn Work.pick_into(mut k: Work, step: Step, c: Item, d: Change3, at: Spot, mut o: PickOptions, mut reread: bool) -> Fate needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(h) = at.head else { fail bgit.fault("need a HEAD to fixup") }
+    let head = k.load(h)?
+    let text = k.collect(step, c, head, mut o)?
+    let edit = step.last && !k.has(ONLY_FIXUPS)
+    let .Some(r) = k.apply_change(d, at, o)? else { return .Refused }
+    if !r.clean || edit { k.write("MERGE_MSG", text)?; if edit { k.write("SQUASH_MSG", text)? } }
+    if !r.clean { k.write("rebase-merge/message", text)?; k.tell_conflict(c, false, o)?; return .Conflict }
+    if r.tree == at.tree && !d.empty && o.drop_redundant {
+        k.put(true, say("dropping ${bgit.hex(c.id)} ").b(c.subject).t(" -- patch contents already upstream\n").v.clone())
+        k.drop("AUTO_MERGE")
+        k.drop("MERGE_MSG")
+        return .Dropped
+    }
+    o.note = "${k.action("rebase")} (${step.cmd.name()})"
+    if edit { reread = true } else { k.announce(c, text)? }
+    let message = if step.last && !edit { k.read(ONLY_FIXUPS)? ?? head.message.clone() } else { text.clone() }
+    let how: bgit.write.Cleanup = if edit { o.cleanup ?? .Strip } else if step.last { o.cleanup ?? .Verbatim } else { .Verbatim }
+    let n = k.git_commit(Committing { message: .Some(message), edit, cleanup: how, sign: o.sign.clone(), amend: true, allow_empty: !step.last || r.tree == at.tree, allow_empty_message: true, note: .Some(o.note.clone()), source: "message", inner: !edit, quiet: !edit })?
+    if n == NOT_MADE { k.write("MERGE_MSG", c.message)?; k.mark("CHERRY_PICK_HEAD", c.id)?; k.mark("REBASE_HEAD", c.id)?; return .Refused }
+    if n != 0 { k.write("rebase-merge/message", text)?; return .Stopped { code: n } }
+    if edit { k.mark("REBASE_HEAD", c.id)? }
+    k.drop("CHERRY_PICK_HEAD")
+    k.drop("MERGE_MSG")
+    k.drop("SQUASH_MSG")
+    if step.last { k.end_chain(mut o) }
+    .Done
+}
+/// The files of a chain: all messages, that of HEAD as long as there is no `squash`, and the steps so far.
+const ALL_MESSAGES: str = "rebase-merge/message-squash"
+const ONLY_FIXUPS: str = "rebase-merge/message-fixup"
+const CHAIN: str = "rebase-merge/current-fixups"
+/// Notes one more step of a chain, and its message.
+priv fn Work.collect(mut k: Work, step: Step, c: Item, head: Item, mut o: PickOptions) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let first = o.fixup_count == 0
+    let text = if first { chain_start(head.message) } else { k.read(ALL_MESSAGES)? ?? (fail bgit.fault("could not read '${k.shown(ALL_MESSAGES)}'")) }
+    if step.cmd == .Squash { k.drop(ONLY_FIXUPS) } else if first { k.write(ONLY_FIXUPS, head.message)? }
+    text = chain_add(text, c.message, o.fixup_count + 2, step.cmd == .Squash)
+    k.write(ALL_MESSAGES, text)?
+    if o.fixups.len() > 0 { o.fixups.push('\n') }
+    o.fixups.push_bytes(std.bytes.of_str("${step.cmd.name()} ${bgit.hex(c.id)}"))
+    o.fixup_count += 1
+    k.write(CHAIN, o.fixups)?
+    text
+}
+fn Work.end_chain(k: Work, mut o: PickOptions) needs { std.os.Libc } {
+    for n in [ALL_MESSAGES, ONLY_FIXUPS, CHAIN] { k.drop(n) }
+    o.fixups = []
+    o.fixup_count = 0
+}
+
+fn Work.committer_name(k: Work) -> Vec<u8> needs { std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let l = bgit.refs.committer(k.t.cfg)?
+    let e = std.bytes.rfind_byte(l, '>') ?? (l.len() - 1)
+    l[0..e + 1].to_vec()
+}
+
+const RESOLVE: str = "Resolve all conflicts manually, mark them as resolved with\n\"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nYou can instead skip this commit: run \"git rebase --skip\".\nTo abort and get back to the state before \"git rebase\", run \"git rebase --abort\"."
+/// Notes where HEAD is after a step of `cherry-pick` or `revert`: `--abort` goes back only from there.
+fn Work.note_safety(mut k: Work) needs { std.os.Libc } fails { bgit.Fault } {
+    if k.has("sequencer") { k.write("sequencer/abort-safety", if k.id(b"HEAD")? is .Some(h) { std.bytes.of_str("${bgit.hex(h)}\n") } else { Vec<u8>.new() })? }
+}
+
+priv fn put_quoted(mut v: Vec<u8>, d: [u8]) { for c in d { if c == '\'' { v.push_bytes(b"'\\''") } else { v.push(c) } } }
+/// Keeps the author of a commit for the time when the user has resolved its conflicts: three lines for a shell.
+fn Work.write_author(k: Work, c: Item) needs { std.os.Libc } fails { bgit.Fault } { if c.author is .Some(l) { k.write_author_line(l, "commit ${bgit.hex(c.id)}")? } }
+fn Work.write_author_line(k: Work, l: [u8], of: str) needs { std.os.Libc } fails { bgit.Fault } {
+    let a = std.bytes.find(l, 0, l.len(), b" <")
+    let b = std.bytes.rfind_byte(l, '>') ?? l.len()
+    if a + 2 > b || b + 2 > l.len() { fail bgit.fault("the author of $of is damaged") }
+    let v: Vec<u8> = []
+    for x in [("NAME", l[0..a].to_vec()), ("EMAIL", l[a + 2..b].to_vec()), ("DATE", say("@").b(l[b + 2..l.len()]).v)] { v.push_bytes(std.bytes.of_str("GIT_AUTHOR_${x.0}='")); put_quoted(mut v, x.1); v.push_bytes(b"'\n") }
+    k.write("rebase-merge/author-script", v)?
+}
+/// The author that `write_author` or git kept.
+fn Work.read_author(k: Work) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = k.read("rebase-merge/author-script")? else { return .None }
+    let parts: Vec<Vec<u8>> = [[], [], []]
+    let seen: u64 = 0
+    for l in lines_of(d) {
+        for i in 0..3 {
+            let lead = std.bytes.of_str(["GIT_AUTHOR_NAME=", "GIT_AUTHOR_EMAIL=", "GIT_AUTHOR_DATE="][i])
+            if !bgit.starts(l, 0, lead) { continue }
+            let w = shell_words(l[lead.len()..l.len()]) ?? []
+            if w.len() != 1 { fail bgit.fault("unable to parse '${k.shown("rebase-merge/author-script")}'") }
+            parts[i] = w[0].clone()
+            seen += 1
+        }
+    }
+    if seen != 3 { fail bgit.fault("unable to parse '${k.shown("rebase-merge/author-script")}'") }
+    let date = if parts[2].len() > 0 && parts[2][0] == '@' { parts[2][1..parts[2].len()].to_vec() } else { parts[2].clone() }
+    .Some(say("").b(parts[0]).t(" <").b(parts[1]).t("> ").b(date).v)
+}
+

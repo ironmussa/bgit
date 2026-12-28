@@ -1,0 +1,214 @@
+/// `interpret-trailers`: reads and adds lines such as `Signed-off-by: ...` at the end of a message.
+namespace bgit.cli
+
+/// A line of the block of trailers. Without a key it is another line that stands there.
+priv struct Trailer { key: Vec<u8>, sep: Vec<u8>, value: Vec<u8>, kind: Option<u64> = .None }
+@derive(Copy, Eq)
+priv enum Spot { End, Start, After, Before }
+@derive(Copy, Eq)
+priv enum Exists { Neighbor, Different, Add, Replace, Nothing }
+/// How new trailers of one kind are treated: `name` is the alias, `key` what is written.
+priv struct Kind { name: Vec<u8>, key: Vec<u8>, spot: Spot, exists: Exists, missing: bool, command: Vec<u8> = [], cmd: Vec<u8> = [] }
+/// One to add, with what the options before it say.
+priv struct Wish { key: Vec<u8>, value: Vec<u8>, spot: Option<Spot>, exists: Option<Exists>, missing: Option<bool>, auto: bool = false, kind: Option<u64> = .None }
+
+priv fn spot_of(d: [u8]) -> Option<Spot> { match bgit.text(bgit.config.lower(d)) { "end" => .Some(.End), "start" => .Some(.Start), "after" => .Some(.After), "before" => .Some(.Before), _ => .None } }
+priv fn exists_of(d: [u8]) -> Option<Exists> { match bgit.text(bgit.config.lower(d)) { "addifdifferentneighbor" => .Some(.Neighbor), "addifdifferent" => .Some(.Different), "add" => .Some(.Add), "replace" => .Some(.Replace), "donothing" => .Some(.Nothing), _ => .None } }
+priv fn missing_of(d: [u8]) -> Option<bool> { match bgit.text(bgit.config.lower(d)) { "add" => .Some(true), "donothing" => .Some(false), _ => .None } }
+priv fn bare(d: [u8]) -> Vec<u8> { let a: u64 = 0; let b = d.len(); while a < b && bgit.write.is_space(d[a]) { a += 1 }; while b > a && bgit.write.is_space(d[b - 1]) { b -= 1 }; d[a..b].to_vec() }
+/// Without a separator and blanks at its end, and in small letters, to compare keys.
+priv fn plain_key(d: [u8], seps: [u8]) -> Vec<u8> { let v = bgit.config.lower(bare(d)); while v.len() > 0 && (seps.any({ c => c == v[v.len() - 1] }) || bgit.write.is_space(v[v.len() - 1])) { v.truncate(v.len() - 1) }; v }
+/// Where the separator of a trailer line stands: behind letters, digits and `-`, perhaps with blanks before it.
+priv fn split_at(l: [u8], seps: [u8]) -> Option<u64> {
+    let gap = false
+    for i in 0..l.len() {
+        let c = l[i]
+        if seps.any({ x => x == c }) { return if i > 0 { .Some(i) } else { .None } }
+        if !gap && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') { continue }
+        if i > 0 && (c == ' ' || c == '\t') { gap = true; continue }
+        return .None
+    }
+    .None
+}
+
+priv fn kinds(cfg: bgit.config.Config, mut usual: Kind) -> Vec<Kind> fails { bgit.Fault } {
+    for x in cfg.vars {
+        let n = t(x.name)
+        if n == "trailer.where" { usual.spot = spot_of(x.string()?) ?? (fail bgit.fault("unknown value '${t(x.string()?)}' for key '$n'")) }
+        if n == "trailer.ifexists" { usual.exists = exists_of(x.string()?) ?? (fail bgit.fault("unknown value '${t(x.string()?)}' for key '$n'")) }
+        if n == "trailer.ifmissing" { usual.missing = missing_of(x.string()?) ?? (fail bgit.fault("unknown value '${t(x.string()?)}' for key '$n'")) }
+    }
+    let out: Vec<Kind> = []
+    for x in cfg.vars {
+        if !std.bytes.eq(x.section(), "trailer") { continue }
+        let .Some(name) = x.sub() else { continue }
+        let k = t(x.key())
+        if !["key", "where", "ifexists", "ifmissing", "command", "cmd"].any({ y => y == k }) { continue }
+        let i = out.len()
+        for j in 0..out.len() { if std.bytes.eq(bgit.config.lower(out[j].name), bgit.config.lower(name)) { i = j } }
+        if i == out.len() { let q = usual.clone(); q.name = name.to_vec(); out.push(q) }
+        let v = x.string()?
+        if k == "key" { out[i].key = v } else if k == "where" { out[i].spot = spot_of(v) ?? out[i].spot } else if k == "ifexists" { out[i].exists = exists_of(v) ?? out[i].exists } else if k == "ifmissing" { out[i].missing = missing_of(v) ?? out[i].missing }
+        else if k == "command" { out[i].command = v } else { out[i].cmd = v }
+    }
+    out
+}
+
+/// interpret-trailers [--in-place] [--trim-empty] [(--trailer (KEY|ALIAS)[(=|:)VALUE])...] [--where=PLACE] [--if-exists=ACTION] [--if-missing=ACTION] [--only-trailers] [--only-input] [--unfold] [--parse] [--no-divider] [FILE...]
+fn interpret_trailers(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--in-place --no-in-place --trim-empty --no-trim-empty --where: --no-where --if-exists: --no-if-exists --if-missing: --no-if-missing --only-trailers --no-only-trailers --only-input --no-only-input --unfold --no-unfold --parse --divider --no-divider --trailer: --no-trailer")?
+    let cfg = match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? }
+    let parse = o.has("--parse")
+    let (only, input, unfold) = (last_of(o, "--only-trailers", "--no-only-trailers") || parse, last_of(o, "--only-input", "--no-only-input") || parse, last_of(o, "--unfold", "--no-unfold") || parse)
+    let trim = last_of(o, "--trim-empty", "--no-trim-empty")
+    let seps = cfg.string(b"trailer.separators")? ?? b":".to_vec()
+    if seps.len() == 0 { seps = b":".to_vec() }
+    let usual = Kind { name: [], key: [], spot: .End, exists: .Neighbor, missing: true }
+    let all = kinds(cfg, mut usual)?
+    let wishes: Vec<Wish> = []
+    for i in 0..all.len() { if all[i].command.len() > 0 && all[i].cmd.len() == 0 { wishes.push(Wish { key: all[i].name.clone(), value: [], spot: .None, exists: .None, missing: .None, auto: true, kind: .Some(i) }) } }
+    let (spot, exists, missing): (Option<Spot>, Option<Exists>, Option<bool>) = (.None, .None, .None)
+    for g in o.got {
+        let v = g.1.clone()
+        match g.0 {
+            "--where" => { spot = spot_of(v); if spot.is_none() { fail bad_usage("bad --where: ${t(v)}") } },
+            "--no-where" => spot = .None,
+            "--if-exists" => { exists = exists_of(v); if exists.is_none() { fail bad_usage("bad --if-exists: ${t(v)}") } },
+            "--no-if-exists" => exists = .None,
+            "--if-missing" => { missing = missing_of(v); if missing.is_none() { fail bad_usage("bad --if-missing: ${t(v)}") } },
+            "--no-if-missing" => missing = .None,
+            "--no-trailer" => wishes.retain({ w => w.auto }),
+            "--trailer" => {
+                let on_line = seps.clone()
+                on_line.push('=')
+                let at = split_at(v, on_line) ?? v.len()
+                if bare(v[0..at]).len() == 0 || on_line.any({ x => x == bare(v)[0] }) { c.err.push_str("error: empty trailer token in trailer '${t(v)}'\n"); continue }
+                wishes.push(Wish { key: bare(v[0..at]), value: if at < v.len() { bare(v[at + 1..v.len()]) } else { [] }, spot, exists, missing })
+            },
+            _ => {},
+        }
+    }
+    if input && wishes.any({ w => !w.auto }) { fail bad_usage("--trailer with --only-input does not make sense") }
+    for w in mut wishes {
+        if w.kind.is_some() { continue }
+        let want = plain_key(w.key, seps)
+        for i in 0..all.len() { if bgit.starts(bgit.config.lower(all[i].name), 0, want) || bgit.starts(plain_key(all[i].key, seps), 0, want) { w.kind = .Some(i); break } }
+    }
+    let place = last_of(o, "--in-place", "--no-in-place")
+    if place && o.words.len() == 0 { fail bgit.fault("no input file given for in-place editing") }
+    let files = o.words.clone()
+    if files.len() == 0 { files = [b"-".to_vec()] }
+    for file in files {
+        let d = c.file(file)?
+        let out = std.bytes.Bytes.new()
+        message_with(mut out, d, wishes, all, usual, seps, only, input, unfold, trim, !last_of(o, "--no-divider", "--divider"))?
+        if !place { c.out.push_bytes(out); continue }
+        let l = bgit.Lock.take(c.path(file))?
+        let r = try l.write(out.view_of())
+        if r is .Err(x) { bgit.Lock.rollback(move l); fail x.clone() }
+        bgit.Lock.commit(move l)?
+    }
+    0
+}
+priv fn message_with(mut out: std.bytes.Bytes, d: [u8], wishes: [Wish], all: [Kind], usual: Kind, seps: [u8], only: bool, input: bool, unfold: bool, trim: bool, divider: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    // The message ends at a line `---`, behind which a patch begins.
+    let stop = d.len()
+    if divider {
+        let at: u64 = 0
+        while at < d.len() { let e = std.bytes.find_byte(d, at, d.len(), '\n'); if bgit.starts(d, at, b"---") && (e == at + 3 || bgit.write.is_space(d[at + 3])) { stop = at; break }; at = e + 1 }
+    }
+    let text = d[0..stop].to_vec()
+    let open = text.len() > 0 && text[text.len() - 1] != '\n'
+    if open { text.push('\n') }
+    let (a, b) = bgit.pretty.trailer_block_with(text, seps)
+    let list: Vec<Trailer> = []
+    let at = a
+    while at < b {
+        let e = std.num.min<u64>(std.bytes.find_byte(text, at, text.len(), '\n') + 1, b)
+        let l = text[at..e]
+        at = e
+        if l[0] == '#' { continue }
+        let k: Option<u64> = if l[0] == ' ' || l[0] == '\t' { .None } else { split_at(l, seps) }
+        let .Some(i) = k else {
+            if list.len() > 0 && (l[0] == ' ' || l[0] == '\t') && list[list.len() - 1].key.len() > 0 { let x = list[list.len() - 1].clone(); x.value.push('\n'); let n = l.len(); while n > 0 && bgit.write.is_space(l[n - 1]) { n -= 1 }; x.value.push_bytes(l[0..n]); list[list.len() - 1] = x } else { list.push(Trailer { key: [], sep: [], value: l[0..l.len() - 1].to_vec() }) }
+            continue
+        }
+        list.push(Trailer { key: bare(l[0..i]), sep: [seps[0], ' '].to_vec(), value: bare(l[i + 1..l.len()]) })
+    }
+    if unfold { for x in mut list { if x.key.len() > 0 { let v: Vec<u8> = []; let i: u64 = 0; while i < x.value.len() { if x.value[i] == '\n' { while i < x.value.len() && bgit.write.is_space(x.value[i]) { i += 1 }; v.push(' ') } else { v.push(x.value[i]); i += 1 } }; x.value = v } } }
+    if !input {
+        for w in wishes {
+            let k = if w.kind is .Some(i) { all[i].clone() } else { usual.clone() }
+            let value = w.value.clone()
+            if k.cmd.len() > 0 || k.command.len() > 0 { value = ran(k, value)? }
+            let key = if k.key.len() > 0 { k.key.clone() } else if k.name.len() > 0 { k.name.clone() } else { w.key.clone() }
+            // A separator at the end of the key counts for its trailers.
+            let sep: Vec<u8> = [seps[0], ' '].to_vec()
+            let end = key.len()
+            while end > 0 && bgit.write.is_space(key[end - 1]) { end -= 1 }
+            if end > 0 && seps.any({ x => x == key[end - 1] }) { sep = key[end - 1..key.len()].to_vec(); key = key[0..end - 1].to_vec() }
+            put_trailer(mut list, Trailer { key, sep, value }, w.spot ?? k.spot, w.exists ?? k.exists, w.missing ?? k.missing, seps)
+        }
+    }
+    // An empty line parts the text from the trailers, even if there are none; one without a line end only gets that.
+    if !only { out.push_bytes(text[0..a]); if a == b && !open && (a == 0 || !(a >= 2 && text[a - 1] == '\n' && text[a - 2] == '\n')) { out.push_byte('\n') } }
+    for x in list {
+        if x.key.len() == 0 { if !only { out.push_bytes(x.value); out.push_byte('\n') }; continue }
+        if trim && x.value.len() == 0 { continue }
+        out.push_bytes(x.key)
+        out.push_bytes(x.sep)
+        out.push_bytes(x.value)
+        out.push_byte('\n')
+    }
+    if !only { out.push_bytes(text[b..text.len()]); out.push_bytes(d[stop..d.len()]) }
+}
+priv fn same_trailer(y: Trailer, key: [u8], value: [u8], seps: [u8]) -> bool { y.key.len() > 0 && std.bytes.eq(plain_key(y.key, seps), key) && std.bytes.eq(bgit.config.lower(y.value), bgit.config.lower(value)) }
+priv fn put_trailer(mut list: Vec<Trailer>, x: Trailer, spot: Spot, exists: Exists, missing: bool, seps: [u8]) {
+    let key = plain_key(x.key, seps)
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for i in 0..list.len() { if list[i].key.len() > 0 && std.bytes.eq(plain_key(list[i].key, seps), key) { if first.is_none() { first = .Some(i) }; last = .Some(i) } }
+    // Behind the last or before the first of its kind, or at the ends.
+    let back = spot == .End || spot == .After
+    let at: u64 = if spot == .End { list.len() } else if spot == .Start { 0 } else if spot == .After { if last is .Some(i) { i + 1 } else { list.len() } } else { first ?? 0 }
+    if first.is_none() { if missing { list.insert(at, x.clone()) catch { _ => {} } }; return }
+    match exists {
+        .Nothing => return,
+        .Add => {},
+        .Different => for y in list { if y.key.len() > 0 && same_trailer(y, key, x.value, seps) { return } },
+        .Neighbor => { if (at > 0 && same_trailer(list[at - 1], key, x.value, seps)) || (at < list.len() && same_trailer(list[at], key, x.value, seps)) { return } },
+        .Replace => {
+            let gone = (if back { last } else { first }) ?? 0
+            let _ = list.remove(gone) catch { _ => x.clone() }
+            if gone < at { at -= 1 }
+        },
+    }
+    list.insert(at, x.clone()) catch { _ => {} }
+}
+/// The value that a configured command gives for `value`.
+priv fn ran(k: Kind, value: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let line = k.cmd.clone()
+    let args: Vec<Vec<u8>> = []
+    if line.len() == 0 {
+        line = k.command.clone()
+        let i = std.bytes.find(line, 0, line.len(), ['$', 'A', 'R', 'G'])
+        if i < line.len() { let v = line[0..i].to_vec(); v.push_bytes(value); v.push_bytes(line[i + 4..line.len()]); line = v }
+    } else { args.push(value.to_vec()) }
+    let (out, code) = captured(line, args)?
+    if code != 0 { return [] }
+    bare(out)
+}
+/// Runs a command line with the shell and gives its output and exit code. Its errors go where ours go.
+fn captured(line: [u8], args: [Vec<u8>]) -> (Vec<u8>, i32) needs { std.sys.Process } fails { bgit.Fault } {
+    if !std.bytes.is_valid_utf8(line) || args.any({ a => !std.bytes.is_valid_utf8(a) }) { fail unsupported("a command that is not UTF-8") }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push(if args.len() > 0 { "${t(line)} \"$@\"" } else { t(line) })
+    cmd.args.push(t(line))
+    for a in args { cmd.args.push(t(a)) }
+    let k = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { e => fail bgit.fault("cannot run '${t(line)}': ${e.kind}") }
+    let out = std.bytes.Bytes.new()
+    while (k.read_stdout_some(mut out) catch { _ => 0u64 }) > 0 {}
+    let end = std.sys.IoChild.close_exit(move k) catch { _ => std.sys.Exit.Unknown }
+    (out.view_of().to_vec(), match end { .Code(n) => n.to_i32(), _ => 128 })
+}

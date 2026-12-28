@@ -1,0 +1,118 @@
+/// Making deltas: what `bgit.delta_apply` undoes.
+namespace bgit.pack
+
+/// Blocks of the base are looked up by a rolling hash of this many bytes.
+const BLOCK: u64 = 16
+const PRIME: u32 = 0x01000193
+/// How many blocks with one hash are tried.
+const TRIES: u64 = 64
+
+/// Where each block of a base is, by its hash. The base itself stays with the caller.
+pub struct DeltaIndex { shift: u32, head: Vec<u32>, next: Vec<u32>, hash: Vec<u32> }
+
+@inline @overflow(wrap)
+priv fn hash_at(d: [u8], at: u64) -> u32 {
+    let h: u32 = 0
+    for b in d[at..at + BLOCK] { h = h * PRIME + b.to_u32() + 1 }
+    h
+}
+@inline @overflow(wrap)
+priv fn slot_of(h: u32, shift: u32) -> u64 { ((h * 0x9E3779B1) >> shift).to_u64() }
+
+/// `base` must be smaller than 4 GiB.
+@overflow(wrap)
+pub fn DeltaIndex.new(base: [u8]) -> DeltaIndex {
+    let n = base.len() / BLOCK
+    let bits: u32 = 4
+    while bits < 24 && (1u64 << bits) < n { bits += 1 }
+    let x = DeltaIndex { shift: 32 - bits, head: Vec.filled<u32>(1u64 << bits, 0), next: Vec.filled<u32>(n + 1, 0), hash: Vec.filled<u32>(n + 1, 0) }
+    // From the end, so that the first blocks are found first. Of a run of equal blocks only the first counts.
+    let i = n
+    while i > 0 {
+        let h = hash_at(base, (i - 1) * BLOCK)
+        x.hash[i] = h
+        let s = slot_of(h, x.shift)
+        x.next[i] = if i < n && x.head[s] == (i + 1).to_u32() && x.hash[i + 1] == h { x.next[i + 1] } else { x.head[s] }
+        x.head[s] = i.to_u32()
+        i -= 1
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn push_size(mut out: Vec<u8>, n: u64) {
+    let v = n
+    while v > 127 { out.push((v & 127).to_u8() | 128); v >>= 7 }
+    out.push(v.to_u8())
+}
+priv fn push_literal(mut out: Vec<u8>, d: [u8]) {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = std.num.min<u64>(d.len() - at, 127)
+        out.push(n.to_u8())
+        out.push_bytes(d[at..at + n])
+        at += n
+    }
+}
+@overflow(wrap)
+priv fn push_copy(mut out: Vec<u8>, from: u64, len: u64) {
+    let at = from
+    let left = len
+    while left > 0 {
+        let n = std.num.min<u64>(left, 0x10000)
+        let k = out.len()
+        out.push(0)
+        let cmd: u8 = 0x80
+        for i in 0..4u32 { let b = (at >> (i * 8)).to_u8(); if b != 0 { cmd |= 1u8 << i.to_u8(); out.push(b) } }
+        // No size stands for 64 KiB.
+        if n < 0x10000 { for i in 0..2u32 { let b = (n >> (i * 8)).to_u8(); if b != 0 { cmd |= 16u8 << i.to_u8(); out.push(b) } } }
+        out[k] = cmd
+        at += n
+        left -= n
+    }
+}
+
+/// A delta from `base` to `target`, or `None` if it would take more than `most` bytes.
+@overflow(wrap)
+pub fn DeltaIndex.delta(x: DeltaIndex, base: [u8], target: [u8], most: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    push_size(mut out, base.len())
+    push_size(mut out, target.len())
+    let drop: u32 = 1
+    for _ in 1..BLOCK { drop = drop * PRIME }
+    let n = target.len()
+    // Bytes from `lit` on are not written yet.
+    let lit: u64 = 0
+    let i: u64 = 0
+    let h: u32 = if n >= BLOCK { hash_at(target, 0) } else { 0 }
+    while i + BLOCK <= n {
+        let best: u64 = 0
+        let from: u64 = 0
+        let e = x.head[slot_of(h, x.shift)].to_u64()
+        for _ in 0..TRIES {
+            if e == 0 { break }
+            if x.hash[e] == h {
+                let p = (e - 1) * BLOCK
+                let k = std.bytes.common_prefix_len(base[p..base.len()], target[i..n])
+                if k > best { best = k; from = p }
+                if best >= 4096 { break }
+            }
+            e = x.next[e].to_u64()
+        }
+        if best < BLOCK {
+            if i + BLOCK < n { h = (h - (target[i].to_u32() + 1) * drop) * PRIME + target[i + BLOCK].to_u32() + 1 }
+            i += 1
+            if out.len() + (i - lit) > most { return .None }
+            continue
+        }
+        while i > lit && from > 0 && base[from - 1] == target[i - 1] { i -= 1; from -= 1; best += 1 }
+        push_literal(mut out, target[lit..i])
+        push_copy(mut out, from, best)
+        i += best
+        lit = i
+        if out.len() > most { return .None }
+        if i + BLOCK <= n { h = hash_at(target, i) }
+    }
+    push_literal(mut out, target[lit..n])
+    if out.len() > most { .None } else { .Some(out) }
+}

@@ -1,0 +1,220 @@
+/// Moving HEAD, with index and files: `checkout` and `switch` of a branch or commit, and `reset`.
+namespace bgit.worktree
+
+/// Where to go. `name` is how the reflog calls it; `branch` is the full ref to be on, `None` for a detached HEAD.
+pub struct Goal { pub name: Vec<u8>, pub commit: Option<[u8; 20]>, pub branch: Option<Vec<u8>> }
+
+pub struct SwitchOptions {
+    /// Throw away changes of index and files.
+    pub force: bool = false
+    /// The branch in `Goal` is made (or with `reset` moved) to the commit first.
+    pub create: bool = false
+    pub reset: bool = false
+    /// A branch without commits; index and files go to `Goal.commit`, or are emptied.
+    pub orphan: bool = false
+    /// Index and files are not looked at: a new branch at the commit that is checked out.
+    pub only_refs: bool = false
+}
+
+/// What stopped a command before it changed anything.
+pub enum Stopped { Unmerged { paths: Vec<Vec<u8>> }, Loss { why: Refused } }
+
+/// Brings index and files to `b`, under the lock of the index. `a` is the tree they come from.
+pub fn Site.update(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, a: Option<[u8; 20]>, b: Option<[u8; 20]>, how: How) -> Option<Stopped> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let unborn = !bgit.exists(bgit.join(t.repo.git_dir, "index"))
+    let e = bgit.write.Edit.open(t.repo.git_dir, t.w.set.index_version)?
+    let v = t.filters()
+    let r = try t.move_index(mut e.ix, mut s, f, mut v, a, b, how, unborn)
+    t.close(move v)
+    match r {
+        .Ok(.None) => { t.last = .Some(e.ix.clone()); bgit.write.Edit.save(move e, .Some(t.w.clone()), t.w.set.skip_hash, mut s, f)?; t.index_changed(true, false)?; .None },
+        .Ok(.Some(x)) => { bgit.write.Edit.abort(move e); .Some(x.clone()) },
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
+    }
+}
+/// What `update` would refuse; changes nothing.
+pub fn Site.check(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, a: Option<[u8; 20]>, b: Option<[u8; 20]>, how: How) -> Option<Stopped> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let unborn = !bgit.exists(bgit.join(t.repo.git_dir, "index"))
+    let ix = bgit.write.read_index(t.repo.git_dir, t.w.set.index_version)?
+    if how is .Two { let bad = unmerged_paths(ix); if bad.len() > 0 { return .Some(.Unmerged { paths: bad }) } }
+    let v = t.filters()
+    if t.sparse.is_some() { show_present(t.w, mut ix) }
+    let r = try { ix.refresh_with(mut t.w, mut s, f, mut v)?; plan_with(mut t.w, mut s, f, mut v, ix, a, b, how, unborn, t.sparse)? }
+    t.close(move v)
+    match r? { .Err(why) => .Some(.Loss { why }), .Ok(_) => .None }
+}
+priv fn Site.move_index(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, a: Option<[u8; 20]>, b: Option<[u8; 20]>, how: How, unborn: bool) -> Option<Stopped> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if how is .Two {
+        let bad = unmerged_paths(ix)
+        if bad.len() > 0 { return .Some(.Unmerged { paths: bad }) }
+    }
+    if t.sparse.is_some() { show_present(t.w, mut ix) }
+    ix.refresh_with(mut t.w, mut s, f, mut v)?
+    match plan_with(mut t.w, mut s, f, mut v, ix, a, b, how, unborn, t.sparse)? {
+        .Err(why) => .Some(.Loss { why }),
+        .Ok(p) => {
+            let q = p.clone()
+            if p.left.text() is .Some(x) { t.w.notes.push(x) }
+            t.failed = apply_with(mut q, mut t.w, mut s, f, mut v, t.opt, t.from)?
+            if t.strict && t.failed > 0 { fail bgit.fault("some files could not be written") }
+            t.look_again()
+            ix = q.ix
+            .None
+        },
+    }
+}
+pub fn unmerged_paths(ix: bgit.write.Index) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for e in ix.entries { if e.stage != 0 { let p = ix.path(e); if v.len() == 0 || !std.bytes.eq(v[v.len() - 1], p) { v.push(p.to_vec()) } } }
+    v
+}
+
+priv fn text(parts: [[u8]]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for p in parts { v.push_bytes(p) }
+    v
+}
+
+/// `git checkout <branch or commit>` and `git switch`, after all names were looked up. Files first, then refs, as git does it.
+pub fn Site.switch(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, g: Goal, o: SwitchOptions) -> Option<Stopped> needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let h = t.head()?
+    let a: Option<[u8; 20]> = if h.id is .Some(id) { .Some(tree_of(mut s, f, id)?) } else { .None }
+    let b: Option<[u8; 20]> = if g.commit is .Some(id) { .Some(tree_of(mut s, f, id)?) } else { .None }
+    t.from = bgit.attr.Origin { ref_: t.branch_name(g.name)?, treeish: g.commit, blob: .None }
+    if !o.only_refs { if t.update(mut s, f, a, b, if o.force { .Force } else { .Two })? is .Some(x) { return .Some(x.clone()) } }
+    let from = if h.branch is .Some(x) { short_branch(x) } else if h.id is .Some(id) { std.bytes.of_str(bgit.hex(id)) } else { b"(invalid)".to_vec() }
+    let note = t.action ?? text([b"checkout: moving from ", from, b" to ", if g.branch is .Some(x) { short_branch(x) } else { g.name.clone() }])
+    if g.branch is .Some(name) {
+        if g.commit is .Some(id) {
+            if o.create && !o.orphan {
+                let what = t.action ?? text([if o.reset && t.refs.id(name)?.is_some() { b"branch: Reset to ".to_vec() } else { b"branch: Created from ".to_vec() }, g.name])
+                t.change([bgit.refs.Edit.set(name, id, if o.reset { .Any } else { .Missing })], what, false, mut s, f)?
+            }
+        }
+        t.change([bgit.refs.Edit.point(b"HEAD", name)], note, false, mut s, f)?
+    } else if g.commit is .Some(id) {
+        t.change([bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id }, expect: .Any, deref: false }], note, false, mut s, f)?
+    }
+    t.clear_state()
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResetMode { Soft, Mixed, Hard, Merge, Keep }
+
+/// `git reset --<mode> <commit>`; `name` is what was typed. Changes index and files as the mode says, then ORIG_HEAD and HEAD.
+pub fn Site.reset(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, commit: Option<[u8; 20]>, name: [u8], mode: ResetMode) -> Option<Stopped> needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let h = t.head()?
+    let b: Option<[u8; 20]> = if commit is .Some(id) { .Some(tree_of(mut s, f, id)?) } else { .None }
+    if mode is .Soft | .Keep {
+        let ix = bgit.write.read_index(t.repo.git_dir, t.w.set.index_version)?
+        if ix.unmerged().is_some() || bgit.exists(bgit.join(t.repo.git_dir, "MERGE_HEAD")) { fail bgit.fault("Cannot do a ${if mode is .Soft { "soft" } else { "keep" }} reset in the middle of a merge.") }
+    }
+    t.from = bgit.attr.Origin { ref_: [], treeish: commit, blob: .None }
+    // Unlike a switch, a reset that cannot write all files leaves index and HEAD.
+    t.strict = true
+    if mode is .Hard { if t.update(mut s, f, .None, b, .Force)? is .Some(x) { return .Some(x.clone()) } }
+    if mode is .Merge { if t.update(mut s, f, .None, b, .One)? is .Some(x) { return .Some(x.clone()) } }
+    if mode is .Keep {
+        let a: Option<[u8; 20]> = if h.id is .Some(id) { .Some(tree_of(mut s, f, id)?) } else { .None }
+        if t.update(mut s, f, a, b, .Two)? is .Some(x) { return .Some(x.clone()) }
+    }
+    if mode is .Mixed { t.set_index(mut s, f, b, .None, t.repo.workdir.is_some())? }
+    if mode is .Keep {
+        // For git this is one change with the one above.
+        let h = std.mem.take(mut t.hooks)
+        let r = try t.set_index(mut s, f, b, .None, false)
+        t.hooks = h
+        r?
+    }
+    if commit is .Some(id) {
+        // ORIG_HEAD has no reflog.
+        if h.id is .Some(old) { t.change([bgit.refs.Edit { name: b"ORIG_HEAD".to_vec(), change: .Set { id: old }, expect: match t.refs.id(b"ORIG_HEAD") catch { _ => .None } { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Any }, deref: false }], b"", false, mut s, f)? } else { std.os.unlink_bytes_quiet(bgit.join(t.repo.git_dir, "ORIG_HEAD")) }
+        t.change([bgit.refs.Edit.set(b"HEAD", id, match h.id { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Any })], t.action ?? text([b"reset: moving to ", name]), false, mut s, f)?
+    }
+    t.clear_state()
+    .None
+}
+
+/// Whether `path` is one of `paths` or below one; the empty path has everything below it.
+pub fn covers(paths: [Vec<u8>], path: [u8]) -> bool {
+    for p in paths { if p.len() == 0 || path.eq(p) || (bgit.starts(path, 0, p) && path[p.len()] == '/') { return true } }
+    false
+}
+
+/// Makes the index be `tree`, for all paths or those below `paths`, and leaves the files alone. With `refresh`, stat data are
+/// brought up to date where files agree.
+pub fn Site.set_index(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, tree: Option<[u8; 20]>, paths: Option<Vec<Vec<u8>>>, refresh: bool) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let y = if tree is .Some(x) { bgit.write.read_tree(mut s, f, x, t.w.set.index_version)? } else { bgit.write.Index.new(t.w.set.index_version) }
+    let e = bgit.write.Edit.open(t.repo.git_dir, t.w.set.index_version)?
+    let v = t.filters()
+    let r = try t.blend(mut e.ix, mut s, f, mut v, y, paths, refresh)
+    t.close(move v)
+    if r is .Err(x) { bgit.write.Edit.abort(move e); fail x.clone() }
+    bgit.write.Edit.save(move e, .Some(t.w.clone()), t.w.set.skip_hash, mut s, f)?
+    t.index_changed(false, true)?
+}
+priv fn Site.blend(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, y: bgit.write.Index, paths: Option<Vec<Vec<u8>>>, refresh: bool) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let old = ix.clone()
+    let i: u64 = 0
+    while i < old.entries.len() {
+        let p = old.path(old.entries[i]).to_vec()
+        while old.at_path(i, p) { i += 1 }
+        let inside = if paths is .Some(ps) { covers(ps, p) } else { true }
+        if inside && !y.find(p, 0).1 { let _ = ix.remove(p) }
+    }
+    for e in y.entries {
+        let p = y.path(e).to_vec()
+        let inside = if paths is .Some(ps) { covers(ps, p) } else { true }
+        if !inside { continue }
+        take_entry(mut ix, p, e)?
+        // What has no file and should have none is no deletion.
+        if t.sparse is .Some(m) { let (k, hit) = ix.find(p, 0); if hit && !ix.entries[k].fresh && !m.wants(p) && bgit.lstat(full(t.w, p)).is_none() { ix.entries[k].skip = true } }
+    }
+    if paths.is_none() { ix.tree = y.tree.clone() }
+    ix.changed = true
+    if refresh { ix.refresh_with(mut t.w, mut s, f, mut v)? }
+}
+/// Puts an entry of a tree into the index. What stands in the way goes; equal entries keep their stat data.
+pub fn take_entry(mut ix: bgit.write.Index, path: [u8], e: bgit.write.Entry) fails { bgit.Fault } {
+    let (i, hit) = ix.find(path, 0)
+    if hit { let q = ix.entries[i]; if q.mode == e.mode && q.id == e.id && !q.ita { return } }
+    let r = ix.put(path, bgit.write.Entry.new(e.mode, e.id, bgit.write.NO_STAT), true, true)
+    if !(r is .Done) { fail bgit.fault("cannot add '${bgit.text(path)}' to the index") }
+}
+
+/// What `reset` tells about files that differ from the new index: `M`, `D`, `T` or `U` and the path.
+pub fn Site.leftovers(mut t: Site, mut s: bgit.write.Store, f: bgit.Files) -> Vec<(u8, Vec<u8>)> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<(u8, Vec<u8>)> = []
+    let ix = bgit.write.read_index(t.repo.git_dir, t.w.set.index_version)?
+    let v = t.filters()
+    let r = try ix.refresh_with(mut t.w, mut s, f, mut v)
+    t.close(move v)
+    if r is .Err(x) { fail x.clone() }
+    for e in ix.entries {
+        let p = ix.path(e).to_vec()
+        if e.stage != 0 { if out.len() == 0 || !std.bytes.eq(out[out.len() - 1].1, p) { out.push(('U', p)) }; continue }
+        if e.fresh || e.valid || e.skip { continue }
+        let m: Option<bgit.write.Seen> = if real_folder(t.w, p) { bgit.write.look(full(t.w, p))? } else { .None }
+        if m is .Some(x) { out.push((if e.ita { 'A' } else if bgit.write.tidy_mode(x.mode) & bgit.FMT != e.mode & bgit.FMT { 'T' } else { 'M' }, p)) } else { out.push((if !behind_file(t.w, p) { 'D' } else if e.ita { 'A' } else { 'M' }, p)) }
+    }
+    out
+}
+/// Whether something above `path` is no folder: git does not take the file for deleted then.
+pub fn behind_file(w: bgit.write.Worktree, path: [u8]) -> bool needs { std.os.Libc } {
+    for i in 0..path.len() {
+        if path[i] != '/' { continue }
+        let .Some(m) = bgit.stat(full(w, path[0..i])) else { return false }
+        if m.mode & bgit.FMT != bgit.DIR { return true }
+    }
+    false
+}
+/// Whether the folders above `path` are folders and not links.
+pub fn real_folder(w: bgit.write.Worktree, path: [u8]) -> bool needs { std.os.Libc } {
+    for i in 0..path.len() {
+        if path[i] != '/' { continue }
+        let .Some(m) = bgit.lstat(full(w, path[0..i])) else { return false }
+        if m.mode & bgit.FMT != bgit.DIR { return false }
+    }
+    true
+}

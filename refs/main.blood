@@ -1,0 +1,143 @@
+/// usage: refs show-ref [--head] | for-each-ref [PREFIX] | check-ref-format [--allow-onelevel] [--refspec-pattern] [--normalize] NAME |
+///     update-ref [-m MESSAGE] [--no-deref] [--create-reflog] --stdin -z | symbolic-ref [-m MESSAGE] NAME [TARGET] | symbolic-ref -d NAME |
+///     reflog NAME [--forward] | pack-refs [--no-prune]
+/// Works on the repository of the current folder. `for-each-ref` prints lines `name NUL id NUL target`; `reflog` prints lines
+/// `new NUL who NUL time zone NUL message`, the newest first. Exit status: 1 for a missing ref or bad name, 128 for errors.
+namespace bgit.refs
+
+priv struct Args { words: Vec<Vec<u8>>, flags: Vec<Vec<u8>>, message: Option<Vec<u8>> }
+priv fn Args.has(a: Args, f: [u8]) -> bool { for x in a.flags { if std.bytes.eq(x, f) { return true } }; false }
+
+/// The next field of `update-ref --stdin -z`.
+priv fn field(d: [u8], mut at: u64) -> Vec<u8> fails { bgit.Fault } {
+    let e = std.bytes.find_byte(d, at, d.len(), 0)
+    if e == d.len() { fail bgit.fault("unexpected end of input") }
+    let v = d[at..e].to_vec()
+    at = e + 1
+    v
+}
+priv fn object(mut r: Refs, v: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    if v.len() == 40 { if hex_id(v, 0) is .Some(id) { return id } }
+    let x = try r.id(v)
+    if x is .Ok(.Some(id)) { return id }
+    fail bgit.fault("invalid object '${bgit.text(v)}'")
+}
+priv fn expected(mut r: Refs, d: [u8], mut at: u64) -> Expect needs { std.os.Libc } fails { bgit.Fault } {
+    let v = field(d, mut at)?
+    if v.len() == 0 { return .Any }
+    let id = object(mut r, v)?
+    if id == ZERO { .Missing } else { Expect.Is { id } }
+}
+priv fn edits(mut r: Refs, d: [u8], deref: bool) -> Vec<Edit> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Edit> = []
+    let at: u64 = 0
+    let next = deref
+    while at < d.len() {
+        let line = field(d, mut at)?
+        let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let cmd = line[0..sp]
+        let name = line[std.num.min<u64>(sp + 1, line.len())..line.len()].to_vec()
+        if cmd.eq(b"option") && name.eq(b"no-deref") { next = false; continue }
+        if !valid_name(name, true, false) { fail bgit.fault("invalid ref format: ${bgit.text(name)}") }
+        let e = if cmd.eq(b"update") {
+            let v = field(d, mut at)?
+            let id = if v.len() == 0 { ZERO } else { object(mut r, v)? }
+            let old = expected(mut r, d, mut at)?
+            if id == ZERO { Edit.delete(name, old) } else { Edit.set(name, id, old) }
+        } else if cmd.eq(b"create") { let v = field(d, mut at)?; Edit.create(name, object(mut r, v)?) }
+        else if cmd.eq(b"delete") { let old = expected(mut r, d, mut at)?; if old is .Missing { fail bgit.fault("delete ${bgit.text(name)}: zero <oldvalue>") }; Edit.delete(name, old) }
+        else if cmd.eq(b"verify") { let old = expected(mut r, d, mut at)?; Edit.verify(name, if old is .Any { .Missing } else { old }) }
+        else { fail bgit.fault("unknown command: ${bgit.text(cmd)}") }
+        e.deref = next
+        next = deref
+        out.push(move e)
+    }
+    out
+}
+
+priv fn run(a: Args, cmd: [u8], mut out: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    if cmd.eq(b"check-ref-format") {
+        let n = if a.has(b"--normalize") { normal_name(a.words[0]) } else { a.words[0].clone() }
+        if !valid_name(n, a.has(b"--allow-onelevel"), a.has(b"--refspec-pattern")) { return 1 }
+        if a.has(b"--normalize") { out.push_bytes(n); out.push_byte('\n') }
+        return 0
+    }
+    let repo = bgit.Repo.discover(b".")?
+    let cfg = bgit.config.Config.load(repo)?
+    let r = Refs.open(repo, cfg)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(bgit.join(repo.common, "objects"), mut f)?
+    let c = bgit.Cache.new(6, 33554432)
+    if cmd.eq(b"show-ref") || cmd.eq(b"for-each-ref") {
+        let show = cmd.eq(b"show-ref")
+        if a.has(b"--head") { if r.id(b"HEAD")? is .Some(id) { out.push_str("${bgit.hex(id)} HEAD\n") } }
+        let any = false
+        let prefix: Vec<u8> = if a.words.len() > 0 { a.words[0].clone() } else { [] }
+        for x in r.list(prefix)? {
+            if !(x.state is .Good) || (!show && !bgit.starts(x.name, 0, b"refs/")) || (show && o.find(f, x.id, 0).is_none()) { continue }
+            any = true
+            if show { out.push_str(bgit.hex(x.id)); out.push_byte(' '); out.push_bytes(x.name) } else {
+                out.push_bytes(x.name)
+                out.push_byte(0)
+                out.push_str(bgit.hex(x.id))
+                out.push_byte(0)
+                if x.target is .Some(t) { out.push_bytes(t) }
+            }
+            out.push_byte('\n')
+        }
+        return if any || !show { 0 } else { 1 }
+    }
+    if cmd.eq(b"pack-refs") { r.pack_all(!a.has(b"--no-prune"), mut o, f, mut c)?; return 0 }
+    if cmd.eq(b"reflog") && a.words.len() == 1 {
+        let .Some(l) = r.reflog(a.words[0])? else { return 1 }
+        let forward = a.has(b"--forward")
+        let at = if forward { 0 } else { l.data.len() }
+        while (if forward { l.next(mut at) } else { l.back(mut at) }) is .Some(e) {
+            out.push_str(bgit.hex(e.new))
+            out.push_byte(0)
+            out.push_bytes(e.who)
+            out.push_byte(0)
+            out.push_str("${e.time} ${e.zone}")
+            out.push_byte(0)
+            out.push_bytes(e.message)
+            out.push_byte('\n')
+        }
+        return 0
+    }
+    if cmd.eq(b"symbolic-ref") && a.words.len() == 1 && !a.has(b"-d") {
+        let x = r.resolve(a.words[0])?
+        if !x.symbolic { return 1 }
+        out.push_bytes(x.name)
+        out.push_byte('\n')
+        return 0
+    }
+    let list: Vec<Edit> = []
+    if cmd.eq(b"update-ref") && a.has(b"--stdin") && a.has(b"-z") {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { _ => fail bgit.fault("cannot read the input") }
+        list = edits(mut r, input.view_of(), !a.has(b"--no-deref"))?
+    } else if cmd.eq(b"symbolic-ref") && a.words.len() == 1 {
+        if a.words[0].eq(b"HEAD") { fail bgit.fault("deleting 'HEAD' is not allowed") }
+        if r.read(a.words[0])? is .Some(.Symbolic(_)) {} else { fail bgit.fault("Cannot delete ${bgit.text(a.words[0])}, not a symbolic ref") }
+        let e = Edit.delete(a.words[0], .Any)
+        e.deref = false
+        list.push(move e)
+    } else if cmd.eq(b"symbolic-ref") && a.words.len() == 2 { list.push(Edit.point(a.words[0], a.words[1])) } else { fail bgit.fault("usage: refs show-ref|for-each-ref|check-ref-format|update-ref|symbolic-ref|reflog|pack-refs ARGS") }
+    r.apply(list, Note { who: committer(cfg)?, message: a.message.clone(), force: a.has(b"--create-reflog") }, mut o, f, mut c)?
+    0
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let all = [b.view_of().to_vec() for b in std.os.args_bytes()]
+    let a = Args { words: [], flags: [], message: .None }
+    let i: u64 = 1
+    while i < all.len() {
+        if all[i].eq(b"-m") && i + 1 < all.len() { a.message = .Some(all[i + 1].clone()); i += 2; continue }
+        if all[i].len() > 1 && all[i][0] == '-' { a.flags.push(all[i].clone()) } else { a.words.push(all[i].clone()) }
+        i += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let cmd: [u8] = if all.len() > 0 { all[0] } else { b"" }
+    let code = try { run(a, cmd, mut out)? } catch { e => { std.sys.Stdio.eprintln("refs: ${e.msg}"); return 128 } }
+    try { std.sys.Stdio.write_out(out)?; code } catch { _ => 128 }
+}

@@ -1,0 +1,318 @@
+/// `grep`: lines that fit a pattern, in the files of the worktree, of the index or of trees.
+namespace bgit.cli
+
+/// A pattern: plain bytes where they are enough, else an expression.
+priv struct Needle { plain: Option<Vec<u8>>, re: Option<bgit.rev.Regex> }
+@derive(Copy, Eq)
+priv enum Join { Leaf { at: u32 }, Not, And, Or }
+/// What a line has to fit: the patterns, joined as in a reverse Polish expression.
+priv struct Quest { needles: Vec<Needle>, plan: Vec<Join>, word: bool, invert: bool, whole: bool }
+priv struct GrepShow {
+    numbers: bool, column: bool, names: bool, list: bool, without: bool, count: bool, only: bool, heading: bool, gap: bool, zero: bool, quiet: bool, text: bool, skip_binary: bool
+    before: u64, after: u64, most: u64, quote: bool, shown: bool = false
+}
+
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+/// The first match in the line at or behind `from`.
+priv fn Needle.find(n: Needle, l: [u8], from: u64, word: bool) -> Option<(u64, u64)> {
+    let at = from
+    while at <= l.len() {
+        let hit: Option<(u64, u64)> = if n.plain is .Some(p) { let i = std.bytes.find(l, at, l.len(), p); if i + p.len() > l.len() || (i == l.len() && p.len() > 0) { .None } else { .Some((i, i + p.len())) } }
+            else if n.re is .Some(r) { if at > 0 && at == l.len() { .None } else { match r.find(l[at..l.len()]) { .Some(m) => .Some((m.0 + at, m.1 + at)), .None => .None } } } else { .None }
+        let .Some(m) = hit else { return .None }
+        if !word || ((m.0 == 0 || !is_word(l[m.0 - 1])) && (m.1 == l.len() || !is_word(l[m.1])) && m.1 > m.0) { return hit }
+        at = m.0 + 1
+    }
+    .None
+}
+/// Whether a line fits, and where the first match in it is, if there is one to point at.
+priv fn Quest.fits(q: Quest, l: [u8], mut seen: Vec<bool>) -> (bool, u64) {
+    let first = l.len()
+    let some = false
+    let stack: Vec<bool> = []
+    for x in q.plan {
+        match x {
+            .Leaf(i) => { let m = q.needles[i.to_u64()].find(l, 0, q.word); if m is .Some(y) { seen[i.to_u64()] = true; some = true; first = std.num.min<u64>(first, y.0) }; stack.push(m.is_some()) },
+            .Not => { let a = stack.pop() ?? false; stack.push(!a) },
+            .And => { let a = stack.pop() ?? false; let b = stack.pop() ?? false; stack.push(a && b) },
+            .Or => { let a = stack.pop() ?? false; let b = stack.pop() ?? false; stack.push(a || b) },
+        }
+    }
+    let hit = stack.pop() ?? false
+    (hit != q.invert, if some { first } else { 0 })
+}
+/// If one plain pattern decides, only the lines around its places have to be looked at.
+priv fn Quest.simple(q: Quest) -> Option<Vec<u8>> {
+    if q.invert || q.whole || q.plan.len() != 1 { return .None }
+    let p = q.needles[0].plain.clone()
+    if p is .Some(x) { if x.len() == 0 { return .None } }
+    p
+}
+
+/// Reads `-e A --and --not \( -e B --or -e C \)` and the like.
+priv struct Wished { words: Vec<(u8, Vec<u8>)>, at: u64 }
+priv fn Wished.any(mut a: Wished, mut out: Vec<Join>, mut n: u32) fails { bgit.Fault } {
+    a.all(mut out, mut n)?
+    while a.at < a.words.len() && a.words[a.at].0 != ')' { if a.words[a.at].0 == '|' { a.at += 1 }; a.all(mut out, mut n)?; out.push(.Or) }
+}
+priv fn Wished.all(mut a: Wished, mut out: Vec<Join>, mut n: u32) fails { bgit.Fault } {
+    a.one(mut out, mut n)?
+    while a.at < a.words.len() && a.words[a.at].0 == '&' { a.at += 1; if a.at == a.words.len() { fail bgit.fault("--and not followed by pattern expression") }; a.one(mut out, mut n)?; out.push(.And) }
+}
+priv fn Wished.one(mut a: Wished, mut out: Vec<Join>, mut n: u32) fails { bgit.Fault } {
+    if a.at == a.words.len() { fail bgit.fault("incomplete pattern expression") }
+    let k = a.words[a.at].0
+    a.at += 1
+    if k == 'e' { out.push(Join.Leaf { at: n }); n += 1; return }
+    if k == '!' { if a.at == a.words.len() { fail bgit.fault("--not not followed by pattern expression") }; a.one(mut out, mut n)?; out.push(.Not); return }
+    if k == '(' { a.any(mut out, mut n)?; if a.at == a.words.len() || a.words[a.at].0 != ')' { fail bgit.fault("unmatched ( for expression group") }; a.at += 1; return }
+    fail bgit.fault("incomplete pattern expression")
+}
+
+/// The pattern as a program. A text without operators is looked for as it is.
+priv fn needle_of(p: [u8], kind: u8, fold: bool) -> Needle fails { bgit.Fault } {
+    let simple = kind == 'F' || !p.any({ c => c == '\\' || c == '[' || c == ']' || c == '.' || c == '*' || c == '^' || c == '$' || (kind == 'E' && (c == '+' || c == '?' || c == '{' || c == '}' || c == '(' || c == ')' || c == '|')) })
+    if simple && !fold { return Needle { plain: .Some(p.to_vec()), re: .None } }
+    let text: Vec<u8> = []
+    if kind == 'F' { for c in p { if c == '\\' || c == '[' || c == '.' || c == '*' || c == '^' || c == '$' || c == '+' || c == '?' || c == '{' || c == '(' || c == ')' || c == '|' { text.push('\\') }; text.push(c) } } else { text = p.to_vec() }
+    let .Some(r) = bgit.rev.Regex.with(text, bgit.rev.RegexOptions { basic: kind == 'G', fold })? else { fail bgit.fault("command line, '${t(p)}': Invalid regular expression") }
+    Needle { plain: .None, re: .Some(r) }
+}
+
+priv const GREP: str = "--cached --untracked --no-index --exclude-standard --no-exclude-standard --recurse-submodules --no-recurse-submodules -a|--text --textconv --no-textconv -i|--ignore-case -I --max-depth: -r|--recursive --no-recursive -w|--word-regexp -v|--invert-match -h -H --full-name -E|--extended-regexp -G|--basic-regexp -P|--perl-regexp -F|--fixed-strings -n|--line-number --no-line-number --column --no-column -l|--files-with-matches|--name-only -L|--files-without-match -O|--open-files-in-pager? -z|--null -o|--only-matching -c|--count --color? --no-color --break --heading -p|--show-function -m|--max-count: -A|--after-context: -B|--before-context: -C|--context: -W|--function-context --threads: -f: -e: --and --or --not --all-match -q|--quiet"
+/// grep [OPTIONS] (PATTERN | -e PATTERN [--and|--or|--not|(|)]... | -f FILE) [REVISION...] [--] [PATH...]
+fn grep(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    // `(` and `)` are words of the expression until the first pattern was given without -e.
+    let args: Vec<Vec<u8>> = []
+    for i in 0..c.args.len() {
+        let x: [u8] = c.args[i]
+        if x.eq(b"--") { for y in c.args[i..c.args.len()] { args.push(y.clone()) }; break }
+        if x.len() > 1 && x[0] == '-' && x[1] >= '0' && x[1] <= '9' { let v = b"-C".to_vec(); v.push_bytes(x[1..x.len()]); args.push(v); continue }
+        if x.eq(b"-(") { args.push(b"--open".to_vec()); continue }
+        if x.eq(b"-)") { args.push(b"--shut".to_vec()); continue }
+        if x.eq(b"(") && c.args.any({ y => y.eq(b"-e") }) { args.push(b"--open".to_vec()); continue }
+        if x.eq(b")") && c.args.any({ y => y.eq(b"-e") }) { args.push(b"--shut".to_vec()); continue }
+        args.push(x.to_vec())
+    }
+    let o = Opts.parse(args, "$GREP --open --shut")?
+    refuse(o, ["-P", "--no-index", "--recurse-submodules", "-O", "-p", "-W"])?
+    if o.get("--color") is .Some(w) { if !w.eq(b"never") && !w.eq(b"auto") { fail unsupported("grep --color") } }
+    let p = Place.open(c)?
+    let cfg = p.cfg
+    let kind: u8 = if cfg.bool(b"grep.extendedregexp")? ?? false { 'E' } else { 'G' }
+    if cfg.string(b"grep.patterntype")? is .Some(w) { match t(bgit.config.lower(w)) { "basic" => kind = 'G', "extended" => kind = 'E', "fixed" => kind = 'F', "perl" => { fail unsupported("grep.patternType=perl") }, "default" => {}, _ => { fail bgit.fault("bad grep.patternType argument: ${t(w)}") } } }
+    for g in o.got { if g.0 == "-E" { kind = 'E' } else if g.0 == "-G" { kind = 'G' } else if g.0 == "-F" { kind = 'F' } }
+    let words = o.words.clone()
+    let dash = o.dash
+    let ask = Wished { words: [], at: 0 }
+    for g in o.got {
+        match g.0 {
+            "-e" => for l in lines_or_one(g.1) { ask.words.push(('e', l.clone())) },
+            "-f" => for l in lines_of(c.file(g.1)?, '\n') { ask.words.push(('e', l.clone())) },
+            "--and" => ask.words.push(('&', [])), "--or" => ask.words.push(('|', [])), "--not" => ask.words.push(('!', [])), "--open" => ask.words.push(('(', [])), "--shut" => ask.words.push((')', [])),
+            _ => {},
+        }
+    }
+    if !ask.words.any({ w => w.0 == 'e' }) {
+        if o.has("-f") { return 1 }
+        if words.len() == 0 { fail bgit.fault("no pattern given") }
+        for l in lines_or_one(words[0]) { ask.words.push(('e', l.clone())) }
+        let _ = words.remove(0) catch { _ => [] }
+        if dash is .Some(k) { if k > 0 { dash = .Some(k - 1) } }
+    }
+    let fold = o.has("-i")
+    let q = Quest { needles: [], plan: [], word: o.has("-w"), invert: o.has("-v"), whole: o.has("--all-match") }
+    for w in ask.words { if w.0 == 'e' { q.needles.push(needle_of(w.1, kind, fold)?) } }
+    let n: u32 = 0
+    ask.any(mut q.plan, mut n)?
+    if ask.at < ask.words.len() { fail bgit.fault("incomplete pattern expression group: ${t([ask.words[ask.at].0])}") }
+    let near = o.number("-C")? ?? 0
+    let k = GrepShow {
+        numbers: either(o, "-n", "--no-line-number") ?? (cfg.bool(b"grep.linenumber")? ?? false), column: either(o, "--column", "--no-column") ?? (cfg.bool(b"grep.column")? ?? false), names: !last_of(o, "-h", "-H"), list: o.has("-l"), without: o.has("-L"), count: o.has("-c"), only: o.has("-o"),
+        heading: o.has("--heading"), gap: o.has("--break"), zero: o.has("-z"), quiet: o.has("-q"), text: o.has("-a"), skip_binary: o.has("-I"), before: o.number("-B")? ?? near, after: o.number("-A")? ?? near, most: std.u64.MAX, quote: p.numbers()?,
+    }
+    if o.get("-m") is .Some(m) { if !m.eq(b"-1") { k.most = natural(m)?; if k.most == 0 { return 1 } } }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    // Trees come before the paths.
+    let trees: Vec<(Vec<u8>, [u8; 20])> = []
+    let used: u64 = 0
+    while used < (dash ?? words.len()) {
+        let r = try s.resolve(f, words[used])
+        match r {
+            .Ok(id) => { if dash.is_none() && bgit.lstat(c.path(words[used])).is_some() { fail bgit.fault("ambiguous argument '${t(words[used])}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }; trees.push((words[used].clone(), id)) },
+            .Err(_) => { if dash.is_some() { fail bgit.fault("unable to resolve revision: ${t(words[used])}") }; break },
+        }
+        used += 1
+    }
+    let paths = words[used..words.len()].to_vec()
+    if dash.is_none() { for x in paths { if bgit.lstat(c.path(x)).is_none() && !x.any({ y => y == '*' || y == '?' || y == '[' || y == ':' }) { fail bgit.fault("ambiguous argument '${t(x)}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") } } }
+    if paths.len() == 0 && p.prefix.len() > 0 { paths.push(b".".to_vec()) }
+    let specs = p.specs(paths, true)?
+    let deep: Option<u64> = if o.has("--no-recursive") { .Some(0) } else if o.get("--max-depth") is .Some(w) { if w.eq(b"-1") { .None } else { .Some(natural(w)?) } } else { .None }
+    let from: Vec<u8> = if last_word(o, "--full-name", "--no-full-name") ?? (cfg.bool(b"grep.fullname")? ?? false) { [] } else { p.prefix.clone() }
+    if (o.has("--cached") || o.has("--untracked")) && trees.len() > 0 { fail bgit.fault("--cached or --untracked cannot be used with revs") }
+    if o.has("--cached") && o.has("--untracked") { fail bgit.fault("options '--cached' and '--untracked' cannot be used together") }
+    let any = false
+    if trees.len() > 0 {
+        let w = p.store(mut f)?
+        for x in trees {
+            let kind = s.kind(f, x.1)?
+            if kind == bgit.BLOB { any = search(mut c, q, mut k, x.0, w.read(f, x.1, bgit.BLOB)?, false, false)? || any; continue }
+            let .Some(id) = s.peel(f, x.1, bgit.TREE)? else { fail bgit.fault("unable to grep from object of type ${t(bgit.kind_name(kind))}") }
+            let ix = bgit.write.read_tree(mut w, f, id, 2)?
+            for e in ix.entries {
+                if e.mode & bgit.FMT != bgit.REG { continue }
+                let path = ix.path(e).to_vec()
+                if !specs.matches(path, false, .None) || !shallow_enough(specs, path, deep) { continue }
+                let name = x.0.clone()
+                name.push(':')
+                name.push_bytes(relative(from, path))
+                any = search(mut c, q, mut k, name, w.read(f, e.id, bgit.BLOB)?, false, false)? || any
+                if any && k.quiet { return 0 }
+            }
+        }
+        return if any { 0 } else { 1 }
+    }
+    let v = View.open(p)?
+    if !o.has("--cached") { let _ = p.top()? }
+    let w = p.store(mut f)?
+    let list: Vec<(Vec<u8>, Option<[u8; 20]>)> = []
+    for i in 0..v.ix.entries.len() {
+        let e = v.ix.entries[i]
+        if e.mode & bgit.FMT != bgit.REG || (i > 0 && v.ix.at_path(i - 1, v.ix.path(e))) { continue }
+        let path = v.ix.path(e).to_vec()
+        if !specs.matches(path, false, .None) || !shallow_enough(specs, path, deep) { continue }
+        if o.has("--cached") || e.valid { if e.stage == 0 { list.push((path, .Some(e.id))) } } else if !e.skip { list.push((path, .None)) }
+    }
+    if o.has("--untracked") {
+        let rules = if o.has("--no-exclude-standard") { bgit.attr.Rules.new(v.w.top, b"", v.w.set.fold) } else { bgit.write.rules_of(v.w)? }
+        let walk = bgit.write.Walk.run(mut v.w, v.ix, mut w, f, bgit.write.WalkOptions {}, rules, specs)?
+        for x in walk.found { if x[x.len() - 1] != '/' && shallow_enough(specs, x, deep) { list.push((x.clone(), .None)) } }
+        list.sort_by { (a: (Vec<u8>, Option<[u8; 20]>), b: (Vec<u8>, Option<[u8; 20]>)) -> Ordering => std.bytes.cmp(a.0, b.0) }
+    }
+    let marked = bgit.exists(bgit.join(v.w.top, ".gitattributes")) || bgit.exists(bgit.join(p.repo.common, "info/attributes")) || v.ix.entries.any({ e => std.bytes.ends_with(v.ix.path(e), ".gitattributes") })
+    for x in list {
+        let d: Vec<u8> = []
+        if x.1 is .Some(id) { d = w.read(f, id, bgit.BLOB)? } else {
+            let file = bgit.join(v.w.top, x.0)
+            let .Some(m) = bgit.lstat(file) else { continue }
+            if m.mode & bgit.FMT != bgit.REG { continue }
+            d = bgit.read_file(file) catch { e => { c.err.push_str("error: '${t(x.0)}': errno ${e.code}\n"); continue } }
+        }
+        let (text, binary) = (false, false)
+        if marked { let a = bgit.write.attributes_of(mut v.w, v.ix, mut w, f, x.0); match a.get(x.0, b"diff") { .Set => text = true, .Unset => binary = true, _ => {} }; bgit.write.keep_attributes(mut v.w, move a) }
+        any = search(mut c, q, mut k, relative(from, x.0), d, text, binary)? || any
+        if any && k.quiet { return 0 }
+        if c.out.len() > 1048576 { flush(mut c)? }
+    }
+    if any { 0 } else { 1 }
+}
+/// Each line of a pattern is a pattern of its own.
+priv fn lines_or_one(d: [u8]) -> Vec<Vec<u8>> { if d.len() == 0 { [[]] } else { lines_of(d, '\n') } }
+/// `--max-depth` counts the folders below the path that was given.
+priv fn shallow_enough(specs: bgit.attr.Specs, path: [u8], deep: Option<u64>) -> bool {
+    let .Some(n) = deep else { return true }
+    if specs.is_empty() { return folders_in(path, 0) <= n }
+    for x in specs.list {
+        if x.exclude || !bgit.starts(path, 0, x.text) { continue }
+        let at = x.text.len()
+        if at == path.len() || at == 0 { return at == path.len() || folders_in(path, 0) <= n }
+        if path[at] == '/' { at += 1 } else if path[at - 1] != '/' { continue }
+        if folders_in(path, at) <= n { return true }
+    }
+    false
+}
+priv fn folders_in(path: [u8], from: u64) -> u64 { let n: u64 = 0; for b in path[from..path.len()] { if b == '/' { n += 1 } }; n }
+
+/// Looks through one file and writes what is to be shown of it. Says whether it counts as a hit.
+priv fn search(mut c: Cx, q: Quest, mut k: GrepShow, name: [u8], d: [u8], text: bool, binary: bool) -> bool fails { bgit.Fault } {
+    let odd = !k.text && !text && (binary || bgit.diff.is_binary(d))
+    if odd && k.skip_binary { return false }
+    let seen = [false for _ in q.needles]
+    let simple = q.simple()
+    if q.whole {
+        // Every pattern has to occur somewhere in the file.
+        let at: u64 = 0
+        while at < d.len() { let e = std.bytes.find_byte(d, at, d.len(), '\n'); let _ = q.fits(d[at..e], mut seen); at = e + 1 }
+        if seen.any({ x => !x }) { return if k.without { file_name(mut c, k, name); c.out.push_byte(if k.zero { 0 } else { '\n' }); true } else { false } }
+    }
+    let count: u64 = 0
+    let line: u64 = 1
+    // Lines are counted from here on only when their number is asked for.
+    let counted: u64 = 0
+    let at: u64 = 0
+    // Where the last line ended that was written, and up to which line context follows.
+    let written: u64 = 0
+    let any_written = false
+    let follow: u64 = 0
+    let headed = false
+    let wants = k.before + k.after > 0
+    let lines_needed = k.numbers || wants
+    while at < d.len() {
+        if simple is .Some(p) { if follow == 0 {
+            let i = std.bytes.find(d, at, d.len(), p)
+            if i >= d.len() { break }
+            let b = i
+            while b > at && d[b - 1] != '\n' { b -= 1 }
+            at = b
+        } }
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e]
+        let (hit, col) = q.fits(l, mut seen)
+        if hit && count < k.most {
+            count += 1
+            if k.quiet { return true }
+            if k.without { return false }
+            if k.list { file_name(mut c, k, name); c.out.push_byte(if k.zero { 0 } else { '\n' }); return true }
+            if !k.count {
+                if odd { k.shown = true; c.out.push_str("Binary file "); put_name(mut c.out, name, k.quote); c.out.push_str(" matches\n"); return true }
+                if lines_needed { while counted < at { let z = std.bytes.find_byte(d, counted, at, '\n'); if z < at { line += 1 }; counted = z + 1 }; counted = at }
+                // The lines before, as far as they are not out yet.
+                let start = at
+                let first = line
+                for _ in 0..k.before { if start == 0 || (any_written && start <= written) { break }; start -= 1; while start > 0 && d[start - 1] != '\n' { start -= 1 }; first -= 1 }
+                if !headed { if k.shown && (k.gap) { c.out.push_byte('\n') }; if k.heading && k.names { file_name(mut c, k, name); c.out.push_byte('\n') } }
+                if wants && ((any_written && start > written) || (!any_written && k.shown && !k.gap)) { c.out.push_str("--\n") }
+                headed = true
+                k.shown = true
+                while start < at { let z = std.bytes.find_byte(d, start, d.len(), '\n'); line_out(mut c, k, name, d[start..z], first, 0, '-'); start = z + 1; first += 1 }
+                if k.only && !q.invert {
+                    let from: u64 = 0
+                    while from <= l.len() {
+                        let best: Option<(u64, u64)> = .None
+                        for n in q.needles { if n.find(l, from, q.word) is .Some(m) { if best is .Some(y) { if m.0 < y.0 || (m.0 == y.0 && m.1 > y.1) { best = .Some(m) } } else { best = .Some(m) } } }
+                        let .Some(m) = best else { break }
+                        if m.1 > m.0 { line_out(mut c, k, name, l[m.0..m.1], line, m.0 + 1, ':') }
+                        from = if m.1 > m.0 { m.1 } else { m.1 + 1 }
+                    }
+                } else { line_out(mut c, k, name, l, line, col + 1, ':') }
+                written = e + 1
+                any_written = true
+                follow = k.after
+            }
+        } else if follow > 0 {
+            if lines_needed { while counted < at { let z = std.bytes.find_byte(d, counted, at, '\n'); if z < at { line += 1 }; counted = z + 1 }; counted = at }
+            line_out(mut c, k, name, l, line, 0, '-')
+            written = e + 1
+            follow -= 1
+        }
+        if count >= k.most && follow == 0 { break }
+        at = e + 1
+    }
+    if k.without { if count == 0 { file_name(mut c, k, name); c.out.push_byte(if k.zero { 0 } else { '\n' }); return true }; return false }
+    if k.count && count > 0 {
+        if k.names { file_name(mut c, k, name); c.out.push_byte(if k.zero { 0 } else { ':' }) }
+        c.out.push_str("$count\n")
+    }
+    count > 0
+}
+priv fn file_name(mut c: Cx, k: GrepShow, name: [u8]) { if k.zero { c.out.push_bytes(name) } else { put_name(mut c.out, name, k.quote) } }
+priv fn line_out(mut c: Cx, k: GrepShow, name: [u8], l: [u8], line: u64, col: u64, sign: u8) {
+    if k.names && !k.heading { file_name(mut c, k, name); c.out.push_byte(if k.zero { 0 } else { sign }) }
+    if k.numbers { c.out.push_u64(line); c.out.push_byte(if k.zero { 0 } else { sign }) }
+    if k.column && col > 0 { c.out.push_u64(col); c.out.push_byte(if k.zero { 0 } else { sign }) }
+    c.out.push_bytes(l)
+    c.out.push_byte('\n')
+}

@@ -1,0 +1,206 @@
+/// Todo lists for `rebase --rebase-merges`, and the refs that `--update-refs` takes along.
+namespace bgit.merge
+
+/// Names for commits in a todo list; each is given once.
+priv struct Labels { of: Map<Vec<u8>, Vec<u8>>, used: Set<Vec<u8>>, max: u64 }
+priv const ONTO: [u8; 4] = [111, 110, 116, 111]
+
+/// The part of the title of a merge that says what was merged: a name in quotes, or what a pull request comes from.
+priv fn topic_of(t: [u8]) -> Vec<u8> {
+    if !bgit.starts(t, 0, b"Merge ") { return t.to_vec() }
+    let a = std.bytes.find(t, 0, t.len(), b" '")
+    if a < t.len() { let b = std.bytes.find_byte(t, a + 2, t.len(), '\''); if b < t.len() && b > a + 2 { return t[a + 2..b].to_vec() } }
+    if bgit.starts(t, 0, b"Merge pull request ") {
+        let at = t.len()
+        let i: u64 = 0
+        loop { let q = std.bytes.find(t, i, t.len(), b" from "); if q == t.len() { break }; at = q + 6; i = q + 1 }
+        if at < t.len() { return t[at..t.len()].to_vec() }
+    }
+    t.to_vec()
+}
+/// Such a text as part of the name of a ref: letters and digits, with `-` for all between them.
+priv fn tidy_label(t: [u8], max: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() && v.len() + 1 < max {
+        let e = i + 1
+        while e < t.len() && t[e] & 0xc0 == 0x80 && t[i] >= 0x80 { e += 1 }
+        let c = t[i]
+        let word = c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if word { v.push_bytes(t[i..e]) } else if v.len() > 0 && v[v.len() - 1] != '-' { v.push('-') }
+        i = e
+    }
+    v
+}
+/// Gives a name to a commit if it has none.
+priv fn Work.name_commit(mut k: Work, mut l: Labels, id: [u8; 20], wish: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    if l.of.contains(key(id)) { return }
+    let w = tidy_label(wish, l.max)
+    if w.len() == 0 { w = std.bytes.of_str("rev-${k.short(id)?}") }
+    // What looks like the full name of an object would mean that object.
+    let like_id = w.len() == 40 && !w.any({ c => !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) })
+    let n = w.clone()
+    let i: u64 = 2
+    while l.used.contains(n) || (like_id && i == 2 && n.len() == 40) { n = say("").b(w).t("-$i").v; i += 1 }
+    let _ = l.used.insert(n.clone())
+    l.of.insert(key(id), n)
+}
+
+/// The list that makes a history with merges again. Each line of commits that a merge needs becomes a block that ends in a label, in the order
+/// in which the merges need them; the last block leads to the head. `bases` are where the history leaves the upstream.
+fn Work.merge_script(mut k: Work, all: Vec<Moved>, bases: Vec<[u8; 20]>, o: RebaseOptions) -> Vec<Plan> needs { std.os.Libc } fails { bgit.Fault } {
+    let place: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..all.len() { place.insert(key(all[i].c.id), i) }
+    let max = k.t.cfg.int(b"rebase.maxlabellength")? ?? 250
+    let l = Labels { of: Map.new(), used: Set.new(), max: if max > 0 { max.to_u64() } else { 0 } }
+    let _ = l.used.insert(ONTO.to_vec())
+    // The ends of the blocks.
+    let ends: Vec<u64> = []
+    for m in all {
+        for i in 1..m.c.parents.len() {
+            let p = m.c.parents[i]
+            let .Some(at) = place.lookup(key(p)) else { continue }
+            if l.of.contains(key(p)) { continue }
+            k.name_commit(mut l, p, topic_of(title(m.c.message)))?
+            ends.push(at)
+        }
+    }
+    // Commits from which more than one line goes on.
+    let left: Set<Vec<u8>> = Set.new()
+    for m in all {
+        if m.c.parents.len() == 0 { continue }
+        let p = m.c.parents[0]
+        if place.contains(key(p)) && !left.insert(key(p)) { k.name_commit(mut l, p, b"branch-point")? }
+    }
+    if place.lookup(key(o.head)) is .Some(at) { ends.push(at) }
+    let v: Vec<Plan> = [step(.Label, ONTO)]
+    let written = Vec.filled<bool>(all.len(), false)
+    for e in 0..ends.len() {
+        let row: Vec<u64> = []
+        let at: Option<u64> = .Some(ends[e])
+        while at is .Some(i) {
+            if written[i] { break }
+            written[i] = true
+            row.push(i)
+            at = if all[i].c.parents.len() > 0 { place.lookup(key(all[i].c.parents[0])) } else { .None }
+        }
+        if row.len() == 0 { continue }
+        row.reverse()
+        v.push(step(.Comment, b""))
+        if e + 1 < ends.len() { if l.of.lookup(key(all[ends[e]].c.id)) is .Some(n) { v.push(step(.Comment, say("# Branch ").b(n).v)) } }
+        v.push(step(.Reset, k.start_of(l, all[row[0]].c, all[row[0]].c.parents.len() > 0 && place.contains(key(all[row[0]].c.parents[0])), bases, o)?))
+        for i in row {
+            let m = all[i].clone()
+            if !m.left_out { v.push(if m.c.parents.len() > 1 { k.merge_plan(l, m.c, bases)? } else { pick_plan(m) }) }
+            if l.of.lookup(key(m.c.id)) is .Some(n) { v.push(step(.Label, n)) }
+        }
+    }
+    v
+}
+/// Where a block begins. `inside` says that the parent of its first commit is moved too. What does not come from the upstream stays where it was.
+priv fn Work.start_of(mut k: Work, l: Labels, c: Item, inside: bool, bases: Vec<[u8; 20]>, o: RebaseOptions) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if c.parents.len() == 0 { return if o.cousins || (o.upstream.is_none() && o.squash_onto.is_none()) { ONTO.to_vec() } else { b"[new root]".to_vec() } }
+    let p = c.parents[0]
+    if !inside && (o.cousins || bases.contains(p)) { return ONTO.to_vec() }
+    let n = l.of.lookup(key(p)) ?? std.bytes.of_str(k.short(p)?)
+    say("").b(n).t(" # ").b(title(k.load(p)?.message)).v
+}
+priv fn Work.merge_plan(mut k: Work, l: Labels, c: Item, bases: Vec<[u8; 20]>) -> Plan needs { std.os.Libc } fails { bgit.Fault } {
+    let s = say("")
+    for i in 1..c.parents.len() {
+        let p = c.parents[i]
+        s = (move s).b(if bases.contains(p) { ONTO.to_vec() } else { l.of.lookup(key(p)) ?? std.bytes.of_str(k.short(p)?) }).t(" ")
+    }
+    let t = title(c.message)
+    Plan { cmd: .Merge, id: .Some(c.id), arg: (move s).t("# ").b(t).v, title: t, edit: false }
+}
+fn step(cmd: Cmd, arg: [u8]) -> Plan { Plan { cmd, id: .None, arg: arg.to_vec(), title: [], edit: false } }
+
+const MOVED_REFS: str = "rebase-merge/update-refs"
+/// An id as a key of a map.
+fn key(id: [u8; 20]) -> Vec<u8> { std.bytes.of_str(bgit.hex(id)) }
+/// A ref that moves with the commits: where it was and, once its place in the list is reached, where it goes.
+struct Follower { name: Vec<u8>, before: [u8; 20], after: [u8; 20] }
+
+fn Work.followers(k: Work) -> Vec<Follower> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = k.read(MOVED_REFS)? ?? []
+    let w: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < d.len() { let e = std.bytes.find_byte(d, at, d.len(), '\n'); w.push(d[at..e].to_vec()); at = e + 1 }
+    let out: Vec<Follower> = []
+    let i: u64 = 0
+    while i + 2 < w.len() { out.push(Follower { name: w[i].clone(), before: bgit.parse_id(w[i + 1], 0)?, after: bgit.parse_id(w[i + 2], 0)? }); i += 3 }
+    if i != w.len() { fail bgit.fault("update-refs file at '${k.shown(MOVED_REFS)}' is invalid") }
+    out
+}
+fn Work.save_followers(k: Work, given: Vec<Follower>) needs { std.os.Libc } fails { bgit.Fault } {
+    if given.len() == 0 { k.drop(MOVED_REFS); return }
+    let l = given.clone()
+    l.sort_by({ a, b => std.bytes.cmp(a.name, b.name) })
+    let v: Vec<u8> = []
+    for x in l { v.push_bytes(x.name); v.push_bytes(std.bytes.of_str("\n${bgit.hex(x.before)}\n${bgit.hex(x.after)}\n")) }
+    k.write(MOVED_REFS, v)?
+}
+/// Puts a line behind each commit for the branches that are there, and notes these. `moves` is the branch of the
+/// rebase. If the user is on it, nothing is said; else it counts, as one that is checked out in another worktree, for taken, and a comment says so.
+fn Work.add_followers(mut k: Work, ps: Vec<Plan>, moves: Option<Vec<u8>>) -> Vec<Plan> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let refs = k.t.refs.list(b"refs/heads/")?
+    refs.reverse()
+    let trees = bgit.worktree.trees(k.t.repo, k.t.cfg)?
+    let own = k.t.head()?.branch
+    let noted: Vec<Follower> = []
+    let out: Vec<Plan> = []
+    for p in ps {
+        out.push(p.clone())
+        let .Some(id) = p.id else { continue }
+        for r in refs {
+            if r.id != id || r.target.is_some() || own == .Some(r.name.clone()) { continue }
+            let at = if moves == .Some(r.name.clone()) { Option.Some(bgit.config.real_path(k.t.w.top)?) } else { bgit.worktree.holder(trees, r.name, .Some(k.t.repo.git_dir.clone())) }
+            if at is .Some(d) { out.push(step(.Comment, say("# Ref ").b(r.name).t(" checked out at '").b(d).t("'").v)) } else {
+                out.push(step(.UpdateRef, r.name))
+                noted.push(Follower { name: r.name.clone(), before: id, after: [0; 20] })
+            }
+            out.push(step(.Comment, b""))
+        }
+    }
+    k.save_followers(noted)?
+    out
+}
+/// After the user has changed the list: refs that it no longer has stay where they are, new ones go along.
+fn Work.match_followers(mut k: Work, l: List) needs { std.os.Libc } fails { bgit.Fault } {
+    let old = k.followers()?
+    let now: Vec<Follower> = []
+    for t in l.items {
+        if t.cmd != .UpdateRef || now.any({ x => std.bytes.eq(x.name, t.arg) }) { continue }
+        let known: Option<Follower> = .None
+        for x in old { if x.name.eq(t.arg) { known = .Some(x.clone()) } }
+        now.push(known ?? Follower { name: t.arg.clone(), before: k.id(t.arg)? ?? [0; 20], after: [0; 20] })
+    }
+    // Those that have their new place already are in no line any more.
+    for x in old { if x.after != [0; 20] && !now.any({ y => y.name.eq(x.name) }) { now.push(x.clone()) } }
+    if now.len() > 0 || old.len() > 0 { k.save_followers(now)? }
+}
+fn Work.reach_follower(mut k: Work, name: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let l = k.followers()?
+    let .Some(h) = k.id(b"HEAD")? else { fail bgit.fault("cannot read HEAD") }
+    for x in mut l { if std.bytes.eq(x.name, name) { x.after = h; break } }
+    k.save_followers(l)?
+}
+/// Moves the refs to their new places, each for itself, and says which; false if one of them has changed meanwhile.
+fn Work.move_followers(mut k: Work, quiet: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let moved = ""
+    let failed = ""
+    for x in k.followers()? {
+        if x.after == [0; 20] { continue }
+        if x.after == x.before { moved.push("\t${bgit.text(x.name)}\n"); continue }
+        let expect: bgit.refs.Expect = if x.before == [0; 20] { .Missing } else { .Is { id: x.before } }
+        let r = try k.apply([bgit.refs.Edit { name: x.name.clone(), change: .Set { id: x.after }, expect, deref: false }], b"rewritten during rebase")
+        let line = "\t${bgit.text(x.name)}\n"
+        if r is .Err(e) { k.err("error: update_ref failed for ref '${bgit.text(x.name)}': ${e.msg}\n"); failed.push(line) } else { moved.push(line) }
+    }
+    if !quiet {
+        if moved.len() > 0 { k.err("Updated the following refs with --update-refs:\n$moved") }
+        if failed.len() > 0 { k.err("Failed to update the following refs with --update-refs:\n$failed") }
+    }
+    failed.len() == 0
+}

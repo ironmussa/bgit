@@ -1,0 +1,91 @@
+/// Pieces that belong in the core package: locks that wait and hold no descriptor, and the committer's name.
+namespace bgit.refs
+
+/// A lock file without an open descriptor, so that one transaction can hold any number. Must end in `commit` or `drop`.
+struct Held { path: Vec<u8> }
+
+fn Held.file(h: Held) -> Vec<u8> { let v = h.path.clone(); v.push_bytes(b".lock"); v }
+
+/// Takes the lock on `path`, waiting up to `ms` for another holder; a negative `ms` waits for ever. The folders above are made if needed,
+/// again if another process that cleans up takes one away.
+fn Held.take(path: [u8], ms: i64) -> Held needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let h = Held { path: path.to_vec() }
+    let l = h.file()
+    let begin = std.sys.Clock.now()
+    let pause: i64 = 1
+    let gone: u64 = 0
+    loop {
+        let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(l, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o666)?) } catch { std.os.Errno { code } => .Err(code) }
+        match move r {
+            .Ok(fd) => { std.os.close_quiet(move fd); return h },
+            .Err(code) => {
+                if code == std.os.ENOENT && gone < 20 { gone += 1; bgit.make_dirs(bgit.parent(path)) catch { e => { if gone > 3 { fail e } } }; continue }
+                if code != std.os.EEXIST { fail bgit.fault("cannot create ${bgit.text(l)}: errno $code") }
+            },
+        }
+        if ms >= 0 && (std.sys.Clock.now() - begin).to_i64() / 1000000 >= ms { fail bgit.fault("locked by another process: ${bgit.text(l)}") }
+        std.sys.Clock.sleep(std.time.Duration { ns: pause * 1000000 })
+        if pause < 32 { pause *= 2 }
+    }
+}
+/// Writes the new content.
+fn Held.write(h: Held, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } { write_new(h.file(), d, std.os.O_TRUNC)? }
+priv fn write_new(p: [u8], d: [u8], how: i32) needs { std.os.Libc } fails { bgit.Fault } {
+    let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | how, 0o666)?) } catch { std.os.Errno { code } => .Err(code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("cannot open ${bgit.text(p)}: errno $code") }
+    defer std.os.close_quiet(move fd)
+    bgit.write_fd(fd, d) catch { e => fail bgit.fault_io("cannot write", p, e) }
+}
+fn Held.commit(h: Held) needs { std.os.Libc } fails { bgit.Fault } { bgit.rename(h.file(), h.path) catch { e => fail bgit.fault_io("cannot rename to", h.path, e) } }
+fn Held.drop(h: Held) needs { std.os.Libc } { std.os.unlink_bytes_quiet(h.file()) }
+
+/// Removes `dir` if it has nothing but empty folders.
+priv fn remove_empty(dir: [u8]) -> bool needs { std.os.Libc } {
+    let names = bgit.list_names(dir) catch { _ => return false }
+    for n in names { if !remove_empty(bgit.join(dir, n)) { return false } }
+    try { std.os.rmdir_bytes(dir)?; true } catch { _ => false }
+}
+
+priv fn setting(c: bgit.config.Config, env: str, keys: [str]) -> Option<Vec<u8>> needs { std.sys.Env } fails { bgit.Fault } {
+    if std.sys.Env.var_bytes(env) is .Some(v) { if v.len() > 0 { return .Some(v.view_of().to_vec()) } }
+    for k in keys { let b: [u8] = k; if c.string(b)? is .Some(v) { return .Some(v.clone()) } }
+    .None
+}
+priv fn crud(c: u8) -> bool { c <= 32 || c == '.' || c == ',' || c == ':' || c == ';' || c == '<' || c == '>' || c == '"' || c == '\\' || c == '\'' }
+priv fn tidy(v: [u8]) -> Vec<u8> {
+    let a: u64 = 0
+    let b = v.len()
+    while a < b && crud(v[a]) { a += 1 }
+    while b > a && crud(v[b - 1]) { b -= 1 }
+    [c for c in v[a..b] if c != '\n' && c != '<' && c != '>']
+}
+/// `Name <mail> <seconds> <zone>` for the committer: from `GIT_COMMITTER_NAME`, `_EMAIL` and `_DATE`, the configuration, and the clock.
+/// A date in another form than `[@]<seconds> <zone>` is unsupported.
+pub fn committer(c: bgit.config.Config) -> Vec<u8> needs { std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let name = tidy(setting(c, "GIT_COMMITTER_NAME", ["committer.name", "user.name"])? ?? [])
+    let mail = setting(c, "GIT_COMMITTER_EMAIL", ["committer.email", "user.email"])?
+    if mail.is_none() { mail = setting(c, "EMAIL", [])? }
+    let .Some(m) = mail else { fail bgit.fault("no committer identity: set user.name and user.email") }
+    if name.len() == 0 { fail bgit.fault("no committer identity: set user.name and user.email") }
+    let out = std.bytes.Bytes.from_vec(name)
+    out.push_str(" <")
+    out.push_bytes(tidy(m))
+    out.push_str("> ")
+    if setting(c, "GIT_COMMITTER_DATE", [])? is .Some(d) {
+        let s = if d[0] == '@' { d[1..d.len()] } else { d[0..d.len()] }
+        let sp = std.bytes.find_byte(s, 0, s.len(), ' ')
+        let ok = sp > 0 && sp + 6 == s.len() && (s[sp + 1] == '+' || s[sp + 1] == '-')
+        for i in 0..s.len() { if i != sp && i != sp + 1 && (s[i] < '0' || s[i] > '9') { ok = false } }
+        if !ok { fail bgit.fault("unsupported: date format of GIT_COMMITTER_DATE: ${bgit.text(d)}") }
+        out.push_bytes(s)
+    } else {
+        let t = std.sys.Clock.wall()
+        let east = std.sys.Clock.zone_offset(t) catch { _ => 0 }
+        let zone = east / 60
+        out.push_i64(t.ns / 1000000000)
+        out.push_str(if zone < 0 { " -" } else { " +" })
+        let z = if zone < 0 { 0 - zone } else { zone }
+        for x in [z / 600, z / 60 % 10, z % 60 / 10, z % 10] { out.push_i64(x) }
+    }
+    out.into_vec()
+}

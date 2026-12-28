@@ -1,0 +1,292 @@
+/// Where a command works: the repository, its configuration, and paths as the user writes them.
+namespace bgit.cli
+
+/// What every command gets: the folder it starts in (`-C`), its arguments, and its output.
+pub struct Cx {
+    dir: Vec<u8>, args: Vec<Vec<u8>>, out: std.bytes.Bytes, err: std.bytes.Bytes
+    /// Whether `out` is wanted by another command, so that nothing of it is written on the way.
+    held: bool = false
+    /// GIT_DIR and GIT_WORK_TREE, or the options for them; relative to `dir`. `bare` is `--bare`.
+    git_dir: Option<Vec<u8>> = .None, work_tree: Option<Vec<u8>> = .None, bare: bool = false
+}
+
+pub fn unsupported(what: str) -> bgit.Fault { bgit.fault("unsupported: $what") }
+pub fn t(d: [u8]) -> str { bgit.text(d) }
+pub fn Cx.line(mut c: Cx, s: str) { c.out.push_str(s); c.out.push_byte('\n') }
+/// Shows what a library function noted on the side.
+pub fn Cx.tell(mut c: Cx, mut notes: Vec<str>) { for n in notes { c.err.push_str(n); c.err.push_byte('\n') }; notes = [] }
+pub fn Cx.id_line(mut c: Cx, id: [u8; 20]) { c.line(bgit.hex(id)) }
+
+/// The path `p` of the command line, seen from the folder of the process.
+pub fn Cx.path(c: Cx, p: [u8]) -> Vec<u8> { if c.dir.eq(b".") || (p.len() > 0 && p[0] == '/') { p.to_vec() } else { bgit.join(c.dir, p) } }
+
+/// `prefix` is the folder the user is in, from the top of the worktree, without a slash at its end.
+pub struct Place { repo: bgit.Repo, cfg: bgit.config.Config, prefix: Vec<u8> }
+
+/// How many folders up GIT_CEILING_DIRECTORIES lets us go from `dir`: a ceiling above it is not looked into, `dir` itself always is.
+priv fn climb(dir: [u8]) -> u64 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let most = std.u64.MAX
+    let v = env("GIT_CEILING_DIRECTORIES")
+    if v.len() == 0 { return most }
+    let here = bgit.config.real_path(dir) catch { _ => return most }
+    // After an empty entry the names are taken as they are, without a look at links.
+    let plain = false
+    for x in lines_of(v, ':') {
+        if x.len() == 0 { plain = true; continue }
+        if x[0] != '/' { continue }
+        let e = if plain { x.clone() } else { bgit.config.real_path(x) catch { _ => x.clone() } }
+        while e.len() > 0 && e[e.len() - 1] == '/' { e.truncate(e.len() - 1) }
+        if here.len() <= e.len() + 1 || !bgit.starts(here, 0, e) || here[e.len()] != '/' { continue }
+        let n: u64 = 0
+        for b in here[e.len() + 1..here.len()] { if b == '/' { n += 1 } }
+        most = std.num.min<u64>(most, n)
+    }
+    most
+}
+/// The git dir that `q` is, or that it names if it is a `.git` file.
+priv fn git_dir_at(q: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if bgit.is_git_dir(q) { return .Some(q.to_vec()) }
+    let d = bgit.write.plain_file(q) catch { _ => return .None }
+    if !bgit.starts(d, 0, b"gitdir: ") { return .None }
+    let n = d.len()
+    while n > 8 && d[n - 1] <= ' ' { n -= 1 }
+    let g = if n > 8 && d[8] == '/' { d[8..n].to_vec() } else { bgit.join(bgit.parent(q), d[8..n]) }
+    if bgit.is_git_dir(g) { .Some(g) } else { .None }
+}
+/// The repository by GIT_DIR or `--git-dir`, or the one that the folder is in. What the configuration says about its worktree is up to `Place.open`.
+pub fn Cx.repo(c: Cx) -> bgit.Repo needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if c.git_dir is .Some(g) {
+        let found: Option<Vec<u8>> = if g.len() == 0 { .None } else { git_dir_at(c.path(g)) }
+        let .Some(q) = found else { fail bgit.fault("not a git repository: '${t(g)}'") }
+        return bgit.Repo { common: bgit.common_dir(q), git_dir: q, workdir: .Some(c.dir.clone()) }
+    }
+    let across = bgit.config.parse_bool(env("GIT_DISCOVERY_ACROSS_FILESYSTEM")) == .Some(true)
+    bgit.Repo.discover_within(c.dir, climb(c.dir)?, across) catch { e => fail bgit.fault(if e.msg.starts_with("not a git repository") { "not a git repository (or any of the parent directories): .git" } else { e.msg.clone() }) }
+}
+/// Whether the user said where the repository or its worktree is.
+pub fn Cx.told_where(c: Cx) -> bool { c.git_dir.is_some() || c.work_tree.is_some() }
+
+pub fn Place.open(c: Cx) -> Place needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let repo = c.repo()?
+    let cfg = bgit.config.Config.load(repo)?
+    cfg.check_format()?
+    // Whether the worktree is not simply the folder around `.git`.
+    let given = c.git_dir.is_some()
+    if c.work_tree is .Some(w) {
+        if w.len() == 0 { fail bgit.fault("The empty string is not a valid path") }
+        repo.workdir = .Some(c.path(w))
+        given = true
+    } else if c.bare { repo.workdir = .None } else if cfg.path(b"core.worktree")? is .Some(w) {
+        // Submodules have it, and there it names the folder where the repository was found.
+        let q = if w.len() > 0 && w[0] == '/' { w.clone() } else { bgit.join(repo.git_dir, w) }
+        let same = if repo.workdir is .Some(top) { bgit.exists(q) && std.bytes.eq(bgit.config.real_path(q)?, bgit.config.real_path(top)?) } else { false }
+        if !same { repo.workdir = .Some(q) }
+        given = true
+    } else if (cfg.bool(b"core.bare")? ?? false) && std.bytes.eq(repo.git_dir, repo.common) { repo.workdir = .None }
+    let prefix: Vec<u8> = []
+    if repo.workdir is .Some(top) {
+        if !top.eq(c.dir) {
+            let a = bgit.config.real_path(top)?
+            let b = bgit.config.real_path(c.dir)?
+            if a.eq(b"/") { a = [] }
+            if b.len() > a.len() + 1 && bgit.starts(b, 0, a) && b[a.len()] == '/' { prefix = b[a.len() + 1..b.len()].to_vec() }
+            if !given && (prefix.eq(b".git") || bgit.starts(prefix, 0, b".git/")) { repo.workdir = .None; prefix = [] }
+        } else if !given && bgit.is_git_dir(c.dir) { repo.workdir = .None }
+    }
+    Place { repo, cfg, prefix }
+}
+/// `REV:./file` and `:./file` count from the folder of the user; here the way from the top is put in.
+pub fn Place.spec(p: Place, w: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let i = std.bytes.find_byte(w, 0, w.len(), ':')
+    if i >= w.len() || !(bgit.starts(w, i + 1, b"./") || bgit.starts(w, i + 1, b"../")) { return w.to_vec() }
+    let v = w[0..i + 1].to_vec()
+    v.push_bytes(p.lexical(w[i + 1..w.len()])?)
+    v
+}
+pub fn Place.top(p: Place) -> Vec<u8> fails { bgit.Fault } {
+    let .Some(x) = p.repo.workdir else { fail bgit.fault("this operation must be run in a work tree") }
+    x.clone()
+}
+pub fn Place.refs(p: Place) -> bgit.refs.Refs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { bgit.refs.Refs.open(p.repo, p.cfg)? }
+pub fn Place.objects(p: Place) -> Vec<u8> { bgit.join(p.repo.common, "objects") }
+
+/// The path from the top of the worktree for one that the user wrote. Patterns are refused, as git would expand them.
+pub fn Place.inside(p: Place, w: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if w.len() == 0 { fail bgit.fault("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
+    if w[0] == ':' { fail unsupported("pathspec magic: '${t(w)}'") }
+    for x in w { if x == '*' || x == '?' || x == '[' || x == '\\' { fail unsupported("pathspec with a pattern: '${t(w)}'") } }
+    p.lexical(w)?
+}
+/// Like `inside`, for a word that git takes as a path and not as a pattern.
+pub fn Place.lexical(p: Place, w: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let full: Vec<u8> = if p.prefix.len() == 0 { w.to_vec() } else { bgit.join(p.prefix, w) }
+    if w[0] == '/' {
+        let top = bgit.config.real_path(p.top()?)?
+        let a = w.to_vec()
+        if !bgit.starts(a, 0, top) || (a.len() > top.len() && a[top.len()] != '/') { fail bgit.fault("'${t(w)}' is outside repository at '${t(top)}'") }
+        full = if a.len() > top.len() { a[top.len() + 1..a.len()].to_vec() } else { [] }
+    }
+    let parts: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < full.len() {
+        let e = std.bytes.find_byte(full, from, full.len(), '/')
+        let x = full[from..e].to_vec()
+        from = e + 1
+        if x.len() == 0 || x.eq(b".") { continue }
+        if x.eq(b"..") {
+            if parts.len() == 0 { fail bgit.fault("'${t(w)}' is outside repository at '${t(bgit.config.real_path(p.top()?)?)}'") }
+            parts.truncate(parts.len() - 1)
+            continue
+        }
+        parts.push(x)
+    }
+    let v: Vec<u8> = []
+    for x in parts { if v.len() > 0 { v.push('/') }; v.push_bytes(x) }
+    v
+}
+
+/// Refuses what the writing commands would have to do and can't.
+pub fn Place.writable(p: Place) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if p.cfg.string(b"core.sharedrepository")? is .Some(s) {
+        let off = bgit.config.lower(s).eq(b"umask") || (bgit.config.parse_bool(s) is .Some(false))
+        if !off { fail unsupported("core.sharedRepository") }
+    }
+}
+pub fn Place.hooks(p: Place) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { match p.cfg.path(b"core.hookspath")? { .Some(x) => x, .None => bgit.join(p.repo.common, "hooks") } }
+/// Fails if the hook `name` would run.
+pub fn Place.no_hook(p: Place, name: str) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { if bgit.exec_ok(bgit.join(p.hooks()?, name)) { fail unsupported("the $name hook") } }
+
+pub fn Place.level(p: Place) -> u8 fails { bgit.Fault } { bgit.write.loose_level(p.cfg.int(b"core.compression")?, p.cfg.int(b"core.loosecompression")?)? }
+pub fn Place.store(p: Place, mut f: bgit.Files) -> bgit.write.Store needs { std.os.Libc } fails { bgit.Fault } { bgit.write.Store.open(p.objects(), mut f, p.level()?)? }
+
+/// What the configuration says about files and the index.
+pub fn Place.settings(p: Place) -> bgit.write.Settings needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let c = p.cfg
+    let many = c.bool(b"feature.manyfiles")? ?? false
+    let s = bgit.write.Settings {
+        file_mode: c.bool(b"core.filemode")? ?? true, symlinks: c.bool(b"core.symlinks")? ?? true, trust_ctime: c.bool(b"core.trustctime")? ?? true,
+        attributes: match c.path(b"core.attributesfile")? { .Some(x) => .Some(x), .None => c.user_file("attributes") },
+        excludes: match c.path(b"core.excludesfile")? { .Some(x) => .Some(x), .None => c.user_file("ignore") },
+        index_version: if many { 4 } else { 2 }, skip_hash: c.bool(b"index.skiphash")? ?? many,
+    }
+    if !(bgit.config.parse_bool(env("GIT_ATTR_NOSYSTEM")) == .Some(true)) { s.system_attributes = .Some(b"/etc/gitattributes".to_vec()) }
+    if c.string(b"core.checkstat")? is .Some(v) { s.check_stat = !bgit.config.lower(v).eq(b"minimal") }
+    s.convert = bgit.attr.Options.of(c, p.repo.workdir ?? p.repo.git_dir)?
+    s.fold = c.bool(b"core.ignorecase")? ?? false
+    if c.int(b"index.version")? is .Some(n) { if n < 2 || n > 4 { fail bgit.fault("bad index.version $n") }; s.index_version = n.to_u32() }
+    if c.bool(b"core.protecthfs")? ?? false { fail unsupported("core.protectHFS") }
+    s
+}
+pub fn Place.worktree(p: Place) -> bgit.write.Worktree needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    p.no_hook("post-index-change")?
+    p.files()?
+}
+/// The worktree for a command that runs the post-index-change hook itself.
+pub fn Place.files(p: Place) -> bgit.write.Worktree needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    p.writable()?
+    let w = bgit.write.Worktree.new(p.top()?, p.repo, p.settings()?)
+    w.stay = p.prefix.clone()
+    w
+}
+
+pub fn env(name: str) -> Vec<u8> needs { std.sys.Env } { match std.sys.Env.var_bytes(name) { .Some(b) => b.view_of().to_vec(), .None => [] } }
+
+/// The committer, or with `author` the author: from the environment, the configuration and the clock.
+pub fn Place.person(p: Place, author: bool) -> bgit.write.Signature needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let line: Vec<u8> = if !author { bgit.refs.committer(p.cfg)? } else {
+        let name = env("GIT_AUTHOR_NAME")
+        if name.len() == 0 { name = p.cfg.string(b"author.name")? ?? (p.cfg.string(b"user.name")? ?? []) }
+        let mail = env("GIT_AUTHOR_EMAIL")
+        if mail.len() == 0 { mail = p.cfg.string(b"author.email")? ?? (p.cfg.string(b"user.email")? ?? env("EMAIL")) }
+        if name.len() == 0 || mail.len() == 0 { fail bgit.fault("Author identity unknown: set user.name and user.email") }
+        let v = bgit.write.clean_ident(name)
+        if v.len() == 0 { fail bgit.fault("name consists only of disallowed characters: ${t(name)}") }
+        v.push_bytes(b" <")
+        v.push_bytes(bgit.write.clean_ident(mail))
+        v.push_bytes(b"> ")
+        v.push_bytes(date_of(env("GIT_AUTHOR_DATE"))?)
+        v
+    }
+    let .Some(s) = bgit.write.Signature.parse(line) else { fail bgit.fault("bad identity") }
+    s
+}
+/// The date of `d` in any form that git reads, or now if it is empty: `<seconds> <zone>`.
+pub fn date_of(d: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { bgit.Fault } {
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let at = now
+    let zone: i64 = 0
+    if d.len() > 0 {
+        let .Some(x) = bgit.pretty.parse_date(d, now) else { fail bgit.fault("invalid date format: ${t(d)}") }
+        at = x.0
+        zone = x.1
+    } else { zone = bgit.pretty.east_at(now) / 60 }
+    let z = bgit.pretty.zone_of(zone)
+    let v: Vec<u8> = std.bytes.of_str("$at ${if z < 0 { "-" } else { "+" }}")
+    let a = if z < 0 { 0 - z } else { z }
+    for x in [a / 1000, a / 100 % 10, a / 10 % 10, a % 10] { v.push('0' + x.to_u8()) }
+    v
+}
+
+/// The same for `--date`, which also takes `yesterday` and the like.
+pub fn near_date(d: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { bgit.Fault } {
+    if (try date_of(d)) is .Ok(x) { return x.clone() }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let .Some(t) = bgit.pretty.approxidate(d, now) else { fail bgit.fault("invalid date format: ${bgit.text(d)}") }
+    date_of(std.bytes.of_str("@$t ${sign_zone(t)}"))?
+}
+priv fn sign_zone(t: i64) -> str needs { std.sys.Clock } {
+    let z = bgit.pretty.zone_of(bgit.pretty.east_at(t) / 60)
+    let a = if z < 0 { 0 - z } else { z }
+    "${if z < 0 { "-" } else { "+" }}${a / 1000}${a / 100 % 10}${a / 10 % 10}${a % 10}"
+}
+
+pub fn stdin() -> Vec<u8> needs { std.sys.Stdio } fails { bgit.Fault } { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(4294967296) catch { _ => fail bgit.fault("cannot read standard input") }) }
+
+/// Pathspecs as the user wrote them, for all commands. `near`: with only exclusions they count from the user's folder.
+pub fn Place.specs(p: Place, words: [Vec<u8>], near: bool) -> bgit.attr.Specs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let top: Vec<u8> = if words.any({ w => w.len() > 0 && (w[0] == '/' || w[0] == ':') }) && p.repo.workdir.is_some() { bgit.config.real_path(p.top()?)? } else { [] }
+    bgit.attr.Specs.parse(words, p.prefix, top, near)?
+}
+
+/// `core.quotePath`: whether bytes above 127 are written as numbers.
+pub fn Place.numbers(p: Place) -> bool fails { bgit.Fault } { p.cfg.bool(b"core.quotepath")? ?? true }
+/// Writes a name, in C style with quotes if it needs that.
+pub fn put_name(mut out: std.bytes.Bytes, d: [u8], numbers: bool) {
+    bgit.report.put_name(mut out, d, numbers)
+}
+/// Reads a name that git may have quoted, as commands take them from standard input.
+pub fn unquoted(d: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    if d.len() == 0 || d[0] != '"' { return d.to_vec() }
+    let v: Vec<u8> = []
+    if bgit.attr.unquote(d, 0, mut v).is_none() { fail bgit.fault("line is badly quoted") }
+    v
+}
+
+/// The records of `d`, each ended by `stop`; the last one may lack it.
+pub fn lines_of(d: [u8], stop: u8) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < d.len() { let e = std.bytes.find_byte(d, at, d.len(), stop); v.push(d[at..e].to_vec()); at = e + 1 }
+    v
+}
+
+/// A file named on the command line, or standard input for `-`.
+pub fn Cx.file(c: Cx, p: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    if p.eq(b"-") { return stdin()? }
+    bgit.read_file(c.path(p)) catch { e => fail bgit.fault_io("could not open", p, e) }
+}
+
+/// The message of all `-m` and `-F` in their order, each a paragraph of its own; `None` without any.
+/// With `raw` a file stays as it is; without, it too ends in a line end.
+pub fn Cx.message(c: Cx, o: Opts, raw: bool) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    let any = false
+    for g in o.got {
+        if g.0 != "-m" && g.0 != "-F" { continue }
+        any = true
+        if v.len() > 0 { v.push('\n') }
+        v.push_bytes(if g.0 == "-m" { g.1.clone() } else { c.file(g.1)? })
+        if v.len() > 0 && v[v.len() - 1] != '\n' && (g.0 == "-m" || !raw) { v.push('\n') }
+    }
+    if any { .Some(v) } else { .None }
+}

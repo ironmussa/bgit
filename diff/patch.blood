@@ -1,0 +1,519 @@
+/// Unified patches, as `git diff-tree -p` writes them.
+namespace bgit.diff
+
+pub struct PatchOptions {
+    pub algorithm: Algorithm = .Myers,
+    pub rules: Rules = .Git,
+    /// Lines of context, and how many lines more between two changes still keep them in one hunk.
+    pub context: u64 = 3,
+    pub between: u64 = 0,
+    /// Treat binary files as text (`--text`).
+    pub text: bool = false,
+    /// Digits of the ids in the `index` line: `None` for git's default, 0 for all.
+    pub abbrev: Option<u64> = .None,
+    pub old_prefix: str = "a/",
+    pub new_prefix: str = "b/",
+    /// White space in which lines may differ and still be equal, and whether changes of blank lines alone count.
+    pub ignore: Ignore = .Nothing,
+    pub ignore_blank_lines: bool = false,
+    /// Shows whole functions (`-W`).
+    pub functions: bool = false,
+    /// `--word-diff`, and the expression for a word, before those of the drivers.
+    pub words: Option<WordStyle> = .None,
+    pub word_regex: Vec<u8> = [],
+    /// Whether `diff.wordRegex` counts where nothing else says what a word is.
+    pub word_setting: bool = true,
+    pub colors: Option<Colors> = .None,
+    /// Whether text conversions of drivers count; they must have been run with `convert`.
+    pub textconv: bool = false,
+    /// Whether a driver with a command of its own would be asked. That is not supported, so it fails.
+    pub external: bool = false,
+    /// Without the blank that marks an empty line of context (`diff.suppressBlankEmpty`).
+    pub bare_blanks: bool = false,
+    /// Whether changes that may slide go where the indentation suggests.
+    pub indent: bool = true,
+    /// Whether changes of binary files are written out (`--binary`), so that the patch can be applied.
+    pub bytes: bool = false,
+    /// Whether bytes from 128 on in paths are put as numbers (`core.quotePath`).
+    pub high: bool = true,
+    /// The algorithm was asked for, so that no driver changes it.
+    pub fixed: bool = false,
+}
+
+/// Writes patches, keeping its buffers from one file to the next. Without `drivers` no attributes count.
+pub struct Patcher { pub o: PatchOptions, drivers: Vec<Drivers>, lines: Lines, differ: Differ, old: Version, new: Version, a: Vec<u8>, b: Vec<u8>, heading: Option<u64>, title: Option<Heading>, pen: Pen, looks: Lines, old_looks: Version, new_looks: Version, converted: Map<Vec<u8>, Vec<u8>> }
+pub fn Patcher.new(move o: PatchOptions) -> Patcher {
+    let differ = Differ.new(o.algorithm, o.rules)
+    differ.indent = o.indent
+    Patcher { o, drivers: [], lines: Lines.new(), differ, old: Version.new(), new: Version.new(), a: [], b: [], heading: .None, title: .None, pen: Pen.new(), looks: Lines.new(), old_looks: Version.new(), new_looks: Version.new(), converted: Map.new() }
+}
+/// Titles the hunks by `h`, for `hunks`.
+pub fn Patcher.titled(move o: PatchOptions, move h: Heading) -> Patcher { let p = Patcher.new(move o); p.title = .Some(move h); p }
+pub fn Patcher.with(move o: PatchOptions, move d: Drivers) -> Patcher { let p = Patcher.new(move o); p.drivers.push(move d); p }
+
+/// The changes from `old` to `new`: `Change` counts lines of the new text. `starts` of `p.old` and `p.new` have the lines.
+fn Patcher.compare(mut p: Patcher, old: [u8], new: [u8]) fails { bgit.Fault } {
+    if old.len() >= 0xffffffff || new.len() >= 0xffffffff { fail bgit.fault("unsupported: file above 4 GiB") }
+    // The numbers of lines need not stay the same between files.
+    if p.lines.num() > 200000 { p.lines = Lines.new(); p.differ = Differ.new(p.o.algorithm, p.o.rules); p.differ.indent = p.o.indent }
+    if p.o.ignore == .Nothing {
+        tokenise(mut p.lines, old, mut p.old)
+        tokenise(mut p.lines, new, mut p.new)
+        p.differ.diff(p.lines, p.old.toks.view_of(), p.new.toks.view_of())
+        return
+    }
+    tokenise_loose(mut p.lines, old, mut p.old, p.o.ignore)
+    tokenise_loose(mut p.lines, new, mut p.new, p.o.ignore)
+    // Where a change may slide, the lines as they are decide.
+    if p.looks.num() > 200000 { p.looks = Lines.new() }
+    tokenise(mut p.looks, old, mut p.old_looks)
+    tokenise(mut p.looks, new, mut p.new_looks)
+    p.differ.diff_as(p.lines, p.old.toks.view_of(), p.new.toks.view_of(), p.looks, p.old_looks.toks.view_of(), p.new_looks.toks.view_of())
+}
+/// Takes the algorithm of the driver for `path`; as in git it then stays for the files after it.
+fn Patcher.adapt(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, path: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    if p.drivers.len() == 0 || (p.o.fixed && !p.o.external) { return }
+    let i = p.drivers[0].choose(mut s, f, path)?
+    if i == NO_DRIVER { return }
+    if p.o.external && p.drivers[0].list[i].command.len() > 0 { fail bgit.fault("unsupported: the diff command of driver ${bgit.text(p.drivers[0].list[i].name)}") }
+    if p.o.fixed { return }
+    let way: [u8] = p.drivers[0].list[i].algorithm
+    let .Some(a) = Algorithm.named(way) else { return }
+    if p.o.algorithm != a { p.o.algorithm = a; p.differ = Differ.new(a, p.o.rules); p.differ.indent = p.o.indent }
+}
+/// How many bytes at the end are the same and need not be compared where no context is shown: whole blocks, from a line's start on.
+fn cut_tail(old: [u8], new: [u8]) -> u64 {
+    let BLOCK: u64 = 1024
+    let same: u64 = 0
+    while same + BLOCK <= old.len() && same + BLOCK <= new.len() && std.bytes.eq(old[old.len() - same - BLOCK..old.len() - same], new[new.len() - same - BLOCK..new.len() - same]) { same += BLOCK }
+    old.len() - next_line_end(old, old.len() - same)
+}
+
+@inline
+priv fn line_of(d: [u8], v: Version, i: u64) -> [u8] { d[v.starts.v[i].to_u64()..v.starts.v[i + 1].to_u64()] }
+fn put_line(mut out: std.bytes.Bytes, mark: u8, l: [u8]) {
+    out.push_byte(mark)
+    out.push_bytes(l)
+    if l.len() == 0 || l[l.len() - 1] != '\n' { out.push_bytes(b"\n\\ No newline at end of file\n") }
+}
+@inline
+fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// What stands after `@@`: git's default is a line that starts with a letter, `_` or `$`; at most 80 bytes of it.
+priv fn plain_heading(l: [u8]) -> Option<[u8]> {
+    if l.len() == 0 { return .None }
+    let c = l[0]
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$') { return .None }
+    let n = std.num.min<u64>(l.len(), 80)
+    while n > 0 && is_space(l[n - 1]) { n -= 1 }
+    .Some(l[0..n])
+}
+/// The heading that line `l` is by the expression of driver `h`, or git's default.
+@inline
+priv fn heading(d: Vec<Drivers>, own: Option<Heading>, h: Option<u64>, l: [u8]) -> Option<[u8]> from { l } {
+    if own is .Some(e) { return e.of(l) }
+    if h is .Some(i) { if d[0].list[i].compiled is .Some(e) { return e.of(l) } }
+    plain_heading(l)
+}
+/// The numbers of the lines of `d` that are headings in a file with the driver number `i` of `Drivers.number_of`.
+pub fn Drivers.headings(mut d: Drivers, i: Option<u64>, text: [u8]) -> Vec<u64> fails { bgit.Fault } {
+    let own = false
+    if i is .Some(k) { own = d.compile(k)? }
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() {
+        let e = next_line_end(text, at)
+        let l = text[at..e]
+        let hit = plain_heading(l).is_some()
+        if own { if i is .Some(k) { if d.list[k].compiled is .Some(h) { hit = h.of(l).is_some() } } }
+        if hit { out.push(n) }
+        at = e
+        n += 1
+    }
+    out
+}
+/// How much of `d` stands before the first byte that is no proper UTF-8.
+fn well_formed(d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let n: u64 = if c < 0x80 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        if i + n > d.len() || (n > 1 && !std.bytes.is_valid_utf8(d[i..i + n])) { return i }
+        i += n
+    }
+    i
+}
+priv fn put_range(mut out: std.bytes.Bytes, mark: u8, from: u64, n: u64) {
+    out.push_byte(' ')
+    out.push_byte(mark)
+    // An empty side is named by the line before it.
+    out.push_u64(if n == 0 { from } else { from + 1 })
+    if n != 1 { out.push_byte(','); out.push_u64(n) }
+}
+
+/// A change: `x` and `y` are where it begins in both texts, `del` and `add` how many lines it takes away and adds. `quiet` ones, of
+/// blank lines that don't count, are only shown near others.
+@derive(Copy)
+struct Step { x: u64, y: u64, del: u64, add: u64, quiet: bool }
+/// A hunk: the steps `from..=to` and the lines `x0..x1` of the old and `y0..y1` of the new text.
+@derive(Copy)
+struct Hunk { from: u64, to: u64, x0: u64, x1: u64, y0: u64, y1: u64 }
+
+/// The changes between two texts, in steps.
+fn Patcher.steps(mut p: Patcher, old: [u8], new: [u8]) -> Vec<Step> fails { bgit.Fault } {
+    p.compare(old, new)?
+    let v: Vec<Step> = Vec.with_capacity<Step>(p.differ.changes.len())
+    // Where the lines after the last change begin in both.
+    let x: u64 = 0
+    let y: u64 = 0
+    for c in p.differ.changes {
+        let s = Step { x: x + (c.at.to_u64() - y), y: c.at.to_u64(), del: c.del.to_u64(), add: c.len.to_u64(), quiet: false }
+        if p.o.ignore_blank_lines { s.quiet = all_blank(old, p.old, s.x, s.del, p.o.ignore) && all_blank(new, p.new, s.y, s.add, p.o.ignore) }
+        x = s.x + s.del
+        y = s.y + s.add
+        v.push(s)
+    }
+    v
+}
+priv fn all_blank(d: [u8], v: Version, from: u64, n: u64, how: Ignore) -> bool { for i in from..from + n { if !is_blank(line_of(d, v, i), how) { return false } }; true }
+/// Which steps are shown for their own sake or because a shown one is near: less than `context` lines away.
+priv fn seen(v: Vec<Step>, context: u64) -> Vec<bool> {
+    let s = Vec.filled<bool>(v.len(), false)
+    // Along the text and back; `at` is the end of the last one that is shown.
+    let at: Option<u64> = .None
+    for i in 0..v.len() {
+        if !v[i].quiet { s[i] = true } else if at is .Some(e) { if v[i].x - e < context { s[i] = true } }
+        if s[i] { at = .Some(v[i].x + v[i].del) }
+    }
+    at = .None
+    for k in 0..v.len() {
+        let i = v.len() - 1 - k
+        if !v[i].quiet { at = .Some(v[i].x) } else if at is .Some(e) { if e - v[i].x - v[i].del < context { s[i] = true; at = .Some(v[i].x) } }
+    }
+    s
+}
+
+/// The changes and the hunks that show them. `whole`: with the whole functions around.
+fn Patcher.split(mut p: Patcher, old: [u8], new: [u8], whole: bool) -> (Vec<Step>, Vec<Hunk>) fails { bgit.Fault } {
+    let v = p.steps(old, new)?
+    let hs: Vec<Hunk> = []
+    let show = if p.o.ignore_blank_lines { seen(v, p.o.context) } else { [] }
+    let lines = p.old.toks.view_of().len()
+    let a: u64 = 0
+    let b: u64 = 0
+    let c: u64 = 0
+    // Where the function of the last step in a hunk ends, and where the next one begins.
+    let end: u64 = 0
+    let next: u64 = 0
+    // The last step that a hunk was made for.
+    let shown: u64 = 0
+    for i in 0..v.len() {
+        // Without functions, what is not shown itself is only met inside of hunks; with them it may continue one.
+        let alone = show.len() == 0 || show[i]
+        if !alone && (!whole || hs.len() == 0) { continue }
+        let s = v[i]
+        // The lines of the old text that are wanted for this step.
+        let x0 = s.x - std.num.min<u64>(s.x, p.o.context)
+        let x1 = std.num.min<u64>(s.x + s.del + p.o.context, lines)
+        if whole {
+            // The next step is often in the same function.
+            if i == 0 || s.x < a || s.x + s.del >= b { let (from, to, heading_at) = p.around(old, s); a = from; b = to; c = heading_at }
+            if !p.appends(new, s) { x0 = std.num.min<u64>(x0, a) }
+            x1 = std.num.max<u64>(x1, b)
+        }
+        // Steps that are not shown themselves may lie between.
+        let from = i
+        while from > 0 && v[from - 1].x + v[from - 1].del > x0 { from -= 1; x0 = std.num.min<u64>(x0, v[from].x) }
+        let to = i
+        while to + 1 < v.len() && v[to + 1].x < x1 { to += 1; x1 = std.num.max<u64>(x1, v[to].x + v[to].del) }
+        let h = Hunk { from, to, x0, x1, y0: v[from].y - (v[from].x - x0), y1: v[to].y + v[to].add + (x1 - v[to].x - v[to].del) }
+        // What is wanted twice, or with little between, is one hunk.
+        if hs.len() > 0 {
+            let last = hs[hs.len() - 1]
+            let before = v[last.to]
+            let near = if whole { h.x0 < last.x1 || a <= std.num.max<u64>(end, std.num.min<u64>(next, last.x1)) || (show.len() > 0 && s.x <= end + p.o.context) || (alone && s.x <= before.x + before.del + 2 * p.o.context + p.o.between) } else { apart(v, shown, i) <= 2 * p.o.context + p.o.between }
+            if near {
+                let k = hs.len() - 1
+                if h.x0 < last.x0 { hs[k].x0 = h.x0; hs[k].y0 = h.y0; hs[k].from = h.from }
+                if h.x1 > last.x1 || h.to > last.to { hs[k].x1 = h.x1; hs[k].y1 = h.y1 }
+                hs[k].to = std.num.max<u64>(last.to, h.to)
+                shown = i
+                end = std.num.max<u64>(end, b)
+                next = std.num.max<u64>(next, c)
+                continue
+            }
+        }
+        if !alone { continue }
+        shown = i
+        end = b
+        next = c
+        hs.push(h)
+    }
+    (v, hs)
+}
+/// Whether line `i` of the old text can name a hunk.
+priv fn Patcher.is_heading(p: Patcher, old: [u8], i: u64) -> bool { heading(p.drivers, p.title, p.heading, line_of(old, p.old, i)).is_some() }
+/// The lines of the old text from the heading of the function that step `s` is in, with the comment above, to its end; and where the
+/// next heading is, blank lines behind the end.
+priv fn Patcher.around(p: Patcher, old: [u8], s: Step) -> (u64, u64, u64) {
+    let lines = p.old.toks.view_of().len()
+    let from = s.x
+    if from >= lines && from > 0 { from = lines - 1 }
+    while from > 0 && !p.is_heading(old, from) { from -= 1 }
+    while from > 0 && !empty_line(line_of(old, p.old, from - 1)) && !p.is_heading(old, from - 1) { from -= 1 }
+    let to = s.x + s.del
+    while to < lines && !p.is_heading(old, to) { to += 1 }
+    let next = to
+    if to == lines { return (from, to, next) }
+    while to > s.x + s.del && empty_line(line_of(old, p.old, to - 1)) { to -= 1 }
+    (from, to, next)
+}
+/// How many lines lie between steps `a` and `b`. A step between them, which is not shown, counts with both its sides.
+priv fn apart(v: Vec<Step>, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for j in a + 1..b + 1 {
+        n += v[j].x - v[j - 1].x - v[j - 1].del
+        if j < b { n += v[j].del + v[j].add }
+    }
+    n
+}
+/// Whether step `s` adds functions of its own behind the last line, so that the one before need not be shown.
+priv fn Patcher.appends(p: Patcher, new: [u8], s: Step) -> bool {
+    if s.x < p.old.toks.view_of().len() { return false }
+    for i in s.y..s.y + s.add { if heading(p.drivers, p.title, p.heading, line_of(new, p.new, i)).is_some() { return true } }
+    false
+}
+priv fn empty_line(l: [u8]) -> bool { for c in l { if !is_space(c) { return false } }; true }
+
+/// Writes the hunks between two texts.
+pub fn Patcher.hunks(mut p: Patcher, given_old: [u8], given_new: [u8], mut out: std.bytes.Bytes) fails { bgit.Fault } {
+    let cut = if p.o.context == 0 { cut_tail(given_old, given_new) } else { 0 }
+    let old = given_old[0..given_old.len() - cut]
+    let new = given_new[0..given_new.len() - cut]
+    let (v, hs) = p.split(old, new, p.o.functions)?
+    let plain = p.o.colors.is_none() && p.o.words.is_none() && !p.o.bare_blanks
+    // The heading above the hunks so far, and how far up it was looked for.
+    let title: Option<u64> = .None
+    let done: u64 = 0
+    for h in hs {
+        for k in 0..h.x0 - std.num.min<u64>(done, h.x0) { if p.is_heading(old, h.x0 - 1 - k) { title = .Some(h.x0 - 1 - k); break } }
+        done = std.num.max<u64>(done, h.x0)
+        let at = out.len()
+        out.push_str("@@")
+        put_range(mut out, '-', h.x0, h.x1 - h.x0)
+        put_range(mut out, '+', h.y0, h.y1 - h.y0)
+        out.push_str(" @@")
+        let used = out.len() - at
+        if p.o.colors is .Some(c) { c.around(mut out, at, c.frag) }
+        if title is .Some(i) {
+            if heading(p.drivers, p.title, p.heading, line_of(old, p.old, i)) is .Some(t) {
+                let text = t[0..std.num.min<u64>(t.len(), 126 - used)]
+                text = text[0..well_formed(text)]
+                if p.o.colors is .Some(c) { c.title(mut out, text) } else { out.push_byte(' '); out.push_bytes(text) }
+            }
+        }
+        out.push_byte('\n')
+        // The numbers of the next lines, from 1. A side without lines is named by the line before, which is 0 at the start, and counted from there.
+        p.pen.old_line = if h.x1 == h.x0 { h.x0 } else { h.x0 + 1 }
+        p.pen.new_line = if h.y1 == h.y0 { h.y0 } else { h.y0 + 1 }
+        let y = h.y0
+        for s in v[h.from..h.to + 1] {
+            for i in y..s.y { if plain { put_line(mut out, ' ', line_of(new, p.new, i)) } else { p.pen.line(p.o, ' ', line_of(new, p.new, i), mut out)? } }
+            for i in s.x..s.x + s.del { if plain { put_line(mut out, '-', line_of(old, p.old, i)) } else { p.pen.line(p.o, '-', line_of(old, p.old, i), mut out)? } }
+            for i in s.y..s.y + s.add { if plain { put_line(mut out, '+', line_of(new, p.new, i)) } else { p.pen.line(p.o, '+', line_of(new, p.new, i), mut out)? } }
+            y = s.y + s.add
+        }
+        for i in y..h.y1 { if plain { put_line(mut out, ' ', line_of(new, p.new, i)) } else { p.pen.line(p.o, ' ', line_of(new, p.new, i), mut out)? } }
+        if p.o.words.is_some() { p.pen.flush(p.o, mut out)? }
+    }
+}
+/// How many lines were added and removed.
+fn Patcher.count(mut p: Patcher, given_old: [u8], given_new: [u8]) -> (u64, u64) fails { bgit.Fault } {
+    let cut = if p.o.context == 0 { cut_tail(given_old, given_new) } else { 0 }
+    let old = given_old[0..given_old.len() - cut]
+    let new = given_new[0..given_new.len() - cut]
+    let added: u64 = 0
+    let removed: u64 = 0
+    if p.o.ignore_blank_lines {
+        let (v, hs) = p.split(old, new, false)?
+        for h in hs { for c in v[h.from..h.to + 1] { added += c.add; removed += c.del } }
+        return (added, removed)
+    }
+    p.compare(old, new)?
+    for c in p.differ.changes { added += c.len.to_u64(); removed += c.del.to_u64() }
+    (added, removed)
+}
+
+/// The content that a side stands for in a patch.
+fn content(mut s: bgit.rev.Store, f: bgit.Files, side: Side, mut v: Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
+    v.clear()
+    if side.mode == 0 { return }
+    if side.mode == bgit.rev.GITLINK { v.push_bytes(std.bytes.of_str("Subproject commit ${bgit.hex(side.id)}\n")); return }
+    let h = s.odb.need(f, side.id, 0)?
+    let i = s.odb.load(f, mut s.cache, h, bgit.BLOB, bgit.NOPIN)?
+    v.push_bytes(s.cache.bytes(i))
+}
+
+/// The whole patch for one pair of `trees`. Folders give nothing.
+pub fn Patcher.pair(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Pair, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.old.mode == bgit.DIR || x.new.mode == bgit.DIR { return }
+    // What changes its type is shown as deleted and made again.
+    if x.old.mode != 0 && x.new.mode != 0 && x.old.mode & bgit.FMT != x.new.mode & bgit.FMT {
+        p.one(mut s, f, x, x.old, Side { mode: 0, id: NULL_ID, path: x.new.path.clone() }, mut out)?
+        p.one(mut s, f, x, Side { mode: 0, id: NULL_ID, path: x.old.path.clone() }, x.new, mut out)?
+    } else { p.one(mut s, f, x, x.old, x.new, mut out)? }
+}
+priv fn put_mode(mut out: std.bytes.Bytes, what: str, mode: u32) { out.push_str(what); push_mode(mut out, mode); out.push_byte('\n') }
+/// Git shows an absolute path without its slash behind a prefix.
+priv fn bare(p: [u8]) -> [u8] { if p.len() > 0 && p[0] == '/' { p[1..p.len()] } else { p[0..p.len()] } }
+priv fn put_label(mut out: std.bytes.Bytes, sign: str, exists: bool, prefix: [u8], path: [u8], high: bool) {
+    out.push_str(sign)
+    if !exists { out.push_str("/dev/null\n"); return }
+    quote_as(mut out, prefix, bare(path), high)
+    if std.bytes.find_byte(path, 0, path.len(), ' ') < path.len() || std.bytes.find_byte(prefix, 0, prefix.len(), ' ') < prefix.len() { out.push_byte('\t') }
+    out.push_byte('\n')
+}
+/// The driver of a side; `None` without attributes.
+fn Patcher.driver(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Side) -> Option<u64> needs { std.os.Libc } fails { bgit.Fault } { if p.drivers.len() > 0 { .Some(p.drivers[0].index_of(mut s, f, x)?) } else { .None } }
+/// Whether a side is binary, by its driver or by its content.
+fn Patcher.binary(p: Patcher, i: Option<u64>, x: Side, d: [u8]) -> bool {
+    if i is .Some(k) { if p.drivers[0].list[k].binary is .Some(b) { return b } }
+    x.mode != 0 && is_binary(d)
+}
+/// Whether the content of a side is replaced by what a program makes of it.
+priv fn Patcher.converts(p: Patcher, i: Option<u64>, x: Side) -> bool { if !p.o.textconv || x.mode == 0 { return false }; if i is .Some(k) { return p.drivers[0].list[k].textconv.len() > 0 }; false }
+/// The content of a side as patches show it, after its text conversion, which must have been run; `None` if it is binary.
+pub fn Patcher.shown(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Side) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let i = p.driver(mut s, f, x)?
+    if p.converts(i, x) { if p.converted.get_view(key(x.id, i ?? 0)) is .Some(v) { return .Some(v.to_owned()) } }
+    let d: Vec<u8> = []
+    content(mut s, f, x, mut d)?
+    if p.binary(i, x, d) { .None } else { .Some(d) }
+}
+/// The text conversions that the patch of `x` needs and whose results are not known yet.
+pub fn Patcher.wanted(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Pair) -> Vec<Conversion> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<Conversion> = []
+    if !p.o.textconv || x.old.mode == bgit.DIR || x.new.mode == bgit.DIR || (x.old.id == x.new.id && x.old.mode == x.new.mode) { return v }
+    for y in [x.old.clone(), x.new.clone()] {
+        let i = p.driver(mut s, f, y)?
+        if !p.converts(i, y) { continue }
+        let k = i ?? 0
+        if p.converted.get_view(key(y.id, k)).is_some() { continue }
+        let d: Vec<u8> = []
+        content(mut s, f, y, mut d)?
+        if v.any({ c => c.id == y.id && c.driver == k }) { continue }
+        v.push(Conversion { id: y.id, driver: k, command: p.drivers[0].list[k].textconv.clone(), path: y.path.clone(), content: d })
+    }
+    v
+}
+/// Tells the result of a conversion that `wanted` named.
+pub fn Patcher.convert(mut p: Patcher, c: Conversion, move text: Vec<u8>) { p.converted.insert(key(c.id, c.driver), text) }
+priv fn key(id: [u8; 20], i: u64) -> Vec<u8> { std.bytes.of_str("${bgit.hex(id)} $i") }
+/// Drops the results of conversions.
+pub fn Patcher.forget(mut p: Patcher) { p.converted.clear() }
+/// A file that a program has to turn into text before it is compared: run `command` through the shell with the name of a file that
+/// has `content`, and give what it prints to `convert`.
+pub struct Conversion { pub id: [u8; 20], driver: u64, pub command: Vec<u8>, pub path: Vec<u8>, pub content: Vec<u8> }
+
+priv fn Patcher.one(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Pair, old: Side, new: Side, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { bgit.Fault } {
+    let start = out.len()
+    let da = p.driver(mut s, f, old)?
+    let db = p.driver(mut s, f, new)?
+    // The attributes of the old name choose the algorithm.
+    p.adapt(mut s, f, x.old.path)?
+    let a = old.mode != 0
+    let b = new.mode != 0
+    let moved = x.status == 'R' || x.status == 'C'
+    out.push_str("diff --git ")
+    quote_as(mut out, p.o.old_prefix, bare(if a { old.path } else { new.path }), p.o.high)
+    out.push_byte(' ')
+    quote_as(mut out, p.o.new_prefix, bare(if b { new.path } else { old.path }), p.o.high)
+    out.push_byte('\n')
+    let shown = moved || !a || !b || old.mode != new.mode
+    if !a { put_mode(mut out, "new file mode ", new.mode) } else if !b { put_mode(mut out, "deleted file mode ", old.mode) } else if old.mode != new.mode { put_mode(mut out, "old mode ", old.mode); put_mode(mut out, "new mode ", new.mode) }
+    if moved {
+        let how = if x.status == 'C' { "copy" } else { "rename" }
+        out.push_str("similarity index ${x.score * 100 / MAX_SCORE}%\n$how from ")
+        quote_as(mut out, b"", old.path, p.o.high)
+        out.push_str("\n$how to ")
+        quote_as(mut out, b"", new.path, p.o.high)
+        out.push_byte('\n')
+    }
+    if old.id == new.id { if !shown { out.truncate(start) }; p.paint(mut out, start); return }
+    let v = std.mem.take(mut p.a)
+    let w = std.mem.take(mut p.b)
+    content(mut s, f, old, mut v)?
+    content(mut s, f, new, mut w)?
+    let ta = p.converts(da, old)
+    let raw = p.binary(da, old, v) || p.binary(db, new, w)
+    // What is to be applied without the old file at hand needs whole ids.
+    let digits = if p.o.bytes && raw { Option<u64>.Some(0) } else { p.o.abbrev }
+    out.push_str("index ${s.short(f, old.id, digits)?}..${s.short(f, new.id, digits)?}")
+    if old.mode == new.mode { out.push_byte(' '); push_mode(mut out, old.mode) }
+    out.push_byte('\n')
+    let tb = p.converts(db, new)
+    if !p.o.text && ((!ta && p.binary(da, old, v)) || (!tb && p.binary(db, new, w))) {
+        // Of an empty file there is nothing to say.
+        if std.bytes.eq(v, w) { if !shown { out.truncate(start) }; p.paint(mut out, start); p.a = v; p.b = w; return }
+        p.paint(mut out, start)
+        if p.o.bytes { put_bytes(mut out, v, w); p.a = v; p.b = w; return }
+        out.push_str("Binary files ")
+        if a { quote_as(mut out, p.o.old_prefix, bare(old.path), p.o.high) } else { out.push_str("/dev/null") }
+        out.push_str(" and ")
+        if b { quote_as(mut out, p.o.new_prefix, bare(new.path), p.o.high) } else { out.push_str("/dev/null") }
+        out.push_str(" differ\n")
+    } else {
+        if ta { v = p.text_of(da, old)? }
+        if tb { w = p.text_of(db, new)? }
+        p.paint(mut out, start)
+        let at = out.len()
+        put_label(mut out, "--- ", a, p.o.old_prefix, old.path, p.o.high)
+        put_label(mut out, "+++ ", b, p.o.new_prefix, new.path, p.o.high)
+        p.paint(mut out, at)
+        let end = out.len()
+        p.prepare(mut s, f, da, db, if b { new.path } else { old.path }, v, w)?
+        p.hunks(v, w, mut out)?
+        // Nothing to show below the header, and perhaps nothing at all.
+        if out.len() == end { out.truncate(if shown { at } else { start }) }
+    }
+    p.a = v
+    p.b = w
+}
+/// Colours the header lines from `at` on.
+priv fn Patcher.paint(p: Patcher, mut out: std.bytes.Bytes, at: u64) {
+    let .Some(c) = p.o.colors else { return }
+    let d = out.view_of()[at..out.len()].to_vec()
+    out.truncate(at)
+    let i: u64 = 0
+    while i < d.len() {
+        let end = std.bytes.find_byte(d, i, d.len(), '\n')
+        let tab = end > i && d[end - 1] == '\t'
+        out.push_str(c.meta)
+        out.push_bytes(d[i..if tab { end - 1 } else { end }])
+        out.push_str(c.reset)
+        if tab { out.push_byte('\t') }
+        out.push_byte('\n')
+        i = end + 1
+    }
+}
+priv fn Patcher.text_of(p: Patcher, i: Option<u64>, x: Side) -> Vec<u8> fails { bgit.Fault } {
+    let .Some(d) = p.converted.get_view(key(x.id, i ?? 0)) else { fail bgit.fault("unsupported: text conversion here") }
+    d.to_owned()
+}
+/// Sets up what depends on the file: the expressions, and the rules about white space for colours.
+priv fn Patcher.prepare(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, da: Option<u64>, db: Option<u64>, name: [u8], old: [u8], new: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    p.heading = .None
+    let words = if p.o.words.is_some() { p.o.word_regex.clone() } else { [] }
+    if p.drivers.len() > 0 {
+        for i in [da, db] {
+            let .Some(k) = i else { continue }
+            if p.heading.is_none() { if p.drivers[0].compile(k)? { p.heading = .Some(k) } }
+            if p.o.words.is_some() && words.len() == 0 { words = p.drivers[0].list[k].words.clone() }
+        }
+        if p.o.words.is_some() && p.o.word_setting && words.len() == 0 { words = p.drivers[0].word_regex.clone() }
+        if p.o.colors.is_some() { p.pen.rule = p.drivers[0].space_rule(mut s, f, name)? }
+    }
+    if p.o.words.is_some() { p.pen.set_words(words)? }
+    if p.o.colors.is_some() { p.pen.look_at_ends(old, new) }
+}

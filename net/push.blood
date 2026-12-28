@@ -1,0 +1,392 @@
+/// `git push`: the refs, the objects they need, and what the server says about it.
+namespace bgit.net
+
+/// What to push and how; without refspecs, what the remote or `push.default` says.
+pub struct PushOptions {
+    pub refspecs: Vec<Vec<u8>> = []
+    /// All branches; all refs, with those that are not here deleted.
+    pub all: bool = false
+    pub mirror: bool = false
+    /// Annotated tags that point into what is pushed and that the server lacks.
+    pub follow_tags: bool = false
+    pub prune: bool = false
+    pub force: bool = false
+    /// Change all refs or none.
+    pub atomic: bool = false
+    pub dry_run: bool = false
+    pub thin: bool = true
+    /// Move a ref only if it is where it is expected. `lease_rest` expects every ref to be where its remote-tracking ref says.
+    pub leases: Vec<Lease> = []
+    pub lease_rest: bool = false
+    /// Words for the hooks of the server.
+    pub words: Vec<Vec<u8>> = []
+    /// Make the branches track what they were pushed to.
+    pub set_upstream: bool = false
+    pub connect: Connect = Connect {}
+    /// What to do about submodules: `check`, `on-demand`, `only` (them, and not this repository), or nothing. It is the `Gate` that does it.
+    pub recurse: str = ""
+    /// Run the pre-push hook. It is the `Gate` that does it.
+    pub verify: bool = true
+    pub pack: bgit.pack.Options = bgit.pack.Options {}
+}
+
+/// `refs` are all refs of the server and the new ones. `messages` came on side band 2; `errors` are complaints about the push as a whole.
+/// `said` is what the `Gate` had to say, `stopped` that it was against the push, `fault` why it could not be asked or what it found.
+pub struct PushReport { pub said: Vec<u8> = [], pub stopped: bool = false, pub fault: Option<bgit.Fault> = .None, pub url: Vec<u8>, pub refs: Vec<PushRef>, pub messages: Vec<u8>, pub errors: Vec<str>, pub nothing: bool }
+/// Whether everything went as asked.
+pub fn PushReport.ok(r: PushReport) -> bool {
+    for x in r.refs { if !x.fate.good() { return false } }
+    r.errors.len() == 0
+}
+
+/// Where pushes to a remote go, and what they send if nobody says.
+pub struct PushTarget { pub name: Vec<u8>, pub urls: Vec<Vec<u8>>, pub push: Vec<Vec<u8>>, pub fetch: Vec<Spec>, pub mirror: bool }
+
+/// Reads remote `name`; one that isn't configured is taken as a URL.
+pub fn PushTarget.load(cfg: bgit.config.Config, name: [u8]) -> PushTarget fails { bgit.Fault } {
+    let t = PushTarget { name: name.to_vec(), urls: [], push: [], fetch: [], mirror: false }
+    for v in cfg.all(bgit.config.name_of(b"remote", name, b"pushurl")) { t.urls.push(rewritten(cfg, v.string()?)?) }
+    let plain = t.urls.len() == 0
+    for v in cfg.all(bgit.config.name_of(b"remote", name, b"url")) {
+        if !plain { break }
+        let u = v.string()?
+        let w = replaced(cfg, u, b"pushinsteadof")?
+        t.urls.push(match w { .Some(x) => x.clone(), .None => rewritten(cfg, u)? })
+    }
+    if t.urls.len() == 0 { t.urls.push(replaced(cfg, name, b"pushinsteadof")? ?? rewritten(cfg, name)?) }
+    for v in cfg.all(bgit.config.name_of(b"remote", name, b"push")) { t.push.push(v.string()?) }
+    for v in cfg.all(bgit.config.name_of(b"remote", name, b"fetch")) { t.fetch.push(Spec.parse(v.string()?)?) }
+    t.mirror = cfg.bool(bgit.config.name_of(b"remote", name, b"mirror"))? ?? false
+    t
+}
+/// The remote that `git push` takes for `branch` when none is named.
+pub fn push_remote(cfg: bgit.config.Config, branch: Option<Vec<u8>>) -> Vec<u8> fails { bgit.Fault } {
+    if branch is .Some(b) { if cfg.string(bgit.config.name_of(b"branch", b, b"pushremote"))? is .Some(r) { return r.clone() } }
+    if cfg.string(b"remote.pushdefault")? is .Some(r) { return r.clone() }
+    fetch_remote(cfg, branch)?
+}
+/// The remote that `git fetch` takes for `branch` when none is named.
+pub fn fetch_remote(cfg: bgit.config.Config, branch: Option<Vec<u8>>) -> Vec<u8> fails { bgit.Fault } {
+    if branch is .Some(b) { if cfg.string(bgit.config.name_of(b"branch", b, b"remote"))? is .Some(r) { return r.clone() } }
+    let all = cfg.subsections(b"remote")
+    if all.len() == 1 { all[0].clone() } else { b"origin".to_vec() }
+}
+
+/// The refspecs of a push that names none: those of the remote, or by `push.default`. `branch` is the current one.
+pub fn default_specs(cfg: bgit.config.Config, t: PushTarget, branch: Option<Vec<u8>>) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    if t.push.len() > 0 { return t.push.clone() }
+    let how = bgit.text(cfg.string(b"push.default")? ?? b"simple".to_vec())
+    if how == "matching" { return [b":".to_vec()] }
+    if how == "nothing" { fail bgit.fault("You didn't specify any refspecs to push, and push.default is \"nothing\".") }
+    if how == "tracking" { how = "upstream" }
+    if how != "simple" && how != "current" && how != "upstream" { fail bgit.fault("bad config variable 'push.default'") }
+    let remote = t.name
+    let .Some(b) = branch else {
+        fail bgit.fault("You are not currently on a branch.\nTo push the history leading to the current (detached HEAD)\nstate now, use\n\n    git push ${quoted(remote)} HEAD:<name-of-remote-branch>\n")
+    }
+    let full = b"refs/heads/".to_vec()
+    full.push_bytes(b)
+    let dst = full.clone()
+    let same = std.bytes.eq(fetch_remote(cfg, branch)?, remote)
+    if how == "upstream" && !same {
+        fail bgit.fault("You are pushing to remote '${quoted(remote)}', which is not the upstream of\nyour current branch '${quoted(b)}', without telling me what to push\nto update which remote branch.")
+    }
+    if how == "upstream" || (how == "simple" && same) {
+        let merge = cfg.all(bgit.config.name_of(b"branch", b, b"merge"))
+        // With push.autoSetupRemote a branch without upstream gets one of the same name.
+        if if merge.len() == 0 { !(cfg.bool(b"push.autosetupremote")? ?? false) } else { !cfg.has(bgit.config.name_of(b"branch", b, b"remote")) } {
+            fail bgit.fault("The current branch ${quoted(b)} has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream ${quoted(remote)} ${quoted(b)}\n")
+        }
+        if merge.len() > 1 { fail bgit.fault("The current branch ${quoted(b)} has multiple upstream branches, refusing to push.") }
+        if merge.len() == 1 {
+            dst = merge[0].string()?
+            if how == "simple" && !std.bytes.eq(dst, full) {
+                let short: [u8] = if bgit.starts(dst, 0, b"refs/heads/") { dst[11..dst.len()] } else { dst[0..dst.len()] }
+                fail bgit.fault("The upstream branch of your current branch does not match\nthe name of your current branch.  To push to the upstream branch\non the remote, use\n\n    git push ${quoted(remote)} HEAD:${quoted(short)}\n\nTo push to the branch of the same name on the remote, use\n\n    git push ${quoted(remote)} HEAD\n")
+            }
+        }
+    }
+    full.push(':')
+    full.push_bytes(dst)
+    [full]
+}
+
+/// A refspec of the command line without `:`: the remote's own refspecs, or the upstream of a branch, may say where it goes.
+pub fn mapped(cfg: bgit.config.Config, t: PushTarget, word: [u8], local: [Vec<u8>]) -> Vec<u8> fails { bgit.Fault } {
+    if has(word, ':') || word.len() == 0 { return word.to_vec() }
+    let f = find_names(local, word)
+    if f.len() != 1 { return word.to_vec() }
+    let name = local[f[0]].clone()
+    for r in t.push {
+        let s = PushSpec.parse(r)?
+        if s.negative || s.matching { continue }
+        let right: Vec<u8> = s.dst.clone() ?? s.src.clone()
+        let d: Option<Vec<u8>> = if s.glob { glob_map(s.src, name, right) } else if std.bytes.eq(s.src, name) { .Some(right) } else { .None }
+        if d is .Some(x) { let v: Vec<u8> = if s.force { ['+'] } else { [] }; v.push_bytes(name); v.push(':'); v.push_bytes(x); return v }
+    }
+    let how = cfg.string(b"push.default")? ?? []
+    if (how.eq(b"upstream") || how.eq(b"tracking")) && bgit.starts(name, 0, b"refs/heads/") {
+        let m = cfg.all(bgit.config.name_of(b"branch", name[11..name.len()], b"merge"))
+        if m.len() == 1 { let v = word.to_vec(); v.push(':'); v.push_bytes(m[0].string()?); return v }
+    }
+    word.to_vec()
+}
+
+/// The remote-tracking ref of the server's ref `name`.
+pub fn tracking_of(specs: [Spec], name: [u8]) -> Option<Vec<u8>> {
+    for s in specs {
+        if s.negative { continue }
+        let .Some(d) = s.dst else { continue }
+        if d.len() == 0 { continue }
+        if s.glob { if glob_map(s.src, name, d) is .Some(x) { return .Some(x.clone()) } } else if std.bytes.eq(local_name(s.src), name) || std.bytes.eq(s.src, name) { return .Some(local_name(d)) }
+    }
+    .None
+}
+
+/// What stands on the left of the refspecs that name one ref.
+priv fn look_up(mut s: bgit.rev.Store, f: bgit.Files, mut store: bgit.refs.Refs, local: [Source], specs: [PushSpec]) -> Vec<Option<Source>> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Option<Source>> = []
+    for x in specs {
+        if x.negative || x.glob || x.matching || x.src.len() == 0 { out.push(.None); continue }
+        let r = try s.resolve(f, x.src)
+        for l in local { if short_for(x.src, l.name) { r = .Ok(l.id); break } }
+        if r is .Ok(id) {
+            let real: Vec<u8> = []
+            if own_ref(x.src) { let e = store.resolve(x.src)?; if e.id.is_some() { real = e.name } }
+            out.push(.Some(Source { name: x.src.clone(), id, real, kind: s.kind(f, id)? }))
+        } else { out.push(.None) }
+    }
+    out
+}
+priv fn own_ref(n: [u8]) -> bool { bgit.refs.own_name(n) && valid_ref(n, false) }
+
+/// Annotated tags that the server lacks and whose commits it will have.
+priv fn missing_tags(mut s: bgit.rev.Store, f: bgit.Files, local: [Source], mut refs: Vec<PushRef>) needs { std.os.Libc } fails { bgit.Fault } {
+    let there: Set<Vec<u8>> = Set.new()
+    let tips: Vec<u32> = []
+    for r in refs {
+        let _ = there.insert(r.name.clone())
+        let id = if r.peer.is_some() { r.new } else { r.old }
+        if id == ZERO || s.odb.find(f, id, 0).is_none() { continue }
+        let c = s.peel(f, id, bgit.COMMIT) catch { _ => .None }
+        if c is .Some(x) { tips.push(s.commit(f, x)?) }
+    }
+    if tips.len() == 0 { return }
+    for x in local {
+        if !bgit.starts(x.name, 0, b"refs/tags/") || there.contains(x.name.clone()) || s.kind(f, x.id)? != bgit.TAG { continue }
+        let peeled = s.peel(f, x.id, bgit.COMMIT) catch { _ => .None }
+        let .Some(id) = peeled else { continue }
+        let c = s.commit(f, id)?
+        let inside = false
+        for t in tips { if s.is_ancestor(f, c, t)? { inside = true; break } }
+        if inside { refs.push(PushRef { name: x.name.clone(), old: ZERO, new: x.id, peer: .Some(x.name.clone()) }) }
+    }
+}
+
+/// Git's rules for what may be sent.
+priv fn judge(mut r: PushRef, force: bool, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let force = force || r.force
+    if !r.deletes() && r.old == r.new { r.fate = .UpToDate; return }
+    let why: Fate = .Untouched
+    if r.expect is .Some(x) { if x != r.old { why = .Stale } else { force = true } }
+    if why is .Untouched && !r.deletes() && r.old != ZERO {
+        if bgit.starts(r.name, 0, b"refs/tags/") { why = .AlreadyExists } else if s.odb.find(f, r.old, 0).is_none() { why = .FetchFirst } else {
+            let a = s.peel(f, r.old, bgit.COMMIT) catch { _ => .None }
+            let b = s.peel(f, r.new, bgit.COMMIT) catch { _ => .None }
+            why = .NeedsForce
+            if a is .Some(x) { if b is .Some(y) { let m = s.commit(f, x)?; let n = s.commit(f, y)?; why = if s.is_ancestor(f, m, n)? { .Untouched } else { .NonFastForward } } }
+        }
+    }
+    if !(why is .Untouched) { if force { r.forced = true } else { r.fate = why } }
+}
+
+/// Reads the server's report. Its first line is about the pack, then there is one for each ref.
+priv struct Verdicts { first: bool, last: Option<u64>, errors: Vec<str>, done: bool }
+priv fn Verdicts.take(mut v: Verdicts, p: Kind, line: [u8], mut refs: Vec<PushRef>) fails { bgit.Fault } {
+    if p is .Flush { v.done = true; return }
+    if !(p is .Data) { fail bgit.fault("protocol error: unexpected packet in the report") }
+    if v.first {
+        v.first = false
+        if !bgit.starts(line, 0, b"unpack ") { v.errors.push("unable to parse remote unpack status: ${quoted(line)}") } else if !line[7..line.len()].eq(b"ok") { v.errors.push("remote unpack failed: ${quoted(line[7..line.len()])}") }
+        return
+    }
+    let sp = index_of(line, 0, ' ')
+    let rest: [u8] = line[std.num.min<u64>(sp + 1, line.len())..line.len()]
+    if line[0..sp].eq(b"option") {
+        let .Some(i) = v.last else { fail bgit.fault("protocol error: an option without a ref: ${quoted(line)}") }
+        let e = index_of(rest, 0, ' ')
+        let val: [u8] = rest[std.num.min<u64>(e + 1, rest.len())..rest.len()]
+        if refs[i].changed.len() == 0 { return }
+        let k = refs[i].changed.len() - 1
+        if rest[0..e].eq(b"refname") { refs[i].changed[k].name = val.to_vec() } else if rest[0..e].eq(b"old-oid") { refs[i].changed[k].old = bgit.parse_id(val, 0)? } else if rest[0..e].eq(b"new-oid") { refs[i].changed[k].new = bgit.parse_id(val, 0)? } else if rest[0..e].eq(b"forced-update") { refs[i].changed[k].forced = true }
+        return
+    }
+    let good = line[0..sp].eq(b"ok")
+    if !good && !line[0..sp].eq(b"ng") { fail bgit.fault("protocol error: invalid ref status from remote: ${quoted(line)}") }
+    let e = index_of(rest, 0, ' ')
+    let name: [u8] = rest[0..e]
+    v.last = .None
+    for i in 0..refs.len() {
+        if !std.bytes.eq(refs[i].name, name) || !(refs[i].fate is .Unknown | .Ok) { continue }
+        v.last = .Some(i)
+        refs[i].fate = if good { .Ok } else { .Remote }
+        if !good { refs[i].note = if e < rest.len() { rest[e + 1..rest.len()].to_vec() } else { b"failed".to_vec() } }
+        if good { refs[i].changed.push(Changed { name: refs[i].name.clone(), old: refs[i].old, new: refs[i].new, forced: refs[i].forced }) }
+        return
+    }
+    v.errors.push("remote reported status on unknown ref: ${quoted(name)}")
+}
+
+/// Sends commands and objects over `t`, and reads the report.
+priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, common: [u8], mut s: bgit.rev.Store, f: bgit.Files, mut errors: Vec<str>) needs { Wire, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let a = t.advert.clone()
+    let caps: str = ""
+    let report = a.cap("report-status-v2").is_some() || a.cap("report-status").is_some()
+    if a.cap("report-status-v2").is_some() { caps.push(" report-status-v2") } else if report { caps.push(" report-status") }
+    let bands = a.cap("side-band-64k").is_some()
+    if bands { caps.push(" side-band-64k") }
+    if a.cap("quiet").is_some() { caps.push(" quiet") }
+    if opt.atomic { caps.push(" atomic") }
+    if opt.words.len() > 0 { caps.push(" push-options") }
+    if a.cap("object-format").is_some() { caps.push(" object-format=sha1") }
+    if a.cap("agent").is_some() { caps.push(" agent=$AGENT") }
+    let q: Vec<u8> = []
+    let sent: u64 = 0
+    let want: Vec<[u8; 20]> = []
+    // The other side must know where the history of this one ends.
+    let border = read_shallow(common)?
+    let some = false
+    for r in refs { if r.peer.is_some() && r.fate is .Untouched { some = true } }
+    if some { for id in border { put_str(mut q, "shallow ${bgit.hex(id)}")? } }
+    for i in 0..refs.len() {
+        if refs[i].peer.is_none() || !(refs[i].fate is .Untouched) { continue }
+        let line = std.bytes.of_str("${bgit.hex(refs[i].old)} ${bgit.hex(refs[i].new)} ")
+        line.push_bytes(refs[i].name)
+        if sent == 0 { line.push(0); line.push_bytes(std.bytes.of_str(caps)) }
+        put(mut q, line)?
+        sent += 1
+        if !refs[i].deletes() { want.push(refs[i].new) }
+        refs[i].fate = if report { .Unknown } else { .Ok }
+    }
+    if sent == 0 { t.bye(); return }
+    put_flush(mut q)
+    if opt.words.len() > 0 {
+        for w in opt.words { put(mut q, w)? }
+        put_flush(mut q)
+    }
+    if want.len() > 0 {
+        let have = a.have.clone()
+        for r in refs { if r.old != ZERO { have.push(r.old) } }
+        let o = opt.pack.clone()
+        o.ofs_delta = a.cap("ofs-delta").is_some()
+        let sel = bgit.pack.select(mut s, f, want, have, opt.thin && a.cap("no-thin").is_none())?
+        let p = bgit.pack.Packer.new(bgit.join(common, "objects"), sel.items, sel.outer, o, mut s.odb, f, mut s.cache)?
+        while p.next(mut q, mut s.odb, f, mut s.cache)? { if !t.conn.stateless { t.send(q)?; q.clear() } }
+    }
+    if q.len() > 0 { t.send(q)? }
+    let v = Verdicts { first: true, last: .None, errors: [], done: !report }
+    if !bands {
+        while !v.done { let .Some(p) = t.maybe()? else { break }; v.take(p.kind, t.r.line(p), mut refs)? }
+    } else {
+        let inner = Reader.new()
+        while t.maybe()? is .Some(p) {
+            if p.kind is .Flush { break }
+            let d = t.r.data(p)
+            if !(p.kind is .Data) || d.len() == 0 { fail bgit.fault("protocol error: unexpected packet in the report") }
+            let body = d[1..d.len()].to_vec()
+            if d[0] == 2 { if t.messages.len() < 1048576 { t.messages.push_bytes(body) }; continue }
+            if d[0] == 3 { fail bgit.fault("remote error: ${quoted(body)}") }
+            if d[0] != 1 { fail bgit.fault("protocol error: unknown side band ${d[0]}") }
+            inner.feed(body)
+            while inner.next()? is .Some(x) { if !v.done { v.take(x.kind, inner.line(x), mut refs)? } }
+        }
+    }
+    for e in v.errors { errors.push(e.clone()) }
+    if !v.done && v.first {
+        let why = Wire.complaint(mut t.conn)
+        errors.push(if why.len() > 0 { "the remote end hung up unexpectedly: ${quoted(why)}" } else { "the remote end hung up unexpectedly" })
+    }
+}
+
+/// Pushes from the repository `repo`, whose configuration is `cfg`, to `url`, one of those of `to`. `who` signs the reflogs of remote-tracking
+/// refs. A ref that can't move is reported and not an error; what is refused before anything is sent is one.
+pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8], who: [u8], opt: PushOptions) -> PushReport needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads } fails { bgit.Fault } {
+    let specs: Vec<PushSpec> = []
+    for r in opt.refspecs { specs.push(PushSpec.parse(r)?) }
+    if specs.len() == 0 { specs.push(PushSpec { matching: true }) }
+    let store = bgit.refs.Refs.open(repo, cfg)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(repo.clone(), mut f, true)?
+    let local: Vec<Source> = []
+    for r in good_refs(mut store)? { local.push(Source { name: r.name.clone(), id: r.id, real: (r.target ?? r.name).clone() }) }
+    let named = look_up(mut s, f, mut store, local, specs)?
+    let how = opt.connect.clone()
+    how.push = true
+    how.v2 = false
+    let t = Talk.open(Url.parse(url)?, how)?
+    defer Talk.close(move t)
+    if t.advert.version == 2 { fail bgit.fault("unsupported: protocol version 2 for push") }
+    let rep = PushReport { url: anonymous(url), refs: [PushRef { name: x.name.clone(), old: x.id, new: ZERO } for x in t.advert.refs], messages: [], errors: [], nothing: false }
+    match_push(mut rep.refs, local, specs, named, Matching { all: opt.all, mirror: opt.mirror, prune: opt.prune }) catch { e => { t.bye(); fail e } }
+    if opt.follow_tags { missing_tags(mut s, f, local, mut rep.refs)? }
+    if rep.refs.len() == 0 { t.bye(); rep.nothing = true; return rep }
+    lease(mut rep.refs, to, opt, mut store)?
+    let refused: Option<u64> = .None
+    for i in 0..rep.refs.len() {
+        if rep.refs[i].peer.is_none() { continue }
+        let r = rep.refs[i].clone()
+        judge(mut r, opt.force || opt.mirror, mut s, f)?
+        if r.deletes() && r.fate is .Untouched && t.advert.cap("delete-refs").is_none() { r.fate = .NoDelete }
+        if refused.is_none() && !r.fate.good() { refused = .Some(i) }
+        rep.refs[i] = move r
+    }
+    let go = try Gate.sending(repo, cfg, to, url, rep.refs, opt, mut rep.said)
+    if go is .Err(e) { t.bye(); rep.fault = .Some(e.clone()); return rep }
+    if go is .Ok(false) { t.bye(); rep.stopped = true; return rep }
+    if opt.recurse == "only" { t.bye(); return rep }
+    if opt.atomic && t.advert.cap("atomic").is_none() { t.bye(); fail bgit.fault("the receiving end does not support --atomic push") }
+    if opt.words.len() > 0 && t.advert.cap("push-options").is_none() { t.bye(); fail bgit.fault("the receiving end does not support push options") }
+    for w in opt.words { if has(w, '\n') || has(w, 0) { t.bye(); fail bgit.fault("push options must not have new line characters") } }
+    if opt.atomic && refused.is_some() {
+        for i in 0..rep.refs.len() { if rep.refs[i].peer.is_some() && rep.refs[i].fate is .Untouched { rep.refs[i].fate = .Atomic } }
+        t.bye()
+        return rep
+    }
+    if opt.dry_run {
+        for i in 0..rep.refs.len() { if rep.refs[i].peer.is_some() && rep.refs[i].fate is .Untouched { rep.refs[i].fate = .Ok } }
+        t.bye()
+        return rep
+    }
+    send(mut t, mut rep.refs, opt, repo.common, mut s, f, mut rep.errors)?
+    rep.messages = t.messages.clone()
+    track(rep, to, mut store, who, mut s, f)?
+    rep
+}
+
+/// Fills in what `--force-with-lease` expects.
+priv fn lease(mut refs: Vec<PushRef>, to: PushTarget, opt: PushOptions, mut store: bgit.refs.Refs) needs { std.os.Libc } fails { bgit.Fault } {
+    if opt.leases.len() == 0 && !opt.lease_rest { return }
+    for i in 0..refs.len() {
+        let want: Option<Option<[u8; 20]>> = if opt.lease_rest { .Some(.None) } else { .None }
+        for l in opt.leases { if short_for(l.name, refs[i].name) { want = .Some(l.expect); break } }
+        let .Some(w) = want else { continue }
+        // A ref without a remote-tracking one must not exist.
+        refs[i].expect = .Some(match w { .Some(id) => id, .None => match tracking_of(to.fetch, refs[i].name) { .Some(n) => store.id(n)? ?? ZERO, .None => ZERO } })
+    }
+}
+
+/// Moves the remote-tracking refs to where the server's refs are now. Like git, does not mind if that fails.
+priv fn track(rep: PushReport, to: PushTarget, mut store: bgit.refs.Refs, who: [u8], mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    for r in rep.refs {
+        if !(r.fate is .Ok | .UpToDate) || r.peer.is_none() { continue }
+        let list = r.changed.clone()
+        if list.len() == 0 { list.push(Changed { name: r.name.clone(), old: r.old, new: r.new, forced: false }) }
+        for c in list {
+            let .Some(n) = tracking_of(to.fetch, c.name) else { continue }
+            if !storable_ref(n) { continue }
+            let e = if c.new == ZERO { bgit.refs.Edit.delete(n, .Any) } else { bgit.refs.Edit.set(n, c.new, .Any) }
+            store.apply([e], bgit.refs.Note { who: who.to_vec(), message: if c.new == ZERO { .None } else { .Some(b"update by push".to_vec()) } }, mut s.odb, f, mut s.cache) catch { _ => {} }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+/// `.gitmodules`. It comes with the repository, so nothing in it is trusted: names that lead out of `modules/`, values that look like
+/// options, and commands are not taken.
+namespace bgit.submodule
+
+pub const FILE: str = ".gitmodules"
+
+/// How `update` brings a submodule to its commit. A command can only come from the configuration of the user.
+pub enum Mode { Checkout, Merge, Rebase, None, Command { line: Vec<u8> } }
+/// `None` for a word that is no mode.
+pub fn Mode.parse(d: [u8]) -> Option<Mode> {
+    if d.eq(b"checkout") { return .Some(.Checkout) }
+    if d.eq(b"merge") { return .Some(.Merge) }
+    if d.eq(b"rebase") { return .Some(.Rebase) }
+    if d.eq(b"none") { return .Some(.None) }
+    if d.len() > 0 && d[0] == '!' { return .Some(.Command { line: d[1..d.len()].to_vec() }) }
+    .None
+}
+pub fn Mode.word(m: Mode) -> str { match m { .Checkout => "checkout", .Merge => "merge", .Rebase => "rebase", .None => "none", .Command(_) => "none" } }
+
+pub struct Module { pub name: Vec<u8>, pub path: Option<Vec<u8>> = .None, pub url: Option<Vec<u8>> = .None, pub branch: Option<Vec<u8>> = .None, pub update: Option<Mode> = .None, pub ignore: Option<Vec<u8>> = .None, pub fetch: Option<Vec<u8>> = .None, pub shallow: Option<bool> = .None }
+
+/// `notes` are warnings, ready to print.
+pub struct Modules { pub list: Vec<Module>, pub notes: Vec<str> }
+
+/// Reads the text of a `.gitmodules`. The first value of a setting counts.
+pub fn Modules.parse(d: [u8]) -> Modules fails { bgit.Fault } {
+    let (vars, good) = bgit.config.parse_text(d)
+    if !good { fail bgit.fault("bad config line in $FILE") }
+    let m = Modules { list: [], notes: [] }
+    for v in vars {
+        if !v.section().eq(b"submodule") { continue }
+        let name: Vec<u8> = match v.sub() { .Some(n) => n.to_vec(), .None => continue }
+        if !bgit.fsck.good_module_name(name) { m.notes.push("warning: ignoring suspicious submodule name: ${bgit.text(name)}"); continue }
+        let at = m.list.len()
+        for i in 0..m.list.len() { if std.bytes.eq(m.list[i].name, name) { at = i } }
+        if at == m.list.len() { m.list.push(Module { name: name.clone() }) }
+        let x = m.list[at].clone()
+        let key = bgit.text(v.key())
+        let .Some(val) = v.value else { if ["path", "url", "branch", "update", "ignore", "fetchrecursesubmodules"].any({ k => k == key }) { fail bgit.fault("missing value for '${bgit.text(v.name)}'") }; continue }
+        let again = false
+        if key == "path" || key == "url" {
+            if val.len() > 0 && val[0] == '-' { m.notes.push("warning: ignoring '${bgit.text(v.name)}' which may be interpreted as a command-line option: ${bgit.text(val)}"); continue }
+            if key == "path" { again = x.path.is_some(); if !again { x.path = .Some(val.clone()) } } else { again = x.url.is_some(); if !again { x.url = .Some(val.clone()) } }
+        } else if key == "branch" { again = x.branch.is_some(); if !again { x.branch = .Some(val.clone()) } }
+        else if key == "ignore" { again = x.ignore.is_some(); if !again { x.ignore = .Some(val.clone()) } }
+        else if key == "shallow" { again = x.shallow.is_some(); if !again { x.shallow = bgit.config.parse_bool(val) } }
+        else if key == "fetchrecursesubmodules" { again = x.fetch.is_some(); if !again { x.fetch = .Some(val.clone()) } }
+        else if key == "update" {
+            again = x.update.is_some()
+            if !again {
+                let how = Mode.parse(val)
+                if how.is_none() || (if how is .Some(.Command(_)) { true } else { false }) { fail bgit.fault("invalid value for '${bgit.text(v.name)}'") }
+                x.update = how
+            }
+        }
+        if again { m.notes.push("warning: $FILE, multiple configurations found for 'submodule.${bgit.text(name)}.$key'. Skipping second one!") }
+        m.list[at] = x
+    }
+    m
+}
+
+/// The `.gitmodules` of the worktree, else of the index, else none. One that is a link is not followed.
+pub fn Modules.load(top: [u8], ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files) -> Modules needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(top, FILE)
+    if bgit.lstat(p) is .Some(m) {
+        if m.mode & bgit.FMT != bgit.REG { fail bgit.fault("$FILE is not a plain file") }
+        return Modules.parse(bgit.read_optional(p)? ?? [])?
+    }
+    let (i, hit) = ix.find(std.bytes.of_str(FILE), 0)
+    if hit && ix.entries[i].mode & bgit.FMT == bgit.REG { return Modules.parse(s.read(f, ix.entries[i].id, bgit.BLOB)?)? }
+    Modules { list: [], notes: [] }
+}
+/// The last one that names the path counts, as in git.
+pub fn Modules.at(m: Modules, path: [u8]) -> Option<Module> {
+    let i = m.list.len()
+    while i > 0 { i -= 1; if m.list[i].path is .Some(p) { if std.bytes.eq(p, path) { return .Some(m.list[i].clone()) } } }
+    .None
+}
+pub fn Modules.named(m: Modules, name: [u8]) -> Option<Module> { for x in m.list { if std.bytes.eq(x.name, name) { return .Some(x.clone()) } }; .None }
+
+/// Whether a submodule takes part: `submodule.<name>.active`, else `submodule.active` with its patterns, else a URL in the configuration.
+pub fn is_active(cfg: bgit.config.Config, m: Module, path: [u8]) -> bool fails { bgit.Fault } {
+    if cfg.bool(key(m.name, "active"))? is .Some(b) { return b }
+    let words: Vec<Vec<u8>> = []
+    for v in cfg.all(b"submodule.active") { words.push(v.string()?) }
+    if words.len() > 0 { return covered(words, path)? }
+    cfg.has(key(m.name, "url"))
+}
+/// Whether one of the patterns of `submodule.active` means `path`.
+pub fn covered(words: [Vec<u8>], path: [u8]) -> bool fails { bgit.Fault } { let s = bgit.attr.Specs.parse(words, b"", b"", false)?; s.matches(path, true, .None) }
+pub fn key(name: [u8], k: str) -> Vec<u8> { bgit.config.name_of(b"submodule", name, std.bytes.of_str(k)) }

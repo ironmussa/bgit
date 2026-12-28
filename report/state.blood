@@ -1,0 +1,156 @@
+/// What is going on in a repository: a merge, a rebase, a bisection; and how a branch stands to its upstream.
+namespace bgit.report
+
+/// `rebase` is a rebase without a list of steps, `steps` one with it (`rebase -i`). `picking` and `reverting` have the commit, or the
+/// inner `None` between two of a series. `branch` and `onto` belong to a rebase, or `branch` to a bisection.
+pub struct State {
+    pub merge: bool = false, pub am: bool = false, pub am_empty: bool = false, pub rebase: bool = false, pub steps: bool = false
+    pub picking: Option<Option<[u8; 20]>> = .None, pub reverting: Option<Option<[u8; 20]>> = .None, pub bisect: bool = false
+    pub branch: Option<Vec<u8>> = .None, pub onto: Option<Vec<u8>> = .None
+    /// Where HEAD was detached, and whether it still is there.
+    pub detached: Option<(Vec<u8>, bool)> = .None
+    /// Percent of the files that are there in a sparse checkout.
+    pub sparse: Option<u64> = .None
+}
+
+/// The first line of a file in the git dir without its end; `None` if it is not there.
+fn line_of(git: [u8], name: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let .Some(d) = (bgit.read_optional(bgit.join(git, name)) catch { _ => .None }) else { return .None }
+    .Some(d[0..std.bytes.find_byte(d, 0, d.len(), '\n')].to_vec())
+}
+priv fn there(git: [u8], name: str) -> bool needs { std.os.Libc } { bgit.stat(bgit.join(git, name)).is_some() }
+/// The branch or commit in a file as it is shown: a branch by its name, an id short, everything else as it is. `None` if HEAD was on no branch.
+priv fn noted(git: [u8], name: str, mut g: bgit.rev.Store, f: bgit.Files) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = line_of(git, name) else { return .None }
+    if d.len() == 0 || d.eq(b"detached HEAD") { return .None }
+    if std.bytes.starts_with(d, "refs/heads/") { return .Some(d[11..d.len()].to_vec()) }
+    if d.len() == 40 { if commit_in(git, name) is .Some(id) { return .Some(std.bytes.of_str(g.short(f, id, .None)?)) } }
+    .Some(d)
+}
+
+fn commit_in(git: [u8], name: str) -> Option<[u8; 20]> needs { std.os.Libc } {
+    let .Some(d) = line_of(git, name) else { return .None }
+    match try bgit.parse_id(d, 0) { .Ok(id) => .Some(id), .Err(_) => .None }
+}
+
+@derive(Copy, Eq)
+priv enum Doing { Merge, Mail, Rebase, Steps, Pick, Revert, Bisect }
+/// Files that show what is being done, and those with its branch and its target. Of several kinds of rebase the first counts.
+priv struct Sign { file: str, what: Doing, branch: str = "", target: str = "" }
+const SIGNS: [Sign; 8] = [
+    Sign { file: "MERGE_HEAD", what: .Merge }
+    Sign { file: "rebase-apply/applying", what: .Mail }
+    Sign { file: "rebase-apply", what: .Rebase, branch: "rebase-apply/head-name", target: "rebase-apply/onto" }
+    Sign { file: "rebase-merge/interactive", what: .Steps, branch: "rebase-merge/head-name", target: "rebase-merge/onto" }
+    Sign { file: "rebase-merge", what: .Rebase, branch: "rebase-merge/head-name", target: "rebase-merge/onto" }
+    Sign { file: "CHERRY_PICK_HEAD", what: .Pick }
+    Sign { file: "REVERT_HEAD", what: .Revert }
+    Sign { file: "BISECT_LOG", what: .Bisect, branch: "BISECT_START" }
+]
+/// The signs of `SIGNS` that are there, but of the kinds of rebase only one.
+priv fn signs_in(git: [u8]) -> Vec<Sign> needs { std.os.Libc } {
+    let v: Vec<Sign> = []
+    let based = false
+    for x in SIGNS {
+        let base = x.what == .Mail || x.what == .Rebase || x.what == .Steps
+        if (base && based) || !there(git, x.file) { continue }
+        based = based || base
+        v.push(x.clone())
+    }
+    v
+}
+
+/// `detached`: HEAD is on no branch.
+pub fn State.read(repo: bgit.Repo, cfg: bgit.config.Config, mut refs: bgit.refs.Refs, mut g: bgit.rev.Store, f: bgit.Files, detached: bool) -> State needs { std.os.Libc } fails { bgit.Fault } {
+    let git: [u8] = repo.git_dir
+    let t = State {}
+    let signs = signs_in(git)
+    for x in signs {
+        match x.what {
+            .Merge => t.merge = true,
+            .Mail => { t.am = true; t.am_empty = match bgit.stat(bgit.join(git, "rebase-apply/patch")) { .Some(m) => m.size == 0, .None => false } },
+            .Rebase => t.rebase = true,
+            .Steps => t.steps = true,
+            // Another operation that is going on brought it along.
+            .Pick => if !(t.merge || t.am || t.rebase || t.steps) { if commit_in(git, x.file) is .Some(id) { t.picking = .Some(.Some(id)) } },
+            .Revert => if commit_in(git, x.file) is .Some(id) { t.reverting = .Some(.Some(id)) },
+            .Bisect => t.bisect = true,
+        }
+        // There is one place for the branch: that of a bisection comes last.
+        if x.branch.len() > 0 { t.branch = noted(git, x.branch, mut g, f)? }
+        if x.target.len() > 0 { t.onto = noted(git, x.target, mut g, f)? }
+    }
+    // Between two commits of a series only the list tells what is done.
+    if (bgit.read_optional(bgit.join(git, "sequencer/todo")) catch { _ => .None }) is .Some(d) {
+        let a: u64 = 0
+        while a < d.len() && std.bytes.is_space(d[a]) { a += 1 }
+        let e = a
+        while e < d.len() && !std.bytes.is_space(d[e]) { e += 1 }
+        let w = d[a..e]
+        if (w.eq(b"pick") || w.eq(b"p")) && t.picking.is_none() { t.picking = .Some(.None) } else if w.eq(b"revert") && t.reverting.is_none() { t.reverting = .Some(.None) }
+    }
+    if detached { t.detached = left_at(repo, mut refs, mut g, f)? }
+    if cfg.bool(b"core.sparsecheckout")? ?? false {
+        let ix = if bgit.read_optional(bgit.join(git, "index"))? is .Some(d) { bgit.write.Index.parse(d)? } else { bgit.write.Index.new(2) }
+        let n: u64 = 0
+        for e in ix.entries { if e.skip { n += 1 } }
+        if ix.entries.len() > 0 { t.sparse = .Some(100 - 100 * n / ix.entries.len()) }
+    }
+    t
+}
+/// By the last checkout in the reflog of HEAD.
+priv fn left_at(repo: bgit.Repo, mut refs: bgit.refs.Refs, mut g: bgit.rev.Store, f: bgit.Files) -> Option<(Vec<u8>, bool)> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(l) = refs.reflog(b"HEAD")? else { return .None }
+    let at = l.data.len()
+    while l.back(mut at) is .Some(e) {
+        let m = e.message.clone()
+        if !bgit.starts(m, 0, b"checkout: moving from ") { continue }
+        let k = std.bytes.find(m, 22, m.len(), b" to ")
+        if k >= m.len() { continue }
+        let to = m[k + 4..m.len()].to_vec()
+        let name = std.bytes.of_str(g.short(f, e.new, .None)?)
+        if to.eq(b"HEAD") { to = name.clone() }
+        if only_ref(repo, to) is .Some(full) {
+            if repo.resolve(full)? is .Some(id) {
+                if (g.peel(f, id, bgit.COMMIT) catch { _ => .None }) == .Some(e.new) {
+                    name = full.clone()
+                    if bgit.starts(full, 0, b"refs/tags/") { name = full[10..full.len()].to_vec() } else if bgit.starts(full, 0, b"refs/remotes/") { name = full[13..full.len()].to_vec() }
+                }
+            }
+        }
+        return .Some((name, repo.resolve(b"HEAD")? == .Some(e.new)))
+    }
+    .None
+}
+
+/// A branch and its upstream `name` (short): commits that only one of them has, or `gone` if there is no such upstream. With `quick` they
+/// are not counted, and `other` only tells that the two differ.
+pub struct Tracking { pub name: Vec<u8>, pub ahead: u64 = 0, pub behind: u64 = 0, pub gone: bool = false, pub other: bool = false }
+pub fn Tracking.read(repo: bgit.Repo, cfg: bgit.config.Config, mut g: bgit.rev.Store, f: bgit.Files, branch: [u8], quick: bool) -> Option<Tracking> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(up) = bgit.worktree.upstream(cfg, branch)? else { return .None }
+    let refs = bgit.refs.Refs.open(repo, cfg)?
+    let t = Tracking { name: refs.first_short(up) }
+    let full = b"refs/heads/".to_vec()
+    full.push_bytes(branch)
+    let (a, b) = (repo.resolve(full)?, repo.resolve(up)?)
+    if a is .Some(x) { if b is .Some(y) {
+        if x == y { return .Some(t) }
+        t.other = true
+        if !quick { let (n, m) = bgit.worktree.ahead_behind(mut g, f, x, y)?; t.ahead = n; t.behind = m; t.other = n + m > 0 }
+        return .Some(t)
+    } }
+    t.gone = true
+    .Some(t)
+}
+/// The sentences of `status` and `checkout`. `hints` adds what one can do; `merging` also when both sides have commits.
+pub fn Tracking.text(t: Tracking, quick: bool, hints: bool, merging: bool) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let n = bgit.text(t.name)
+    if t.gone { bgit.write.push_text(mut v, "Your branch is based on '$n', but the upstream is gone.\n"); if hints { bgit.write.push_text(mut v, "  (use \"git branch --unset-upstream\" to fixup)\n") } }
+    else if !t.other { bgit.write.push_text(mut v, "Your branch is up to date with '$n'.\n") }
+    else if quick { bgit.write.push_text(mut v, "Your branch and '$n' refer to different commits.\n"); if hints { bgit.write.push_text(mut v, "  (use \"git status --ahead-behind\" for details)\n") } }
+    else if t.behind == 0 { bgit.write.push_text(mut v, "Your branch is ahead of '$n' by ${t.ahead} commit${if t.ahead == 1 { "" } else { "s" }}.\n"); if hints { bgit.write.push_text(mut v, "  (use \"git push\" to publish your local commits)\n") } }
+    else if t.ahead == 0 { bgit.write.push_text(mut v, "Your branch is behind '$n' by ${t.behind} commit${if t.behind == 1 { "" } else { "s" }}, and can be fast-forwarded.\n"); if hints { bgit.write.push_text(mut v, "  (use \"git pull\" to update your local branch)\n") } }
+    else { bgit.write.push_text(mut v, "Your branch and '$n' have diverged,\nand have ${t.ahead} and ${t.behind} different commits each, respectively.\n"); if hints && merging { bgit.write.push_text(mut v, "  (use \"git pull\" if you want to integrate the remote branch with yours)\n") } }
+    v
+}

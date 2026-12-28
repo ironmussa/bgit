@@ -1,0 +1,98 @@
+/// `git unpack-objects` and `git unpack-file`.
+namespace bgit.gc
+
+const MOST: u64 = 536870912
+
+/// An entry of the pack whose base is not known yet.
+priv struct Waiting { off: u64, base: u64, id: [u8; 20], delta: Vec<u8> }
+
+/// Writes every object of `pack` as a loose one, unless the repository has it, and returns how many the pack has. The pack may be thin.
+/// With `dry`, only looks whether it can be read. With `lenient`, goes on after a damaged object; the second result tells if there was one.
+pub fn unpack_objects(mut s: bgit.write.Store, f: bgit.Files, pack: [u8], dry: bool, lenient: bool) -> (u64, bool) needs { std.os.Libc } fails { bgit.Fault } {
+    if pack.len() < 32 || !bgit.starts(pack, 0, b"PACK") { fail bgit.fault("bad pack file") }
+    let version = bgit.be32(pack, 4)
+    if version != 2 && version != 3 { fail bgit.fault("unknown pack file version $version") }
+    let n = bgit.be32(pack, 8)
+    let last = pack.len() - 20
+    let at: u64 = 12
+    let done: Map<u64, [u8; 20]> = Map.new()
+    let waiting: Vec<Waiting> = []
+    let bad = false
+    let z = std.compress.deflate.InflateScratch.new()
+    for _ in 0..n {
+        let from = at
+        let kind = (byte(pack, at, last)? >> 4) & 7
+        let size = (pack[at] & 15).to_u64()
+        let shift: u64 = 4
+        while pack[at] & 128 != 0 { at += 1; if shift > 57 { fail bgit.fault("bad object header") }; size |= (byte(pack, at, last)? & 127).to_u64() << shift; shift += 7 }
+        at += 1
+        let w = Waiting { off: from, base: 0, id: [0; 20], delta: [] }
+        if kind == 7 { if at + 20 > last { fail bgit.fault("early end of the pack") }; w.id = bgit.to_id(pack, at); at += 20 } else if kind == 6 {
+            let d = (byte(pack, at, last)? & 127).to_u64()
+            while pack[at] & 128 != 0 { at += 1; if d >= from { fail bgit.fault("bad delta base offset") }; d = ((d + 1) << 7) | (byte(pack, at, last)? & 127).to_u64() }
+            at += 1
+            if d == 0 || d > from { fail bgit.fault("bad delta base offset") }
+            w.base = from - d
+        } else if kind == 0 || kind == 5 { fail bgit.fault("bad object type $kind") }
+        if size > MOST { fail bgit.fault("unsupported: object above 512 MiB") }
+        // Data can't be compressed to less than a thousandth, so the size is a lie if it is far more than what is left.
+        if size / 1100 > last - at { fail bgit.fault("early end of the pack") }
+        w.delta.reserve_u8(size + 400)
+        let r = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[at..last], std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: size }, mut z, mut w.delta) catch { _ => fail bgit.fault("bad zlib stream in the pack") }
+        if r.written != size { fail bgit.fault("bad zlib stream in the pack") }
+        at += r.consumed
+        if dry { continue }
+        if kind < 5 { let id = s.write(f, kind, w.delta)?; done.insert(from, id); continue }
+        if !join(mut s, f, w, mut done)? { waiting.push(w) }
+    }
+    if at != last { fail bgit.fault("garbage at the end of the pack") }
+    if bgit.sha1(pack[0..last])? != bgit.to_id(pack, last) { fail bgit.fault("final sha1 did not match") }
+    loop {
+        let left: Vec<Waiting> = []
+        let before = waiting.len()
+        for w in std.mem.take(mut waiting) { if !join(mut s, f, w, mut done)? { left.push(w.clone()) } }
+        waiting = left
+        if waiting.len() == 0 { break }
+        if waiting.len() == before { if !lenient { fail bgit.fault("unresolved deltas left after unpacking") }; bad = true; break }
+    }
+    (n, bad)
+}
+priv fn byte(d: [u8], at: u64, last: u64) -> u8 fails { bgit.Fault } { if at + 1 >= last { fail bgit.fault("early end of the pack") }; d[at] }
+/// Makes the object of a delta if its base is there.
+priv fn join(mut s: bgit.write.Store, f: bgit.Files, w: Waiting, mut done: Map<u64, [u8; 20]>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let base = w.id
+    if w.base != 0 { let .Some(x) = done.get_cloned(w.base) else { return false }; base = x } else if !s.has(f, base) { return false }
+    let kind = s.kind(f, base)?
+    let b = s.read(f, base, kind)?
+    let (from, at) = bgit.delta_size(w.delta, 0) catch { _ => fail bgit.fault("bad delta") }
+    let (to, next) = bgit.delta_size(w.delta, at) catch { _ => fail bgit.fault("bad delta") }
+    if from != b.len() || to > MOST { fail bgit.fault("bad delta") }
+    let v: Vec<u8> = Vec.filled<u8>(to, 0)
+    bgit.delta_apply(b, mut v.view_of_mut(), w.delta, next) catch { _ => fail bgit.fault("bad delta") }
+    let id = s.write(f, kind, v)?
+    done.insert(w.off, id)
+    true
+}
+
+/// Writes the content of a blob to a new file `.merge_file_...` in `dir` and returns its name.
+pub fn unpack_file(mut s: bgit.write.Store, f: bgit.Files, id: [u8; 20], dir: [u8]) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let d = s.read(f, id, bgit.BLOB)?
+    let letters: [u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    for i in 0u64..1000 {
+        let x = (std.perf.now_ns() ^ (i << 40)).wrapping_mul(0x9E3779B97F4A7C15) >> 8
+        let name = b".merge_file_".to_vec()
+        for _ in 0..6 { name.push(letters[x % 62]); x = x / 62 }
+        let p = bgit.join(dir, name)
+        let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?) } catch { e => .Err(e.code) }
+        match move r {
+            .Err(code) => { if code != std.os.EEXIST { fail bgit.fault("cannot create ${bgit.text(p)}: errno $code") } },
+            .Ok(fd) => {
+                let w = try bgit.write_fd(fd, d)
+                std.os.close_quiet(move fd)
+                if w is .Err(e) { std.os.unlink_bytes_quiet(p); fail bgit.fault_io("cannot write", p, e) }
+                return bgit.text(name)
+            },
+        }
+    }
+    fail bgit.fault("cannot create a file in ${bgit.text(dir)}")
+}

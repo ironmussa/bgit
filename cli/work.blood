@@ -1,0 +1,138 @@
+/// Commands on the worktree and the index.
+namespace bgit.cli
+
+/// `path` as seen from the folder `from`, both from the top.
+pub fn relative(from: [u8], path: [u8]) -> Vec<u8> {
+    bgit.report.relative(from, path)
+}
+
+/// write-tree
+fn write_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    Opts.parse(c.args, "")?.count(0, 0)?
+    let p = Place.open(c)?
+    p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let set = p.settings()?
+    let e = bgit.write.Edit.open(p.repo.git_dir, set.index_version)?
+    let r = try bgit.write.write_tree(mut e.ix, mut s, f)
+    match r {
+        .Ok(id) => { let w: Option<bgit.write.Worktree> = if p.repo.workdir is .Some(top) { .Some(bgit.write.Worktree.new(top, p.repo, move set)) } else { .None }; c.save_index(p, move e, w, p.cfg.bool(b"index.skiphash")? ?? false, mut s, f)?; c.id_line(id) },
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x },
+    }
+    0
+}
+
+/// read-tree TREE | read-tree --empty
+fn read_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--empty")?
+    o.count(if o.has("--empty") { 0 } else { 1 }, if o.has("--empty") { 0 } else { 1 })?
+    let p = Place.open(c)?
+    p.writable()?
+    p.no_hook("post-index-change")?
+    let set = p.settings()?
+    let tree = bgit.write.EMPTY_TREE
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    if o.words.len() > 0 {
+        let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
+        let id = r.resolve(g, o.words[0]) catch { _ => fail bgit.fault("Not a valid object name ${t(o.words[0])}") }
+        let .Some(x) = r.peel(g, id, bgit.TREE)? else { fail bgit.fault("failed to unpack tree object ${t(o.words[0])}") }
+        tree = x
+    }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let e = bgit.write.Edit.open(p.repo.git_dir, set.index_version)?
+    let r = try bgit.write.read_tree(mut s, f, tree, set.index_version)
+    match move r {
+        .Ok(ix) => { e.ix = move ix; c.save_index(p, move e, .None, set.skip_hash, mut s, f)? },
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x },
+    }
+    0
+}
+
+/// update-index [--add] [--remove] [--replace] [-q] [--refresh] [--cacheinfo MODE,ID,PATH] [--force-remove PATH] [--stdin [-z]] [PATH...]
+fn update_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    // `--cacheinfo MODE ID PATH` in the old form is one word less for the parser.
+    let args: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < c.args.len() {
+        if c.args[i].eq(b"--cacheinfo") && i + 1 < c.args.len() && std.bytes.find_byte(c.args[i + 1], 0, c.args[i + 1].len(), ',') == c.args[i + 1].len() {
+            if i + 3 >= c.args.len() { fail bad_usage("option 'cacheinfo' expects <mode>,<sha1>,<path>") }
+            let v = b"--cacheinfo=".to_vec()
+            for k in 1..4 { if k > 1 { v.push(',') }; v.push_bytes(c.args[i + k]) }
+            args.push(v)
+            i += 4
+            continue
+        }
+        args.push(c.args[i].clone())
+        i += 1
+    }
+    let o = Opts.parse(args, "--add --remove --replace -q --refresh --cacheinfo: --force-remove: --stdin -z")?
+    if o.has("--stdin") && !args[args.len() - 1].eq(b"--stdin") { fail bad_usage("option 'stdin' must be the last argument") }
+    let p = Place.open(c)?
+    let w = p.files()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let e = bgit.write.Edit.open(p.repo.git_dir, w.set.index_version)?
+    let stale: Vec<Vec<u8>> = []
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try index_steps(p, o, mut w, mut e.ix, mut s, f, mut v, mut stale)
+    bgit.attr.Converter.close(move v)
+    c.tell(mut w.notes)
+    match r {
+        .Ok(_) => c.save_index(p, move e, .Some(w.clone()), w.set.skip_hash, mut s, f)?,
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x },
+    }
+    if o.has("-q") { return 0 }
+    for x in stale { c.out.push_bytes(x); c.out.push_byte('\n') }
+    if stale.len() > 0 { 1 } else { 0 }
+}
+priv fn index_steps(p: Place, o: Opts, mut w: bgit.write.Worktree, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut stale: Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let add = false
+    let remove = false
+    let replace = false
+    // Options count from where they stand.
+    for x in o.order {
+        if x.0 == "--add" { add = true } else if x.0 == "--remove" { remove = true } else if x.0 == "--replace" { replace = true }
+        else if x.0 == "--refresh" { stale.append_move(refresh(mut w, mut ix, mut s, f, mut v)?) }
+        else if x.0 == "--force-remove" { let _ = ix.remove(p.lexical(x.1)?) }
+        else if x.0 == "--cacheinfo" {
+            let q = x.1
+            let k = std.bytes.find_byte(q, 0, q.len(), ',')
+            if k + 42 > q.len() || q[k + 41] != ',' { fail bad_usage("option 'cacheinfo' expects <mode>,<sha1>,<path>") }
+            let .Some(mode) = bgit.write.octal(q[0..k]) else { fail bgit.fault("bad mode in --cacheinfo") }
+            bgit.write.update_entry(mut ix, q[k + 42..q.len()], mode, bgit.parse_id(q, k + 1)?, add, replace) catch { e => fail bgit.fault("git update-index: --cacheinfo cannot add ${t(q[k + 42..q.len()])}: ${e.msg}") }
+        }
+        else if x.0 == "" { bgit.write.update_path(mut w, mut ix, mut s, f, mut v, p.lexical(x.1)?, add, remove, replace)? }
+    }
+    if o.has("--stdin") {
+        let d = stdin()?
+        let stop: u8 = if o.has("-z") { 0 } else { '\n' }
+        let at: u64 = 0
+        while at < d.len() {
+            let e = std.bytes.find_byte(d, at, d.len(), stop)
+            if stop != 0 && d[at] == '"' { fail unsupported("quoted names in update-index --stdin, use -z") }
+            if e > at { bgit.write.update_path(mut w, mut ix, mut s, f, mut v, p.lexical(d[at..e])?, add, remove, replace)? }
+            at = e + 1
+        }
+    }
+}
+/// Refreshes the index and says which files differ, in git's words.
+priv fn refresh(mut w: bgit.write.Worktree, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    ix.refresh_with(mut w, mut s, f, mut v)?
+    let out: Vec<Vec<u8>> = []
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        if e.stage != 0 {
+            if i > 0 && ix.at_path(i - 1, ix.path(e)) { continue }
+            let l = ix.path(e).to_vec()
+            l.push_bytes(b": needs merge")
+            out.push(l)
+        } else if ix.is_stale(e) { let l = ix.path(e).to_vec(); l.push_bytes(b": needs update"); out.push(l) }
+    }
+    out
+}

@@ -1,0 +1,493 @@
+/// Changing refs: a list of edits that are all applied or none. Every request is first followed to the ref it ends at, then all names are sorted and checked
+/// together, then locked, read again, written and put in place. The lock files are those of git, so both can work on one repository.
+/// The order of these steps follows gitoxide's gix-ref (MIT or Apache-2.0): `src/store/file/transaction/prepare.rs` and `commit.rs`.
+namespace bgit.refs
+
+/// What a ref must be before the change.
+pub enum Expect { Any, Missing, Is { id: [u8; 20] } }
+/// `Point` makes the ref symbolic. `Verify` changes nothing.
+pub enum Change { Set { id: [u8; 20] }, Delete, Verify, Point { target: Vec<u8> } }
+/// One change. With `deref`, the one a symbolic ref leads to is changed, and both get a line in their reflogs; `Point` always changes `name` itself.
+pub struct Edit { pub name: Vec<u8>, pub change: Change, pub expect: Expect, pub deref: bool }
+
+pub fn Edit.set(name: [u8], id: [u8; 20], expect: Expect) -> Edit { Edit { name: name.to_vec(), change: Change.Set { id }, expect: expect.clone(), deref: true } }
+pub fn Edit.create(name: [u8], id: [u8; 20]) -> Edit { Edit.set(name, id, .Missing) }
+pub fn Edit.delete(name: [u8], expect: Expect) -> Edit { Edit { name: name.to_vec(), change: .Delete, expect: expect.clone(), deref: true } }
+pub fn Edit.verify(name: [u8], expect: Expect) -> Edit { Edit { name: name.to_vec(), change: .Verify, expect: expect.clone(), deref: true } }
+pub fn Edit.point(name: [u8], target: [u8]) -> Edit { Edit { name: name.to_vec(), change: Change.Point { target: target.to_vec() }, expect: .Any, deref: false } }
+
+/// What was found where a ref is kept.
+@derive(Copy, Eq)
+priv enum Found { Nothing, Object, Link, Broken }
+
+/// One request, worked out. `chain` starts with the ref that was named and ends with the one that changes; those before it are symbolic and only
+/// get a line in their reflogs, and so does HEAD if it names one of them: `chain[head - 1]`; else `head` is 0. `old` is the object at the very end before the change, or `ZERO`. `path` is the file
+/// of the ref that changes.
+struct Goal { chain: Vec<Vec<u8>>, path: Vec<u8>, change: Change, expect: Expect, deref: bool, head: u64, found: Found, old: [u8; 20], folder: bool, write: bool, placed: bool }
+
+/// A name that a goal needs for itself: `goals[goal].chain[link]`, or HEAD.
+@derive(Copy)
+struct Claim { goal: u64, link: u64 }
+priv const HEAD_LINK: u64 = 0xffffffff
+
+/// A transaction. `claims` are in the order of folders, and `locks` belong to them one by one.
+struct Plan { goals: Vec<Goal>, claims: Vec<Claim>, locks: Vec<Option<Held>>, packed: Option<Held>, fresh: Option<Vec<u8>> }
+
+fn Plan.new() -> Plan { Plan { goals: [], claims: [], locks: [], packed: .None, fresh: .None } }
+fn Goal.name(g: Goal) -> [u8] from { g } { g.chain[g.chain.len() - 1] }
+fn Goal.fault(g: Goal, why: str) -> bgit.Fault { bgit.fault("cannot lock ref '${bgit.text(g.chain[0])}': $why") }
+fn Plan.name(t: Plan, c: Claim) -> [u8] from { t } { if c.link == HEAD_LINK { b"HEAD" } else { t.goals[c.goal].chain[c.link] } }
+/// Whether the claim is for a ref that changes.
+fn Plan.real(t: Plan, c: Claim) -> bool { c.link + 1 == t.goals[c.goal].chain.len() }
+
+/// When a claim comes up if all requests are followed at the same pace.
+fn Plan.turn(t: Plan, c: Claim) -> u64 { (if c.link == HEAD_LINK { t.goals[c.goal].head } else { c.link }) * t.goals.len() + c.goal }
+
+/// How many bytes two names have in common at the start.
+priv fn common(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min<u64>(a.len(), b.len())
+    let i: u64 = 0
+    while i + 8 <= n && std.bytes.load_u64_le(a, i) == std.bytes.load_u64_le(b, i) { i += 8 }
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+/// An order in which everything in a folder follows directly on the name of the folder: the slash comes before all other bytes.
+priv fn by_folder(a: [u8], b: [u8]) -> std.Ordering {
+    let i = common(a, b)
+    if i == a.len() || i == b.len() { return if a.len() == b.len() { .Equal } else if a.len() < b.len() { .Less } else { .Greater } }
+    if a[i] == '/' || (b[i] != '/' && a[i] < b[i]) { .Less } else { .Greater }
+}
+
+/// Applies `edits`. On failure nothing has changed, unless the file system itself failed half way.
+/// New ids must be objects of `o`, and those of branches commits. Refuses where the reference-transaction hook has to run: use `bgit.hooks.apply`.
+pub fn Refs.apply(mut r: Refs, edits: Vec<Edit>, note: Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    if r.has_hook() { fail bgit.fault("unsupported: the reference-transaction hook") }
+    let p = r.begin(edits, note, mut o, f, mut c)?
+    r.commit(mut p)?
+}
+/// Whether there is a reference-transaction hook.
+pub fn Refs.has_hook(r: Refs) -> bool needs { std.os.Libc } { bgit.exec_ok(bgit.join(r.hooks, "reference-transaction")) }
+
+/// Edits that are locked and checked. Has to end in `commit` or `abort`, or the lock files stay.
+pub struct Pending { t: Plan, note: Note }
+
+/// First half of `apply`: locks everything and checks it.
+pub fn Refs.begin(mut r: Refs, edits: Vec<Edit>, note: Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Pending needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    r.writable()?
+    if std.bytes.find_byte(note.who, 0, note.who.len(), '\n') < note.who.len() || std.bytes.find_byte(note.who, 0, note.who.len(), 0) < note.who.len() { fail bgit.fault("bad committer") }
+    let p = Pending { t: Plan.new(), note: note.clone() }
+    let ready = try r.prepare(mut p.t, edits, note, mut o, f, mut c)
+    if ready is .Err(e) { r.abort(mut p); fail e.clone() }
+    p
+}
+/// Second half: writes.
+pub fn Refs.commit(mut r: Refs, mut p: Pending) needs { std.os.Libc } fails { bgit.Fault } {
+    let done = try r.finish(mut p.t, p.note)
+    r.release(mut p.t)
+    if done is .Err(e) { fail e.clone() }
+}
+/// Lets go of the locks without a change.
+pub fn Refs.abort(mut r: Refs, mut p: Pending) needs { std.os.Libc } { r.release(mut p.t) }
+/// Removes what is left of lock files, and the folders that were made for them only.
+priv fn Refs.release(mut r: Refs, mut t: Plan) needs { std.os.Libc } {
+    for i in 0..t.locks.len() { if t.locks[i] is .Some(h) { h.drop() }; t.locks[i] = .None }
+    if t.fresh is .Some(p) { std.os.unlink_bytes_quiet(p) }
+    t.fresh = .None
+    if t.packed is .Some(h) { h.drop() }
+    t.packed = .None
+    for g in t.goals { if !g.placed { prune_up(g.path, g.name()) } }
+}
+/// What the hook reads: `<expected old id> <new id> <ref>` for each change; empty if only symbolic refs change, of which git does not tell.
+/// The refs that were named come first, then those that these lead to.
+pub fn Pending.lines(p: Pending) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for g in p.t.goals { if g.chain.len() > 0 { g.tell(g.chain[0], mut v) } }
+    for g in p.t.goals {
+        if g.head > 0 { g.tell(b"HEAD", mut v) }
+        for i in 1..g.chain.len() { g.tell(g.chain[i], mut v) }
+    }
+    v
+}
+priv fn Goal.tell(g: Goal, name: [u8], mut v: Vec<u8>) {
+    if g.change is .Point(_) { return }
+    let old = match g.expect { .Is(id) => id, _ => ZERO }
+    let new = match g.change { .Set(id) => id, _ => ZERO }
+    v.push_bytes(std.bytes.of_str("${bgit.hex(old)} ${bgit.hex(new)} "))
+    v.push_bytes(name)
+    v.push('\n')
+}
+fn Refs.writable(r: Refs) fails { bgit.Fault } { if r.refuse is .Some(why) { fail bgit.fault("unsupported: $why") } }
+
+/// How often a transaction starts over because symbolic refs changed under it.
+priv const AGAIN: u64 = 20
+
+fn Refs.prepare(mut r: Refs, mut t: Plan, edits: Vec<Edit>, note: Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    for e in edits {
+        let good = if e.change is .Delete | .Verify { valid_name(e.name, true, false) || safe_name(e.name) } else { valid_name(e.name, true, false) }
+        if !good { fail bgit.fault("refusing to update ref with bad name '${bgit.text(e.name)}'") }
+        if e.change is .Point(to) {
+            if !valid_name(to, true, false) { fail bgit.fault("refusing to set '${bgit.text(e.name)}' to invalid ref '${bgit.text(to)}'") }
+            if e.name.eq(b"HEAD") && !bgit.starts(to, 0, b"refs/") { fail bgit.fault("refusing to point HEAD outside of refs/") }
+        }
+        if e.change is .Set(id) { if id == ZERO { fail bgit.fault("cannot set '${bgit.text(e.name)}' to the null id") } }
+    }
+    let ready = false
+    for _ in 0..AGAIN {
+        r.resolve_all(mut t, edits)?
+        t.claim()?
+        r.take_all(mut t)?
+        if r.look(mut t)? { ready = true; break }
+        r.release(mut t)
+    }
+    if !ready { fail bgit.fault("cannot lock refs: symbolic refs keep changing") }
+    for g in t.goals { g.expected()? }
+    r.room(t)?
+    r.write_all(mut t, note, mut o, f, mut c)?
+    let drop: Set<Vec<u8>> = Set.new()
+    for g in t.goals { if g.change is .Delete { let _ = drop.insert(g.name().to_vec()) } }
+    if drop.len() == 0 { return }
+    // Held to the end even if nothing is written, so that no one packs a ref that is being deleted.
+    let path = r.packed_path()?
+    t.packed = .Some(Held.take(path, r.packed_ms)?)
+    r.refresh()?
+    let hit = false
+    for n in drop.items_view() { if r.packed.find(n)?.is_some() { hit = true } }
+    if hit { r.store(mut t, path, [], drop, mut o, f, mut c)? }
+}
+
+/// The ref that HEAD names itself, or nothing.
+priv fn Refs.current(r: Refs) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } { match loose(r.path(b"HEAD"))? { .Symbolic(n) => n, _ => [] } }
+
+/// Turns the requests into goals, without locks.
+priv fn Refs.resolve_all(mut r: Refs, mut t: Plan, edits: Vec<Edit>) needs { std.os.Libc } fails { bgit.Fault } {
+    t.goals = Vec.with_capacity<Goal>(edits.len())
+    let head = r.current()?
+    for e in edits {
+        let point = e.change is .Point(_)
+        let deref = e.deref && !point
+        let g = Goal { chain: [e.name.clone()], path: r.path(e.name), change: e.change.clone(), expect: e.expect.clone(), deref, head: 0, found: .Nothing, old: ZERO, folder: false, write: false, placed: false }
+        while deref {
+            let .Symbolic(next) = loose(g.path)? else { break }
+            if !valid_name(next, true, false) { fail g.fault("unable to resolve reference '${bgit.text(next)}': reference broken") }
+            if g.chain.contains(next) { fail twice(next, "including one via symref '${bgit.text(g.name())}'") }
+            g.path = r.path(next)
+            g.chain.push(next)
+        }
+        if !point && head.len() > 0 && !g.chain.contains(b"HEAD".to_vec()) { for k in 0..g.chain.len() { if g.chain[k].eq(head) { g.head = k + 1 } } }
+        t.goals.push(move g)
+    }
+}
+priv fn twice(name: [u8], how: str) -> bgit.Fault { bgit.fault("multiple updates for '${bgit.text(name)}' ($how) are not allowed") }
+
+/// Collects the names of all goals and sorts them; no two may be the same, and of the refs that change none may be a folder of another.
+priv fn Plan.claim(mut t: Plan) fails { bgit.Fault } {
+    let v: Vec<Claim> = Vec.with_capacity<Claim>(t.goals.len() * 2)
+    for i in 0..t.goals.len() {
+        for k in 0..t.goals[i].chain.len() { v.push(Claim { goal: i, link: k }) }
+        if t.goals[i].head > 0 { v.push(Claim { goal: i, link: HEAD_LINK }) }
+    }
+    // Of claims for one name the one that was found first comes first, so that the second says why there are two.
+    v.sort_by({ (a: Claim, b: Claim) -> std.Ordering =>
+        match by_folder(t.name(a), t.name(b)) {
+            .Equal => if t.turn(a) < t.turn(b) { .Less } else { .Greater },
+            x => x,
+        }
+    })
+    let bad: Option<Claim> = .None
+    for i in 1..v.len() {
+        if !t.name(v[i - 1]).eq(t.name(v[i])) { continue }
+        if bad is .Some(b) { if t.turn(b) < t.turn(v[i]) { continue } }
+        bad = .Some(v[i])
+    }
+    if bad is .Some(b) {
+        let name = t.name(b)
+        if b.link == 0 { fail bgit.fault("multiple updates for '${bgit.text(name)}' not allowed") }
+        if b.link != HEAD_LINK { fail twice(name, "including one via symref '${bgit.text(t.goals[b.goal].chain[b.link - 1])}'") }
+        fail twice(name, "including one via its referent '${bgit.text(t.goals[b.goal].chain[t.goals[b.goal].head - 1])}'")
+    }
+    let last: Option<Claim> = .None
+    for x in v {
+        if !t.real(x) { continue }
+        if last is .Some(l) {
+            let up = t.name(l)
+            let n = t.name(x)
+            if n.len() > up.len() && n[up.len()] == '/' && bgit.starts(n, 0, up) {
+                let (a, b) = if l.goal < x.goal { (l, x) } else { (x, l) }
+                fail t.goals[a.goal].fault("cannot process '${bgit.text(t.name(a))}' and '${bgit.text(t.name(b))}' at the same time")
+            }
+        }
+        last = .Some(x)
+    }
+    t.claims = move v
+}
+/// Takes a lock for each claim, in their order, so that two transactions do not wait for each other.
+priv fn Refs.take_all(mut r: Refs, mut t: Plan) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    t.locks = Vec.with_capacity<Option<Held>>(t.claims.len())
+    for i in 0..t.claims.len() {
+        let c = t.claims[i]
+        let n = t.name(c)
+        let h = Held.take(if t.real(c) { t.goals[c.goal].path.clone() } else { r.path(n) }, r.lock_ms) catch { e => {
+            // A file where a folder has to be is a ref in the way.
+            for k in 0..n.len() { if n[k] == '/' && !(loose(r.path(n[0..k]))? is .Missing(_)) { fail exists(t.goals[c.goal], n[0..k], n) } }
+            if c.link == HEAD_LINK { fail bgit.fault("cannot lock ref 'HEAD': ${e.msg}") }
+            fail t.goals[c.goal].fault(e.msg)
+        } }
+        t.locks.push(.Some(h))
+    }
+}
+priv fn exists(g: Goal, other: [u8], n: [u8]) -> bgit.Fault { g.fault("'${bgit.text(other)}' exists; cannot create '${bgit.text(n)}'") }
+
+/// Reads everything again under the locks. False if a chain is not what it was.
+priv fn Refs.look(mut r: Refs, mut t: Plan) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    r.refresh()?
+    let head = r.current()?
+    for i in 0..t.goals.len() { if !r.look_at(mut t.goals[i], head)? { return false } }
+    true
+}
+/// The same for one goal; notes what the ref holds.
+priv fn Refs.look_at(mut r: Refs, mut g: Goal, head: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    for k in 1..g.chain.len() { if loose(r.path(g.chain[k - 1]))? is .Symbolic(n) { if n.eq(g.chain[k]) { continue } }; return false }
+    if g.head > 0 { if !std.bytes.eq(g.chain[g.head - 1], head) { return false } }
+    match loose(g.path)? {
+        .Missing { folder } => {
+            g.folder = folder
+            if r.packed.find(g.name())? is .Some(w) { g.found = .Object; g.old = r.packed.id(w) }
+        },
+        .Id { id, .. } => { g.found = .Object; g.old = id },
+        .Symbolic(_) => {
+            if g.deref { return false }
+            g.found = .Link
+            let end = try r.id(g.name())
+            if end is .Ok(.Some(id)) { g.old = id }
+        },
+        .Broken => { g.found = .Broken },
+    }
+    true
+}
+/// Compares what was found with what the request expects.
+priv fn Goal.expected(g: Goal) fails { bgit.Fault } {
+    if g.found is .Broken { if !(g.change is .Point(_)) { fail g.fault("unable to resolve reference '${bgit.text(g.name())}': reference broken") } }
+    match g.expect {
+        .Any => {},
+        .Missing => { if g.old != ZERO { fail g.fault("reference already exists") } },
+        .Is(id) => {
+            if g.old == id { return }
+            if g.old != ZERO { fail g.fault("is at ${bgit.hex(g.old)} but expected ${bgit.hex(id)}") }
+            fail g.fault(if g.found is .Link { "reference is missing but expected ${bgit.hex(id)}" } else { "unable to resolve reference '${bgit.text(g.name())}'" })
+        },
+    }
+}
+/// Whether each ref that does not exist yet has a place: none of the folders above it is a ref, and it is no folder with refs itself.
+priv fn Refs.room(mut r: Refs, t: Plan) needs { std.os.Libc } fails { bgit.Fault } {
+    let last: Vec<u8> = []
+    for c in t.claims {
+        if !t.real(c) { continue }
+        let g = t.goals[c.goal]
+        if !(g.found is .Nothing) && !g.folder { continue }
+        let n = t.name(c)
+        // The locks lie in these folders, so only packed refs can have their names. Those shared with the name before were looked at with it.
+        for i in common(last, n)..n.len() { if n[i] == '/' { if r.packed.find(n[0..i])?.is_some() { fail exists(g, n[0..i], n) } } }
+        last = n.to_vec()
+        let inside = n.to_vec()
+        inside.push('/')
+        let first: Option<Vec<u8>> = .None
+        let at = r.packed.seek(inside)?
+        if at < r.packed.data.len() { let x = r.packed.name(r.packed.row(at)?); if bgit.starts(x, 0, inside) { first = .Some(x.to_vec()) } }
+        if g.folder {
+            let own: Vec<Ref> = []
+            r.walk(inside, inside, mut own)?
+            if own.len() > 0 { let sooner = if first is .Some(x) { std.bytes.cmp(own[0].name, x) is .Less } else { true }; if sooner { first = .Some(own[0].name.clone()) } }
+        }
+        if first is .Some(x) { fail exists(g, x, n) }
+        if g.folder && !hollow(g.path) { fail g.fault("there is a non-empty directory '${bgit.text(g.path)}' blocking reference '${bgit.text(n)}'") }
+    }
+}
+/// Whether a folder has nothing but folders in it.
+priv fn hollow(dir: [u8]) -> bool needs { std.os.Libc } {
+    let names = bgit.list_names(dir) catch { _ => return false }
+    for n in names { if !hollow(bgit.join(dir, n)) { return false } }
+    true
+}
+/// Checks the new objects and writes the new content of the refs into their lock files.
+priv fn Refs.write_all(mut r: Refs, mut t: Plan, note: Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    // Many refs often get the same object.
+    let known = ZERO
+    let commit = false
+    for i in 0..t.claims.len() {
+        if !t.real(t.claims[i]) { continue }
+        let at = t.claims[i].goal
+        let g = t.goals[at]
+        let name = g.name()
+        let write = false
+        let d = std.bytes.Bytes.new()
+        match g.change {
+            .Set(id) => {
+                if !(g.found is .Object) || g.old != id {
+                    let said = "cannot update ref '${bgit.text(g.chain[0])}': trying to write "
+                    if id != known {
+                        let .Some(h) = o.find(f, id, 0) else { fail bgit.fault("${said}ref '${bgit.text(name)}' with nonexistent object ${bgit.hex(id)}") }
+                        commit = o.kind(f, mut c, h)? == bgit.COMMIT
+                        known = id
+                    }
+                    if !commit && (name.eq(b"HEAD") || bgit.starts(name, 0, b"refs/heads/")) { fail bgit.fault("${said}non-commit object ${bgit.hex(id)} to branch '${bgit.text(name)}'") }
+                    write = true
+                    d.push_str(bgit.hex(id))
+                }
+            },
+            .Point(to) => { write = true; d.push_str("ref: "); d.push_bytes(to) },
+            _ => {},
+        }
+        if write {
+            d.push_byte('\n')
+            if t.locks[i] is .Some(h) { h.write(d.view_of())? }
+            r.log_ready(name, note)?
+        }
+        if !(g.change is .Verify) {
+            for k in 1..g.chain.len() { r.log_ready(g.chain[k - 1], note)? }
+            if g.head > 0 { r.log_ready(b"HEAD", note)? }
+        }
+        t.goals[at].write = write
+    }
+}
+/// Makes the changes. New values come first, so that nothing is unreachable for a moment when a request moves a ref.
+fn Refs.finish(mut r: Refs, mut t: Plan, note: Note) needs { std.os.Libc } fails { bgit.Fault } {
+    for i in 0..t.claims.len() {
+        if !t.real(t.claims[i]) { continue }
+        let at = t.claims[i].goal
+        let g = t.goals[at]
+        if g.change is .Set(id) { r.log_followers(g, id, note)?; if g.write { r.log(g.name(), g.old, id, note)? } }
+        if !g.write { continue }
+        if g.folder { let _ = remove_empty(g.path) }
+        if t.locks[i] is .Some(h) { h.commit()? }
+        t.locks[i] = .None
+        t.goals[at].placed = true
+    }
+    // A symbolic ref may lead to a ref that this transaction made.
+    for g in t.goals { if g.change is .Point(to) { let end = try r.id(to); if end is .Ok(.Some(id)) { r.log(g.name(), g.old, id, note)? } } }
+    r.publish(mut t)?
+    for g in t.goals {
+        if !(g.change is .Delete) { continue }
+        let name = g.name()
+        if !(g.found is .Nothing) && !g.folder {
+            bgit.remove(g.path) catch { e => { if e.code != std.os.ENOENT { fail bgit.fault_io("cannot delete", g.path, e) } } }
+        }
+        r.log_followers(g, ZERO, note)?
+        let log = r.log_path(name)
+        std.os.unlink_bytes_quiet(log)
+        prune_up(log, name)
+    }
+}
+/// Adds the line to the reflogs of the symbolic refs that led to the change.
+priv fn Refs.log_followers(mut r: Refs, g: Goal, new: [u8; 20], note: Note) needs { std.os.Libc } fails { bgit.Fault } {
+    for k in 1..g.chain.len() { r.log(g.chain[k - 1], g.old, new, note)? }
+    if g.head > 0 { r.log(b"HEAD", g.old, new, note)? }
+}
+
+/// The real `packed-refs`, if it is a link.
+fn Refs.packed_path(r: Refs) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(r.common, "packed-refs")
+    for _ in 0..5 { if bgit.config.link_target(p)? is .Some(t) { p = if t.len() > 0 && t[0] == '/' { t.clone() } else { bgit.join(bgit.parent(p), t) } } else { break } }
+    p
+}
+/// Writes the next `packed-refs` beside the old one: with the refs `add`, which are sorted, and without `drop`.
+fn Refs.store(mut r: Refs, mut t: Plan, path: [u8], add: Vec<(Vec<u8>, [u8; 20])>, drop: Set<Vec<u8>>, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    let b = std.bytes.Bytes.with_capacity(r.packed.data.len() + add.len() * 80 + 64)
+    b.push_str("# pack-refs with: peeled fully-peeled sorted \n")
+    let k: u64 = 0
+    let at = r.packed.body
+    while at < r.packed.data.len() || k < add.len() {
+        let ours = at == r.packed.data.len()
+        let same = false
+        let w = Row { at: 0, from: 0, to: 0, peel: 0, next: at }
+        if !ours {
+            w = r.packed.row(at)?
+            if k < add.len() { match std.bytes.cmp(add[k].0, r.packed.name(w)) { .Less => { ours = true }, .Equal => { ours = true; same = true }, .Greater => {} } }
+        }
+        if ours {
+            let id = add[k].1
+            line(mut b, id, add[k].0, peel(mut o, f, mut c, id)?)
+            k += 1
+            if same { at = w.next }
+            continue
+        }
+        at = w.next
+        let n = r.packed.name(w)
+        if drop.len() > 0 && drop.contains(n.to_vec()) { continue }
+        let id = r.packed.id(w)
+        let p = r.packed.peeled(w)
+        if p.is_none() { p = peel(mut o, f, mut c, id)? }
+        line(mut b, id, n, p)
+    }
+    let p = path.to_vec()
+    p.push_bytes(b".new")
+    t.fresh = .Some(p.clone())
+    write_new(p, b.view_of(), std.os.O_TRUNC)?
+}
+priv fn line(mut b: std.bytes.Bytes, id: [u8; 20], name: [u8], peeled: Option<[u8; 20]>) {
+    b.push_str(bgit.hex(id))
+    b.push_byte(' ')
+    b.push_bytes(name)
+    b.push_byte('\n')
+    if peeled is .Some(p) { if p != id { b.push_byte('^'); b.push_str(bgit.hex(p)); b.push_byte('\n') } }
+}
+/// Puts the new `packed-refs` in place; its lock stays.
+fn Refs.publish(mut r: Refs, mut t: Plan) needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(p) = t.fresh.clone() else { return }
+    bgit.rename(p, p[0..p.len() - 4]) catch { e => fail bgit.fault_io("cannot replace", p[0..p.len() - 4], e) }
+    t.fresh = .None
+    r.packed.stamp = .None
+}
+
+/// Removes the empty folders above `path`, the file of the ref `name`, but never `refs/heads` and its like.
+priv fn prune_up(path: [u8], name: [u8]) needs { std.os.Libc } {
+    let first = std.bytes.find_byte(name, 0, name.len(), '/')
+    if first == name.len() { return }
+    let keep = std.bytes.find_byte(name, first + 1, name.len(), '/')
+    let n = name.len()
+    loop {
+        while n > 0 && name[n - 1] != '/' { n -= 1 }
+        if n == 0 || n - 1 <= keep { return }
+        n -= 1
+        std.os.rmdir_bytes(path[0..path.len() - (name.len() - n)]) catch { _ => return }
+    }
+}
+
+/// `git pack-refs --all`: moves every shared ref that is not symbolic and whose object exists into `packed-refs`. Loose files that
+/// changed or are locked meanwhile stay; without `prune`, all do.
+pub fn Refs.pack_all(mut r: Refs, prune: bool, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    r.writable()?
+    if r.has_hook() { fail bgit.fault("unsupported: the reference-transaction hook") }
+    let path = r.packed_path()?
+    let t = Plan { goals: [], claims: [], locks: [], packed: .Some(Held.take(path, r.packed_ms)?), fresh: .None }
+    let add: Vec<(Vec<u8>, [u8; 20])> = []
+    let done = try r.pack(mut t, path, mut add, mut o, f, mut c)
+    if t.fresh is .Some(p) { std.os.unlink_bytes_quiet(p) }
+    if t.packed is .Some(h) { h.drop() }
+    if done is .Err(e) { fail e.clone() }
+    if !prune { return }
+    for x in add {
+        let p = r.path(x.0)
+        let h = Held.take(p, r.lock_ms) catch { _ => continue }
+        let _ = try r.unload(x.0, x.1, p)
+        h.drop()
+        prune_up(p, x.0)
+    }
+}
+/// Deletes the loose file of a ref that is locked now, if `packed-refs` still says the same: it may have been deleted and made again since.
+fn Refs.unload(mut r: Refs, name: [u8], id: [u8; 20], p: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    r.refresh()?
+    let .Some(w) = r.packed.find(name)? else { return }
+    if r.packed.id(w) != id { return }
+    if loose(p)? is .Id { id: now, .. } { if now == id { std.os.unlink_bytes_quiet(p) } }
+}
+fn Refs.pack(mut r: Refs, mut t: Plan, path: [u8], mut add: Vec<(Vec<u8>, [u8; 20])>, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    let own: Vec<Ref> = []
+    r.walk(b"refs/", b"refs/", mut own)?
+    for x in own {
+        if !(x.state is .Good) || x.target.is_some() || !r.shared(x.name) || o.find(f, x.id, 0).is_none() { continue }
+        add.push((x.name.clone(), x.id))
+    }
+    r.refresh()?
+    r.store(mut t, path, add, Set.new(), mut o, f, mut c)?
+    r.publish(mut t)?
+}

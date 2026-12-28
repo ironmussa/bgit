@@ -1,0 +1,159 @@
+/// Object hashing: one at a time, or many in eight lanes. Always with collision detection.
+namespace bgit
+
+pub const PRE: u64 = 32
+const IV: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+
+@derive(Copy)
+pub struct Done { pub tag: u64, pub h: [u32; 5] }
+
+pub struct Lanes { st: [u32; 40], bufs: Vec<Vec<u8>>, at: [u64; 8], left: [u64; 8], tags: [u64; 8], q: Queue, pool: Vec<Vec<u8>>, done: Vec<Done> }
+
+pub fn Lanes.new() -> Lanes {
+    let bufs: Vec<Vec<u8>> = []
+    for _ in 0..8 { bufs.push([]) }
+    Lanes { st: [0; 40], bufs, at: [0; 8], left: [0; 8], tags: [0; 8], q: Queue.new(), pool: [], done: [] }
+}
+
+pub const COMMIT: u8 = 1
+pub const TREE: u8 = 2
+pub const BLOB: u8 = 3
+pub const TAG: u8 = 4
+
+/// `commit`, `tree`, `blob` or `tag`.
+pub fn kind_name(kind: u8) -> [u8] from {} { if kind == COMMIT { b"commit" } else if kind == TREE { b"tree" } else if kind == BLOB { b"blob" } else { b"tag" } }
+pub fn kind_of(name: [u8]) -> Option<u8> { if name.eq(b"commit") { .Some(COMMIT) } else if name.eq(b"tree") { .Some(TREE) } else if name.eq(b"blob") { .Some(BLOB) } else if name.eq(b"tag") { .Some(TAG) } else { .None } }
+
+/// Writes `<kind> <size>\0` so that it ends at `buf[PRE]` and returns where it starts.
+pub fn header(mut buf: [u8], kind: u8, size: u64) -> u64 requires buf.len() >= 32 {
+    let at = PRE - 1
+    buf[at] = 0
+    let v = size
+    loop {
+        at -= 1
+        buf[at] = '0' + (v % 10).to_u8()
+        v /= 10
+        if v == 0 { break }
+    }
+    let name: [u8] = kind_name(kind)
+    at -= name.len() + 1
+    for i in 0..name.len() { buf[at + i] = name[i] }
+    buf[at + name.len()] = ' '
+    at
+}
+
+/// Pads `tail`, the end of a message of `total` bytes, and compresses it.
+pub fn close_digest(mut h: [u32; 5], mut tail: Vec<u8>, total: u64, mut q: Queue) {
+    tail.push(0x80)
+    while tail.len() % 64 != 56 { tail.push(0) }
+    tail.push_u64_be(total * 8)
+    stream(mut h, tail, 0, mut q)
+}
+
+/// The SHA-1 of a whole message, with collision detection on every block.
+pub fn digest(d: [u8], mut q: Queue) -> [u32; 5] {
+    let h = IV
+    let k = d.len() & ~63u64
+    stream(mut h, d[0..k], 0, mut q)
+    let tail: Vec<u8> = d[k..d.len()].to_vec()
+    close_digest(mut h, mut tail, d.len(), mut q)
+    h
+}
+
+pub fn differs(h: [u32; 5], id: [u8]) -> bool {
+    let bad: u32 = 0
+    for w in 0..5 { bad |= h[w] ^ be32(id, w * 4).to_u32() }
+    bad != 0
+}
+
+priv fn busy(l: Lanes) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { if l.left[i] > 0 { n += 1 } }
+    n
+}
+
+priv fn retire(mut l: Lanes, i: u64) {
+    let h: [u32; 5] = [0; 5]
+    for w in 0..5 { h[w] = l.st[w * 8 + i] }
+    l.done.push(Done { tag: l.tags[i], h })
+    let b = std.mem.take(mut l.bufs[i])
+    if b.len() < 1048576 { l.pool.push(b) }
+}
+
+/// Advances every busy lane by the shortest remaining run, and retires what ends.
+priv fn step(mut l: Lanes) {
+    let k: u64 = std.u64.MAX
+    let some: u64 = 0
+    for i in 0..8 { if l.left[i] > 0 && l.left[i] < k { k = l.left[i]; some = i } }
+    let n = k * 64
+    // An idle lane repeats a busy one; its result is ignored.
+    let s: [u64; 8] = [some; 8]
+    for i in 0..8 { if l.left[i] > 0 { s[i] = i } }
+    let f: [u64; 8] = [0; 8]
+    for i in 0..8 { f[i] = l.at[s[i]] }
+    compress8(mut l.st, l.bufs[s[0]][f[0]..f[0] + n], l.bufs[s[1]][f[1]..f[1] + n], l.bufs[s[2]][f[2]..f[2] + n], l.bufs[s[3]][f[3]..f[3] + n], l.bufs[s[4]][f[4]..f[4] + n], l.bufs[s[5]][f[5]..f[5] + n], l.bufs[s[6]][f[6]..f[6] + n], l.bufs[s[7]][f[7]..f[7] + n], k, l.tags, mut l.q)
+    for i in 0..8 {
+        if l.left[i] == 0 { continue }
+        l.at[i] += n
+        l.left[i] -= k
+        if l.left[i] == 0 { retire(mut l, i) }
+    }
+}
+
+/// Takes the `size` bytes from `buf[PRE]` on; `buf` has 72 more bytes of room.
+pub fn Lanes.submit(mut l: Lanes, move buf: Vec<u8>, kind: u8, size: u64, tag: u64) {
+    let at = header(mut buf, kind, size)
+    let total = PRE - at + size
+    let blocks = (total + 72) / 64
+    let e = PRE + size
+    let last = at + blocks * 64
+    buf[e] = 0x80
+    for i in e + 1..last - 8 { buf[i] = 0 }
+    std.bytes.store_u64_le_slice(mut buf, last - 8, (total * 8).swap_bytes())
+    if busy(l) == 8 { step(mut l) }
+    let i: u64 = 0
+    while l.left[i] > 0 { i += 1 }
+    for w in 0..5 { l.st[w * 8 + i] = IV[w] }
+    l.at[i] = at
+    l.left[i] = blocks
+    l.tags[i] = tag
+    l.bufs[i] = move buf
+}
+
+/// Finishes everything; the last few messages go one at a time.
+pub fn Lanes.flush(mut l: Lanes) {
+    while busy(l) > 2 { step(mut l) }
+    for i in 0..8 {
+        if l.left[i] == 0 { continue }
+        let h: [u32; 5] = [0; 5]
+        for w in 0..5 { h[w] = l.st[w * 8 + i] }
+        stream(mut h, l.bufs[i][l.at[i]..l.at[i] + l.left[i] * 64], l.tags[i], mut l.q)
+        for w in 0..5 { l.st[w * 8 + i] = h[w] }
+        l.left[i] = 0
+        retire(mut l, i)
+    }
+    l.q.finish()
+}
+
+pub fn to_bytes(h: [u32; 5]) -> [u8; 20] {
+    let id: [u8; 20] = [0; 20]
+    for w in 0..5 { std.bytes.store_u32_le_slice(mut id, w * 4, h[w].swap_bytes()) }
+    id
+}
+
+/// The SHA-1 of `d`; fails if it carries a collision attack.
+pub fn sha1(d: [u8]) -> [u8; 20] fails { Fault } {
+    let q = Queue.new()
+    let h = digest(d, mut q)
+    q.finish()
+    if q.hits.len() > 0 { fail fault("SHA-1 collision attack detected") }
+    to_bytes(h)
+}
+
+/// The id of an object with this content.
+pub fn object_id(kind: u8, content: [u8]) -> [u8; 20] fails { Fault } {
+    let buf: Vec<u8> = Vec.zeroed_u8(PRE)
+    let at = header(mut buf.view_of_mut(), kind, content.len())
+    buf.push_bytes(content)
+    sha1(buf[at..buf.len()])?
+}

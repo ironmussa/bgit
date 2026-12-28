@@ -1,0 +1,558 @@
+/// What a mail with a patch says: who wrote it and when, its subject, the message and the patch.
+///
+/// Three steps, each on what the one before gives: `Mime` finds the headers and the decoded texts, `Flow` puts wrapped lines
+/// together, `Reader` parts the lines into headers inside the text, message and patch.
+namespace bgit.mail
+
+@derive(Copy, Eq)
+pub enum QuotedCr { Leave, Warn, Strip }
+/// `charset`: into which the message is brought; only UTF-8 is known, `false` leaves the bytes alone.
+pub struct MailOptions {
+    pub keep_subject: bool = false, pub keep_brackets: bool = false, pub message_id: bool = false, pub charset: bool = true
+    pub scissors: bool = false, pub cr: QuotedCr = .Warn, pub headers_inside: bool = true
+}
+/// `info` is what `git mailinfo` prints. `flowed`: the mail said `format=flowed`. `bad`: something in it could not be read; `errors` says what.
+pub struct Mail { pub info: Vec<u8>, pub message: Vec<u8>, pub patch: Vec<u8>, pub flowed: bool, pub bad: bool, pub errors: Vec<str>, pub warnings: Vec<str> }
+
+@derive(Copy, Eq)
+enum Coded { Plain, Quoted, Base64 }
+const NAMES: [str; 3] = ["From", "Subject", "Date"]
+/// How deep parts of several parts may stand in each other.
+const DEPTH: u64 = 4
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+/// Where `w`, in small letters, starts in `d`, in any case.
+priv fn find_word(d: [u8], w: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + w.len() <= d.len() {
+        let k: u64 = 0
+        while k < w.len() && lower(d[i + k]) == w[k] { k += 1 }
+        if k == w.len() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+priv fn skip_space(d: [u8], from: u64) -> u64 { let i = from; while i < d.len() && space(d[i]) { i += 1 }; i }
+/// Where `d` ends without the blanks at its end.
+priv fn text_len(d: [u8]) -> u64 { let n = d.len(); while n > 0 && space(d[n - 1]) { n -= 1 }; n }
+priv fn trimmed(d: [u8]) -> [u8] from { d } { let b = text_len(d); d[skip_space(d[0..b], 0)..b] }
+/// Every run of blanks becomes one space.
+priv fn one_space(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if space(d[i]) { v.push(' '); i = skip_space(d, i) } else { v.push(d[i]); i += 1 }
+    }
+    v
+}
+priv fn until_nul(d: [u8]) -> [u8] from { d } { d[0..std.bytes.find_byte(d, 0, d.len(), 0)] }
+
+/// Quoted-printable; `word` is for encoded words in headers.
+priv fn from_quoted(given: [u8], word: bool) -> Vec<u8> {
+    let d = until_nul(given)
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == '=' {
+            if i == d.len() || d[i] == '\n' { break }
+            if bgit.pretty.hex_at(d, i) is .Some(x) { v.push(x); i += 2; continue }
+        }
+        v.push(if word && c == '_' { ' ' } else { c })
+    }
+    v
+}
+priv fn from_base64(given: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let held: u32 = 0
+    let n: u64 = 0
+    for c in until_nul(given) {
+        let x: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 } else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52 } else if c == '+' { 62 } else if c == '/' { 63 } else { continue }
+        held = ((held << 6) | x) & 0xffffff
+        n += 1
+        if n % 4 == 2 { v.push(((held >> 4) & 255).to_u8()) } else if n % 4 == 3 { v.push(((held >> 2) & 255).to_u8()) } else if n % 4 == 0 { v.push((held & 255).to_u8()) }
+    }
+    v
+}
+
+/// Brings `d` from `charset` to UTF-8. `None` if that fails, with a word about it.
+priv fn recoded(d: [u8], charset: [u8], o: MailOptions, mut errors: Vec<str>) -> Option<Vec<u8>> {
+    if !o.charset || charset.len() == 0 { return .Some(d.to_vec()) }
+    let v: Option<Vec<u8>> = bgit.pretty.to_utf8(d.to_vec(), charset) catch { e => { errors.push(e.msg.clone()); .None } }
+    if v.is_none() { errors.push("cannot convert from ${bgit.text(charset)} to UTF-8") }
+    v
+}
+
+// ---- Headers
+
+/// Where the value of the header `name` starts in the line `l`.
+priv fn value_of(l: [u8], name: str) -> Option<u64> {
+    let n = name.len()
+    if l.len() <= n || l[n] != ':' { return .None }
+    for i in 0..n { if lower(l[i]) != lower(name.byte(i)) { return .None } }
+    .Some(skip_space(l, n + 1))
+}
+/// Whether `l` is `Name: value`, by the characters that RFC 5322 allows in a name.
+priv fn is_header(l: [u8]) -> bool {
+    for c in l { if c == ':' { return true }; if c < 33 || c > 126 { return false } }
+    false
+}
+/// What stands after `name`, which ends in `=`.
+priv fn attribute(l: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some(i) = find_word(l, std.bytes.of_str(name)) else { return .None }
+    let at = i + name.len()
+    let quoted = at < l.len() && l[at] == '"'
+    if quoted { at += 1 }
+    let e = at
+    while e < l.len() && !(if quoted { l[e] == '"' } else { l[e] == ';' || l[e] == ' ' || l[e] == '\t' }) { e += 1 }
+    .Some(l[at..e].to_vec())
+}
+priv fn says(l: [u8], name: str, what: str) -> bool { match attribute(l, name) { .Some(v) => v.len() == what.len() && find_word(v, std.bytes.of_str(what)) == .Some(0), .None => false } }
+
+/// The parts of the encoded word at `at` (RFC 2047): its set, its letter for the coding, its text, and where it ends.
+priv struct Word { charset: (u64, u64), coding: u8, text: (u64, u64), end: u64 }
+priv fn word_at(d: [u8], at: u64) -> Option<Word> {
+    let set = std.bytes.find_byte(d, at + 2, d.len(), '?')
+    if set + 2 >= d.len() || d[set + 2] != '?' { return .None }
+    let e = std.bytes.find(d, set + 3, d.len(), b"?=")
+    if e >= d.len() { return .None }
+    .Some(Word { charset: (at + 2, set), coding: lower(d[set + 1]), text: (set + 3, e), end: e + 2 })
+}
+/// A header without encoded words. `None` if one of them is broken.
+priv fn plain_words(d: [u8], o: MailOptions, mut errors: Vec<str>) -> Option<Vec<u8>> {
+    let v: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let i = std.num.min<u64>(std.bytes.find(d, at, d.len(), b"=?"), d.len())
+        // Blanks between two words only part them.
+        if at == 0 || i == d.len() || skip_space(d[0..i], at) < i { v.push_bytes(d[at..i]) }
+        if i == d.len() { break }
+        let .Some(w) = word_at(d, i) else { return .None }
+        let text = d[w.text.0..w.text.1]
+        let raw = if w.coding == 'q' { from_quoted(text, true) } else if w.coding == 'b' { from_base64(text) } else { return .None }
+        let .Some(x) = recoded(raw, d[w.charset.0..w.charset.1], o, mut errors) else { return .None }
+        v.push_bytes(x)
+        at = w.end
+    }
+    .Some(v)
+}
+
+// ---- First step: MIME
+
+/// A text of the mail, decoded, and what its headers say about it. `pieces` tells where the decoded lines start in it. `id` is the last `Message-ID` so far.
+priv struct Part { text: Vec<u8>, pieces: Vec<u64>, id: Option<Vec<u8>>, charset: Vec<u8>, coded: Coded, flowed: bool, delsp: bool }
+/// `borders` are those of the parts that we are in, the innermost last. `last` is the header line that was read last. `known` are the values of NAMES.
+priv struct Mime { d: [u8], at: u64, o: MailOptions, borders: Vec<Vec<u8>>, parts: Vec<Part>, now: Part, last: Vec<u8>, known: Vec<Option<Vec<u8>>>, id: Option<Vec<u8>>, bad: bool, errors: Vec<str> }
+
+priv fn Part.new() -> Part { Part { text: [], pieces: [], id: .None, charset: [], coded: .Plain, flowed: false, delsp: false } }
+
+/// The value of a header in one line, with nothing encoded. It is shown as it is if that can't be done.
+priv fn Mime.value(mut m: Mime, l: [u8], at: u64) -> Vec<u8> {
+    let raw = until_nul(l[at..l.len()])
+    if plain_words(raw, m.o, mut m.errors) is .Some(v) { return v }
+    m.bad = true
+    raw.to_vec()
+}
+/// Takes what matters from an unfolded header line. `top`: those of the whole mail, of which the last one counts; those of a part only fill gaps.
+priv fn Mime.header(mut m: Mime, l: [u8], top: bool) {
+    for i in 0..3 {
+        let .Some(at) = value_of(l, NAMES[i]) else { continue }
+        if top || m.known[i].is_none() { m.known[i] = .Some(m.value(l, at)) }
+        return
+    }
+    if value_of(l, "Content-Type") is .Some(at) {
+        let v = m.value(l, at)
+        m.now.charset = attribute(v, "charset=") ?? []
+        m.now.flowed = says(v, "format=", "flowed")
+        m.now.delsp = says(v, "delsp=", "yes")
+        if attribute(v, "boundary=") is .Some(b) {
+            if m.borders.len() == DEPTH { m.errors.push("Too many boundaries to handle"); m.bad = true; return }
+            let mark = b"--".to_vec()
+            mark.push_bytes(b)
+            m.borders.push(mark)
+        }
+        return
+    }
+    if value_of(l, "Content-Transfer-Encoding") is .Some(at) {
+        let v = m.value(l, at)
+        m.now.coded = if find_word(v, b"base64").is_some() { .Base64 } else if find_word(v, b"quoted-printable").is_some() { .Quoted } else { .Plain }
+        return
+    }
+    if m.o.message_id { if value_of(l, "Message-ID") is .Some(at) { m.id = .Some(m.value(l, at)) } }
+}
+/// Reads headers up to the first line that is none, and gives the end of that line; `at` stays before it.
+priv fn Mime.headers(mut m: Mime, top: bool) -> u64 {
+    while m.at < m.d.len() {
+        let e = line_end(m.d, m.at)
+        let l = m.d[m.at..e]
+        let whole = l[0..text_len(l)].to_vec()
+        let mark = bgit.starts(whole, 0, b"From ") || bgit.starts(whole, 0, b">From ")
+        if !mark && !is_header(whole) { return e }
+        m.at = e
+        while m.at < m.d.len() && (m.d[m.at] == ' ' || m.d[m.at] == '\t') {
+            let more = line_end(m.d, m.at)
+            let n = text_len(m.d[m.at..more])
+            if n > 0 { whole.push(' '); whole.push_bytes(m.d[m.at + 1..m.at + n]) }
+            m.at = more
+        }
+        if !mark { m.header(whole, top) }
+        m.last = whole
+    }
+    m.at
+}
+/// Adds a line of the text of the part that is being read.
+priv fn Mime.add(mut m: Mime, l: [u8]) {
+    if m.now.coded == .Plain { m.now.text.push_bytes(l); return }
+    let v = if m.now.coded == .Quoted { from_quoted(l, false) } else { from_base64(l) }
+    if m.now.text.len() > 0 { m.now.pieces.push(m.now.text.len()) }
+    m.now.text.push_bytes(v)
+}
+/// Ends a part. That it is flowed holds for the next one too, until that has a type of its own.
+priv fn Mime.close(mut m: Mime) {
+    let next = Part { flowed: m.now.flowed, delsp: m.now.delsp, ..Part.new() }
+    m.now.id = m.id.clone()
+    m.parts.push(std.mem.replace(mut m.now, next))
+}
+/// How the line at `at` stands to the innermost border: `None` for a text, else whether it is the last border.
+priv fn Mime.border(m: Mime) -> Option<bool> {
+    let b = m.borders[m.borders.len() - 1].view_of()
+    if bgit.starts(m.d, m.at, b) { .Some(bgit.starts(m.d, m.at + b.len(), b"--")) } else { .None }
+}
+
+/// Finds all texts of the mail. After something broken in the headers no more than one line of text is read.
+priv fn Mime.read(mut m: Mime) {
+    let e = m.headers(true)
+    if m.at < e {
+        // A first line that is neither a header nor empty belongs to the text.
+        let l = m.d[m.at..e]
+        let first = l[0..text_len(l)].to_vec()
+        if first.len() > 0 && m.borders.len() == 0 { first.push('\n'); m.add(first) }
+        m.at = e
+    } else if m.borders.len() == 0 {
+        // As in git, the last line of a mail that ends in its headers is its text.
+        let l = std.mem.take(mut m.last)
+        m.add(l)
+    }
+    // What stands before the first border of the mail is for programs that know no parts.
+    let skip = m.borders.len() > 0
+    while (!m.bad || (skip && m.parts.len() == 0)) && m.at < m.d.len() {
+        let e = line_end(m.d, m.at)
+        let how: Option<bool> = if m.borders.len() > 0 { m.border() } else { .None }
+        let .Some(last) = how else {
+            if !skip { let l = m.d[m.at..e].to_vec(); m.add(l) }
+            m.at = e
+            continue
+        }
+        m.close()
+        m.at = e
+        if last {
+            // An empty line stands for the end of the parts, then comes what is around them.
+            if !skip { m.add(b"\n"); m.close() }
+            let _ = m.borders.pop() catch { _ => return }
+            if m.borders.len() == 0 { return }
+            skip = true
+            continue
+        }
+        skip = false
+        // The line behind the headers goes, and the next is text, whatever it looks like.
+        m.at = m.headers(false)
+        if m.borders.len() == DEPTH && m.bad { return }
+        if m.at < m.d.len() { let e = line_end(m.d, m.at); let l = m.d[m.at..e].to_vec(); if l[l.len() - 1] != '\n' { l.push('\n') }; m.add(l); m.at = e }
+    }
+    m.close()
+}
+
+// ---- Second step: flowed text (RFC 3676)
+
+/// The beginning of a line that goes on in the next.
+priv struct Flow { held: Vec<u8> }
+/// Takes a line of a part. `None` if it goes on. With `whole` the line and what is held count as one line, as git has it for a line that is
+/// put together from two that were decoded, or starts with one: a blank at its start stays.
+priv fn Flow.line(mut w: Flow, given: [u8], p: Part, whole: bool) -> Option<Vec<u8>> {
+    let v = std.mem.take(mut w.held)
+    if !p.flowed { v.push_bytes(given); return .Some(v) }
+    let l = given.to_vec()
+    if p.coded != .Plain && l[l.len() - 1] != '\n' {
+        // Only the start of a line: what it is shows when the rest is there.
+        v.push_bytes(l)
+        w.held = v
+        return .None
+    }
+    if whole && v.len() > 0 { v.push_bytes(l); l = v.clone(); v.clear() }
+    let e = l.len()
+    if e > 0 && l[e - 1] == '\n' { e -= 1; if e > 0 && l[e - 1] == '\r' { e -= 1 } }
+    let from: u64 = if e > 0 && l[0] == ' ' { 1 } else { 0 }
+    let goes_on = e > from && l[e - 1] == ' ' && !std.bytes.eq(l[0..e], b"-- ")
+    v.push_bytes(l[from..if !goes_on { l.len() } else if p.delsp { e - 1 } else { e }])
+    if goes_on { w.held = v; .None } else { .Some(v) }
+}
+
+// ---- Third step: headers inside the text, message, patch
+
+@derive(Copy, Eq)
+priv enum Place { Start, Headers, Message, Patch }
+/// `inner` are the values of NAMES that the text begins with; `open` is the one that may go on in the next line.
+priv struct Reader { o: MailOptions, id: Option<Vec<u8>>, place: Place, inner: Vec<Option<Vec<u8>>>, open: Option<u64>, message: Vec<u8>, patch: Vec<u8>, bad: bool, errors: Vec<str> }
+
+/// `>From <id> Mon Sep 17 00:00:00 2001`: the line that parts mails in a mailbox, quoted.
+priv fn is_mark(l: [u8]) -> bool {
+    if !bgit.starts(l, 0, b">From ") || l.len() < 46 || !std.bytes.eq(l[46..l.len()], b" Mon Sep 17 00:00:00 2001\n") { return false }
+    l[6..46].all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
+}
+priv fn starts_patch(l: [u8]) -> bool {
+    if bgit.starts(l, 0, b"diff -") || bgit.starts(l, 0, b"Index: ") { return true }
+    if !bgit.starts(l, 0, b"---") { return false }
+    // Blanks alone have to go up to the end of the line; a part may end before that.
+    let rest = l[3..l.len()]
+    (text_len(rest) == 0 && std.bytes.ends_with(rest, "\n")) || (rest.len() > 0 && rest[0] == ' ' && (rest.len() == 1 || !space(rest[1])))
+}
+
+/// What a line consists of, as far as it matters for scissors.
+@derive(Copy, Eq)
+priv enum Mark { Scissors, Dashes, Blanks, Other }
+priv fn marks(l: [u8]) -> Vec<(Mark, u64)> {
+    let v: Vec<(Mark, u64)> = []
+    let i: u64 = 0
+    while i < l.len() {
+        let c = l[i]
+        let two = if i + 1 < l.len() { (c, l[i + 1]) } else { (c, 0u8) }
+        let (kind, n) = if two == ('>', '8') || two == ('8', '<') || two == ('>', '%') || two == ('%', '<') { (Mark.Scissors, 2u64) } else if c == '-' { (Mark.Dashes, 1u64) } else if space(c) { (Mark.Blanks, 1u64) } else { (Mark.Other, 1u64) }
+        i += n
+        if v.len() > 0 && v[v.len() - 1].0 == kind { v[v.len() - 1].1 += n } else { v.push((kind, n)) }
+    }
+    v
+}
+/// Whether the line says "cut here": scissors in it, at least 8 characters, and more than a third of them scissors, dashes or the gaps behind these, of
+/// which the gaps are the lesser part.
+pub fn is_scissors(l: [u8]) -> bool {
+    let v = marks(l)
+    if !v.any({ x => x.0 == .Scissors }) { return false }
+    let drawn: u64 = 0
+    let gaps: u64 = 0
+    for i in 0..v.len() {
+        match v[i].0 {
+            .Scissors | .Dashes => drawn += v[i].1,
+            .Blanks => { if i > 0 && v[i - 1].0 != .Other { gaps += v[i].1 } },
+            .Other => {},
+        }
+    }
+    let span = trimmed(l).len()
+    span >= 8 && span < 3 * (drawn + gaps) && gaps < drawn
+}
+
+/// Whether the line belongs to the headers in the text; takes it if so.
+priv fn Reader.header(mut r: Reader, l: [u8]) -> bool {
+    if (l[0] == ' ' || l[0] == '\t') && r.open.is_some() && !(r.o.scissors && is_scissors(l)) {
+        let i = r.open ?? 0
+        let v = r.inner[i].clone() ?? []
+        if v.len() > 0 && v[v.len() - 1] == '\n' { v.truncate(v.len() - 1) }
+        v.push_bytes(l)
+        r.inner[i] = .Some(v)
+        return true
+    }
+    r.finish_header()
+    if is_mark(l) { return true }
+    if bgit.starts(l, 0, b"[PATCH] ") { r.inner[1] = .Some(l.to_vec()); r.place = .Start; return true }
+    for i in 0..3 {
+        if r.inner[i].is_some() { continue }
+        let .Some(at) = value_of(l, NAMES[i]) else { continue }
+        r.inner[i] = .Some(l[at..l.len()].to_vec())
+        r.open = .Some(i)
+        r.place = .Headers
+        return true
+    }
+    false
+}
+/// The header that was open has all its lines now.
+priv fn Reader.finish_header(mut r: Reader) {
+    let .Some(i) = r.open else { return }
+    r.open = .None
+    let v = r.inner[i].clone() ?? []
+    v.truncate(until_nul(v).len())
+    v = v[skip_space(v, 0)..v.len()].to_vec()
+    let w = plain_words(v, r.o, mut r.errors)
+    if w.is_none() { r.bad = true }
+    r.inner[i] = .Some(w ?? v)
+}
+/// Takes a line of the text; `charset` is that of its part.
+priv fn Reader.line(mut r: Reader, l: [u8], charset: [u8]) {
+    if r.place == .Patch { r.patch.push_bytes(l); return }
+    if r.place != .Message {
+        if std.bytes.eq(l, b"\n") {
+            r.finish_header()
+            if r.place == .Headers { r.place = .Message }
+            return
+        }
+        if r.o.headers_inside && r.header(l) { return }
+        if r.bad { return }
+        r.place = .Message
+    }
+    let .Some(text) = recoded(l, charset, r.o, mut r.errors) else { r.bad = true; return }
+    if r.o.scissors && is_scissors(text) {
+        r.message = []
+        r.inner = [.None, .None, .None]
+        r.place = .Start
+    } else if starts_patch(text) {
+        if r.id is .Some(id) { r.message.push_bytes(b"Message-ID: "); r.message.push_bytes(id); r.message.push('\n') }
+        r.patch.push_bytes(text)
+        r.place = .Patch
+    } else { r.message.push_bytes(text) }
+}
+
+// ---- Subject and author
+
+/// A subject without what mails put before it: `Re:`, blanks, colons, and brackets. `keep` leaves brackets in which `PATCH` doesn't stand.
+pub fn clean_subject(d: [u8], keep: bool) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if space(d[i]) || d[i] == ':' { i += 1; continue }
+        if d.len() - i > 3 && lower(d[i]) == 'r' && lower(d[i + 1]) == 'e' && d[i + 2] == ':' { i += 3; continue }
+        if d[i] != '[' { break }
+        let e = std.bytes.find_byte(d, i, d.len(), ']')
+        if e == d.len() { break }
+        let from = i
+        i = e + 1
+        if !keep || std.bytes.find(d, from, e, b"PATCH") < e { continue }
+        v.push_bytes(d[from..i])
+        if i < d.len() && space(d[i]) { v.push(' ') }
+    }
+    v.push_bytes(d[i..d.len()])
+    trimmed(v).to_vec()
+}
+
+/// An address header without quotes and backslashes. What stands in comments stays, with its parentheses.
+priv fn unquoted(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let quote = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == '\\' && (quote || depth > 0) && i < d.len() { v.push(d[i]); i += 1; continue }
+        if c == '"' && depth == 0 { quote = !quote; continue }
+        if !quote { if c == '(' { depth += 1 } else if c == ')' && depth > 0 { depth -= 1 } }
+        v.push(c)
+    }
+    v
+}
+/// The address stands for a name that is empty, too long or looks like an address.
+priv fn named(name: [u8], mail: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let odd = name.len() == 0 || name.len() > 60 || name.any({ c => c == '@' || c == '<' || c == '>' })
+    ((if odd { mail } else { name }).to_vec(), mail.to_vec())
+}
+/// The name and the address in a `From` header: `Name <mail>`, `mail (Name)` or `mail`. Both are empty if there is no address.
+pub fn sender(given: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let d = unquoted(given)
+    let at = std.bytes.find_byte(d, 0, d.len(), '@')
+    if at == d.len() {
+        // A word in angle brackets does as well, and then nothing is unquoted.
+        let n = given.len()
+        let a = std.bytes.find_byte(given, 0, n, '<')
+        let e = std.bytes.find_byte(given, a, n, '>')
+        return if e == n { ([], []) } else { named(trimmed(given[0..a]), given[a + 1..e]) }
+    }
+    let a = at
+    while a > 0 && !space(d[a - 1]) && d[a - 1] != '<' { a -= 1 }
+    let e = a
+    while e < d.len() && !space(d[e]) && d[e] != '>' { e += 1 }
+    let mail = d[a..e].to_vec()
+    // The rest is the name, without the brackets of the address.
+    let rest = d[0..if a > 0 && d[a - 1] == '<' { a - 1 } else { a }].to_vec()
+    rest.push(' ')
+    rest.push_bytes(d[if e < d.len() && d[e] == '>' { e + 1 } else { e }..d.len()])
+    let name = one_space(trimmed(rest))
+    let n = name.len()
+    if n > 1 && name[0] == '(' && name[n - 1] == ')' { name = name[1..n - 1].to_vec() }
+    named(name, mail)
+}
+
+/// The lines of `git mailinfo` for the values of NAMES.
+priv fn told(known: Vec<Option<Vec<u8>>>, o: MailOptions, mut bad: bool, mut errors: Vec<str>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..3 {
+        let .Some(h) = known[i].clone() else { continue }
+        if h.any({ c => c == 0 }) { errors.push("a NUL byte in '${NAMES[i]}' is not allowed."); bad = true }
+        h = until_nul(h).to_vec()
+        if i == 0 {
+            let (name, mail) = sender(one_space(h))
+            v.push_bytes(b"Author: ")
+            v.push_bytes(name)
+            v.push_bytes(b"\nEmail: ")
+            v.push_bytes(mail)
+            v.push('\n')
+        } else if i == 1 {
+            if !o.keep_subject { h = one_space(clean_subject(h, o.keep_brackets)) }
+            let at: u64 = 0
+            loop {
+                let e = std.bytes.find_byte(h, at, h.len(), '\n')
+                v.push_bytes(b"Subject: ")
+                v.push_bytes(h[at..e])
+                v.push('\n')
+                if e >= h.len() { break }
+                at = e + 1
+            }
+        } else { v.push_bytes(b"Date: "); v.push_bytes(one_space(h)); v.push('\n') }
+    }
+    v.push('\n')
+    v
+}
+
+/// Reads the mail `d`. `None` if there is nothing but blanks in it.
+pub fn read(d: [u8], o: MailOptions) -> Option<Mail> {
+    let at = skip_space(d, 0)
+    if at == d.len() { return .None }
+    let m = Mime { d, at, o: o.clone(), borders: [], parts: [], now: Part.new(), last: [], known: [.None, .None, .None], id: .None, bad: false, errors: [] }
+    m.read()
+    let r = Reader { o: o.clone(), id: .None, place: .Start, inner: [.None, .None, .None], open: .None, message: [], patch: [], bad: false, errors: [] }
+    let w = Flow { held: [] }
+    let crs = false
+    let flowed = false
+    let charset: Vec<u8> = []
+    for p in m.parts {
+        if r.bad { break }
+        flowed = p.flowed
+        r.id = p.id.clone()
+        // No line goes on in the next part.
+        if w.held.len() > 0 { let x = std.mem.take(mut w.held); r.line(x, charset) }
+        let at: u64 = 0
+        let next: u64 = 0
+        let stop = p.text.len()
+        while at < stop {
+            let e = std.num.min<u64>(line_end(p.text, at), stop)
+            let l = p.text[at..e]
+            let start = at
+            at = e
+            if p.flowed {
+                charset = p.charset.clone()
+                while next < p.pieces.len() && p.pieces[next] < start { next += 1 }
+                let whole = next < p.pieces.len() && p.pieces[next] < e
+                // The line before a signature ends there, even if a blank says that it goes on.
+                if !whole && w.held.len() > 0 && (std.bytes.eq(l, b"-- \n") || std.bytes.eq(l, b"-- \r\n")) { let x = std.mem.take(mut w.held); r.line(x, p.charset) }
+                if w.line(l, p, whole) is .Some(x) { r.line(x, p.charset) }
+            } else if l.len() > 1 && l[l.len() - 1] == '\n' && l[l.len() - 2] == '\r' {
+                crs = true
+                if o.cr == .Strip { let x = l[0..l.len() - 2].to_vec(); x.push('\n'); r.line(x, p.charset) } else { r.line(l, p.charset) }
+            } else { r.line(l, p.charset) }
+            if r.bad && stop == p.text.len() {
+                // Behind a line that is in no known set only what was decoded together with it is read.
+                if p.coded == .Plain { stop = at } else { for x in p.pieces { if x >= at { stop = x; break } } }
+            }
+        }
+    }
+    if w.held.len() > 0 { r.line(w.held, charset) }
+    r.finish_header()
+    // The headers in the text only count where a patch follows.
+    let known = m.known.clone()
+    if r.patch.len() > 0 { for i in 0..3 { if r.inner[i].is_some() { known[i] = r.inner[i].clone() } } }
+    let bad = m.bad || r.bad
+    let errors = m.errors.clone()
+    for e in r.errors { errors.push(e.clone()) }
+    let warnings: Vec<str> = []
+    if crs && o.cr == .Warn { warnings.push("quoted CRLF detected") }
+    let info = told(known, o, mut bad, mut errors)
+    .Some(Mail { info, message: std.mem.take(mut r.message), patch: std.mem.take(mut r.patch), flowed, bad, errors, warnings })
+}

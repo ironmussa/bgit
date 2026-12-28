@@ -1,0 +1,636 @@
+/// `remote`: what the configuration says about other repositories, and the refs that follow them.
+namespace bgit.cli
+
+/// A remote. `urls` and `push_urls` are as they are used, after `insteadOf`; `here` means that this repository's own configuration has it.
+struct Far { name: Vec<u8>, urls: Vec<Vec<u8>>, push_urls: Vec<Vec<u8>>, fetch: Vec<bgit.net.Spec>, push: Vec<Vec<u8>>, mirror: bool, known: bool, here: bool }
+
+fn Far.load(cfg: bgit.config.Config, name: [u8]) -> Far fails { bgit.Fault } {
+    let r = Far { name: name.to_vec(), urls: [], push_urls: [], fetch: [], push: [], mirror: false, known: false, here: false }
+    for v in cfg.vars {
+        if !v.section().eq(b"remote") { continue }
+        let .Some(s) = v.sub() else { continue }
+        if !std.bytes.eq(s, name) { continue }
+        r.known = true
+        if cfg.origin(v).scope is .Local | .Worktree { r.here = true }
+    }
+    for v in cfg.all(bgit.config.name_of(b"remote", name, b"url")) { r.urls.push(bgit.net.rewritten(cfg, v.string()?)?) }
+    let to = bgit.net.PushTarget.load(cfg, name)?
+    // Without a push URL of its own, only `pushInsteadOf` makes one.
+    if r.urls.len() > 0 || cfg.has(bgit.config.name_of(b"remote", name, b"pushurl")) { r.push_urls = to.urls.clone() }
+    if r.urls.len() == 0 { r.urls.push(bgit.net.rewritten(cfg, name)?) }
+    r.fetch = to.fetch.clone()
+    r.push = to.push.clone()
+    r.mirror = to.mirror
+    r
+}
+/// The remote ref behind the local one, if this remote brings it.
+fn Far.source(r: Far, local: [u8]) -> Option<Vec<u8>> {
+    for s in r.fetch {
+        let .Some(d) = s.dst else { continue }
+        if s.negative || d.len() == 0 { continue }
+        let src: Option<Vec<u8>> = if s.glob { bgit.net.glob_map(d, local, s.src) } else if std.bytes.eq(d, local) { .Some(s.src.clone()) } else { .None }
+        if src is .Some(n) { if !bgit.net.excluded(r.fetch, n) { return .Some(n) } }
+    }
+    .None
+}
+fn valid_remote(name: [u8]) -> bool { let v = b"refs/remotes/".to_vec(); v.push_bytes(name); v.push_bytes(b"/test"); name.len() > 0 && bgit.refs.valid_name(v, false, false) }
+fn remote_key(name: [u8], k: str) -> Vec<u8> { bgit.config.name_of(b"remote", name, std.bytes.of_str(k)) }
+priv fn branch_key(name: [u8], k: str) -> Vec<u8> { bgit.config.name_of(b"branch", name, std.bytes.of_str(k)) }
+priv fn remote_section(name: [u8]) -> Vec<u8> { let v = b"remote.".to_vec(); v.push_bytes(name); v }
+priv fn below_remotes(name: [u8]) -> Vec<u8> { bgit.join(b"refs/remotes", name) }
+fn without_heads(n: [u8]) -> Vec<u8> { bgit.worktree.short_branch(n) }
+priv fn sorted(move v: Vec<Vec<u8>>) -> Vec<Vec<u8>> { v.sort_by({ (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }); v }
+priv fn pad(mut c: Cx, d: [u8], width: u64) { c.out.push_bytes(d); for _ in std.num.min<u64>(d.len(), width)..width { c.out.push_byte(' ') } }
+
+/// The repository and the file that holds its remotes.
+priv struct Yard { p: Place, file: Vec<u8> }
+priv fn Yard.open(c: Cx) -> Yard needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { let p = Place.open(c)?; Yard { file: bgit.join(p.repo.common, "config"), p } }
+
+/// The remote, or `None` after saying that there is none.
+priv fn Yard.far(y: Yard, mut c: Cx, name: [u8], colon: bool) -> Option<Far> needs { std.os.Libc } fails { bgit.Fault } {
+    let r = Far.load(y.p.cfg, name)?
+    if !r.known && valid_remote(name) { for d in ["remotes", "branches"] { if bgit.exists(bgit.join(bgit.join(y.p.repo.common, d), name)) { fail unsupported("remotes in .git/$d") } } }
+    if !r.here { c.err.push_str("error: No such remote${if colon { ":" } else { "" }} '${t(name)}'\n"); return .None }
+    .Some(r)
+}
+
+/// Adds `+refs/heads/B:refs/remotes/R/B`, or for a mirror `+refs/B:refs/B`.
+priv fn follow_branch(file: [u8], remote: [u8], branch: [u8], mirror: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let v = if mirror { b"+refs/".to_vec() } else { b"+refs/heads/".to_vec() }
+    v.push_bytes(branch)
+    v.push(':')
+    v.push_bytes(if mirror { b"refs".to_vec() } else { below_remotes(remote) })
+    v.push('/')
+    v.push_bytes(branch)
+    bgit.config.add(file, remote_key(remote, "fetch"), v)?
+}
+
+/// Changes refs that belong to remotes, in one transaction.
+priv fn Yard.edit(y: Yard, mut c: Cx, edits: Vec<bgit.refs.Edit>, note: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if edits.len() == 0 { return }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(y.p.objects(), mut f)?
+    let k = bgit.Cache.new(8, 16777216)
+    let r = y.p.refs()?
+    c.change(y.p, mut r, edits, bgit.refs.Note { who: signer(y.p.cfg)?, message: .Some(note.to_vec()) }, mut o, f, mut k)?
+}
+priv fn gone(name: [u8]) -> bgit.refs.Edit { bgit.refs.Edit { name: name.to_vec(), change: .Delete, expect: .Any, deref: false } }
+
+// ---- add, rename, remove ----
+
+priv fn remote_add(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse(a, "-f|--fetch --tags --no-tags -t|--track: -m|--master: --mirror? --no-mirror")?
+    o.count(2, 2)?
+    let from = false
+    let to = false
+    for g in o.got {
+        if g.0 == "--no-mirror" { from = false; to = false }
+        if g.0 != "--mirror" { continue }
+        if g.1.len() == 0 { c.err.push_str("warning: --mirror is dangerous and deprecated; please\n\t use --mirror=fetch or --mirror=push instead\n") } else if !g.1.eq(b"fetch") && !g.1.eq(b"push") { c.err.push_str("error: unknown mirror argument: ${t(g.1)}\n"); return 129 }
+        from = !g.1.eq(b"push")
+        to = !g.1.eq(b"fetch")
+    }
+    let track = o.all("-t")
+    if (from || to) && o.has("-m") { fail bgit.fault("specifying a master branch makes no sense with --mirror") }
+    if to && !from && track.len() > 0 { fail bgit.fault("specifying branches to track makes sense only with fetch mirrors") }
+    let y = Yard.open(c)?
+    let name = o.words[0].clone()
+    if Far.load(y.p.cfg, name)?.here { c.err.push_str("error: remote ${t(name)} already exists.\n"); return 3 }
+    if !valid_remote(name) { fail bgit.fault("'${t(name)}' is not a valid remote name") }
+    bgit.config.set(y.file, remote_key(name, "url"), o.words[1])?
+    if track.len() == 0 { track.push(b"*".to_vec()) }
+    if from || !to { for b in track { follow_branch(y.file, name, b, from)? } }
+    if to { bgit.config.set(y.file, remote_key(name, "mirror"), b"true")? }
+    let tags = ""
+    for g in o.got { if g.0 == "--tags" || g.0 == "--no-tags" { tags = g.0.clone() } }
+    if tags.len() > 0 { bgit.config.set(y.file, remote_key(name, "tagOpt"), std.bytes.of_str(tags))? }
+    if o.has("-f") {
+        c.out.push_str("Updating ${t(name)}\n")
+        if !fetch_as(mut c, [name.clone()])? { c.err.push_str("error: Could not fetch ${t(name)}\n"); return 1 }
+    }
+    if o.get("-m") is .Some(m) { y.edit(mut c, [bgit.refs.Edit.point(bgit.join(below_remotes(name), "HEAD"), bgit.join(below_remotes(name), m))], b"remote add")? }
+    0
+}
+/// `fetch` with these words, in the same place. False if it failed.
+fn fetch_as(mut c: Cx, words: Vec<Vec<u8>>) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let k = c.with(words)
+    c.say()?
+    let r = try fetch(mut k)
+    c.out.push_bytes(k.out.view_of())
+    c.err.push_bytes(k.err.view_of())
+    match r { .Ok(n) => n == 0, .Err(e) => { if e.msg.starts_with("unsupported:") { fail e.clone() }; c.err.push_str("fatal: ${e.msg}\n"); false } }
+}
+
+/// After a remote went away or got another name: `remote.pushDefault` in the repository follows, one outside is only told of.
+priv fn Yard.push_default(y: Yard, mut c: Cx, old: [u8], new: Option<Vec<u8>>) needs { std.os.Libc } fails { bgit.Fault } {
+    let last: Option<bgit.config.Var> = .None
+    for v in y.p.cfg.all(b"remote.pushdefault") { if v.value is .Some(x) { if std.bytes.eq(x, old) { last = .Some(v.clone()) } } }
+    let .Some(v) = last else { return }
+    let scope = y.p.cfg.origin(v).scope
+    match scope {
+        .Command => {},
+        .Local | .Worktree => { if new is .Some(n) { bgit.config.set(y.file, b"remote.pushDefault", n)? } else { let _ = bgit.config.unset(y.file, b"remote.pushDefault", .Any, false)? } },
+        // git names the kind of the place here, not the file.
+        _ => c.err.push_str("warning: The ${scope.name()} configuration remote.pushDefault in:\n\tfile:${v.line}\nnow names the non-existent remote '${t(old)}'\n"),
+    }
+}
+
+/// Puts another name for the remote into a tracking ref.
+priv fn moved(full: [u8], old: [u8], new: [u8]) -> Vec<u8> { let v = below_remotes(new); v.push_bytes(full[13 + old.len()..full.len()]); v }
+priv fn renaming(a: [u8], b: [u8]) -> Vec<u8> { let v = b"remote: renamed ".to_vec(); v.push_bytes(a); v.push_bytes(b" to "); v.push_bytes(b); v }
+
+/// `d` with `name` set, or without it for `None`; the same text if there was nothing to do.
+priv fn with_value(d: Vec<u8>, name: [u8], value: Option<Vec<u8>>, pick: bgit.config.Pick) -> Vec<u8> fails { bgit.Fault } { bgit.config.edited(d, name, value, pick, true)? ?? d.clone() }
+/// The configuration of this repository as its file has it, and its text.
+priv fn Yard.text(y: Yard) -> (Vec<u8>, bgit.config.Config) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { (bgit.read_optional(y.file)? ?? [], bgit.config.Config.of_file(y.file, .Local)?) }
+/// Whether the last value of `key` is `name`.
+priv fn names_remote(cfg: bgit.config.Config, key: [u8], name: [u8]) -> bool fails { bgit.Fault } { if cfg.string(key)? is .Some(v) { std.bytes.eq(v, name) } else { false } }
+
+/// remote rename OLD NEW
+priv fn remote_rename(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(a, "--progress --no-progress")?
+    o.count(2, 2)?
+    let y = Yard.open(c)?
+    let old = o.words[0].clone()
+    let new = o.words[1].clone()
+    if y.far(mut c, old, true)?.is_none() { return 2 }
+    if Far.load(y.p.cfg, new)?.here { c.err.push_str("error: remote ${t(new)} already exists.\n"); return 3 }
+    if !valid_remote(new) { fail bgit.fault("'${t(new)}' is not a valid remote name") }
+    // All of the new configuration is made first, as text.
+    let (was, cfg) = y.text()?
+    let .Some(renamed) = bgit.config.resectioned(was, remote_section(old), .Some(remote_section(new)))? else { c.err.push_str("error: Could not rename config section '${t(remote_section(old))}' to '${t(remote_section(new))}'\n"); return 1 }
+    let d: Vec<u8> = renamed.clone()
+    let from = b":".to_vec()
+    from.push_bytes(below_remotes(old))
+    from.push('/')
+    let to = b":".to_vec()
+    to.push_bytes(below_remotes(new))
+    to.push('/')
+    let follows = false
+    for v in cfg.all(remote_key(old, "fetch")) {
+        let spec = v.string()?
+        let k = std.bytes.find(spec, 0, spec.len(), from)
+        if k == spec.len() { c.err.push_str("warning: Not updating non-default fetch refspec\n\t${t(spec)}\n\tPlease update the configuration manually if necessary.\n"); continue }
+        let next = spec[0..k].to_vec()
+        next.push_bytes(to)
+        next.push_bytes(spec[k + from.len()..spec.len()])
+        d = with_value(d, remote_key(new, "fetch"), .Some(next), .Equal { value: spec.clone() })?
+        follows = true
+    }
+    for b in cfg.subsections(b"branch") {
+        for word in ["remote", "pushRemote"] { let key = branch_key(b, word); if names_remote(cfg, key, old)? { d = with_value(d, key, .Some(new.clone()), .Any)? } }
+    }
+    if follows { y.rename_refs(mut c, old, new)? }
+    bgit.config.put_text(y.file, was, d)?
+    if follows { y.push_default(mut c, old, .Some(new.clone()))? }
+    0
+}
+
+priv fn inside_of(x: [u8], y: [u8]) -> bool { x.len() > y.len() && bgit.starts(x, 0, y) && x[y.len()] == '/' }
+priv struct Moving { old: Vec<u8>, new: Vec<u8>, id: [u8; 20], log: Option<Vec<u8>> }
+/// Moves `refs/remotes/<old>/` with its reflogs. The new names come first, so that a stop in between loses nothing; if one of the
+/// names is a folder of the other it has to be the other way round.
+priv fn Yard.rename_refs(y: Yard, mut c: Cx, old: [u8], new: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let store = y.p.refs()?
+    let from = below_remotes(old)
+    from.push('/')
+    let links: Vec<(Vec<u8>, bgit.refs.Edit)> = []
+    let plain: Vec<Moving> = []
+    let away: Vec<bgit.refs.Edit> = []
+    for r in store.list(from)? {
+        if r.state is .BadName { continue }
+        away.push(gone(r.name))
+        let to = moved(r.name, old, new)
+        if r.target is .Some(x) { links.push((r.name.clone(), bgit.refs.Edit.point(to, if bgit.starts(x, 0, from) { moved(x, old, new) } else { x.clone() }))); continue }
+        let log: Option<Vec<u8>> = match store.reflog(r.name)? { .Some(l) => .Some(l.data.clone()), .None => .None }
+        plain.push(Moving { old: r.name.clone(), new: to, id: r.id, log })
+    }
+    let nested = inside_of(new, old) || inside_of(old, new)
+    if nested { y.edit(mut c, away.clone(), b"")? }
+    for x in plain {
+        let log = bgit.join(bgit.join(y.p.repo.common, "logs"), x.new)
+        if x.log is .Some(d) { bgit.make_dirs(bgit.parent(log))?; bgit.net.write_file(log, d)? }
+        y.edit(mut c, [bgit.refs.Edit.create(x.new, x.id)], renaming(x.old, x.new))?
+        // The ref is not new, only its name: the last line goes from the id to itself.
+        if bgit.read_optional(log)? is .Some(d) {
+            let v = d.clone()
+            let at = v.len()
+            if at > 0 { at -= 1 }
+            while at > 0 && v[at - 1] != '\n' { at -= 1 }
+            let id = std.bytes.of_str(bgit.hex(x.id))
+            if v.len() >= at + 81 && v[at + 41..at + 81].eq(id) { for i in 0..40u64 { v[at + i] = id[i] }; bgit.net.write_file(log, v)? }
+        }
+    }
+    if !nested { y.edit(mut c, away, b"")? }
+    for l in links { y.edit(mut c, [l.1.clone()], renaming(l.0, l.1.name))? }
+}
+
+/// remote remove NAME
+priv fn remote_remove(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(a, "")?
+    o.count(1, 1)?
+    let y = Yard.open(c)?
+    let name = o.words[0].clone()
+    let .Some(r) = y.far(mut c, name, true)? else { return 2 }
+    let (was, cfg) = y.text()?
+    let d = was.clone()
+    for b in cfg.subsections(b"branch") {
+        if names_remote(cfg, branch_key(b, "remote"), name)? { for word in ["remote", "merge"] { d = with_value(d, branch_key(b, word), .None, .Any)? } }
+        if names_remote(cfg, branch_key(b, "pushRemote"), name)? { d = with_value(d, branch_key(b, "pushRemote"), .None, .Any)? }
+    }
+    let .Some(rest) = bgit.config.resectioned(d, remote_section(name), .None)? else { c.err.push_str("error: Could not remove config section '${t(remote_section(name))}'\n"); return 1 }
+    // What it brought goes, unless another remote brings the same.
+    let others: Vec<Far> = []
+    for n in y.p.cfg.subsections(b"remote") { if !std.bytes.eq(n, name) { others.push(Far.load(y.p.cfg, n)?) } }
+    let away: Vec<bgit.refs.Edit> = []
+    let stay: Vec<Vec<u8>> = []
+    let store = y.p.refs()?
+    for x in store.list(b"refs/")? {
+        if r.source(x.name).is_none() || others.any({ q => q.source(x.name).is_some() }) { continue }
+        if bgit.starts(x.name, 0, b"refs/remotes/") { away.push(gone(x.name)) } else if bgit.starts(x.name, 0, b"refs/heads/") { stay.push(without_heads(x.name)) }
+    }
+    y.edit(mut c, away, b"remote: remove")?
+    bgit.config.put_text(y.file, was, rest)?
+    y.push_default(mut c, name, .None)?
+    if stay.len() > 0 {
+        c.err.push_str(if stay.len() == 1 { "Note: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:\n" } else { "Note: Some branches outside the refs/remotes/ hierarchy were not removed;\nto delete them, use:\n" })
+        for b in stay { c.err.push_str("  git branch -d ${t(b)}\n") }
+    }
+    0
+}
+
+// ---- URLs and branches ----
+
+priv fn remote_get_url(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(a, "--push --all")?
+    o.count(1, 1)?
+    let y = Yard.open(c)?
+    let .Some(r) = y.far(mut c, o.words[0], false)? else { return 2 }
+    let v = if o.has("--push") && r.push_urls.len() > 0 { r.push_urls.clone() } else { r.urls.clone() }
+    if !o.has("--all") { v.truncate(1) }
+    for u in v { c.line(t(u)) }
+    0
+}
+
+priv fn remote_set_url(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(a, "--push --add --delete")?
+    let add = o.has("--add")
+    let delete = o.has("--delete")
+    if add && delete { fail bgit.fault("--add --delete doesn't make sense") }
+    o.count(2, if add || delete { 2 } else { 3 })?
+    let y = Yard.open(c)?
+    let name = o.words[0].clone()
+    let .Some(r) = y.far(mut c, name, false)? else { return 2 }
+    let push = o.has("--push")
+    let key = remote_key(name, if push { "pushurl" } else { "url" })
+    let new = o.words[1].clone()
+    if add { bgit.config.add(y.file, key, new)?; return 0 }
+    let own = bgit.config.Config.of_file(y.file, .Local)?
+    if !delete && o.words.len() == 2 {
+        if own.all(key).len() > 1 { c.err.push_str("warning: ${t(key)} has multiple values\n"); fail bgit.fault("could not set '${t(key)}' to '${t(new)}'") }
+        bgit.config.set(y.file, key, new)?
+        return 0
+    }
+    let old = if delete { new.clone() } else { o.words[2].clone() }
+    if old.len() > 0 && old[0] == '!' { fail unsupported("a pattern that starts with '!'") }
+    let .Some(re) = bgit.rev.Regex.new(old)? else { fail bgit.fault("Invalid old URL pattern: ${t(old)}") }
+    let hits: u64 = 0
+    let others: u64 = 0
+    // git looks at the URLs as they are used, and then changes them as they are written.
+    let seen: Vec<Vec<u8>> = []
+    if !push { seen = r.urls.clone() } else if y.p.cfg.has(key) { seen = r.push_urls.clone() }
+    for u in seen { if re.matches(u) { hits += 1 } else { others += 1 } }
+    if !delete && hits == 0 { fail bgit.fault("No such URL found: ${t(old)}") }
+    if delete && others == 0 && !push { fail bgit.fault("Will not delete all non-push URLs") }
+    let picked: Vec<Vec<u8>> = []
+    let n: u64 = 0
+    for v in own.all(key) { let x = v.string()?; if re.matches(x) { n += 1; if !picked.contains(x) { picked.push(x) } } }
+    if delete { for x in picked { let _ = bgit.config.unset(y.file, key, bgit.config.Pick.Equal { value: x.clone() }, true)? }; return 0 }
+    if n > 1 { c.err.push_str("warning: ${t(key)} has multiple values\n"); fail bgit.fault("could not set '${t(key)}' to '${t(new)}'") }
+    if n == 0 { bgit.config.add(y.file, key, new)? } else { bgit.config.replace(y.file, key, new, bgit.config.Pick.Equal { value: picked[0].clone() })? }
+    0
+}
+
+priv fn remote_set_branches(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(a, "--add")?
+    if o.words.len() == 0 { c.err.push_str("error: no remote specified\n"); return 129 }
+    let y = Yard.open(c)?
+    let name = o.words[0].clone()
+    let .Some(r) = y.far(mut c, name, false)? else { return 2 }
+    if !o.has("--add") { let _ = bgit.config.unset(y.file, remote_key(name, "fetch"), .Any, true)? }
+    for i in 1..o.words.len() { follow_branch(y.file, name, o.words[i], r.mirror)? }
+    0
+}
+
+// ---- asking the other side ----
+
+/// What the refs of a remote are to this repository, by git's names for the groups.
+priv struct States { fresh: Vec<Vec<u8>>, skipped: Vec<Vec<u8>>, tracked: Vec<Vec<u8>>, stale: Vec<Vec<u8>>, heads: Vec<Vec<u8>>, list: Vec<bgit.net.RemoteRef> }
+
+priv const FRESH: u8 = 0
+priv const SKIPPED: u8 = 1
+priv const TRACKED: u8 = 2
+priv const STALE: u8 = 3
+
+/// Asks the remote for its refs and says of each what it is here.
+priv fn Yard.ask(y: Yard, c: Cx, r: Far) -> States needs { std.os.Libc, std.sys.Env, bgit.net.Wire } fails { bgit.Fault } {
+    let url = r.urls[0].clone()
+    if bgit.net.is_local_path(url) { url = address(c, url)? }
+    let list = bgit.net.ls_remote(url, connect_of(y.p.cfg, Opts.parse([], "")?, url)?)?.refs
+    let store = y.p.refs()?
+    let known: Vec<(Vec<u8>, u8)> = []
+    let served: Vec<bgit.net.Want> = []
+    for x in list {
+        served.push(bgit.net.Want { src: x.name.clone(), id: x.id, dst: [], force: false, merge: .No })
+        for s in r.fetch {
+            if s.negative { continue }
+            let right: Vec<u8> = s.dst ?? []
+            let to: Vec<u8> = []
+            if s.glob { let .Some(n) = bgit.net.glob_map(s.src, x.name, right) else { continue }; to = n } else {
+                // The first name of the list that a short one stands for is meant.
+                let best: Option<Vec<u8>> = .None
+                for full in bgit.net.expand(s.src) { if best.is_none() && list.any({ z => std.bytes.eq(z.name, full) }) { best = .Some(full.clone()) } }
+                if best != .Some(x.name.clone()) { continue }
+                to = bgit.net.local_name(right)
+            }
+            let there = if to.len() > 0 && bgit.net.storable_ref(to) { (store.id(to) catch { _ => .None }).is_some() } else { false }
+            known.push((without_heads(x.name), if bgit.net.excluded(r.fetch, x.name) { SKIPPED } else if there { TRACKED } else { FRESH }))
+        }
+    }
+    let have = bgit.net.good_refs(mut store)?
+    for i in bgit.net.stale(have, r.fetch, served) { known.push((have[i].name.clone(), STALE)) }
+    known.sort_by({ (a: (Vec<u8>, u8), b: (Vec<u8>, u8)) -> Ordering => std.bytes.cmp(a.0, b.0) })
+    States { fresh: in_group(known, FRESH), skipped: in_group(known, SKIPPED), tracked: in_group(known, TRACKED), stale: in_group(known, STALE), heads: head_branches(list), list }
+}
+priv fn in_group(v: [(Vec<u8>, u8)], g: u8) -> Vec<Vec<u8>> { [x.0.clone() for x in v if x.1 == g] }
+/// The branch that the HEAD of the remote names. If the server does not say, all that are at the same commit.
+priv fn head_branches(list: [bgit.net.RemoteRef]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for h in list {
+        if !h.name.eq(b"HEAD") { continue }
+        if h.symref is .Some(to) { return [without_heads(to)] }
+        for x in list { if x.id == h.id && bgit.starts(x.name, 0, b"refs/heads/") { v.push(without_heads(x.name)) } }
+    }
+    v
+}
+
+priv fn remote_set_head(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse(a, "-a|--auto -d|--delete")?
+    let auto = o.has("-a")
+    let delete = o.has("-d")
+    if auto && delete { fail bad_usage("set-head takes one of --auto and --delete") }
+    let n: u64 = if auto || delete { 1 } else { 2 }
+    o.count(n, n)?
+    let y = Yard.open(c)?
+    let name = o.words[0].clone()
+    let full = bgit.join(below_remotes(name), "HEAD")
+    let store = y.p.refs()?
+    if delete {
+        if store.read(full)?.is_some() { y.edit(mut c, [gone(full)], b"")? }
+        return 0
+    }
+    let to: Vec<u8> = []
+    if auto {
+        let s = y.ask(c, Far.load(y.p.cfg, name)?)?
+        if s.heads.len() == 0 { c.err.push_str("error: Cannot determine remote HEAD\n"); return 1 }
+        if s.heads.len() > 1 {
+            c.err.push_str("error: Multiple remote HEAD branches. Please choose one explicitly with:\n")
+            for h in s.heads { c.err.push_str("  git remote set-head ${t(name)} ${t(h)}\n") }
+            return 1
+        }
+        to = s.heads[0].clone()
+    } else { to = o.words[1].clone() }
+    let target = bgit.join(below_remotes(name), to)
+    if store.id(target)?.is_none() { c.err.push_str("error: Not a valid ref: ${t(target)}\n"); return 1 }
+    y.edit(mut c, [bgit.refs.Edit.point(full, target)], b"remote set-head")?
+    if auto { c.line("${t(name)}/HEAD set to ${t(to)}") }
+    0
+}
+
+/// The symbolic refs that lead to one of `names`, with where they lead.
+fn links_to(mut store: bgit.refs.Refs, names: [Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<(Vec<u8>, Vec<u8>)> = []
+    for x in store.list(b"refs/")? { if x.target is .Some(to) { for n in names { if n.eq(to) { v.push((x.name.clone(), to.clone())) } } } }
+    v
+}
+priv fn remote_prune(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse(a, "-n|--dry-run")?
+    if o.words.len() == 0 { fail bad_usage("prune needs a remote") }
+    let y = Yard.open(c)?
+    let dry = o.has("-n")
+    for name in o.words {
+        let r = Far.load(y.p.cfg, name)?
+        let s = y.ask(c, r)?
+        if s.stale.len() == 0 { continue }
+        c.line("Pruning ${t(name)}\nURL: ${t(r.urls[0])}")
+        let store = y.p.refs()?
+        let links = links_to(mut store, s.stale)?
+        if !dry { y.edit(mut c, [gone(n) for n in s.stale], b"remote: prune")? }
+        for n in s.stale { c.line(" * [${if dry { "would prune" } else { "pruned" }}] ${t(if bgit.starts(n, 0, b"refs/remotes/") { n[13..n.len()].to_vec() } else { n.clone() })}") }
+        for l in links { c.line(" ${t(l.0)} ${if dry { "will" } else { "has" }} become dangling!") }
+    }
+    0
+}
+
+// ---- show ----
+
+priv struct Pushing { src: Vec<u8>, dst: Vec<u8>, force: bool, state: str }
+
+priv fn Yard.pushes(y: Yard, r: Far, theirs: [bgit.net.RemoteRef]) -> Vec<Pushing> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let out: Vec<Pushing> = []
+    if r.mirror { return out }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(y.p.repo.clone(), mut f, true)?
+    let store = y.p.refs()?
+    let local: Vec<bgit.net.Source> = []
+    for x in bgit.net.good_refs(mut store)? { local.push(bgit.net.Source { name: x.name.clone(), id: x.id, real: x.name.clone() }) }
+    let words = r.push.clone()
+    if words.len() == 0 { words.push(b":".to_vec()) }
+    let specs: Vec<bgit.net.PushSpec> = []
+    let named: Vec<Option<bgit.net.Source>> = []
+    for w in words {
+        let s = bgit.net.PushSpec.parse(w)?
+        let from: Option<bgit.net.Source> = .None
+        if !(s.negative || s.glob || s.matching || s.src.len() == 0) {
+            if (try g.resolve(f, s.src)) is .Ok(i) {
+                let real: Vec<u8> = []
+                if s.src.eq(b"HEAD") { let e = store.resolve(b"HEAD")?; if e.id.is_some() { real = e.name.clone() } }
+                from = .Some(bgit.net.Source { name: s.src.clone(), id: i, real })
+            }
+        }
+        named.push(from)
+        specs.push(s)
+    }
+    let refs: Vec<bgit.net.PushRef> = []
+    for x in theirs { if !x.name.eq(b"HEAD") { refs.push(bgit.net.PushRef { name: x.name.clone(), old: x.id, new: bgit.refs.ZERO }) } }
+    if (try bgit.net.match_push(mut refs, local, specs, named, bgit.net.Matching {})) is .Err(e) { fail unsupported("remote show with these refspecs for push: ${e.msg}") }
+    for x in refs {
+        let .Some(from) = x.peer else { continue }
+        let state = "local out of date"
+        if x.new == bgit.refs.ZERO { state = "delete" } else if x.old == x.new { state = "up to date" } else if x.old == bgit.refs.ZERO { state = "create" } else if g.odb.find(f, x.old, 0).is_some() {
+            let a: Option<[u8; 20]> = g.peel(f, x.old, bgit.COMMIT) catch { _ => .None }
+            let b: Option<[u8; 20]> = g.peel(f, x.new, bgit.COMMIT) catch { _ => .None }
+            if a is .Some(p) { if b is .Some(q) { let i = g.commit(f, p)?; let j = g.commit(f, q)?; if i == j || g.is_ancestor(f, i, j)? { state = "fast-forwardable" } } }
+        }
+        out.push(Pushing { src: if state == "delete" { b"(delete)".to_vec() } else { without_heads(from) }, dst: without_heads(x.name), force: x.force, state })
+    }
+    out
+}
+/// The same from the configuration alone.
+priv fn planned(r: Far) -> Vec<Pushing> fails { bgit.Fault } {
+    let out: Vec<Pushing> = []
+    if r.mirror { return out }
+    let any = b"(matching)".to_vec()
+    if r.push.len() == 0 { out.push(Pushing { src: any.clone(), dst: any.clone(), force: false, state: "" }) }
+    for p in r.push {
+        let s = bgit.net.PushSpec.parse(p)?
+        let src = if s.matching { any.clone() } else if s.src.len() > 0 { s.src.clone() } else { b"(delete)".to_vec() }
+        out.push(Pushing { dst: s.dst ?? src.clone(), src, force: s.force, state: "" })
+    }
+    out
+}
+
+/// One branch that `git pull` knows what to do with.
+priv struct Pulling { name: Vec<u8>, merge: Vec<Vec<u8>>, rebase: str }
+priv fn Yard.pulls(y: Yard, mut c: Cx, remote: [u8], quiet: bool) -> Vec<Pulling> fails { bgit.Fault } {
+    let out: Vec<Pulling> = []
+    let cfg = y.p.cfg
+    for b in sorted(cfg.subsections(b"branch")) {
+        let x = Pulling { name: b.clone(), merge: [], rebase: "" }
+        for v in cfg.all(branch_key(b, "merge")) { for w in lines_of(v.string()?, ' ') { x.merge.push(without_heads(w)) } }
+        if cfg.var(branch_key(b, "rebase")) is .Some(v) {
+            let d = if v.value is .Some(z) { z.clone() } else { b"true".to_vec() }
+            if rebase_word(d) is .Some(w) { x.rebase = w } else if !quiet { c.err.push_str("warning: unhandled branch.${t(b)}.rebase=${t(d)}; assuming 'true'\n") }
+        }
+        if x.merge.len() == 0 { continue }
+        if cfg.string(branch_key(b, "remote"))? is .Some(v) { if std.bytes.eq(v, remote) { out.push(x) } }
+    }
+    out
+}
+/// What a value of `branch.<name>.rebase` or `pull.rebase` means: empty for none, `true`, `merges` or `interactive`; `None` if git does not know it.
+fn rebase_word(d: [u8]) -> Option<str> {
+    if bgit.config.parse_bool(d) is .Some(b) { return .Some(if b { "true" } else { "" }) }
+    if d.eq(b"merges") || d.eq(b"m") { return .Some("merges") }
+    if d.eq(b"interactive") || d.eq(b"i") { return .Some("interactive") }
+    .None
+}
+
+priv fn Yard.show(y: Yard, mut c: Cx, name: [u8], query: bool, first: bool) needs { std.os.Libc, std.sys.Env, bgit.net.Wire } fails { bgit.Fault } {
+    let r = Far.load(y.p.cfg, name)?
+    let s = States { fresh: [], skipped: [], tracked: [], stale: [], heads: [], list: [] }
+    let pushes: Vec<Pushing> = []
+    if query { s = y.ask(c, r)?; pushes = y.pushes(r, s.list)? } else {
+        let store = y.p.refs()?
+        for x in store.list(b"refs/")? { if x.target.is_none() { if r.source(x.name) is .Some(n) { s.tracked.push(without_heads(n)) } } }
+        s.tracked = sorted(s.tracked.clone())
+        pushes = planned(r)?
+    }
+    c.line("* remote ${t(name)}\n  Fetch URL: ${t(r.urls[0])}")
+    let to = if r.push_urls.len() > 0 { r.push_urls.clone() } else { r.urls.clone() }
+    for u in to { c.line("  Push  URL: ${t(u)}") }
+    if !query { c.line("  HEAD branch: (not queried)") } else if s.heads.len() == 0 { c.line("  HEAD branch: (unknown)") } else if s.heads.len() == 1 { c.line("  HEAD branch: ${t(s.heads[0])}") } else {
+        c.line("  HEAD branch (remote HEAD is ambiguous, may be one of the following):")
+        for h in s.heads { c.line("    ${t(h)}") }
+    }
+    // Remote branches.
+    let given: Vec<Vec<u8>> = []
+    for n in s.fresh { given.push(n.clone()) }
+    for n in s.skipped { given.push(n.clone()) }
+    for n in s.tracked { given.push(n.clone()) }
+    for n in s.stale { given.push(without_heads(n)) }
+    let all: Vec<Vec<u8>> = []
+    let width: u64 = 0
+    for n in sorted(move given) { if all.len() == 0 || !all[all.len() - 1].eq(n) { width = std.num.max<u64>(width, n.len()); all.push(n.clone()) } }
+    let later = if query { "" } else { " (status not queried)" }
+    if all.len() > 0 { c.line("  Remote branch${if all.len() == 1 { "" } else { "es" }}:$later") }
+    for n in all {
+        c.out.push_str("    ")
+        if !query { c.line(t(n)); continue }
+        pad(mut c, n, width)
+        c.line(if s.fresh.contains(n) { " new (next fetch will store in remotes/${t(name)})" } else if s.tracked.contains(n) { " tracked" } else if s.skipped.contains(n) { " skipped" } else { " stale (use 'git remote prune' to remove)" })
+    }
+    // What `git pull` does.
+    let pulls = y.pulls(mut c, name, !first)?
+    width = 0
+    let any = false
+    for x in pulls { width = std.num.max<u64>(width, x.name.len()); if x.rebase.len() > 0 { any = true } }
+    if pulls.len() > 0 { c.line("  Local branch${if pulls.len() == 1 { "" } else { "es" }} configured for 'git pull':") }
+    for x in pulls {
+        if x.rebase.len() > 0 && x.merge.len() > 1 { c.err.push_str("error: invalid branch.${t(x.name)}.merge; cannot rebase onto > 1 branch\n"); continue }
+        c.out.push_str("    ")
+        pad(mut c, x.name, width)
+        c.out.push_byte(' ')
+        if x.rebase.len() > 0 { c.line("rebases ${if x.rebase == "interactive" { "interactively " } else if x.rebase == "merges" { "interactively (with merges) " } else { "" }}onto remote ${t(x.merge[0])}"); continue }
+        c.line("${if any { " " } else { "" }}merges with remote ${t(x.merge[0])}")
+        for i in 1..x.merge.len() { pad(mut c, b"", width + (if any { 5u64 } else { 4u64 })); c.line("    and with remote ${t(x.merge[i])}") }
+    }
+    // What `git push` does.
+    if r.mirror { c.line("  Local refs will be mirrored by 'git push'") }
+    pushes.sort_by({ (a: Pushing, b: Pushing) -> Ordering => { let o = std.bytes.cmp(a.src, b.src); if o is .Equal { std.bytes.cmp(a.dst, b.dst) } else { o } } })
+    width = 0
+    let wide: u64 = 0
+    for x in pushes { width = std.num.max<u64>(width, x.src.len()); wide = std.num.max<u64>(wide, x.dst.len()) }
+    if pushes.len() > 0 { c.line("  Local ref${if pushes.len() == 1 { "" } else { "s" }} configured for 'git push'$later:") }
+    for x in pushes {
+        c.out.push_str("    ")
+        pad(mut c, if x.state == "delete" { b"(none)".to_vec() } else { x.src.clone() }, width)
+        c.out.push_str(if x.force { " forces to " } else { " pushes to " })
+        if x.state.len() == 0 { c.line(t(x.dst)); continue }
+        pad(mut c, x.dst, wide)
+        c.line(" (${x.state})")
+    }
+}
+
+priv fn remote_list(mut c: Cx, verbose: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let cfg = configured(c)?
+    for n in sorted(cfg.subsections(b"remote")) {
+        if !verbose { c.line(t(n)); continue }
+        let r = Far.load(cfg, n)?
+        if cfg.has(remote_key(n, "url")) {
+            let filter = if cfg.string(remote_key(n, "partialclonefilter"))? is .Some(x) { " [${t(x)}]" } else { "" }
+            c.line("${t(n)}\t${t(r.urls[0])} (fetch)$filter")
+        } else { c.line("${t(n)}\t") }
+        for u in r.push_urls { c.line("${t(n)}\t${t(u)} (push)") }
+    }
+}
+
+/// remote [-v] | add | rename | remove | set-head | set-branches | get-url | set-url | show | prune | update
+fn remote_command(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let i: u64 = 0
+    while i < c.args.len() && c.args[i].len() > 0 && c.args[i][0] == '-' { if !c.args[i].eq(b"-v") && !c.args[i].eq(b"--verbose") { fail bad_usage("unknown option `${t(c.args[i])}'") }; i += 1 }
+    let verbose = i > 0
+    if i == c.args.len() { remote_list(mut c, verbose)?; return 0 }
+    let cmd = t(c.args[i])
+    let a = c.args[i + 1..c.args.len()].to_vec()
+    if cmd == "add" { return remote_add(mut c, a)? }
+    if cmd == "rename" { return remote_rename(mut c, a)? }
+    if cmd == "remove" || cmd == "rm" { return remote_remove(mut c, a)? }
+    if cmd == "get-url" { return remote_get_url(mut c, a)? }
+    if cmd == "set-url" { return remote_set_url(mut c, a)? }
+    if cmd == "set-branches" { return remote_set_branches(mut c, a)? }
+    if cmd == "set-head" { return remote_set_head(mut c, a)? }
+    if cmd == "prune" { return remote_prune(mut c, a)? }
+    if cmd == "show" {
+        let o = Opts.parse(a, "-n")?
+        if o.words.len() == 0 { remote_list(mut c, verbose)?; return 0 }
+        let y = Yard.open(c)?
+        for k in 0..o.words.len() { y.show(mut c, o.words[k], !o.has("-n"), k == 0)? }
+        return 0
+    }
+    if cmd == "update" {
+        let o = Opts.parse(a, "-p|--prune --no-prune")?
+        let w: Vec<Vec<u8>> = []
+        for g in o.got { w.push(if g.0 == "-p" { b"--prune".to_vec() } else { b"--no-prune".to_vec() }) }
+        if verbose { w.push(b"-v".to_vec()) }
+        w.push(b"--multiple".to_vec())
+        for x in o.words { w.push(x.clone()) }
+        if o.words.len() == 0 { w.push(b"default".to_vec()) }
+        // Without a group `default`, all remotes are meant.
+        if w[w.len() - 1].eq(b"default") && !configured(c)?.has(b"remotes.default") { w.truncate(w.len() - 1); w.push(b"--all".to_vec()) }
+        return if fetch_as(mut c, w)? { 0 } else { 1 }
+    }
+    c.err.push_str("error: unknown subcommand: `$cmd'\n")
+    129
+}

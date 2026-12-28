@@ -1,0 +1,106 @@
+/// `mv`.
+namespace bgit.cli
+
+priv const OUTSIDE: str = "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:\n"
+/// git's words for paths that a sparse checkout does not have.
+fn Cx.outside(mut c: Cx, p: Place, paths: [Vec<u8>]) fails { bgit.Fault } {
+    if paths.len() == 0 { return }
+    c.err.push_str(OUTSIDE)
+    for x in paths { c.err.push_bytes(x); c.err.push_byte('\n') }
+    if p.cfg.bool(b"advice.updatesparsepath")? ?? true { c.err.push_str("hint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.\nhint: Disable this message with \"git config advice.updateSparsePath false\"\n") }
+}
+/// The path from the top for a source or destination, which may be the top itself.
+fn Place.spot(p: Place, w: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { if w.len() == 0 { p.prefix.clone() } else { p.lexical(w)? } }
+
+/// Why nothing may touch `.gitmodules` now, or empty.
+fn modules_busy(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let name = std.bytes.of_str(bgit.submodule.FILE)
+    let (i, hit) = ix.find(name, 0)
+    if !hit { return if ix.at_path(i, name) { "Cannot change unmerged .gitmodules, resolve merge conflicts first" } else { "" } }
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try ix.differs_now(mut w, mut s, f, mut v, i)
+    bgit.attr.Converter.close(move v)
+    if r? ?? false { "Please stage your changes to .gitmodules or stash them to proceed" } else { "" }
+}
+/// The git dirs that the submodule at `at`, and those below it, name in a `.git` file.
+priv fn tied(at: [u8], mut out: Vec<(Vec<u8>, Vec<u8>)>, below: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let here = if below.len() == 0 { at.to_vec() } else { bgit.join(at, below) }
+    let .Some(g) = bgit.git_dir_of(here) else { return }
+    if bgit.lstat(bgit.join(here, ".git")) is .Some(m) { if m.mode & bgit.FMT == bgit.REG { out.push((below.to_vec(), bgit.config.real_path(g)?)) } }
+    let ix = bgit.write.read_index(g, 2) catch { _ => return }
+    for e in ix.entries { if e.mode == bgit.write.GITLINK && e.stage == 0 { let p = ix.path(e).to_vec(); if bgit.submodule.populated(here, p).is_some() { tied(at, mut out, if below.len() == 0 { p } else { bgit.join(below, p) })? } } }
+}
+
+/// mv [-v] [-n] [-f] [-k] [--sparse] SOURCE... DESTINATION
+fn mv(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-v|--verbose --no-verbose -n|--dry-run --no-dry-run -f|--force --no-force -k --sparse --no-sparse")?
+    if o.words.len() < 2 { fail bad_usage("mv [-v] [-n] [-f] [-k] [--sparse] SOURCE... DESTINATION") }
+    let how = bgit.worktree.MoveOptions { force: last_of(o, "-f", "--no-force"), lenient: o.has("-k"), dry: last_of(o, "-n", "--no-dry-run"), sparse: last_of(o, "--sparse", "--no-sparse") }
+    let loud = how.dry || last_of(o, "-v", "--no-verbose")
+    let p = Place.open(c)?
+    let w = p.files()?
+    let words = o.words.clone()
+    let last = words.pop() ?? []
+    let dest = p.spot(last)?
+    let sources: Vec<Vec<u8>> = []
+    for x in words {
+        let q: Vec<u8> = if x.len() == 0 { [] } else { p.lexical(x)? }
+        // git takes `.` for nothing that could move.
+        if q.eq(p.prefix) && (x.eq(b".") || x.eq(b"./")) && !how.lenient { fail bgit.fault("source directory is empty, source=${t(q)}/, destination=${t(dest)}") }
+        sources.push(q)
+    }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let tree = bgit.worktree.Site.open(p.repo, p.cfg, w.clone(), [])?
+    let e = bgit.write.Edit.open(p.repo.git_dir, w.set.index_version)?
+    let m = bgit.worktree.Moves {}
+    let r = try mv_steps(mut c, p, mut tree, mut e.ix, sources, dest, last.len() > 0 && last[last.len() - 1] == '/', how, loud, mut m, mut s, f)
+    c.tell(mut tree.w.notes)
+    let code: u8 = match r { .Ok(n) => n, .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() } }
+    if code != 0 || how.dry { bgit.write.Edit.abort(move e); return code }
+    c.save_index(p, move e, .Some(tree.w.clone()), w.set.skip_hash, mut s, f)?
+    0
+}
+priv fn show_moves(mut c: Cx, m: bgit.worktree.Moves) { for x in m.steps { c.out.push_str("Renaming "); c.out.push_bytes(x.from); c.out.push_str(" to "); c.out.push_bytes(x.to); c.out.push_byte('\n') } }
+priv fn mv_steps(mut c: Cx, p: Place, mut tree: bgit.worktree.Site, mut ix: bgit.write.Index, sources: [Vec<u8>], dest: [u8], slash: bool, how: bgit.worktree.MoveOptions, loud: bool, mut m: bgit.worktree.Moves, mut s: bgit.write.Store, f: bgit.Files) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let links = ix.entries.any({ x => x.mode == bgit.write.GITLINK })
+    let veto = if links { modules_busy(mut tree.w, ix, mut s, f)? } else { "" }
+    let r = try tree.plan_move(ix, sources, dest, slash, how, mut m, veto)
+    if how.dry { for x in m.checked { c.line("Checking rename of '${t(x.0)}' to '${t(x.1)}'") } }
+    if loud { for x in m.over { c.err.push_str("warning: overwriting '${t(x)}'\n") } }
+    if r is .Err(x) { if loud && m.broken { show_moves(mut c, m) }; fail x.clone() }
+    c.outside(p, m.outside)?
+    if m.outside.len() > 0 && !how.lenient { return 1 }
+    if loud { show_moves(mut c, m) }
+    if how.dry { return 0 }
+    let top = p.top()?
+    let ends: Vec<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)> = []
+    for x in m.steps { if x.link { let v: Vec<(Vec<u8>, Vec<u8>)> = []; tied(bgit.join(top, x.from), mut v, [])?; ends.push((x.to.clone(), v)) } }
+    tree.apply_moves(mut ix, mut m, mut s, f, how)?
+    for x in ends { for y in x.1 { let at = bgit.join(top, x.0); bgit.submodule.connect(if y.0.len() == 0 { at } else { bgit.join(at, y.0) }, y.1)? } }
+    let file = bgit.join(top, bgit.submodule.FILE)
+    let changed = false
+    if links && bgit.lstat(file).is_some() {
+        let mods = bgit.submodule.Modules.load(top, ix, mut s, f)?
+        c.tell(mut mods.notes)
+        for x in m.steps {
+            if !x.link { continue }
+            let .Some(k) = mods.at(x.from) else { c.err.push_str("warning: Could not find section in .gitmodules where path=${t(x.from)}\n"); continue }
+            bgit.config.set(file, bgit.submodule.key(k.name, "path"), x.to)?
+            changed = true
+        }
+    }
+    if changed {
+        let v = bgit.attr.Converter.new(tree.w.set.convert.clone())
+        let a = try bgit.write.update_path(mut tree.w, mut ix, mut s, f, mut v, std.bytes.of_str(bgit.submodule.FILE), true, true, true)
+        bgit.attr.Converter.close(move v)
+        if a is .Err(x) { fail bgit.fault("staging updated .gitmodules failed: ${x.msg}") }
+    }
+    if m.dirty.len() > 0 {
+        c.err.push_str("The following paths have been moved outside the\nsparse-checkout definition but are not sparse due to local\nmodifications.\n")
+        for x in m.dirty { c.err.push_bytes(x); c.err.push_byte('\n') }
+        if p.cfg.bool(b"advice.updatesparsepath")? ?? true { c.err.push_str("hint: To correct the sparsity of these paths, do the following:\nhint: * Use \"git add --sparse <paths>\" to update the index\nhint: * Use \"git sparse-checkout reapply\" to apply the sparsity rules\nhint: Disable this message with \"git config advice.updateSparsePath false\"\n") }
+    }
+    0
+}

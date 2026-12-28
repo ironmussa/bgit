@@ -1,0 +1,383 @@
+/// Merging branches into the current one.
+namespace bgit.merge
+
+@derive(Copy, Eq, Show)
+pub enum FastForward { Allow, Never, Only }
+
+pub struct JoinOptions {
+    pub ff: FastForward = .Allow, pub squash: bool = false, pub commit: bool = true, pub message: Option<Vec<u8>> = .None, pub into: Option<Vec<u8>> = .None,
+    pub edit: bool = false, pub cleanup: Option<bgit.write.Cleanup> = .None, pub unrelated: bool = false, pub stat: bool = true, pub quiet: bool = false,
+    /// For each head the branch that a name like `@{-1}` stands for, for the message; empty for the name itself.
+    pub branches: Vec<Vec<u8>> = [],
+    /// Whether what is resolved as recorded goes to the index; `None` leaves that to the configuration.
+    pub rerere: Option<bool> = .None,
+    /// Whether local changes are put aside before the merge and brought back after it, and whether pre-merge-commit and commit-msg run.
+    pub autostash: bool = false, pub verify: bool = true,
+    /// Whether the commit is signed, and with which key; empty for the usual one. And whether what is merged has to be signed by a trusted key.
+    pub sign: Option<Vec<u8>> = .None, pub vet: bool = false,
+    /// The most commits to list in the message for each head.
+    pub log: u64 = 0,
+    /// "ort", "octopus" or "ours"; `None` chooses by the number of heads.
+    pub sign_off: bool = false, pub strategy: Option<Vec<u8>> = .None, pub xopts: Vec<Vec<u8>> = [],
+}
+
+/// Refuses commits that are not signed by a trusted key.
+priv fn Work.vet(mut k: Work, ids: Vec<[u8; 20]>, quiet: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let t = bgit.sign.Tool.of(k.t.repo, k.t.cfg)?
+    for id in ids {
+        let short = k.short(id)?
+        let r = try t.vet(k.w.s.read(k.w.f, id, bgit.COMMIT)?, short)
+        k.put(true, std.mem.take(mut t.told))
+        match r? { .Ok(x) => if !quiet { k.out("$x\n") }, .Err(x) => fail bgit.fault(x) }
+    }
+}
+/// The heads that `names` stand for, and a description of them in the form of FETCH_HEAD. `Err` has a name that is no commit.
+priv fn Work.heads_of(mut k: Work, names: Vec<Vec<u8>>, o: JoinOptions) -> Result<(Vec<Head>, Vec<u8>), Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let heads: Vec<Head> = []
+    if names.len() == 1 && names[0].eq(b"FETCH_HEAD") {
+        let d = k.read("FETCH_HEAD")? ?? (fail bgit.fault("could not open '${k.shown("FETCH_HEAD")}' for reading: No such file or directory"))
+        let at: u64 = 0
+        while at < d.len() {
+            let e = std.bytes.find_byte(d, at, d.len(), '\n')
+            let l = d[at..e]
+            at = e + 1
+            let given = bgit.parse_id(l, 0) catch { _ => fail bgit.fault("not something we can merge in ${k.shown("FETCH_HEAD")}: ${bgit.text(l)}") }
+            if !bgit.starts(l, 40, b"\t\t") { continue }
+            let .Some(id) = (k.g.peel(k.f, given, bgit.COMMIT) catch { _ => .None }) else { fail bgit.fault("not something we can merge in ${k.shown("FETCH_HEAD")}: ${bgit.text(l)}") }
+            heads.push(Head { id, given, name: l[0..40].to_vec() })
+        }
+        return .Ok((heads, d))
+    }
+    for n in names {
+        let given = k.g.resolve(k.f, n) catch { _ => return .Err(n.clone()) }
+        let .Some(id) = (k.g.peel(k.f, given, bgit.COMMIT) catch { _ => .None }) else {
+            k.put(true, say("error: ").b(n).t(": expected commit type, but the object dereferences to ").b(bgit.kind_name(k.w.s.kind(k.w.f, given)?)).t(" type\n").v.clone())
+            return .Err(n.clone())
+        }
+        heads.push(Head { id, given, name: n.clone() })
+    }
+    .Ok((heads, []))
+}
+
+/// How the message calls a head: by the kind of ref that its name stands for.
+priv fn Work.describe(mut k: Work, name: [u8], alias: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if alias.len() > 0 { return local(quoted("branch", alias)) }
+    let kinds = [("refs/heads/", "branch"), ("refs/tags/", "tag"), ("refs/remotes/", "remote-tracking branch")]
+    if k.g.name_of_ref(name)? is .Some(full) {
+        for x in kinds { let lead = std.bytes.of_str(x.0); if bgit.starts(full, 0, lead) { return local(quoted(x.1, name)) } }
+    }
+    // Steps back from a branch: `x~2` or `x^^`.
+    let end = name.len()
+    while end > 0 && name[end - 1] == '^' { end -= 1 }
+    let far = end < name.len()
+    if !far {
+        while end > 0 && name[end - 1] >= '0' && name[end - 1] <= '9' { end -= 1 }
+        if end > 0 && name[end - 1] == '~' { far = !name[end..name.len()].eq(b"0"); end -= 1 } else { end = name.len() }
+    }
+    if end < name.len() {
+        let full = say("refs/heads/").b(name[0..end]).v
+        if bgit.refs.valid_name(full, false, false) && k.id(full)?.is_some() { let v = quoted("branch", name[0..end]); if far { v.push_bytes(b" (early part)") }; return local(v) }
+    }
+    quoted("commit", name)
+}
+
+/// `merge NAMES...`. The result is git's exit status: 0, 1 for conflicts or if something refused, 2 if the merge could not be made at all.
+pub fn Work.join(mut k: Work, names: Vec<Vec<u8>>, o: JoinOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if bgit.write.read_index(k.t.repo.git_dir, k.t.w.set.index_version)?.unmerged().is_some() { k.error_unmerged("Merging"); fail bgit.fault("Exiting because of an unresolved conflict.") }
+    for x in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")] {
+        if k.has(x.0) { fail bgit.fault("You have not concluded your ${x.1} (${x.0} exists).${if k.advises("resolveconflict") { "\nPlease, commit your changes before you merge." } else { "" }}") }
+    }
+    for x in o.xopts { if !k.m.o.strategy_option(x)? { fail bgit.fault("unknown strategy option: -X${bgit.text(x)}") } }
+    if o.strategy is .Some(s) { if !["ort", "octopus", "ours"].any({ x => s.eq(std.bytes.of_str(x)) }) { fail bgit.fault("unsupported: the merge strategy ${bgit.text(s)}") } }
+    let (heads, given): (Vec<Head>, Vec<u8>) = match k.heads_of(names, o)? {
+        .Ok(x) => x.clone(),
+        .Err(n) => { k.put(true, say("merge: ").b(n).t(" - not something we can merge\n").v.clone()); return 1 },
+    }
+    let at = k.t.head()?
+    if at.id.is_none() && o.vet { k.vet([h.id for h in heads], o.quiet)? }
+    let .Some(head) = at.id else { return k.join_unborn(heads, o)? }
+    let ours = k.g.commit(k.f, head)?
+    // What HEAD or another head has already is left out.
+    let all: Vec<[u8; 20]> = [head]
+    for h in heads { all.push(h.id) }
+    let keep = k.independent(all)?
+    let left: Vec<Head> = []
+    let tips: Vec<u32> = []
+    for h in heads { if h.id != head && keep.contains(h.id) && !left.any({ x => x.id == h.id }) { left.push(h.clone()); tips.push(k.g.commit(k.f, h.id)?) } }
+    if o.vet && left.len() > 0 { k.vet([h.id for h in left], o.quiet)? }
+    k.mark("ORIG_HEAD", head)?
+    if left.len() == 0 { k.clear_merge(); if !o.quiet { k.out(if o.squash { "Already up to date. (nothing to squash)\n" } else { "Already up to date.\n" }) }; return 0 }
+    let how = if o.strategy is .Some(s) { bgit.text(s) } else if left.len() > 1 { "octopus" } else { "ort" }
+    if how == "ort" && left.len() > 1 { fail bgit.fault("unsupported: several heads with the strategy ort") }
+    let who = say("merge")
+    for h in left { who = (move who).t(" ").b(h.name) }
+    let note = say("${k.action(bgit.text(who.v))}: ").v
+
+    // The tag of somebody else is worth a commit that names it.
+    let straight = how != "ours" && left.len() == 1 && !keep.contains(head)
+    let ff = o.ff
+    if ff == .Allow && left[0].given != left[0].id { if !k.is_own_tag(left[0].given)? { ff = .Never } }
+    if straight && ff != .Never { return k.join_forward(head, left[0], ours, tips, note, o)? }
+    if ff == .Only {
+        if k.advises("diverging") { k.hint("Diverging branches can't be fast-forwarded, you need to either:\n\n\tgit merge --no-ff\n\nor:\n\n\tgit rebase\n\nDisable this message with \"git config advice.diverging false\"") }
+        fail bgit.fault("Not possible to fast-forward, aborting.")
+    }
+    let bases = if left.len() == 1 { k.g.merge_bases(k.f, ours, tips)? } else { let v = tips.clone(); v.insert(0, ours) catch { _ => {} }; k.g.octopus_bases(k.f, v)? }
+    if bases.len() == 0 && !o.unrelated { fail bgit.fault("refusing to merge unrelated histories") }
+
+    // The message leaves the others out as well.
+    let told: Vec<u64> = []
+    for h in left { for i in 0..heads.len() { if heads[i].id == h.id { told.push(i); break } } }
+    let text = k.join_text(names, heads, told, given, o)?
+    if o.autostash { k.create_autostash(MERGE_STASH)? }
+    let r = try k.combine(head, left, tips, bases, how)
+    if r is .Err(e) { k.apply_autostash()?; fail e.clone() }
+    let .Some(m) = r? else { k.err("Merge with strategy $how failed.\n"); k.apply_autostash()?; return 2 }
+    if o.squash { k.squash_text(ours, tips)?; let _ = k.hook("post-merge", [b"1".to_vec()], b"", [])? } else { k.write_heads(left, ff)?; k.write("MERGE_MSG", text)? }
+    if !m.clean {
+        let paths: Vec<Vec<u8>> = []
+        for x in m.conflicts { if paths.len() == 0 || !paths[paths.len() - 1].eq(x.path) { paths.push(x.path.clone()) } }
+        // Squashing has no text of its own; what an earlier command has left stays.
+        let v = if o.squash { k.read("MERGE_MSG")? ?? [] } else { text.clone() }
+        if !o.squash && v.len() > 0 && v[v.len() - 1] != '\n' { v.push('\n') }
+        v.push_bytes(conflict_note(paths))
+        k.write("MERGE_MSG", v)?
+        k.rerere(o.rerere)?
+        k.out("Automatic merge failed; fix conflicts and then commit the result.\n")
+        k.tell_put_aside(o)
+        return 1
+    }
+    if o.squash || !o.commit {
+        k.err("Automatic merge went well; stopped before committing as requested\n")
+        k.tell_put_aside(o)
+        return 0
+    }
+    // The commit, unless a hook or the user says no.
+    let more = k.around(o.edit, .None)?
+    let .Some(message) = k.agreed_text(text, o, more)? else {
+        k.write("MERGE_MSG", text)?
+        k.err("Not committing merge; use 'git commit' to complete the merge.\n")
+        return 1
+    }
+    let parents: Vec<[u8; 20]> = if ff == .Never || how == "ours" || keep.contains(head) { [head] } else { [] }
+    for h in left { parents.push(h.id) }
+    let tree = if how == "ours" { m.tree } else { k.save_tree()? }
+    let extra = bgit.sign.merge_headers(k.t.repo.git_dir, mut k.w.s, k.w.f)?
+    let id = k.make(tree, parents, k.author.clone(), extra, message, o.sign.clone())?
+    let made = "Merge made by the '$how' strategy."
+    k.move_head(.Some(head), id, bgit.text(say("").b(note).t(made).v), b"")?
+    k.clear_merge()
+    if !o.quiet { k.out("$made\n") }
+    if o.stat && !o.quiet { k.log.push(Line.Stat { old: head, new: id }) }
+    let _ = k.hook("post-merge", [b"0".to_vec()], b"", [])?
+    k.apply_autostash()?
+    k.clear_merge()
+    0
+}
+/// The option alone is enough for this, even if there was nothing to put aside.
+priv fn Work.tell_put_aside(mut k: Work, o: JoinOptions) needs { std.os.Libc } { if o.autostash || k.has(MERGE_STASH) { k.out("When finished, apply stashed changes with `git stash pop`\n") } }
+/// The message of a merge as MERGE_MSG gets it.
+priv fn Work.join_text(mut k: Work, names: Vec<Vec<u8>>, heads: Vec<Head>, told: Vec<u64>, given: [u8], o: JoinOptions) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let own = o.message.clone() ?? []
+    // As git does, a given text gets a line end even if it has one.
+    if o.message.is_some() && o.log == 0 { own.push('\n'); return own }
+    if own.len() > 0 && own[own.len() - 1] != '\n' { own.push('\n') }
+    let d = given.to_vec()
+    if d.len() == 0 {
+        for i in told {
+            d.push_bytes(std.bytes.of_str("${bgit.hex(heads[i].given)}\t\t"))
+            d.push_bytes(k.describe(names[i], if i < o.branches.len() { o.branches[i].clone() } else { Vec<u8>.new() })?)
+            d.push('\n')
+        }
+    }
+    let v = k.title(d, TitleOptions { title: o.message.is_none(), into: o.into.clone(), log: o.log, credit: o.edit, before: own })?
+    v
+}
+/// What hooks and editor make of the message; `None`, with the reasons told, if they do not want the merge.
+priv fn Work.agreed_text(mut k: Work, text: [u8], o: JoinOptions, more: Vec<(str, Vec<u8>)>) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let file = "MERGE_MSG"
+    if o.verify { if k.hook("pre-merge-commit", [], b"", more)? != 0 { return .None } }
+    let v = text.to_vec()
+    // Hooks and editor get it without the last line end.
+    if v.len() > 0 && v[v.len() - 1] == '\n' { v.truncate(v.len() - 1) }
+    if o.sign_off { v = sign_off(v, k.committer_name()?, true) }
+    let how = o.cleanup ?? (if o.edit { .Strip } else { .Whitespace })
+    if o.edit && how == .Strip { if v.len() > 0 && v[v.len() - 1] != '\n' { v.push('\n') }; v.push_bytes(b"# Please enter a commit message to explain why this merge is necessary,\n# especially if it merges an updated upstream into a topic branch.\n#\n# Lines starting with '#' will be ignored, and an empty message aborts\n# the commit.\n") }
+    k.write(file, v)?
+    if k.hook("prepare-commit-msg", [k.seen(file)?, b"merge".to_vec()], b"", more)? != 0 { return .None }
+    if o.edit {
+        let r = try k.edit(file, false)
+        if r is .Err(e) { if e.msg.starts_with("unsupported:") { fail e.clone() }; k.err("error: ${e.msg}\n"); return .None }
+    }
+    if o.verify { if k.hook("commit-msg", [k.seen(file)?], b"", more)? != 0 { return .None } }
+    let d = bgit.write.clean_message(k.read(file)? ?? [], how)
+    if d.len() == 0 { k.err("error: Empty commit message.\n"); return .None }
+    .Some(d)
+}
+/// HEAD has nothing that the other one lacks: it only moves on.
+priv fn Work.join_forward(mut k: Work, head: [u8; 20], to: Head, ours: u32, tips: Vec<u32>, note: [u8], o: JoinOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !o.quiet { k.out("Updating ${k.short(head)?}..${k.short(to.id)?}\n") }
+    if o.autostash { k.create_autostash(MERGE_STASH)? }
+    let r = try k.go(.Some(k.tree(.Some(head))?), k.tree(.Some(to.id))?, "merge")
+    if !(r is .Ok(true)) { k.apply_autostash()?; let _ = r?; return 1 }
+    let made = if o.message.is_some() { "Fast-forward (no commit created; -m option ignored)" } else { "Fast-forward" }
+    if !o.quiet { k.out("$made\n") }
+    if o.squash { k.squash_text(ours, tips)? } else { k.move_head(.Some(head), to.id, bgit.text(say("").b(note).t(made).v), b"")? }
+    if o.stat && !o.quiet { k.log.push(Line.Stat { old: head, new: to.id }) }
+    let _ = k.hook("post-merge", [if o.squash { b"1".to_vec() } else { b"0".to_vec() }], b"", [])?
+    k.apply_autostash()?
+    k.clear_merge()
+    0
+}
+/// Drops the files that tell of a merge under way, and what an earlier command has left there.
+priv fn Work.clear_merge(mut k: Work) needs { std.os.Libc } { for n in ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] { k.drop(n) } }
+/// Without a commit of its own, a branch takes over the one that is merged.
+priv fn Work.join_unborn(mut k: Work, heads: Vec<Head>, o: JoinOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if o.squash { fail bgit.fault("Squash commit into empty head not supported yet") }
+    if o.ff == .Never { fail bgit.fault("Non-fast-forward commit does not make sense into an empty head") }
+    if heads.len() != 1 { fail bgit.fault("Can merge only exactly one commit into empty head") }
+    if !k.go(.None, k.tree(.Some(heads[0].id))?, "merge")? { return 1 }
+    k.move_head(.None, heads[0].id, "initial pull", b"")?
+    0
+}
+
+/// Works out the merge and puts it into index and files. `None`, with the reasons told, if that is not possible; then nothing has changed.
+priv fn Work.combine(mut k: Work, head: [u8; 20], heads: Vec<Head>, tips: Vec<u32>, bases: Vec<u32>, how: str) -> Option<Merged> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let _ = bgit.refs.committer(k.t.cfg)?
+    let now = k.refresh()?
+    let head_tree = k.tree(.Some(head))?
+    let dirty = k.staged(now, head_tree)?
+    if dirty.len() > 0 {
+        if how == "ort" { k.tell_dirty(now, dirty, head_tree)? }
+        if how == "octopus" { let s = say("Error: Your local changes to the following files would be overwritten by merge\n"); for p in dirty { s = (move s).t("    ").b(p).t("\n") }; k.put(false, s.v.clone()) }
+        return .None
+    }
+    if how == "ours" { return .Some(Merged { clean: true, tree: head_tree, conflicts: [], messages: [], submodules: [], needed_limit: 0 }) }
+    if how == "octopus" {
+        let .Some(m) = k.octopus(head, heads)? else { return .None }
+        // This strategy leaves no AUTO_MERGE; one that is there stays.
+        let old = k.read("AUTO_MERGE")?
+        if !k.land(m, head_tree, false)? { return .None }
+        if old is .Some(d) { k.write("AUTO_MERGE", d)? } else { k.drop("AUTO_MERGE") }
+        return .Some(m.clone())
+    }
+    let order = bases.clone()
+    order.reverse()
+    let ours = k.g.commit(k.f, head)?
+    let r = try k.m.merge_on(mut k.g, k.f, mut k.w, order, ours, tips[0], b"HEAD", heads[0].name)
+    // A driver of the user that could not do its work.
+    if r is .Err(e) { if e.msg == NO_MERGE { for x in std.mem.take(mut k.m.said) { k.put(x.0, x.1.clone()) }; k.err("error: $NO_MERGE\n"); return .None } }
+    let m = r?
+    if k.land(m, head_tree, true)? { .Some(m.clone()) } else { .None }
+}
+
+/// Names the changes in the index against which a merge cannot start.
+fn Work.tell_dirty(mut k: Work, now: bgit.write.Index, given: Vec<Vec<u8>>, head_tree: [u8; 20]) needs { std.os.Libc } fails { bgit.Fault } {
+    let dirty = given.clone()
+    let s = say("error: Your local changes to the following files would be overwritten by merge:\n ")
+    // git looks for renames here too, and names only the new path.
+    if now.unmerged().is_none() && (k.t.cfg.bool(b"diff.renames") catch { _ => .None } ?? true) {
+        let there = k.save_tree()?
+        dirty = []
+        for x in bgit.diff.trees(mut k.g, k.f, .Some(head_tree), .Some(there), bgit.diff.TreeOptions { renames: .Some(bgit.diff.RenameOptions {}) })? { dirty.push(if x.new.mode != 0 { x.new.path.clone() } else { x.old.path.clone() }) }
+    }
+    for p in dirty { s = (move s).t(" ").b(p) }
+    k.put(true, (move s).t("\n").v.clone())
+}
+
+priv fn Work.write_heads(mut k: Work, heads: Vec<Head>, ff: FastForward) needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    for h in heads { v.push_bytes(std.bytes.of_str("${bgit.hex(h.given)}\n")) }
+    k.write("MERGE_HEAD", v)?
+    k.write("MERGE_MODE", std.bytes.of_str(if ff == .Never { "no-ff" } else { "" }))?
+}
+/// Removes the state of a merge; changes that were put aside go on the list of stashes.
+fn Work.forget_merge(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    for n in ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] { k.drop(n) }
+    k.keep_autostash()?
+}
+
+priv fn quoted(what: str, n: [u8]) -> Vec<u8> { say("$what '").b(n).t("'").v }
+priv fn local(move v: Vec<u8>) -> Vec<u8> { v.push_bytes(b" of ."); v }
+/// Whether the message leaves out "into <branch>" for this branch.
+fn Work.hides_target(k: Work, into: [u8]) -> bool fails { bgit.Fault } {
+    let all: Vec<Vec<u8>> = [b"main".to_vec(), b"master".to_vec()]
+    for v in k.t.cfg.all(b"merge.suppressdest") { let x = v.string()?; if x.len() == 0 { all = [] } else { all.push(x) } }
+    for p in all { if bgit.config.wildmatch(p, into, false) { return true } }
+    false
+}
+/// The message of an annotated tag; that of a signed one is followed by the signature and what was found out about it, as comments.
+fn Work.tag_text(mut k: Work, id: [u8; 20]) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let d = k.w.s.read(k.w.f, id, bgit.TAG)?
+    let end = bgit.sign.tag_end(d)
+    let at = std.bytes.find(d, 0, d.len(), b"\n\n") + 2
+    let v: Vec<u8> = if at < end { d[at..end].to_vec() } else { [] }
+    if v.len() > 0 && v[v.len() - 1] != '\n' { v.push('\n') }
+    if end == d.len() { return v }
+    let t = bgit.sign.Tool.of(k.t.repo, k.t.cfg)?
+    let r = try t.comment_on(d, '#')
+    k.put(true, t.told.clone())
+    v.push('\n')
+    v.push_bytes(r?)
+    v
+}
+/// Whether the repository has this tag under its own name.
+priv fn Work.is_own_tag(mut k: Work, id: [u8; 20]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let t = bgit.write.Tag.parse(k.w.s.read(k.w.f, id, bgit.TAG)?)?
+    let n = b"refs/tags/".to_vec()
+    n.push_bytes(t.name())
+    let at: Option<[u8; 20]> = k.id(n) catch { _ => .None }
+    at == .Some(id)
+}
+
+/// SQUASH_MSG: the log of what comes from `tips` and is not in `a`.
+priv fn Work.squash_text(mut k: Work, a: u32, tips: Vec<u32>) needs { std.os.Libc } fails { bgit.Fault } {
+    k.out("Squash commit -- not updating HEAD\n")
+    let v = b"Squashed commit of the following:\n".to_vec()
+    let specs: Vec<Vec<u8>> = [std.bytes.of_str("^${bgit.hex(k.g.id_of(a))}")]
+    for b in tips { specs.push(std.bytes.of_str(bgit.hex(k.g.id_of(b)))) }
+    let w = k.g.walk_specs(k.f, specs, bgit.rev.WalkOptions {})?
+    while w.next(mut k.g, k.f)? is .Some(n) {
+        let c = k.load(k.g.id_of(n))?
+        v.push_bytes(std.bytes.of_str("\ncommit ${bgit.hex(c.id)}\n"))
+        if c.parents.len() > 1 { v.push_bytes(b"Merge:"); for p in c.parents { v.push_bytes(std.bytes.of_str(" ${k.short(p)?}")) }; v.push('\n') }
+        if c.author is .Some(l) { if bgit.write.Signature.parse(l) is .Some(s) {
+            v.push_bytes(b"Author: ")
+            v.push_bytes(s.name)
+            v.push_bytes(b" <")
+            v.push_bytes(s.mail)
+            v.push_bytes(std.bytes.of_str(">\nDate:   ${long_date(s)}\n"))
+        } }
+        v.push('\n')
+        let m = c.message
+        let end = m.len()
+        while end > 0 && bgit.write.is_space(m[end - 1]) { end -= 1 }
+        let at: u64 = 0
+        while at < end {
+            let e = std.bytes.find_byte(m, at, end, '\n')
+            let n = e
+            while n > at && bgit.write.is_space(m[n - 1]) { n -= 1 }
+            if n > at { v.push_bytes(b"    "); v.push_bytes(m[at..n]) } else { v.push_bytes(b"    ") }
+            v.push('\n')
+            at = e + 1
+        }
+    }
+    k.write("SQUASH_MSG", v)?
+}
+
+/// `merge --continue`: the commit that the merge stopped before.
+pub fn Work.join_continue(mut k: Work) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.has("MERGE_HEAD") { fail bgit.fault("There is no merge in progress (MERGE_HEAD missing).") }
+    k.git_commit(Committing { message: .None, edit: true, cleanup: k.configured_cleanup()? ?? .Strip, sign: k.usual_sign()?, verify: true })?
+}
+/// `merge --abort`.
+pub fn Work.join_abort(mut k: Work) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.has("MERGE_HEAD") { fail bgit.fault("There is no merge to abort (MERGE_HEAD missing).") }
+    // Going back forgets the merge, but not what was put aside before it.
+    let kept = k.word(MERGE_STASH)?
+    let r = try k.reset_merge(.None)
+    if kept is .Some(w) { if !k.has(MERGE_STASH) { k.write(MERGE_STASH, w)? }; k.apply_autostash()? }
+    if r? { 0 } else { 128 }
+}
+/// `merge --quit`: forgets the merge and leaves everything as it is.
+pub fn Work.join_quit(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } { k.forget_merge()? }

@@ -1,0 +1,249 @@
+/// What the two sides of a server, `upload-pack` and `receive-pack`, have in common: the client's packets, the repository, and which refs it may see.
+namespace bgit.net
+
+/// The client of a server, however it is connected.
+pub service Peer {
+    /// Appends what came next, or returns 0 at the end. Fails when the client was silent for too long.
+    fn hear(mut into: std.bytes.Bytes) -> u64 fails { bgit.Fault }
+    /// Whether nothing comes within `ms` milliseconds.
+    fn quiet(ms: u64) -> bool
+    fn say(d: [u8]) fails { bgit.Fault }
+    /// For who runs the server; over ssh and pipes the client sees it too.
+    fn note(d: [u8])
+}
+priv fn ready_to_read(ms: i32) -> bool needs { std.os.Libc } {
+    let p = std.os.poll_batch(0, std.os.POLLIN)
+    // Anything but a plain "no" is for `read` to find out.
+    (std.os.Libc.poll(mut p, std.ffi.CNfds.from_u64(1), ms) catch { _ => 1 }) != 0
+}
+/// Standard input and output. With `timeout` a client may be silent for so many seconds.
+pub layer Peer.Live(timeout: u64): Peer needs { std.os.Libc, std.sys.Stdio } {
+    fn hear(mut into: std.bytes.Bytes) -> u64 fails { bgit.Fault } {
+        if timeout > 0 { if !ready_to_read((std.num.min<u64>(timeout, 2000000) * 1000).to_i32()) { fail bgit.fault("timeout: the client was silent for $timeout seconds") } }
+        std.sys.Stdio.read_in(mut into) catch { _ => fail bgit.fault("cannot read from the client") }
+    }
+    fn quiet(ms: u64) -> bool { !ready_to_read(std.num.min<u64>(ms, 60000).to_i32()) }
+    fn say(d: [u8]) fails { bgit.Fault } { std.sys.Stdio.write_out(d) catch { _ => fail bgit.fault("the client hung up") } }
+    fn note(d: [u8]) { std.sys.Stdio.write_err_bytes(d) catch { _ => {} } }
+}
+
+/// How a server was called.
+pub struct ServeOptions {
+    /// Take the folder only as it is, never `<folder>/.git`.
+    pub strict: bool = false
+    /// Only tell the refs, for http.
+    pub advertise: bool = false
+    /// One request and one answer, for http.
+    pub stateless: bool = false
+    /// GIT_PROTOCOL: what the client asked for, as `version=2`.
+    pub protocol: Vec<u8> = []
+    /// Do not look whether all that a push needs is there.
+    pub trust: bool = false
+}
+/// The highest version that the client knows; others count as 0.
+fn ServeOptions.version(o: ServeOptions) -> u64 {
+    let best: u64 = 0
+    for w in bgit.text(o.protocol).split(":") { if w == "version=1" && best < 1 { best = 1 } else if w == "version=2" { best = 2 } }
+    best
+}
+
+/// The packets of the client.
+struct Ear { r: Reader, tmp: std.bytes.Bytes }
+fn Ear.new() -> Ear { Ear { r: Reader.new(), tmp: std.bytes.Bytes.new() } }
+const HUNG_UP: str = "the remote end hung up unexpectedly"
+/// The next packet, or `None` if the client is gone and left nothing half said.
+fn Ear.next(mut e: Ear) -> Option<Pkt> needs { Peer } fails { bgit.Fault } {
+    loop {
+        if e.r.next()? is .Some(p) { return .Some(p) }
+        e.tmp.clear()
+        if Peer.hear(mut e.tmp)? == 0 { if e.r.pending() > 0 { fail bgit.fault(HUNG_UP) }; return .None }
+        e.r.feed(e.tmp.view_of())
+    }
+}
+fn Ear.need(mut e: Ear) -> Pkt needs { Peer } fails { bgit.Fault } { match e.next()? { .Some(p) => p, .None => fail bgit.fault(HUNG_UP) } }
+fn Ear.line(e: Ear, p: Pkt) -> [u8] { e.r.line(p) }
+/// What came behind the last packet.
+fn Ear.rest(mut e: Ear) -> Vec<u8> { let v = e.r.buf[e.r.at..e.r.buf.len()].to_vec(); e.r = Reader.new(); v }
+
+/// Appends `d` on side band `which`, in packets with at most `most` bytes of it.
+fn put_band(mut out: Vec<u8>, most: u64, which: u8, d: [u8]) fails { bgit.Fault } {
+    let at: u64 = 0
+    while at < d.len() {
+        let to = std.num.min<u64>(at + most, d.len())
+        let n = to - at + 5
+        for i in 0..4 { out.push("0123456789abcdef".byte((n >> (12 - 4 * i)) & 15)) }
+        out.push(which)
+        out.push_bytes(d[at..to])
+        at = to
+    }
+}
+/// The largest payloads of `side-band-64k` and of the old `side-band`.
+const BAND: u64 = 65515
+const OLD_BAND: u64 = 995
+
+/// Whom a repository belongs to matters, because its configuration can name programs. `safe.directory` allows others, but not from the repository itself.
+priv fn owned(repo: bgit.Repo, named: [u8], cfg: bgit.config.Config) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(me) = std.os.current_euid() else { return true }
+    let other: Option<u32> = .None
+    if me == 0 { if std.sys.Env.var("SUDO_UID") is .Some(s) { let n = std.num.parse_u64(s) catch { _ => 0 }; other = .Some(std.num.min<u64>(n, 0xffffffff).to_u32()) } }
+    let mine = true
+    for p in [repo.git_dir.clone(), repo.workdir.clone() ?? repo.git_dir.clone()] { if bgit.stat(p) is .Some(m) { if m.uid != me && other != .Some(m.uid) { mine = false } } }
+    if mine { return true }
+    let good = false
+    let real = bgit.config.real_path(repo.workdir.clone() ?? repo.git_dir.clone())?
+    for v in cfg.vars {
+        if !v.name.eq(b"safe.directory") || cfg.origin(v).scope is .Local | .Worktree { continue }
+        let d: Vec<u8> = v.value ?? []
+        if d.len() == 0 { good = false; continue }
+        if d.eq(b"*") || std.bytes.eq(d, named) || std.bytes.eq(d, real) || std.bytes.eq(d, repo.git_dir) { good = true }
+    }
+    good
+}
+
+/// The repository that a client named, never one around it.
+pub struct Served { pub repo: bgit.Repo, pub cfg: bgit.config.Config }
+pub fn Served.open(dir: [u8], strict: bool) -> Served needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let shown = quoted(dir)
+    let at = dir.to_vec()
+    if !strict && at.len() > 0 && at[0] == '~' {
+        let home = std.sys.Env.var_bytes("HOME")
+        if (at.len() == 1 || at[1] == '/') && home.is_some() { let h = (home ?? std.bytes.Bytes.new()).view_of().to_vec(); h.push_bytes(at[1..at.len()]); at = h } else { fail bgit.fault("unsupported: the home folder of another user in '$shown'") }
+    }
+    while at.len() > 1 && at[at.len() - 1] == '/' { at.truncate(at.len() - 1) }
+    let found: Option<bgit.Repo> = .None
+    for end in (if strict { ["", "", "", ""] } else { ["/.git", "", ".git/.git", ".git"] }) {
+        let p = at.clone()
+        p.push_bytes(std.bytes.of_str(end))
+        if p.len() == 0 { continue }
+        if end.ends_with("/.git") {
+            // `.git` can also be a file that names the folder.
+            let top = p[0..p.len() - 5].to_vec()
+            if top.len() == 0 { continue }
+            if bgit.git_dir_of(top) is .Some(g) { found = .Some(bgit.Repo { git_dir: g.clone(), common: [], workdir: .Some(top) }); break }
+        } else if bgit.is_git_dir(p) {
+            let real = bgit.config.real_path(p)?
+            found = .Some(bgit.Repo { git_dir: real.clone(), common: [], workdir: if std.bytes.ends_with(real, "/.git") { .Some(real[0..std.num.max<u64>(real.len() - 5, 1)].to_vec()) } else { .None } })
+            break
+        }
+    }
+    let .Some(r) = found else { fail bgit.fault("'$shown' does not appear to be a git repository") }
+    let repo = r.clone()
+    repo.git_dir = bgit.config.real_path(repo.git_dir)?
+    repo.common = bgit.config.real_path(bgit.common_dir(repo.git_dir))?
+    if repo.workdir is .Some(w) { repo.workdir = .Some(bgit.config.real_path(w)?) }
+    let cfg = bgit.config.Config.load(repo)?
+    if !owned(repo, dir, cfg)? { fail bgit.fault("detected dubious ownership in repository at '$shown'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory $shown") }
+    cfg.check_format()?
+    if cfg.bool(b"core.bare")? ?? false { repo.workdir = .None }
+    if bgit.exists(bgit.join(repo.common, "info/grafts")) { fail bgit.fault("unsupported: info/grafts") }
+    Served { repo, cfg }
+}
+
+/// Which refs a client must not get to know: `transfer.hideRefs` and `<which>.hideRefs`.
+pub struct Hiding { rules: Vec<(bool, Vec<u8>)> }
+pub fn Hiding.of(cfg: bgit.config.Config, which: str) -> Hiding fails { bgit.Fault } {
+    let h = Hiding { rules: [] }
+    let own = std.bytes.of_str("$which.hiderefs")
+    for v in cfg.vars {
+        if !v.name.eq(b"transfer.hiderefs") && !std.bytes.eq(v.name, own) { continue }
+        let d = v.string()?
+        let show = d.len() > 0 && d[0] == '!'
+        let from: u64 = if show { 1 } else { 0 }
+        // `^` is for namespaces, which are not there.
+        if from < d.len() && d[from] == '^' { from += 1 }
+        let to = d.len()
+        while to > from && d[to - 1] == '/' { to -= 1 }
+        if to > from { h.rules.push((!show, d[from..to].to_vec())) }
+    }
+    h
+}
+/// What the last rule that fits says: hidden or not. `None` if there is none.
+fn Hiding.says(h: Hiding, name: [u8]) -> Option<bool> {
+    let i = h.rules.len()
+    while i > 0 {
+        i -= 1
+        let p: [u8] = h.rules[i].1
+        if bgit.starts(name, 0, p) && (name.len() == p.len() || name[p.len()] == '/') { return .Some(h.rules[i].0) }
+    }
+    .None
+}
+pub fn Hiding.hides(h: Hiding, name: [u8]) -> bool { h.says(name) ?? false }
+
+/// The same for a ref that may be symbolic: it is as hidden as what it leads to, unless a rule names it.
+fn Hiding.covers(h: Hiding, mut refs: bgit.refs.Refs, name: [u8]) -> bool needs { std.os.Libc } {
+    if h.says(name) is .Some(x) { return x }
+    let .Ok(r) = (try refs.resolve(name)) else { return false }
+    r.symbolic && h.hides(r.name)
+}
+
+/// The refs of a served repository. `hidden` is never told to a client. `unborn` is the branch of HEAD if it does not exist yet.
+pub struct Shelf { pub head: Option<RemoteRef>, pub unborn: Option<Vec<u8>>, pub refs: Vec<RemoteRef>, pub hidden: Vec<RemoteRef>, pub notes: Vec<str> }
+
+/// Whether `name` starts with one of the sorted `list`; nothing in it stands for all.
+priv fn has_prefix(list: [Vec<u8>], name: [u8]) -> bool {
+    if list.len() == 0 { return true }
+    for k in 0..=name.len() { if holds(list, name[0..k]) { return true } }
+    false
+}
+
+/// Reads the refs whose names start with one of the sorted `prefix`. A symbolic ref is as hidden as what it leads to, unless a rule names it. With `peel` tags tell what is behind them.
+pub fn Shelf.read(sv: Served, h: Hiding, prefix: [Vec<u8>], peel: bool, mut o: bgit.Odb, f: bgit.Files) -> Shelf needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let s = Shelf { head: .None, unborn: .None, refs: [], hidden: [], notes: [] }
+    let refs = bgit.refs.Refs.open(sv.repo, sv.cfg)?
+    let c = bgit.Cache.new(8, 33554432)
+    if has_prefix(prefix, b"HEAD") {
+        if (try refs.resolve(b"HEAD")) is .Ok(r) {
+            let shy = if h.says(b"HEAD") is .Some(x) { x } else { r.symbolic && h.hides(r.name) }
+            let to: Option<Vec<u8>> = if r.symbolic && !h.hides(r.name) { .Some(r.name.clone()) } else { .None }
+            if !shy { if r.id is .Some(id) { if o.find(f, id, 0).is_some() { s.head = .Some(RemoteRef { name: b"HEAD".to_vec(), id, peeled: .None, symref: to }) } } else { s.unborn = to } }
+        }
+    }
+    for x in refs.list(b"refs/")? {
+        if !(x.state is .Good) || !has_prefix(prefix, x.name) { continue }
+        let hidden = if h.says(x.name) is .Some(v) { v } else if x.target is .Some(t) { h.hides(t) } else { false }
+        let .Some(k) = o.find(f, x.id, 0) else { if !hidden { s.notes.push("error: ${quoted(x.name)} does not point to a valid object!") }; continue }
+        let r = RemoteRef { name: x.name.clone(), id: x.id, peeled: .None, symref: .None }
+        if x.target is .Some(t) { if !h.hides(t) { r.symref = .Some(t.clone()) } }
+        if peel {
+            let p = x.peeled
+            if p.is_none() { if (o.kind(f, mut c, k) catch { _ => 0 }) == bgit.TAG { p = bgit.refs.peel(mut o, f, mut c, x.id) catch { _ => .None } } }
+            if p is .Some(y) { if y != x.id { r.peeled = p } }
+        }
+        if hidden { s.hidden.push(r) } else { s.refs.push(r) }
+    }
+    s
+}
+
+/// The advertisement of versions 0 and 1: every ref, the first with the capabilities behind it.
+fn advertise(mut out: Vec<u8>, version: u64, caps: str, refs: [RemoteRef], tags: bool, shallow: [[u8; 20]]) fails { bgit.Fault } {
+    if version == 1 { put_str(mut out, "version 1\n")? }
+    let l: Vec<u8> = []
+    if refs.len() == 0 { put_str(mut out, "${bgit.hex([0u8; 20])} capabilities^{}\0$caps\n")? }
+    for i in 0..refs.len() {
+        l.clear()
+        l.push_bytes(std.bytes.of_str(bgit.hex(refs[i].id)))
+        l.push(' ')
+        l.push_bytes(refs[i].name)
+        if i == 0 { l.push(0); l.push_bytes(std.bytes.of_str(caps)) }
+        l.push('\n')
+        put(mut out, l)?
+        if !tags { continue }
+        if refs[i].peeled is .Some(p) {
+            l.clear()
+            l.push_bytes(std.bytes.of_str("${bgit.hex(p)} "))
+            l.push_bytes(refs[i].name)
+            l.push_bytes(b"^{}\n")
+            put(mut out, l)?
+        }
+    }
+    for x in shallow { put_id(mut out, "shallow", x, "")? }
+    put_flush(mut out)
+}
+
+/// Opens the store like `bgit.rev.Store.of`, but takes objects as they are where there are replacements, as a server has to.
+priv fn open_store(repo: bgit.Repo, mut f: bgit.Files, use_graph: bool) -> bgit.rev.Store needs { std.os.Libc } fails { bgit.Fault } {
+    let odb = bgit.Odb.open(bgit.join(repo.common, "objects"), mut f)?
+    let commits = bgit.Commits.open(repo.common, odb, mut f, use_graph)?
+    let gens = bgit.rev.Gens.open(commits, f)?
+    bgit.rev.Store { repo: repo.clone(), odb, commits, cache: bgit.Cache.new(10, 100663296), gens, paint: bgit.rev.Paint.new() }
+}

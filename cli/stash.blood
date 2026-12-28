@@ -1,0 +1,146 @@
+/// Putting changes aside: stash.
+namespace bgit.cli
+
+/// stash [push [-k] [-S] [-u|-a] [-q] [-m TEXT] [--] [PATHSPEC...]] | stash save [OPTIONS] [TEXT] | stash list [-n N] | stash show [-u|--only-untracked] [DIFF OPTIONS] [STASH]
+/// | stash apply|pop [--index] [-q] [STASH] | stash drop [-q] [STASH] | stash branch NAME [STASH] | stash clear | stash create [TEXT] | stash store [-m TEXT] [-q] COMMIT
+fn stash(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let word = "push"
+    if c.args.len() > 0 {
+        let w: [u8] = c.args[0]
+        let known = false
+        for x in ["push", "save", "list", "show", "apply", "pop", "drop", "branch", "clear", "create", "store"] { if std.bytes.eq(w, std.bytes.of_str(x)) { known = true; word = x.clone() } }
+        if known { c.args = c.args[1..c.args.len()].to_vec() } else if w.len() == 0 || w[0] != '-' { fail bgit.fault("subcommand wasn't specified; 'push' can't be assumed due to unexpected token '${t(w)}'") }
+    }
+    let p = Place.open(c)?
+    if word == "list" { return stash_list(mut c, p)? }
+    let _ = p.top()?
+    if word == "push" || word == "save" { return stash_push(mut c, p, word == "save")? }
+    if word == "show" { return stash_show(mut c, p)? }
+    if word == "branch" { return stash_branch(mut c, p)? }
+    let k = begin(p)?
+    let r = try stash_step(mut k, word, c.args)
+    code_of(finish(mut c, p, move k, true, r)?)
+}
+priv fn stash_step(mut k: bgit.merge.Work, word: str, args: [Vec<u8>]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if word == "clear" {
+        if args.len() > 0 { k.log.push(bgit.merge.Line.Err { d: b"error: git stash clear with arguments is unimplemented\n".to_vec() }); return 1 }
+        k.stash_clear()?
+        return 0
+    }
+    if word == "create" {
+        let m: Vec<u8> = []
+        for x in args { if m.len() > 0 { m.push(' ') }; m.push_bytes(x) }
+        return match k.stash_create(m)? { .Err(n) => n, .Ok(.None) => 0, .Ok(.Some(id)) => { k.log.push(bgit.merge.Line.Out { d: std.bytes.of_str("${bgit.hex(id)}\n") }); 0 } }
+    }
+    if word == "store" {
+        let o = Opts.parse(args, "-m|--message: -q|--quiet")?
+        let quiet = o.has("-q")
+        if o.words.len() != 1 { if !quiet { k.log.push(bgit.merge.Line.Err { d: b"\"git stash store\" requires one <commit> argument\n".to_vec() }) }; return 1 }
+        let id = k.g.resolve(k.f, o.words[0]) catch { _ => { if !quiet { k.log.push(bgit.merge.Line.Err { d: std.bytes.of_str("Cannot update refs/stash with ${t(o.words[0])}\n") }) }; return 1 } }
+        k.stash_store(id, o.get("-m"))?
+        return 0
+    }
+    let o = Opts.parse(args, if word == "drop" { "-q|--quiet" } else { "-q|--quiet --index --no-index" })?
+    let .Some(s) = which_stash(mut k, o.words)? else { return 1 }
+    if word != "apply" && !s.listed { k.log.push(bgit.merge.Line.Err { d: std.bytes.of_str("error: '${t(s.name)}' is not a stash reference\n") }); return 1 }
+    let quiet = o.has("-q")
+    if word == "drop" { return k.stash_drop(s, quiet)? }
+    let n = k.stash_apply(s, either(o, "--index", "--no-index") ?? false, quiet)?
+    if word == "apply" { return if n == 0 { 0 } else { 1 } }
+    if n != 0 { k.log.push(bgit.merge.Line.Out { d: b"The stash entry is kept in case you need it again.\n".to_vec() }); return 1 }
+    k.stash_drop(s, quiet)?
+}
+priv fn which_stash(mut k: bgit.merge.Work, words: [Vec<u8>]) -> Option<bgit.merge.Stash> needs { std.os.Libc } fails { bgit.Fault } {
+    if words.len() > 1 {
+        let v = b"Too many revisions specified:".to_vec()
+        for w in words { v.push_bytes(b" '"); v.push_bytes(w); v.push('\'') }
+        v.push('\n')
+        k.log.push(bgit.merge.Line.Err { d: v })
+        return .None
+    }
+    k.find_stash(if words.len() == 1 { .Some(words[0].clone()) } else { .None })?
+}
+
+priv fn stash_push(mut c: Cx, p: Place, save: bool) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-k|--keep-index --no-keep-index -S|--staged --no-staged -p|--patch -q|--quiet -u|--include-untracked --no-include-untracked -a|--all -m|--message: --pathspec-from-file: --pathspec-file-nul")?
+    if o.has("-p") { fail unsupported("stash --patch") }
+    if o.has("--pathspec-from-file") || o.has("--pathspec-file-nul") { fail unsupported("--pathspec-from-file") }
+    let x = bgit.merge.StashOptions { message: o.get("-m"), keep_index: either(o, "-k", "--no-keep-index") ?? false, staged: either(o, "-S", "--no-staged") ?? false, quiet: o.has("-q") }
+    for g in o.got { if g.0 == "-u" { x.others = .Untracked } else if g.0 == "-a" { x.others = .Ignored } else if g.0 == "--no-include-untracked" { x.others = .None } }
+    if save {
+        if o.words.len() > 0 { let m: Vec<u8> = []; for w in o.words { if m.len() > 0 { m.push(' ') }; m.push_bytes(w) }; x.message = .Some(m) }
+    } else if o.words.len() > 0 { x.specs = .Some(p.specs(o.words, true)?) }
+    let k = begin(p)?
+    let r = try k.stash_push(x)
+    code_of(finish(mut c, p, move k, true, r)?)
+}
+
+priv fn stash_list(mut c: Cx, p: Place) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let o = Opts.parse(numbers(c.args), "-n|--max-count:")?
+    if o.words.len() > 0 { fail unsupported("stash list with revisions or paths") }
+    let most = o.number("-n")?
+    let r = p.refs()?
+    if r.id(b"refs/stash")?.is_none() { return 0 }
+    let .Some(l) = r.reflog(b"refs/stash")? else { return 0 }
+    let at = l.data.len()
+    let i: u64 = 0
+    while l.back(mut at) is .Some(e) {
+        if most is .Some(n) { if i >= n { break } }
+        c.out.push_str("stash@{$i}: ")
+        c.out.push_bytes(e.message)
+        c.out.push_byte('\n')
+        i += 1
+    }
+    0
+}
+
+priv fn stash_show(mut c: Cx, p: Place) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let words: Vec<Vec<u8>> = []
+    let rest: Vec<Vec<u8>> = []
+    let others: u8 = if p.cfg.bool(b"stash.showincludeuntracked")? ?? false { 1 } else { 0 }
+    for a in c.args {
+        if a.eq(b"-u") || a.eq(b"--include-untracked") { others = 1 } else if a.eq(b"--no-include-untracked") { others = 0 } else if a.eq(b"--only-untracked") { others = 2 } else if a.len() > 0 && a[0] == '-' { rest.push(a.clone()) } else { words.push(a.clone()) }
+    }
+    let k = begin(p)?
+    let ends: Vec<[u8; 20]> = []
+    let r: Result<i32, bgit.Fault> = try {
+        match which_stash(mut k, words)? {
+            .None => 1,
+            .Some(s) => {
+                if others == 2 { ends = [bgit.write.EMPTY_TREE, s.others ?? bgit.write.EMPTY_TREE]; let _ = k.w.write(bgit.TREE, b"")? } else { ends = [s.base_tree, if others == 1 { k.stash_with_others(s)? } else { s.tree }] }
+                0
+            },
+        }
+    }
+    if finish(mut c, p, move k, false, r)? != 0 { return 1 }
+    if ends[0] == ends[1] { return 0 }
+    let forms: Vec<Vec<Vec<u8>>> = []
+    if rest.len() == 0 {
+        if p.cfg.bool(b"stash.showstat")? ?? true { forms.push([b"--stat".to_vec()]) }
+        if p.cfg.bool(b"stash.showpatch")? ?? false { forms.push([b"-p".to_vec()]) }
+    } else { forms.push(rest) }
+    let code: u8 = 0
+    for i in 0..forms.len() {
+        if i > 0 { c.out.push_byte('\n') }
+        c.args = forms[i].clone()
+        for x in ends { c.args.push(std.bytes.of_str(bgit.hex(x))) }
+        code = diff(mut c, false)?
+    }
+    code
+}
+
+priv fn stash_branch(mut c: Cx, p: Place) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "")?
+    if o.words.len() == 0 { c.err.push_str("No branch name specified\n"); return 1 }
+    let found: Option<bgit.merge.Stash> = .None
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try { found = which_stash(mut k, o.words[1..o.words.len()])?; if found.is_some() { 0 } else { 1 } }
+    if finish(mut c, p, move k, false, r)? != 0 { return 1 }
+    let .Some(s) = found else { return 1 }
+    c.args = [b"-b".to_vec(), o.words[0].clone(), std.bytes.of_str(bgit.hex(s.base))]
+    let code = checkout(mut c) catch { e => { c.err.push_str("fatal: ${e.msg}\n"); return 1 } }
+    if code != 0 { return 1 }
+    let j = begin(p)?
+    let q = try { let n = j.stash_apply(s, true, false)?; if n == 0 && s.listed { j.stash_drop(s, false)? } else if n == 0 { 0 } else { 1 } }
+    code_of(finish(mut c, p, move j, false, q)?)
+}

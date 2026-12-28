@@ -1,0 +1,661 @@
+/// Merging: merge-file, merge-tree, merge, cherry-pick, revert, rebase.
+namespace bgit.cli
+
+/// Prints what a command of `bgit.merge` told, in its order.
+fn tell(mut c: Cx, p: Place, lines: Vec<bgit.merge.Line>, stat: bool) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    for l in lines {
+        // Errors go out before what comes after them, so that both stand in order where they end in one file.
+        if !(l is .Err(_)) && !c.err.is_empty() { c.say()? }
+        match l {
+            .Out(d) => c.out.push_bytes(d),
+            .Err(d) => c.err.push_bytes(d),
+            .Commit { id, root, dated, branch } => summary_on(mut c, p, id, root, dated, branch)?,
+            .Status => show_status(mut c, p, Opts.parse([], STATUS)?, .Long, true)?,
+            // git shows nothing for a commit without parents or without changes.
+            .Show { id } => {
+                let x = c.with([b"--no-notes".to_vec(), b"--no-mailmap".to_vec(), b"--no-decorate".to_vec(), b"--pretty=medium".to_vec(), b"--date=default".to_vec(), b"--stat".to_vec(), b"--summary".to_vec(), b"--cc".to_vec(), std.bytes.of_str(bgit.hex(id))])
+                // Only a setting makes git look for renames here.
+                if !p.cfg.has(b"diff.renames") { x.args.push(b"--no-renames".to_vec()) }
+                if !silent(p, id)? { let _ = show(mut x)?; c.out.push_bytes(x.out.view_of()); c.err.push_bytes(x.err.view_of()) }
+            },
+            .Stat { old, new } => if stat {
+                let f = bgit.Files.new()
+                defer bgit.Files.close(move f)
+                let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+                let pairs = bgit.diff.trees(mut s, f, .Some(old), .Some(new), bgit.diff.TreeOptions { renames: .Some(bgit.diff.RenameOptions {}) })?
+                if pairs.len() == 0 { continue }
+                let q = any_patcher(p, mut s, f, bgit.diff.PatchOptions {}, true)?
+                let o = bgit.diff.StatOptions { high: p.cfg.bool(b"core.quotepath")? ?? true }
+                if bgit.write.decimal(env("COLUMNS")) is .Some(n) { if n > 0 { o.width = n } }
+                bgit.diff.stat(pairs, q.counts(mut s, f, pairs)?, o, mut c.out)
+                made_and_moved(mut c, pairs)
+            },
+        }
+    }
+}
+priv fn silent(p: Place, id: [u8; 20]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let n = s.commit(f, id)?
+    s.commits.load(mut s.odb, f, n)?
+    let up = s.parents(n).to_vec()
+    if up.len() == 0 { return true }
+    let old = s.peel(f, s.id_of(up[0]), bgit.TREE)?
+    up.len() == 1 && old == s.peel(f, id, bgit.TREE)?
+}
+/// Opens the repository for a command. Must be followed by `finish`.
+fn begin(p: Place) -> bgit.merge.Work needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } { begin_at(p, p.worktree()?)? }
+priv fn begin_at(p: Place, w: bgit.write.Worktree) -> bgit.merge.Work needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let t = bgit.worktree.Site.open(p.repo, p.cfg, w, bgit.refs.committer(p.cfg) catch { _ => b"unknown <unknown@localhost> 0 +0000".to_vec() })?
+    let h = p.hooked()?
+    h.said = .Some([])
+    t.hooks = .Some(h)
+    if env("GIT_REFLOG_ACTION").len() > 0 { t.action = .Some(env("GIT_REFLOG_ACTION")) }
+    let me = p.person(true)?.line()?
+    bgit.merge.Work.open(move t, me, p.level()?)?
+}
+/// Prints what it told, also when it failed.
+fn finish(mut c: Cx, p: Place, move k: bgit.merge.Work, stat: bool, r: Result<i32, bgit.Fault>) -> i32 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let lines = bgit.merge.Work.close(move k)
+    tell(mut c, p, lines, stat)?
+    match r { .Ok(n) => n, .Err(e) => fail e.clone() }
+}
+fn code_of(n: i32) -> u8 { if n < 0 || n > 255 { 255 } else { n.to_u8() } }
+
+/// merge-file [-p] [-q] [-L NAME]x0-3 [--diff3|--zdiff3] [--ours|--theirs|--union] [--marker-size=N] [--object-id] OURS BASE THEIRS
+fn merge_file(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-p|--stdout --no-stdout --object-id --diff3 --zdiff3 --ours --theirs --union --marker-size: -q|--quiet -L:")?
+    if o.words.len() != 3 { fail bad_usage("merge-file needs three files") }
+    let names = o.all("-L")
+    if names.len() > 3 { fail bad_usage("too many labels on the command line") }
+    for i in names.len()..3 { names.push(o.words[i].clone()) }
+    let x = bgit.merge.FileOptions { names: [names[0].clone(), names[1].clone(), names[2].clone()] }
+    let by_id = o.has("--object-id")
+    let repo: Option<bgit.Repo> = if by_id { .Some(Place.open(c)?.repo) } else { (try c.repo()).ok() }
+    if repo is .Some(r) { x.style = bgit.merge.style_of(bgit.config.Config.load(r)?)? }
+    let to_out = false
+    for g in o.got {
+        if g.0 == "-p" { to_out = true }
+        if g.0 == "--no-stdout" { to_out = false }
+        if g.0 == "--diff3" { x.style = .Diff3 }
+        if g.0 == "--zdiff3" { x.style = .Zdiff3 }
+        if g.0 == "--ours" { x.favor = .Ours }
+        if g.0 == "--theirs" { x.favor = .Theirs }
+        if g.0 == "--union" { x.favor = .Union }
+        if g.0 == "--marker-size" { x.marker = natural(g.1)? }
+    }
+    if x.marker > 1000000 { fail unsupported("a marker of ${x.marker} characters") }
+    let quiet = o.has("-q")
+    let d: Vec<Vec<u8>> = []
+    if by_id {
+        let p = Place.open(c)?
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+        for w in o.words {
+            let id = s.resolve(f, w) catch { _ => { if !quiet { c.err.push_str("error: object '${t(w)}' does not exist\n") }; return 255 } }
+            if id == bgit.write.EMPTY_BLOB { d.push([]); continue }
+            let k = s.load(f, id)?
+            if s.cache.kinds[k] != bgit.BLOB { fail bgit.fault("unable to read blob object ${bgit.hex(id)}") }
+            d.push(s.cache.bytes(k).to_vec())
+        }
+    } else { for w in o.words {
+        let q = c.path(w)
+        if bgit.stat(q).is_none() { if !quiet {
+                // git names it as seen from the top.
+                let shown = w.clone()
+                if (try Place.open(c)) is .Ok(p) { if p.prefix.len() > 0 && w[0] != '/' { shown = bgit.join(p.prefix, w) } }
+                c.err.push_str("error: Could not stat ${t(shown)}: No such file or directory\n")
+            }
+            return 255
+        }
+        d.push(bgit.read_file(q) catch { e => fail bgit.fault_io("Could not open", w, e) })
+    } }
+    for i in 0..3 { if bgit.diff.is_binary(d[i]) { if !quiet { c.err.push_str("error: Cannot merge binary files: ${t(o.words[i])}\n") }; return 255 } }
+    let v: Vec<u8> = []
+    let m = bgit.merge.FileMerger.new(.Myers)
+    let n = m.merge(d[1], d[0], d[2], x, mut v)?
+    if to_out { c.out.push_bytes(v) } else if by_id {
+        let p = Place.open(c)?
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let s = p.store(mut f)?
+        c.id_line(if v.len() == 0 { bgit.write.EMPTY_BLOB } else { s.write(f, bgit.BLOB, v)? })
+    } else {
+        // Into the file itself, as links and permissions stay with it.
+        let q = c.path(o.words[0])
+        let fd = std.os.open_bytes(q, std.os.O_WRONLY | std.os.O_TRUNC, 0) catch { e => fail bgit.fault_io("Could not open", o.words[0], e) }
+        let r = try bgit.write_fd(fd, v)
+        std.os.close_quiet(move fd)
+        if r is .Err(e) { fail bgit.fault_io("Could not write to", o.words[0], e) }
+    }
+    std.num.min<u64>(n, 127).to_u8()
+}
+
+/// merge-tree [--write-tree] [-z] [--name-only] [--[no-]messages] [--allow-unrelated-histories] [--merge-base=COMMIT] [-X OPTION] (ONE TWO | --stdin)
+fn merge_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--write-tree --trivial-merge --messages --no-messages -z --name-only --allow-unrelated-histories --stdin --merge-base: -X|--strategy-option:")?
+    let input = o.has("--stdin")
+    if o.has("--trivial-merge") || (o.words.len() == 3 && !input && !o.has("--write-tree")) { fail unsupported("merge-tree --trivial-merge") }
+    if input && o.has("--merge-base") { fail bgit.fault("--merge-base is incompatible with --stdin") }
+    if !input { o.count(2, 2)? }
+    let p = Place.open(c)?
+    p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let head: Option<[u8; 20]> = .None
+    if p.repo.workdir.is_none() { if p.repo.resolve(b"HEAD")? is .Some(id) { head = s.peel(f, id, bgit.TREE)? } }
+    let how = bgit.merge.TreeOptions.of_repo(p.repo, p.cfg, head)?
+    for x in o.all("-X") { if !how.strategy_option(x)? { fail bgit.fault("unknown strategy option: -X${t(x)}") } }
+    let show = bgit.merge.ListOptions { nul: input || o.has("-z"), name_only: o.has("--name-only"), stream: input, prefix: p.prefix.clone() }
+    for g in o.got { if g.0 == "--messages" { show.messages = .Some(true) } else if g.0 == "--no-messages" { show.messages = .Some(false) } }
+    let w = bgit.merge.Writer.open(p.repo, p.level()?)?
+    defer bgit.merge.Writer.close(move w)
+    let jobs: Vec<Vec<Vec<u8>>> = []
+    if input {
+        let d = stdin()?
+        let at: u64 = 0
+        while at < d.len() {
+            let e = std.bytes.find_byte(d, at, d.len(), '\n')
+            let v: Vec<Vec<u8>> = []
+            let i = at
+            while i < e { let k = std.num.min<u64>(std.bytes.find_byte(d, i, e, ' '), e); v.push(d[i..k].to_vec()); i = k + 1 }
+            if v.len() == 4 && v[1].eq(b"--") { jobs.push([v[2].clone(), v[3].clone(), v[0].clone()]) } else if v.len() == 2 && !v[1].eq(b"--") { jobs.push(v) } else { fail bgit.fault("malformed input line: '${t(d[at..e])}'.") }
+            at = e + 1
+        }
+    } else {
+        let v = o.words.clone()
+        if o.get("--merge-base") is .Some(b) { v.push(b) }
+        jobs.push(v)
+    }
+    let code: u8 = 0
+    for j in jobs {
+        let ends: Vec<u32> = []
+        for i in 0..2 { ends.push(s.resolve_commit(f, j[i]) catch { _ => { c.err.push_str("merge-tree: ${t(j[i])} - not something we can merge\n"); return 1 } }) }
+        let m = bgit.merge.Merger.new(how.clone(), p.repo)
+        let bases: Vec<u32> = []
+        let r = if j.len() == 3 {
+            let b = s.resolve_commit(f, j[2]) catch { _ => fail bgit.fault("could not lookup commit '${t(j[2])}'") }
+            let ts: Vec<[u8; 20]> = []
+            for n in [b, ends[0], ends[1]] { let id = s.id_of(n); let .Some(x) = s.peel(f, id, bgit.TREE)? else { fail bgit.fault("no tree") }; ts.push(x) }
+            m.merge_trees(mut s, f, mut w, ts[0], ts[1], ts[2], [j[0].clone(), j[2].clone(), j[1].clone()])?
+        } else {
+            bases = s.merge_bases(f, ends[0], [ends[1]])?
+            if bases.len() == 0 && !o.has("--allow-unrelated-histories") { fail bgit.fault("refusing to merge unrelated histories") }
+            bases.reverse()
+            m.merge_on(mut s, f, mut w, bases, ends[0], ends[1], j[0], j[1])?
+        }
+        for x in std.mem.take(mut m.said) { if x.0 { c.err.push_bytes(x.1) } else { c.out.push_bytes(x.1) } }
+        c.out.push_bytes(r.listing(show).view_of())
+        if show.messages ?? !r.clean { if r.warning() is .Some(x) { c.err.push_str(x) } }
+        if !input && !r.clean { code = 1 }
+    }
+    code
+}
+
+/// The values of an option that is there as `--name` and `--no-name`; the last one counts.
+priv fn either(o: Opts, yes: str, no: str) -> Option<bool> { let v: Option<bool> = .None; for g in o.got { if g.0 == yes { v = .Some(true) } else if g.0 == no { v = .Some(false) } }; v }
+
+/// merge [--no-ff|--ff-only|--ff] [--squash] [--no-commit] [-m TEXT|-F FILE] [-X OPTION] [--[no-]stat] [--signoff] [--edit] COMMIT | merge --continue|--abort|--quit
+fn merge(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-m|--message: -F|--file: --ff --no-ff --ff-only --squash --no-squash --commit --no-commit -e|--edit --no-edit --stat -n|--no-stat --summary --no-summary --log? --no-log --signoff --no-signoff --cleanup: --into-name: --allow-unrelated-histories -s|--strategy: -X|--strategy-option: --abort --continue --quit -q|--quiet -v|--verbose --progress --no-progress --autostash --no-autostash --no-verify --verify --no-gpg-sign -S|--gpg-sign? --verify-signatures --no-verify-signatures --rerere-autoupdate --no-rerere-autoupdate --overwrite-ignore")?
+    let p = Place.open(c)?
+    let _ = p.top()?
+    for x in ["--abort", "--continue", "--quit"] {
+        if !o.has(x) { continue }
+        if c.args.len() != 1 { fail bad_usage("$x expects no arguments") }
+        let k = begin(p)?
+        let r = try { if x == "--abort" { k.join_abort()? } else if x == "--continue" { k.join_continue()? } else { k.join_quit()?; 0 } }
+        return code_of(finish(mut c, p, move k, false, r)?)
+    }
+    let q = p.cfg
+    let refs = p.refs()?
+    let place = refs.resolve(b"HEAD")?
+    if place.symbolic && bgit.starts(place.name, 0, b"refs/heads/") { if q.has(bgit.config.name_of(b"branch", place.name[11..place.name.len()], b"mergeoptions")) { fail unsupported("branch.<name>.mergeOptions") } }
+    if o.has("-v") { fail unsupported("merge --verbose") }
+    let j = bgit.merge.JoinOptions {
+        quiet: o.has("-q"), unrelated: o.has("--allow-unrelated-histories"), into: o.get("--into-name"), xopts: o.all("-X"), strategy: o.get("-s"), log: bgit.merge.log_length(q)?,
+        autostash: either(o, "--autostash", "--no-autostash") ?? (q.bool(b"merge.autostash")? ?? false), verify: !(either(o, "--no-verify", "--verify") ?? false),
+        sign: signing(p, o)?, vet: either(o, "--verify-signatures", "--no-verify-signatures") ?? (q.bool(b"merge.verifysignatures")? ?? false),
+    }
+    for g in o.got { if g.0 == "--log" { j.log = if g.1.len() > 0 { natural(g.1)? } else { 20 } } else if g.0 == "--no-log" { j.log = 0 } }
+    let words = o.words.clone()
+    if words.len() == 0 {
+        if !(q.bool(b"merge.defaulttoupstream")? ?? true) { fail bgit.fault("No commit specified and merge.defaultToUpstream not set.") }
+        if !place.symbolic || !bgit.starts(place.name, 0, b"refs/heads/") { fail bgit.fault("No current branch.") }
+        let short = place.name[11..place.name.len()]
+        if !q.has(bgit.config.name_of(b"branch", short, b"remote")) { fail bgit.fault("No remote for the current branch.") }
+        let .Some(u) = bgit.worktree.upstream(q, short)? else { fail bgit.fault("No default upstream defined for the current branch.") }
+        words = [u]
+    } else if words.len() == 1 && words[0].eq(b"-") { words = [b"@{-1}".to_vec()] }
+    if o.all("-s").len() > 1 { fail unsupported("several strategies") }
+    if words.len() == 1 && !words[0].eq(b"FETCH_HEAD") { if q.string(b"pull.twohead")? is .Some(v) { if j.strategy.is_none() { j.strategy = .Some(v) } } } else if q.string(b"pull.octopus")? is .Some(v) { if j.strategy.is_none() { j.strategy = .Some(v) } }
+    if q.string(b"merge.ff")? is .Some(v) { if bgit.config.parse_bool(v) is .Some(b) { j.ff = if b { .Allow } else { .Never } } else if v.eq(b"only") { j.ff = .Only } }
+    for g in o.got { if g.0 == "--ff" { j.ff = .Allow } else if g.0 == "--no-ff" { j.ff = .Never } else if g.0 == "--ff-only" { j.ff = .Only } }
+    j.squash = either(o, "--squash", "--no-squash") ?? false
+    let commits = either(o, "--commit", "--no-commit")
+    if j.squash && commits == .Some(true) { fail bgit.fault("options '--squash' and '--commit.' cannot be used together") }
+    j.commit = (commits ?? true) && !j.squash
+    j.stat = q.bool(b"merge.stat")? ?? (q.bool(b"merge.diffstat")? ?? true)
+    for g in o.got { if g.0 == "--stat" || g.0 == "--summary" { j.stat = true } else if g.0 == "-n" || g.0 == "--no-summary" { j.stat = false } }
+    j.message = c.message(o, false)?
+    let auto = bgit.config.parse_bool(env("GIT_MERGE_AUTOEDIT"))
+    let by_hand = j.message.is_none() && (if env("GIT_MERGE_AUTOEDIT").len() > 0 { auto ?? false } else { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) })
+    j.edit = either(o, "-e", "--no-edit") ?? by_hand
+    j.rerere = either(o, "--rerere-autoupdate", "--no-rerere-autoupdate")
+    j.sign_off = either(o, "--signoff", "--no-signoff") ?? false
+    let how: Option<Vec<u8>> = match o.get("--cleanup") { .Some(x) => .Some(x), .None => q.string(b"commit.cleanup")? }
+    if how is .Some(h) { if !h.eq(b"default") { j.cleanup = .Some(bgit.merge.cleanup_named(h)?) } }
+    for w in words {
+        let b: Vec<u8> = []
+        if bgit.starts(w, 0, b"@{-") && w[w.len() - 1] == '}' { if bgit.write.decimal(w[3..w.len() - 1]) is .Some(n) { b = before(p, n)? } }
+        j.branches.push(b)
+    }
+    let k = begin(p)?
+    let r = try k.join(words, j)
+    code_of(finish(mut c, p, move k, true, r)?)
+}
+/// The branch that was checked out before the last `n` moves, or empty.
+priv fn before(p: Place, n: u64) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = p.refs()?
+    if r.reflog(b"HEAD")? is .Some(l) {
+        let at = l.data.len()
+        let left = n
+        while l.back(mut at) is .Some(e) {
+            let m: [u8] = e.message
+            if !bgit.starts(m, 0, b"checkout: moving from ") { continue }
+            if left > 1 { left -= 1 } else { return m[22..std.bytes.find(m, 22, m.len(), b" to ")].to_vec() }
+        }
+    }
+    []
+}
+
+/// cherry-pick|revert [-n] [-x] [-s] [-m PARENT] [-e|--no-edit] [--ff] [--allow-empty] [--keep-redundant-commits] [-X OPTION] COMMIT... | --continue|--skip|--abort|--quit
+fn pick(mut c: Cx, back: bool) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let spec = "--quit --continue --abort --skip --cleanup: -n|--no-commit -e|--edit --no-edit -r -s|--signoff -m|--mainline: --strategy: -X|--strategy-option: -S|--gpg-sign? --no-gpg-sign --rerere-autoupdate --no-rerere-autoupdate"
+    let o = Opts.parse(c.args, if back { "$spec --reference" } else { "$spec -x --ff --allow-empty --allow-empty-message --keep-redundant-commits" })?
+    let name = if back { "revert" } else { "cherry-pick" }
+    let p = Place.open(c)?
+    let _ = p.top()?
+    if o.has("--reference") || (back && (p.cfg.bool(b"revert.reference")? ?? false)) { fail unsupported("revert --reference") }
+    let x = bgit.merge.PickOptions {
+        rerere: either(o, "--rerere-autoupdate", "--no-rerere-autoupdate"),
+        action: if back { .Revert } else { .Pick }, no_commit: o.has("-n"), edit: either(o, "-e", "--no-edit"), sign_off: o.has("-s"), origin: o.has("-x"), allow_ff: o.has("--ff"),
+        keep_redundant: o.has("--keep-redundant-commits"), allow_empty: o.has("--allow-empty") || o.has("--keep-redundant-commits"), allow_empty_message: o.has("--allow-empty-message"),
+        xopts: o.all("-X"), strategy: o.get("--strategy"), sign: signing(p, o)?,
+    }
+    if x.strategy.is_none() { if p.cfg.string(b"pull.twohead")? is .Some(v) { x.strategy = .Some(v[0..std.bytes.find_byte(v, 0, v.len(), ' ')].to_vec()) } }
+    let how: Option<Vec<u8>> = match o.get("--cleanup") { .Some(v) => .Some(v), .None => p.cfg.string(b"commit.cleanup")? }
+    if how is .Some(h) { x.cleanup = .Some(bgit.merge.cleanup_named(h)?) }
+    if o.get("-m") is .Some(m) { let n = bgit.write.decimal(m) ?? 0; if n == 0 { fail bad_usage("option `mainline' expects a number greater than zero") }; x.mainline = n }
+    let tty = std.sys.Stdio.is_tty(0)
+    let does: Option<str> = .None
+    for w in ["--quit", "--continue", "--abort", "--skip"] { if o.has(w) { if does.is_some() { fail bad_usage("option `${w[2..w.len()]}' cannot be used with another one") }; does = .Some(w.clone()) } }
+    if does is .Some(w) {
+        for q in [("-n", "--no-commit"), ("-s", "--signoff"), ("-m", "--mainline"), ("--strategy", "--strategy"), ("-X", "--strategy-option"), ("-x", "-x"), ("--ff", "--ff")] { if o.has(q.0) { fail bgit.fault("$name: ${q.1} cannot be used with $w") } }
+        if o.words.len() > 0 { fail bad_usage("$w takes no commits") }
+        let k = begin(p)?
+        let r = try { if w == "--quit" { k.pick_quit()?; 0 } else if w == "--continue" { k.pick_continue(x.clone(), tty)? } else if w == "--abort" { k.pick_abort()? } else { k.pick_skip(x.clone(), tty)? } }
+        let n = finish(mut c, p, move k, false, r)?
+        if n < 0 { fail bgit.fault("$name failed") }
+        return code_of(n)
+    }
+    if x.allow_ff { for q in [("-s", "--signoff"), ("-n", "--no-commit"), ("-x", "-x")] { if o.has(q.0) { fail bgit.fault("$name: ${q.1} cannot be used with --ff") } }; if x.edit == .Some(true) { fail bgit.fault("$name: --edit cannot be used with --ff") } }
+    if o.words.len() == 0 { fail bad_usage("$name needs a commit") }
+    if back && x.edit.is_none() && tty { x.edit = .Some(true) }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let ids: Vec<[u8; 20]> = []
+    let ranges = false
+    let words: Vec<Vec<u8>> = []
+    for w in o.words {
+        let v = if w.eq(b"-") { b"@{-1}".to_vec() } else { w.clone() }
+        if v[0] == '^' || std.bytes.find(v, 0, v.len(), b"..") < v.len() || std.bytes.find(v, 0, v.len(), b"^@") < v.len() || std.bytes.find(v, 0, v.len(), b"^!") < v.len() || std.bytes.find(v, 0, v.len(), b"^-") < v.len() { ranges = true }
+        words.push(v)
+    }
+    for w in words { let _ = s.expand(f, w) catch { e => if e.msg.starts_with("unknown revision") { fail bgit.fault("bad revision '${t(w)}'") } else { fail e } } }
+    if ranges {
+        let v = s.walk_specs(f, words, bgit.rev.WalkOptions {})?
+        while v.next(mut s, f)? is .Some(n) { ids.push(s.id_of(n)) }
+        if !back { ids.reverse() }
+    } else {
+        for w in words {
+            let given = s.expand(f, w)?[0].id
+            let .Some(id) = (s.peel(f, given, bgit.COMMIT) catch { _ => .None }) else { c.err.push_str("error: ${t(w)}: can't cherry-pick a ${t(bgit.kind_name(s.kind(f, given)?))}\n"); fail bgit.fault("$name failed") }
+            if !ids.contains(id) { ids.push(id) }
+        }
+    }
+    let single = !ranges && words.len() == 1
+    let k = begin(p)?
+    let r = try k.pick_all(ids, single, x.clone())
+    let n = finish(mut c, p, move k, false, r)?
+    if n < 0 { fail bgit.fault("$name failed") }
+    code_of(n)
+}
+
+/// rebase [-i] [--onto NEWBASE] [--autosquash] [--exec CMD] [--empty=drop|keep|ask] [--root | UPSTREAM [BRANCH]] | rebase --continue|--skip|--abort|--quit|--edit-todo
+fn rebase(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--onto: --keep-base --no-verify --verify -q|--quiet -v|--verbose -n|--no-stat --stat --signoff --committer-date-is-author-date --reset-author-date --ignore-date --ignore-whitespace --whitespace: -C: -f|--force-rebase --no-ff --ff --continue --skip --abort --quit --edit-todo --show-current-patch --apply -m|--merge -i|--interactive --rerere-autoupdate --no-rerere-autoupdate --empty: -k|--keep-empty --no-keep-empty --autosquash --no-autosquash --update-refs --no-update-refs -S|--gpg-sign? --no-gpg-sign --autostash --no-autostash -x|--exec: -r|--rebase-merges? --no-rebase-merges --fork-point --no-fork-point -s|--strategy: -X|--strategy-option: --root --reschedule-failed-exec --no-reschedule-failed-exec --reapply-cherry-picks --no-reapply-cherry-picks")?
+    let p = Place.open(c)?
+    let _ = p.top()?
+    for w in ["--continue", "--skip", "--abort", "--quit", "--edit-todo", "--show-current-patch"] {
+        if !o.has(w) { continue }
+        if c.args.len() != 1 { fail bad_usage("$w takes no other arguments") }
+        if w == "--show-current-patch" { fail unsupported("rebase --show-current-patch: use git show REBASE_HEAD") }
+        let k = begin(p)?
+        let r = try { if w == "--continue" { k.rebase_continue()? } else if w == "--skip" { k.rebase_skip()? } else if w == "--edit-todo" { k.edit_todo()? } else { if w == "--abort" { k.rebase_abort()? } else { k.rebase_quit()? }; 0 } }
+        let n = finish(mut c, p, move k, false, r)?
+        return if n == 0 { 0 } else { 1 }
+    }
+    let q = p.cfg
+    for w in ["-v", "--committer-date-is-author-date", "--reset-author-date", "--ignore-date", "--ignore-whitespace", "--whitespace", "-C", "--apply"] { if o.has(w) { fail unsupported("rebase $w") } }
+    if q.string(b"rebase.backend")? is .Some(v) { if !v.eq(b"merge") { fail unsupported("rebase.backend=${t(v)}") } }
+    // Whether merges are made anew, and whether that includes commits that do not come from the upstream.
+    let merges = false
+    let cousins = false
+    if q.has(b"rebase.rebasemerges") {
+        let v = q.string(b"rebase.rebasemerges")? ?? b"true".to_vec()
+        if bgit.config.parse_bool(v) is .Some(b) { merges = b } else { merges = true; cousins = cousins_of(v)? }
+    }
+    for g in o.got { if g.0 == "-r" { merges = true; cousins = if g.1.len() > 0 { cousins_of(g.1)? } else { false } } else if g.0 == "--no-rebase-merges" { merges = false } }
+    let onto_word = o.get("--onto")
+    let keep = o.has("--keep-base")
+    if keep && onto_word.is_some() { fail bgit.fault("options '--keep-base' and '--onto' cannot be used together") }
+    if keep && o.has("--root") { fail bgit.fault("options '--keep-base' and '--root' cannot be used together") }
+    let root = o.has("--root")
+    if root && o.has("--fork-point") { fail bgit.fault("options '--root' and '--fork-point' cannot be used together") }
+    if o.words.len() > (if root { 1u64 } else { 2u64 }) { fail bad_usage("too many arguments") }
+    let fork = either(o, "--fork-point", "--no-fork-point")
+    if keep && fork.is_none() { fork = .Some(false) }
+
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let refs = p.refs()?
+    if bgit.exists(bgit.join(p.repo.git_dir, "rebase-merge")) || bgit.exists(bgit.join(p.repo.git_dir, "rebase-apply")) {
+        let k = begin(p)?
+        let r = try k.rebase(bgit.merge.RebaseOptions { upstream: .None, onto: [0; 20], onto_name: [], head: [0; 20], branch: .None, shown: [] })
+        return code_of(finish(mut c, p, move k, false, r)?)
+    }
+    let at = refs.resolve(b"HEAD")?
+    let up_word: Vec<u8> = []
+    let upstream: Option<[u8; 20]> = .None
+    let squash: Option<[u8; 20]> = .None
+    let words = o.words.clone()
+    if !root {
+        if words.len() == 0 {
+            if fork.is_none() { fork = .Some(q.bool(b"rebase.forkpoint")? ?? true) }
+            if !at.symbolic || !bgit.starts(at.name, 0, b"refs/heads/") { fail bgit.fault("You are not currently on a branch.\nPlease specify which branch you want to rebase against.\nSee git-rebase(1) for details.") }
+            let short = at.name[11..at.name.len()]
+            let .Some(u) = bgit.worktree.upstream(q, short)? else { fail bgit.fault("There is no tracking information for the current branch.\nPlease specify which branch you want to rebase against.\nSee git-rebase(1) for details.") }
+            up_word = u
+        } else {
+            up_word = if words[0].eq(b"-") { b"@{-1}".to_vec() } else { words[0].clone() }
+            words = words[1..words.len()].to_vec()
+        }
+        upstream = .Some(s.id_of(s.resolve_commit(f, up_word) catch { _ => fail bgit.fault("invalid upstream '${t(up_word)}'") }))
+    }
+    let branch: Option<Vec<u8>> = .None
+    let shown = b"HEAD".to_vec()
+    let head: [u8; 20] = [0; 20]
+    let to: Option<Vec<u8>> = .None
+    if words.len() == 1 {
+        let w = words[0].clone()
+        let full = bgit.join(b"refs/heads", w)
+        to = .Some(w.clone())
+        shown = w.clone()
+        if bgit.refs.valid_name(full, false, false) && refs.id(full)?.is_some() {
+            if bgit.worktree.holder(bgit.worktree.trees(p.repo, q)?, full, .Some(p.repo.git_dir.clone())) is .Some(d) { fail bgit.fault("'${t(w)}' is already used by worktree at '${t(d)}'") }
+            head = refs.id(full)? ?? head
+            branch = .Some(full)
+        } else { head = s.id_of(s.resolve_commit(f, w) catch { _ => fail bgit.fault("no such branch/commit '${t(w)}'") }) }
+    } else {
+        let .Some(h) = at.id else { fail bgit.fault("Could not resolve HEAD to a commit") }
+        head = h
+        if at.symbolic { branch = .Some(at.name.clone()); shown = bgit.worktree.short_branch(at.name) }
+    }
+    let onto_name = up_word.clone()
+    if onto_word is .Some(w) { onto_name = w.clone() }
+    let onto: [u8; 20] = [0; 20]
+    if keep { onto_name = up_word.clone(); onto_name.push_bytes(b"..."); onto_name.push_bytes(shown) }
+    if root && onto_word.is_none() {
+        let w = p.store(mut f)?
+        let n = bgit.write.NewCommit { tree: bgit.write.EMPTY_TREE, parents: [], author: p.person(true)?, committer: p.person(false)?, message: [] }
+        let _ = w.write(f, bgit.TREE, b"")?
+        onto = w.write(f, bgit.COMMIT, n.write()?)?
+        squash = .Some(onto)
+        onto_name = std.bytes.of_str(bgit.hex(onto))
+    } else {
+        let dots = std.bytes.find(onto_name, 0, onto_name.len(), b"...")
+        if dots < onto_name.len() {
+            let a = s.resolve_commit(f, if dots == 0 { b"HEAD".to_vec() } else { onto_name[0..dots].to_vec() })?
+            let b = s.resolve_commit(f, if dots + 3 == onto_name.len() { b"HEAD".to_vec() } else { onto_name[dots + 3..onto_name.len()].to_vec() })?
+            let v = s.merge_bases(f, a, [b])?
+            if v.len() != 1 { fail bgit.fault(if keep { "'${t(up_word)}': need exactly one merge base with branch" } else { "'${t(onto_name)}': need exactly one merge base" }) }
+            onto = s.id_of(v[0])
+        } else { onto = s.id_of(s.resolve_commit(f, onto_name) catch { _ => fail bgit.fault("Does not point to a valid commit '${t(onto_name)}'") }) }
+    }
+    let x = bgit.merge.RebaseOptions {
+        rerere: either(o, "--rerere-autoupdate", "--no-rerere-autoupdate"),
+        merges, cousins, update_refs: either(o, "--update-refs", "--no-update-refs") ?? (q.bool(b"rebase.updaterefs")? ?? false),
+        autostash: either(o, "--autostash", "--no-autostash") ?? (q.bool(b"rebase.autostash")? ?? false),
+        ask: if either(o, "--no-verify", "--verify") ?? false { Option<Vec<u8>>.None } else { .Some(if root { b"--root".to_vec() } else { up_word.clone() }) },
+        sign: signing(p, o)?,
+        upstream, onto, onto_name, head, branch, shown, switch: to, interactive: o.has("-i"), force: o.has("-f") || o.has("--no-ff"), quiet: o.has("-q"), exec: o.all("-x"),
+        sign_off: o.has("--signoff"), strategy: o.get("-s"), xopts: o.all("-X"), reapply: either(o, "--reapply-cherry-picks", "--no-reapply-cherry-picks") ?? keep, squash_onto: squash,
+        reschedule: either(o, "--reschedule-failed-exec", "--no-reschedule-failed-exec") ?? (q.bool(b"rebase.reschedulefailedexec")? ?? false),
+    }
+    if x.sign_off { x.force = true }
+    if x.xopts.len() > 0 && x.strategy.is_none() { x.strategy = .Some(b"ort".to_vec()) }
+    if keep && x.reapply { x.upstream = .Some(onto) }
+    if either(o, "-k", "--no-keep-empty") == .Some(false) { x.keep_empty = false }
+    x.autosquash = either(o, "--autosquash", "--no-autosquash") ?? (q.bool(b"rebase.autosquash")? ?? false)
+    for e in x.exec { if std.bytes.find_byte(e, 0, e.len(), '\n') < e.len() { c.err.push_str("error: exec commands cannot contain newlines\n"); return 1 } }
+    x.empty = if x.interactive { .Stop } else if x.exec.len() > 0 { .Keep } else { .Drop }
+    if o.get("--empty") is .Some(e) { x.empty = if e.eq(b"drop") { .Drop } else if e.eq(b"keep") { .Keep } else if e.eq(b"ask") { .Stop } else { fail bgit.fault("unrecognized empty type '${t(e)}'; valid values are \"drop\", \"keep\", and \"ask\".") } }
+    x.stat = q.bool(b"rebase.stat")? ?? false
+    for g in o.got { if g.0 == "--stat" { x.stat = true } else if g.0 == "-n" || g.0 == "-q" { x.stat = false } }
+    if fork ?? false { x.limit = fork_point(mut s, f, p, up_word, head)? }
+    let k = begin(p)?
+    let r = try k.rebase(x)
+    let n = finish(mut c, p, move k, true, r)?
+    if n == 0 { 0 } else { 1 }
+}
+
+priv fn cousins_of(v: [u8]) -> bool fails { bgit.Fault } { if v.eq(b"rebase-cousins") { true } else if v.eq(b"no-rebase-cousins") { false } else { fail bgit.fault("Unknown rebase-merges mode: ${t(v)}") } }
+
+/// Where a branch left `upstream`, by the reflog of that ref: `git merge-base --fork-point`.
+priv fn fork_point(mut s: bgit.rev.Store, f: bgit.Files, p: Place, upstream: [u8], head: [u8; 20]) -> Option<[u8; 20]> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let refs = p.refs()?
+    let full: Option<Vec<u8>> = .None
+    for x in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        let n = std.bytes.of_str(x)
+        n.push_bytes(upstream)
+        if !bgit.refs.valid_name(n, true, false) { continue }
+        if (refs.id(n) catch { _ => .None }).is_some() { full = .Some(n); break }
+    }
+    let .Some(name) = full else { return .None }
+    let v: Vec<u32> = []
+    if refs.reflog(name)? is .Some(l) {
+        let at: u64 = 0
+        let first = true
+        while l.next(mut at) is .Some(e) {
+            for id in (if first { [e.old, e.new].to_vec() } else { [e.new].to_vec() }) {
+                if id == [0; 20] { continue }
+                let r = try s.commit(f, id)
+                if r is .Ok(n) { if !v.contains(n) { v.push(n) } }
+            }
+            first = false
+        }
+    }
+    if v.len() == 0 { if refs.id(name)? is .Some(id) { v.push(s.commit(f, id)?) } }
+    let h = s.commit(f, head)?
+    let b = s.merge_bases(f, h, v)?
+    if b.len() == 1 && v.contains(b[0]) { .Some(s.id_of(b[0])) } else { .None }
+}
+
+/// For commands that end a merge in another way: what was put aside before it goes on the list of stashes.
+fn keep_autostash(mut c: Cx, p: Place) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if !bgit.exists(bgit.join(p.repo.git_dir, "MERGE_AUTOSTASH")) || bgit.exists(bgit.join(p.repo.git_dir, "MERGE_HEAD")) { return }
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try { k.keep_autostash()?; 0 }
+    let _ = finish(mut c, p, move k, false, r)?
+}
+/// The end of the commit that concludes a merge: what was put aside before it comes back.
+fn autostash_after(mut c: Cx, p: Place) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if !bgit.exists(bgit.join(p.repo.git_dir, "MERGE_AUTOSTASH")) { return }
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try { k.apply_autostash()?; 0 }
+    let _ = finish(mut c, p, move k, false, r)?
+}
+/// fmt-merge-msg [-m TEXT] [--log[=N]|--no-log] [--into-name BRANCH] [-F FILE]
+fn fmt_merge_msg(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--log? --no-log --summary? --no-summary -m|--message: --into-name: -F|--file:")?
+    if o.words.len() > 0 { fail bad_usage("git fmt-merge-msg [-m <message>] [--log[=<n>] | --no-log] [--file <file>]") }
+    let p = Place.open(c)?
+    let x = bgit.merge.TitleOptions { into: o.get("--into-name"), log: bgit.merge.log_length(p.cfg)?, credit: true }
+    for g in o.got { if g.0 == "--log" || g.0 == "--summary" { x.log = if g.1.len() > 0 { natural(g.1)? } else { 20 } } else if g.0 == "--no-log" || g.0 == "--no-summary" { x.log = 0 } }
+    if o.get("-m") is .Some(m) { x.before = m; x.title = false }
+    let d = if o.get("-F") is .Some(f) { if f.eq(b"-") { stdin()? } else { bgit.read_file(c.path(f)) catch { e => fail bgit.fault_io("cannot open", f, e) } } } else { stdin()? }
+    // It only reads, so a bare repository will do; the folder stands for files that nothing looks at.
+    let k = begin_at(p, if p.repo.workdir.is_some() { p.worktree()? } else { bgit.write.Worktree.new(p.repo.git_dir, p.repo, p.settings()?) })?
+    let r: Result<i32, bgit.Fault> = try { c.out.push_bytes(k.title(d, x)?); 0 }
+    code_of(finish(mut c, p, move k, false, r)?)
+}
+
+/// Records how conflicts were resolved, as `git commit` does when it is through.
+fn rerere_after(mut c: Cx, p: Place) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if !(p.cfg.bool(b"rerere.enabled")? ?? bgit.exists(bgit.join(p.repo.common, "rr-cache"))) { return }
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try { k.rerere(.None)?; 0 }
+    let _ = finish(mut c, p, move k, false, r)?
+}
+/// rerere [--[no-]rerere-autoupdate] [clear | forget PATHSPEC... | diff | status | remaining | gc]
+fn rerere(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--rerere-autoupdate --no-rerere-autoupdate")?
+    let p = Place.open(c)?
+    let what = if o.words.len() > 0 { t(o.words[0]) } else { "" }
+    if what == "gc" { fail unsupported("rerere gc, use gc") }
+    if !["", "clear", "forget", "diff", "status", "remaining"].any({ x => x == what }) { fail bad_usage("git rerere [clear | forget <pathspec>... | diff | status | remaining | gc]") }
+    let near = o.words.clone()
+    if near.len() > 0 { let _ = near.remove(0) catch { _ => [] } }
+    if what == "forget" && near.len() == 0 { c.err.push_str("warning: 'git rerere forget' without paths is deprecated\n") }
+    let specs = p.specs(near, true)?
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try {
+        if what == "" { k.rerere(either(o, "--rerere-autoupdate", "--no-rerere-autoupdate"))? } else if what == "clear" { k.rerere_clear()? } else if what == "forget" { k.rerere_forget(mut specs)? } else if what == "diff" { k.rerere_diff()? } else {
+            for x in (if what == "status" { k.rerere_status()? } else { k.rerere_remaining()? }) { c.out.push_bytes(x); c.out.push_byte('\n') }
+        }
+        0
+    }
+    code_of(finish(mut c, p, move k, false, r)?)
+}
+
+/// cherry [-v] [--abbrev[=N]] [UPSTREAM [HEAD [LIMIT]]]
+fn cherry(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-v|--verbose --abbrev? --no-abbrev")?
+    if o.words.len() > 3 { fail bad_usage("git cherry [-v] [<upstream> [<head> [<limit>]]]") }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let words = o.words.clone()
+    if words.len() == 0 {
+        let r = p.refs()?
+        let h = r.resolve(b"HEAD")?
+        let up: Option<Vec<u8>> = if h.symbolic && bgit.starts(h.name, 0, b"refs/heads/") { bgit.worktree.upstream(p.cfg, h.name[11..h.name.len()])? } else { .None }
+        let .Some(x) = up else { c.err.push_str("Could not find a tracked remote branch, please specify <upstream> manually.\n"); return 129 }
+        words.push(x)
+    }
+    if words.len() == 1 { words.push(b"HEAD".to_vec()) }
+    let ids: Vec<[u8; 20]> = []
+    for w in [words[1].clone(), words[0].clone()] { ids.push(known_commit(mut s, f, w)?) }
+    if words.len() == 3 { ids.push(known_commit(mut s, f, words[2])?) }
+    let least: Option<u64> = if o.has("--abbrev") { let v = o.get("--abbrev") ?? []; if v.len() > 0 { Option<u64>.Some(natural(v)?) } else { Option<u64>.None } } else { Option<u64>.Some(0) }
+    for x in bgit.merge.cherry(mut s, f, ids[1], ids[0], if ids.len() == 3 { Option<[u8; 20]>.Some(ids[2]) } else { Option<[u8; 20]>.None })? {
+        c.out.push_str("${if x.1 { "-" } else { "+" }} ${s.short(f, x.0, least)?}")
+        if o.has("-v") {
+            let v = b" ".to_vec()
+            let k = s.load(f, x.0)?
+            let _ = bgit.pretty.subject(mut v, bgit.write.Commit.parse(s.cache.bytes(k).to_vec())?.message(), " ")
+            c.out.push_bytes(v)
+        }
+        c.out.push_byte('\n')
+    }
+    0
+}
+fn known_commit(mut s: bgit.rev.Store, f: bgit.Files, w: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } { let n = s.resolve_commit(f, w) catch { _ => fail bgit.fault("unknown commit ${t(w)}") }; s.id_of(n) }
+
+/// range-diff [--creation-factor=N] [-s] [--left-only|--right-only] (A..B C..D | BASE OLD NEW | OLD...NEW) [[--] PATH...]
+fn range_diff(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--creation-factor: --no-dual-color --dual-color --left-only --right-only -s|--no-patch -p|-u|--patch --no-notes --abbrev? $LOOKS")?
+    if o.has("--left-only") && o.has("--right-only") { c.err.push_str("error: options '--left-only' and '--right-only' cannot be used together\n"); return 255 }
+    let p = Place.open(c)?
+    known_settings(p.cfg)?
+    let look = patch_options(p.cfg, o, false)?
+    if look.colors.is_some() && (o.has("--color") || o.has("--dual-color")) { fail unsupported("range-diff with colours") }
+    look.colors = .None
+    if look.words.is_some() { fail unsupported("range-diff with --word-diff") }
+    let w = o.words
+    let n = o.dash ?? w.len()
+    // As git, which takes a range from a commit to itself for none.
+    let h = bgit.Files.new()
+    defer bgit.Files.close(move h)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut h, true)?
+    if (o.dash.is_none() || n == 2) && n > 1 { for x in w[0..2] { if is_range(x) && empty_range(g.expand(h, x)?) { fail bad_usage("not a commit range: '${t(x)}'") } } }
+    let ranges: Vec<Vec<u8>> = []
+    let used: u64 = 0
+    if (o.dash.is_none() || n == 2) && n > 1 && is_range(w[0]) && is_range(w[1]) { ranges = [w[0].clone(), w[1].clone()]; used = 2 } else if (o.dash.is_none() || n == 3) && n > 2 && !is_range(w[0]) {
+        ranges = [std.bytes.of_str("${t(w[0])}..${t(w[1])}"), std.bytes.of_str("${t(w[0])}..${t(w[2])}")]
+        used = 3
+    } else if (o.dash.is_none() || n == 1) && n > 0 && std.bytes.find(w[0], 0, w[0].len(), b"...") < w[0].len() {
+        let i = std.bytes.find(w[0], 0, w[0].len(), b"...")
+        let a = if i == 0 { "HEAD" } else { t(w[0][0..i]) }
+        let b = if i + 3 == w[0].len() { "HEAD" } else { t(w[0][i + 3..w[0].len()]) }
+        ranges = [std.bytes.of_str("$b..$a"), std.bytes.of_str("$a..$b")]
+        used = 1
+    } else { fail bad_usage("need two commit ranges") }
+    let logs: Vec<Vec<u8>> = []
+    for r in ranges {
+        let a = [std.bytes.of_str(x) for x in ["--no-color", "-p", "--no-merges", "--reverse", "--date-order", "--no-decorate", "--no-prefix", "--no-abbrev-commit", "--pretty=medium"]]
+        if o.has("--no-notes") { a.push(b"--no-notes".to_vec()) }
+        a.push(r.clone())
+        if w.len() > used { a.push(b"--".to_vec()); for i in used..w.len() { a.push(w[i].clone()) } }
+        let x = c.with(a)
+        let code = log(mut x)?
+        if code != 0 { c.err.push_bytes(x.err.view_of()); c.err.push_str("error: could not parse log for '${t(r)}'\n"); return 255 }
+        logs.push(x.out.view_of().to_vec())
+    }
+    let q = bgit.merge.RangeOptions { look, left_only: o.has("--left-only"), right_only: o.has("--right-only"), patch: !o.has("-s") }
+    if o.number("--creation-factor")? is .Some(x) { q.creation = x }
+    let v = bgit.merge.range_diff(logs[0], logs[1], q)?
+    let most: u64 = 1
+    for l in logs { let k: u64 = 0; let at: u64 = 0; while at < l.len() { if bgit.starts(l, at, b"commit ") { k += 1 }; at = std.bytes.find_byte(l, at, l.len(), '\n') + 1 }; most = std.num.max<u64>(most, k + 1) }
+    let wide = "$most".len()
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let least: Option<u64> = if o.get("--abbrev") is .Some(x) { if x.len() > 0 { Option<u64>.Some(natural(x)?) } else { Option<u64>.None } } else { Option<u64>.None }
+    let dashes = ""
+    for x in v {
+        let side: Vec<str> = []
+        for y in [x.left, x.right] { side.push(if y is .Some(z) { s.short(f, z.1, least)? } else { "" }) }
+        if dashes == "" { for _ in 0..(if x.left.is_some() { side[0] } else { side[1] }).len() { dashes.push("-") } }
+        let sign = if x.right.is_none() { "<" } else if x.left.is_none() { ">" } else if x.equal { "=" } else { "!" }
+        c.out.push_str("${number_of(x.left, wide)}:  ${if x.left.is_some() { side[0] } else { dashes }} $sign ${number_of(x.right, wide)}:  ${if x.right.is_some() { side[1] } else { dashes }}")
+        let one = if x.left is .Some(z) { z.1 } else if x.right is .Some(z) { z.1 } else { bgit.refs.ZERO }
+        let text = b" ".to_vec()
+        let k = s.load(f, one)?
+        let _ = bgit.pretty.subject(mut text, bgit.write.Commit.parse(s.cache.bytes(k).to_vec())?.message(), " ")
+        c.out.push_bytes(text)
+        c.out.push_byte('\n')
+        c.out.push_bytes(x.changes)
+    }
+    0
+}
+priv fn empty_range(v: Vec<bgit.rev.Tip>) -> bool { !v.any({ x => !x.exclude }) || v.any({ x => !x.exclude && v.any({ y => y.exclude && y.id == x.id }) }) }
+priv fn is_range(x: [u8]) -> bool { ["..", "^!", "^-"].any({ y => std.bytes.find(x, 0, x.len(), std.bytes.of_str(y)) < x.len() }) }
+priv fn number_of(x: Option<(u64, [u8; 20])>, wide: u64) -> str { let s = if x is .Some(y) { "${y.0}" } else { "-" }; while s.len() < wide { s = " $s" }; s }

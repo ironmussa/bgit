@@ -1,0 +1,164 @@
+/// Merging trees and commits without touching a worktree.
+namespace bgit.merge
+
+/// An index entry of a path in conflict; `stage` is 1 for the base, 2 for ours and 3 for theirs.
+pub struct Unmerged { pub path: Vec<u8>, pub mode: u32, pub id: [u8; 20], pub stage: u8 }
+/// The result of a merge. `tree` is always whole: conflicts are in its files, between markers. `messages` are in the order in which git shows them.
+pub struct Merged { pub clean: bool, pub tree: [u8; 20], pub conflicts: Vec<Unmerged>, pub messages: Vec<Message>, pub submodules: Vec<Stuck>, pub needed_limit: u64 }
+
+/// Merges the tree `theirs` into `ours`. The labels are those of ours, base and theirs, in the order of the trees `base`, `ours`, `theirs` if they were sides.
+pub fn Merger.merge_trees(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, base: [u8; 20], ours: [u8; 20], theirs: [u8; 20], labels: [Vec<u8>; 3]) -> Merged needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    m.begin()
+    m.branch = [labels[1].clone(), labels[0].clone(), labels[2].clone()]
+    let tree = m.three(mut s, f, mut w, base, ours, theirs)?
+    m.finish(tree)
+}
+
+/// Merges commits `ours` and `theirs` (their numbers in `s.commits`). Several merge bases are merged first, oldest first.
+pub fn Merger.merge_commits(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, ours: u32, theirs: u32, our_label: [u8], their_label: [u8]) -> Merged needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let bases = s.merge_bases(f, ours, [theirs])?
+    bases.reverse()
+    m.merge_on(mut s, f, mut w, bases, ours, theirs, our_label, their_label)?
+}
+/// The same with the merge bases given, the first to merge first; none stand for an empty base.
+pub fn Merger.merge_on(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, bases: Vec<u32>, ours: u32, theirs: u32, our_label: [u8], their_label: [u8]) -> Merged needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    m.begin()
+    let (base, label) = m.one_base(mut s, f, mut w, bases)?
+    m.branch = [label, our_label.to_vec(), their_label.to_vec()]
+    let tree = m.three(mut s, f, mut w, base, tree_of(s, ours), tree_of(s, theirs))?
+    m.finish(tree)
+}
+
+priv fn Merger.begin(mut m: Merger) {
+    m.messages = []
+    m.subs = []
+    m.depth = 0
+    m.needed = 0
+    m.trees = .None
+}
+priv fn Merger.finish(mut m: Merger, tree: [u8; 20]) -> Merged {
+    let all = std.mem.take(mut m.messages)
+    all.sort_by({ a, b => std.bytes.cmp(a.paths[0], b.paths[0]) })
+    let list = std.mem.take(mut m.conflicts)
+    list.sort_by({ a, b => match std.bytes.cmp(a.path, b.path) { .Equal => a.stage.cmp(b.stage), x => x } })
+    let subs = std.mem.take(mut m.subs)
+    subs.sort_by({ a, b => std.bytes.cmp(a.path, b.path) })
+    Merged { clean: m.clean, tree, conflicts: list, messages: all, submodules: subs, needed_limit: m.needed }
+}
+
+priv fn tree_of(s: bgit.rev.Store, n: u32) -> [u8; 20] { s.commits.all[n.to_u64()].tree }
+
+/// The tree to take as base, and its label. Several bases are merged one after the other; what conflicts there is no conflict of the result.
+priv fn Merger.one_base(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, bases: Vec<u32>) -> ([u8; 20], Vec<u8>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if bases.len() == 0 { return (bgit.write.EMPTY_TREE, b"empty tree".to_vec()) }
+    if bases.len() == 1 { return (tree_of(s, bases[0]), std.bytes.of_str(s.short(f, s.id_of(bases[0]), .None)?)) }
+    if m.depth > 100 { fail bgit.fault("too many levels of merge bases") }
+    let sum = bases[0]
+    m.depth += 1
+    for next in bases[1..bases.len()] {
+        let below = s.merge_bases(f, sum, [next])?
+        below.reverse()
+        let (base, label) = m.one_base(mut s, f, mut w, below)?
+        m.branch = [label, b"Temporary merge branch 1".to_vec(), b"Temporary merge branch 2".to_vec()]
+        let tree = m.three(mut s, f, mut w, base, tree_of(s, sum), tree_of(s, next))?
+        sum = s.virtual_commit(tree, [sum, next])
+    }
+    m.depth -= 1
+    (tree_of(s, sum), b"merged common ancestors".to_vec())
+}
+
+/// One merge of three trees with the labels in `m.branch`: the tree. Conflicts and messages stay in `m`.
+priv fn Merger.three(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, base: [u8; 20], ours: [u8; 20], theirs: [u8; 20]) -> [u8; 20] needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    m.reset()
+    if ours == theirs || base == theirs { return ours }
+    if base == ours { return theirs }
+    m.roots = [Ver { mode: bgit.DIR, id: base }, Ver { mode: bgit.DIR, id: ours }, Ver { mode: bgit.DIR, id: theirs }]
+    m.walk_folder(mut s, f, TOP, m.roots, true)?
+    if m.o.renormalize.is_some() { m.o.rules.merged = m.attributes(mut s, f)? }
+    let votes = m.find_moves(mut s, f)?
+    m.follow_folders(mut s, f, votes)?
+    m.join_moves(mut s, f, mut w)?
+    m.settle(mut s, f, mut w)?
+    m.write_folders(mut s, f, mut w)?
+}
+
+/// The `.gitattributes` at the top that tell how to normalise if the worktree has none. Which version git takes was found by trying: that of the side that
+/// changed it, or what there was before if it is gone or both changed it, or theirs if both are new. One that only our side added does not count.
+priv fn Merger.attributes(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = m.names.child(TOP, b".gitattributes")
+    let (o, a, b) = (leaf(m.at(mut s, f, p, 0)?), leaf(m.at(mut s, f, p, 1)?), leaf(m.at(mut s, f, p, 2)?))
+    let v = if o.mode == 0 { b } else if o == a { b } else if o == b { a } else { o }
+    if v.mode == 0 { v = o }
+    if !regular(v.mode) { return .None }
+    .Some(blob(mut s, f, v)?)
+}
+
+/// Writes the folders with edits, those within others first, and returns the top one.
+priv fn Merger.write_folders(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let i = m.last_edit.len()
+    while i > 0 {
+        i -= 1
+        if m.last_edit[i] == 0 { continue }
+        let dir = i.to_u32()
+        let v = m.write_folder(mut s, f, mut w, dir)?
+        if dir == TOP { return v.id }
+        if m.is_no_folder(dir) { continue }
+        m.edit(dir, v)
+    }
+    m.roots[1].id
+}
+/// Whether `path` is known, but no tree has a folder there. As in git, nothing gets below it then, see `decide`, unless its file went elsewhere.
+priv fn Merger.is_no_folder(m: Merger, path: u32) -> bool {
+    let .Some(i) = m.find(path) else { return false }
+    let w = m.recs[i].was
+    if !is_dir(w[0]) && !is_dir(w[1]) && !is_dir(w[2]) && (m.recs[i].clash || (m.recs[i].to[1] == NO_REC && m.recs[i].to[2] == NO_REC)) { return true }
+    // Else only if a file was put there.
+    let up = m.names.folder(path).to_u64()
+    let k = if up < m.last_edit.len() { m.last_edit[up] } else { 0 }
+    while k != 0 { let e = m.edits[k.to_u64() - 1]; if e.path == path && is_file(e.v) { return true }; k = e.next }
+    false
+}
+/// The tree of a folder before its edits: that of our side, unless a folder around it was taken from theirs.
+priv fn Merger.basis(m: Merger, mut s: bgit.rev.Store, f: bgit.Files, dir: u32) -> Ver needs { std.os.Libc } fails { bgit.Fault } {
+    let p = dir
+    let side: u64 = 1
+    while p != TOP { if m.find(p) is .Some(i) { if m.recs[i].basis == 2 { side = 2; break } }; p = m.names.folder(p) }
+    m.at(mut s, f, dir, side)?
+}
+priv fn put_entry(mut out: Vec<u8>, mode: u32, name: [u8], id: [u8; 20]) {
+    if mode == GHOST { out.push('0') } else if mode == bgit.DIR { out.push_bytes(b"40000") } else { out.push_bytes(std.bytes.of_str(bgit.write.show_mode(mode))) }
+    out.push(' ')
+    out.push_bytes(name)
+    out.push(0)
+    out.push_bytes(id)
+}
+priv fn Merger.write_folder(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, dir: u32) -> Ver needs { std.os.Libc } fails { bgit.Fault } {
+    let v = m.basis(mut s, f, dir)?
+    let d = load_tree(mut s, f, v)?
+    // For each name the last edit counts, but one with something before one with nothing.
+    let last: Map<u32, Ver> = Map.new()
+    let k = m.last_edit[dir.to_u64()]
+    while k != 0 {
+        let e = m.edits[k.to_u64() - 1]
+        let old = last.lookup(e.path) ?? NOTHING
+        if old.mode == 0 { last.insert(e.path, e.v) }
+        k = e.next
+    }
+    let new: Vec<(u32, Ver)> = []
+    for p in last.keys_view() { if last.lookup(p) is .Some(x) { if x.mode != 0 { new.push((p, x)) } } }
+    new.sort_by({ a, b => tree_order(m.names.name(a.0), is_dir(a.1), m.names.name(b.0), is_dir(b.1)) })
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len() + 64)
+    let j: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let e = entry_at(d, at)?
+        let name: [u8] = d[e.name..e.end]
+        while j < new.len() && tree_order(m.names.name(new[j].0), is_dir(new[j].1), name, e.mode == bgit.DIR) != .Greater { put_entry(mut out, new[j].1.mode, m.names.name(new[j].0), new[j].1.id); j += 1 }
+        if !last.contains(m.names.child(dir, name)) { out.push_bytes(d[at..e.next]) }
+        at = e.next
+    }
+    while j < new.len() { put_entry(mut out, new[j].1.mode, m.names.name(new[j].0), new[j].1.id); j += 1 }
+    if out.len() == 0 { return if dir == TOP { Ver { mode: bgit.DIR, id: w.write(bgit.TREE, out)? } } else { NOTHING } }
+    if v.mode != 0 && std.bytes.eq(out, d) { return v }
+    Ver { mode: bgit.DIR, id: w.write(bgit.TREE, out)? }
+}

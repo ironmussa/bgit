@@ -1,0 +1,393 @@
+/// Finding a path in the tree of a commit, and gix's rename detection for one added file.
+/// Twin of rust/src/trees.rs.
+namespace bgit.blame
+
+pub const DIR: u32 = 0x4000
+const LINK: u32 = 0xa000
+const MODULE: u32 = 0xe000
+
+@derive(Copy)
+struct Entry { mode: u32, name: u64, end: u64 }
+
+/// Reads the entry at `from`; the next one starts at `end + 21`.
+@overflow(wrap)
+priv fn entry(d: [u8], from: u64) -> Entry fails { bgit.Fault } {
+    let mode: u32 = 0
+    let p = from
+    while p < d.len() && d[p] != ' ' {
+        if d[p] < '0' || d[p] > '7' || p - from > 6 { fail bgit.fault("bad tree") }
+        mode = (mode << 3) | (d[p] - '0').to_u32()
+        p += 1
+    }
+    if p == from || p >= d.len() { fail bgit.fault("bad tree") }
+    let end = std.bytes.find_byte(d, p, d.len(), 0)
+    if end + 21 > d.len() { fail bgit.fault("bad tree") }
+    Entry { mode, name: p + 1, end }
+}
+
+@derive(Copy)
+pub struct Found { mode: u32, id: [u8; 20] }
+
+/// Git's order of tree entries: a directory sorts as if its name ended in a slash.
+@overflow(wrap)
+priv fn order(a: [u8], a_mode: u32, b: [u8], b_mode: u32) -> Ordering {
+    let k = std.num.min<u64>(a.len(), b.len())
+    let c = std.bytes.cmp(a[0..k], b[0..k])
+    if c != .Equal { return c }
+    let x: i32 = if a.len() > k { a[k].to_i32() } else if a_mode == DIR { 47 } else { -1 }
+    let y: i32 = if b.len() > k { b[k].to_i32() } else if b_mode == DIR { 47 } else { -1 }
+    x.cmp(y)
+}
+
+/// A tree that held one part of a path, up to the entry for it, to find the entry in similar trees.
+struct Sample { data: Vec<u8>, starts: Vec<u32>, found: Found }
+
+/// The mode and id of entry `name` of the tree `d`. Skips what is equal in the sample. Entry borders stay certain, as
+/// both trees are walked from one common border to the next.
+@overflow(wrap)
+priv fn Sample.find(mut s: Sample, d: [u8], name: [u8]) -> Option<Found> fails { bgit.Fault } {
+    let q: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    for _ in 0..12 {
+        if s.starts.is_empty() { break }
+        let run = std.bytes.common_prefix_len(s.data[q..s.data.len()], d[n..d.len()])
+        if q + run == s.data.len() { return .Some(s.found) }
+        i += bgit.diff.count_upto(s.starts, i, q + run) - 1
+        let start = s.starts[i].to_u64()
+        n += start - q
+        q = start
+        if n >= d.len() { break }
+        let x = entry(s.data, q)?
+        let y = entry(d, n)?
+        let o = order(s.data[x.name..x.end], x.mode, d[y.name..y.end], y.mode)
+        if o != .Less {
+            if d[y.name..y.end].eq(name) { return .Some(Found { mode: y.mode, id: bgit.to_id(d, y.end + 1) }) }
+            n = y.end + 21
+        }
+        if o != .Greater {
+            i += 1
+            if i == s.starts.len() { break }
+            q = s.starts[i].to_u64()
+        }
+    }
+    // Too different, or the entry is gone: look at all entries, and take this tree as the sample.
+    s.starts.clear()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), 0)
+        if end + 21 > d.len() { fail bgit.fault("bad tree") }
+        s.starts.push(at.to_u32())
+        if end - at > name.len() && d[end - name.len()..end].eq(name) {
+            let x = entry(d, at)?
+            if x.end - x.name == name.len() {
+                s.data.clear()
+                s.data.push_bytes(d[0..end + 21])
+                s.found = Found { mode: x.mode, id: bgit.to_id(d, end + 1) }
+                return .Some(s.found)
+            }
+        }
+        at = end + 21
+    }
+    s.starts.clear()
+    .None
+}
+
+/// What a part of a path was in the tree `tree`: 1 for found, 2 for missing.
+@derive(Copy)
+struct Memo { tree: [u8; 20], state: u8, found: Found }
+struct Path { parts: Vec<Vec<u8>>, samples: Vec<Sample>, memo: Vec<Memo> }
+
+/// Path lookups, remembering what each part of a path was in recently seen trees.
+pub struct Trees { cache: bgit.Cache, names: Vec<Vec<u8>>, paths: Vec<Path> }
+const MEMO: u64 = 64
+const NOTHING: Found = Found { mode: 0, id: [0; 20] }
+
+pub fn Trees.new(file: [u8]) -> Trees {
+    let t = Trees { cache: bgit.Cache.new(9, 100663296), names: [], paths: [] }
+    let _ = add(mut t, file)
+    t
+}
+priv fn add(mut t: Trees, path: [u8]) -> u32 {
+    let parts: Vec<Vec<u8>> = []
+    let samples: Vec<Sample> = []
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        parts.push(path[at..end].to_vec())
+        samples.push(Sample { data: [], starts: [], found: NOTHING })
+        if end == path.len() { break }
+        at = end + 1
+    }
+    let memo = Vec.filled<Memo>(parts.len() * MEMO, Memo { tree: [0; 20], state: 0, found: NOTHING })
+    t.names.push(path.to_vec())
+    t.paths.push(Path { parts, samples, memo })
+    t.names.len().to_u32() - 1
+}
+/// The number of a rename source. 0 is the blamed file under its own name, which is never the result here.
+pub fn Trees.name(mut t: Trees, path: [u8]) -> u32 {
+    for i in 1..t.names.len() { if t.names[i].view_of().eq(path) { return i.to_u32() } }
+    add(mut t, path)
+}
+pub fn Trees.lookup(mut t: Trees, mut o: bgit.Odb, f: bgit.Files, root: [u8; 20], name: u32) -> Option<Found> needs { std.os.Libc } fails { bgit.Fault } {
+    let tree = root
+    let p = name.to_u64()
+    let n = t.paths[p].parts.len()
+    for k in 0..n {
+        let m = k * MEMO + tree[0].to_u64() % MEMO
+        if t.paths[p].memo[m].state == 0 || !t.paths[p].memo[m].tree.eq(tree) {
+            let h = o.need(f, tree, 0)?
+            let s = o.load(f, mut t.cache, h, bgit.TREE, bgit.NOPIN)?
+            let path = std.mem.replace(mut t.paths[p].parts[k], [])
+            let r = t.paths[p].samples[k].find(t.cache.bytes(s), path)?
+            t.paths[p].parts[k] = move path
+            t.paths[p].memo[m] = match r { .Some(x) => Memo { tree, state: 1, found: x }, .None => Memo { tree, state: 2, found: NOTHING } }
+        }
+        let x = t.paths[p].memo[m]
+        if x.state == 2 { return .None }
+        if k + 1 == n { return .Some(x.found) }
+        if x.found.mode != DIR { return .None }
+        tree = x.found.id
+    }
+    .None
+}
+
+/// An added or deleted file, with what is known about its content.
+struct Item { id: [u8; 20], path: Vec<u8>, mode: u32, added: bool, size: u64, spans: Vec<Span>, signed: bool }
+/// How many bytes of a file are in pieces with hash `hash`.
+@derive(Copy, Eq, Ord)
+struct Span { hash: u32, count: u32 }
+
+const UNKNOWN: u64 = 0xffffffffffffffff
+const MAX_SCORE: u64 = 60000
+const RENAME: u64 = 30000
+const BASENAME: u64 = 45000
+const EMPTY_BLOB: [u8; 20] = [0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2, 0xe4, 0x8c, 0x53, 0x91]
+
+@inline @overflow(wrap)
+priv fn add_span(mut counts: Vec<u32>, mut spans: Vec<Span>, a: u32, b: u32, n: u32) {
+    let h = (a + b * 0x61) % 107927
+    if counts[h.to_u64()] == 0 { spans.push(Span { hash: h, count: 0 }) }
+    counts[h.to_u64()] += n
+}
+/// Git's order-independent signature of a content (`diffcore-delta.c`).
+@overflow(wrap)
+priv fn sign(d: [u8], binary: bool, mut counts: Vec<u32>) -> Vec<Span> {
+    if counts.is_empty() { counts = Vec.filled<u32>(107927, 0) }
+    let spans: Vec<Span> = []
+    let a: u32 = 0
+    let b: u32 = 0
+    let n: u32 = 0
+    for i in 0..d.len() {
+        let c = d[i]
+        if !binary && c == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { continue }
+        let old = a
+        a = ((a << 7) ^ (b >> 25)) + c.to_u32()
+        b = (b << 7) ^ (old >> 25)
+        n += 1
+        if n == 64 || c == '\n' { add_span(mut counts, mut spans, a, b, n); a = 0; b = 0; n = 0 }
+    }
+    if n != 0 { add_span(mut counts, mut spans, a, b, n) }
+    for i in 0..spans.len() { let h = spans[i].hash.to_u64(); spans[i].count = counts[h]; counts[h] = 0 }
+    spans.sort_unstable()
+    spans
+}
+priv fn similarity(a: Item, b: Item) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let same: u64 = 0
+    while i < a.spans.len() && j < b.spans.len() {
+        let x = a.spans[i]
+        let y = b.spans[j]
+        if x.hash == y.hash { same += std.num.min<u32>(x.count, y.count).to_u64(); i += 1; j += 1 } else if x.hash < y.hash { i += 1 } else { j += 1 }
+    }
+    same * MAX_SCORE / std.num.max<u64>(a.size, b.size)
+}
+
+priv fn base_of(p: [u8]) -> [u8] {
+    let i = p.len()
+    while i > 0 && p[i - 1] != '/' { i -= 1 }
+    p[i..p.len()]
+}
+priv fn is_blob(mode: u32) -> bool { mode != LINK && mode != MODULE && mode != DIR }
+priv fn alike(a: u32, b: u32) -> bool { if is_blob(a) { is_blob(b) } else { a == b } }
+
+priv fn tree_copy(mut t: Trees, mut o: bgit.Odb, f: bgit.Files, id: Option<[u8; 20]>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(x) = id else { return [] }
+    let h = o.need(f, x, 0)?
+    let s = o.load(f, mut t.cache, h, bgit.TREE, bgit.NOPIN)?
+    t.cache.bytes(s).to_vec()
+}
+priv fn below(prefix: [u8], name: [u8]) -> Vec<u8> {
+    let p = prefix.to_vec()
+    if p.len() > 0 { p.push('/') }
+    p.push_bytes(name)
+    p
+}
+/// Collects the files that only one of the trees has.
+priv fn collect(mut t: Trees, mut o: bgit.Odb, f: bgit.Files, old: Option<[u8; 20]>, new: Option<[u8; 20]>, prefix: [u8], mut out: Vec<Item>) needs { std.os.Libc } fails { bgit.Fault } {
+    let a = tree_copy(mut t, mut o, f, old)?
+    let b = tree_copy(mut t, mut o, f, new)?
+    let i: u64 = 0
+    let j: u64 = 0
+    let none = Entry { mode: 0, name: 0, end: 0 }
+    while i < a.len() || j < b.len() {
+        let x = if i < a.len() { entry(a, i)? } else { none }
+        let y = if j < b.len() { entry(b, j)? } else { none }
+        let r: Ordering = if i >= a.len() { .Greater } else if j >= b.len() { .Less } else { order(a[x.name..x.end], x.mode, b[y.name..y.end], y.mode) }
+        if r != .Greater { i = x.end + 21 }
+        if r != .Less { j = y.end + 21 }
+        if r == .Equal {
+            // `a` and `a/` compare unequal unless a file name contains a slash.
+            if (x.mode == DIR) != (y.mode == DIR) { fail bgit.fault("bad tree") }
+            let p = bgit.to_id(a, x.end + 1)
+            let q = bgit.to_id(b, y.end + 1)
+            if x.mode == DIR && !p.eq(q) { collect(mut t, mut o, f, .Some(p), .Some(q), below(prefix, a[x.name..x.end]), mut out)? }
+            continue
+        }
+        let added = r == .Greater
+        let e = if added { y } else { x }
+        let id = if added { bgit.to_id(b, e.end + 1) } else { bgit.to_id(a, e.end + 1) }
+        let path = if added { below(prefix, b[e.name..e.end]) } else { below(prefix, a[e.name..e.end]) }
+        if e.mode == DIR { if added { collect(mut t, mut o, f, .None, .Some(id), path, mut out)? } else { collect(mut t, mut o, f, .Some(id), .None, path, mut out)? } } else {
+            out.push(Item { id, path, mode: e.mode, added, size: UNKNOWN, spans: [], signed: false })
+        }
+    }
+}
+
+/// The similarity of two files, or -1 for none.
+priv fn score(mut t: Trees, mut o: bgit.Odb, f: bgit.Files, mut at: Attrs, mut counts: Vec<u32>, mut items: Vec<Item>, src: u64, dst: u64, least: u64) -> i64 needs { std.os.Libc } fails { bgit.Fault } {
+    if !is_blob(items[src].mode) || !is_blob(items[dst].mode) { return -1 }
+    for i in [src, dst] { if items[i].size == UNKNOWN { let h = o.need(f, items[i].id, 0)?; items[i].size = o.size(f, mut t.cache, h)? } }
+    let a = items[src].size
+    let b = items[dst].size
+    if a == 0 || b == 0 { return -1 }
+    let big = std.num.max<u64>(a, b)
+    if big * (MAX_SCORE - least) < (big - std.num.min<u64>(a, b)) * MAX_SCORE { return -1 }
+    for i in [src, dst] {
+        if items[i].signed { continue }
+        let h = o.need(f, items[i].id, 0)?
+        let known = at.binary(mut o, f, mut t, items[i].path, .Renames)?
+        let s = o.load(f, mut t.cache, h, bgit.BLOB, bgit.NOPIN)?
+        let binary = match known { .Some(b) => b, .None => sniff(t.cache.bytes(s)) }
+        items[i].spans = sign(t.cache.bytes(s), binary, mut counts)
+        items[i].signed = true
+    }
+    similarity(items[src], items[dst]).to_i64()
+}
+pub fn sniff(d: [u8]) -> bool { let n = std.num.min<u64>(d.len(), 8000); std.bytes.find_byte(d, 0, n, 0) < n }
+
+@derive(Copy)
+struct Pair { src: u64, dst: u64, score: u64, name: bool, eligible: bool }
+/// gix's order of candidates; 0 is for an empty slot.
+priv fn rank(p: Pair) -> u64 { if p.src == UNKNOWN { 0 } else { 1 + (if p.eligible { 1000000u64 } else { 0u64 }) + p.score * 2 + (if p.name { 1u64 } else { 0u64 }) } }
+
+pub struct Source { path: Vec<u8>, id: [u8; 20] }
+priv fn source_of(i: Item) -> Option<Source> { .Some(Source { path: i.path.clone(), id: i.id }) }
+
+priv fn same_base(items: Vec<Item>, a: u64, b: u64) -> bool { base_of(items[a].path).eq(base_of(items[b].path)) }
+/// The only item of `list` with the file name of item `i`.
+priv fn is_only(items: Vec<Item>, list: Vec<u64>, i: u64) -> Option<u64> {
+    let r: Option<u64> = .None
+    for k in list { if same_base(items, k, i) { if r.is_some() { return .None }; r = .Some(k) } }
+    r
+}
+
+/// Where the file at `path`, added between the trees `old` and `new`, came from.
+/// Follows gix's `rewrites::Tracker` without copies, but stops as soon as the result for `path` is certain.
+pub fn rename_source(mut t: Trees, mut o: bgit.Odb, f: bgit.Files, mut at: Attrs, old: [u8; 20], new: [u8; 20], path: [u8]) -> Option<Source> needs { std.os.Libc } fails { bgit.Fault } {
+    let found: Vec<Item> = []
+    collect(mut t, mut o, f, .Some(old), .Some(new), b"", mut found)?
+    let items: Vec<Item> = []
+    for i in move found { if !i.id.eq(EMPTY_BLOB) { items.push(move i) } }
+    items.sort_by { (a: Item, b: Item) -> Ordering =>
+        let c = std.bytes.cmp(a.id, b.id)
+        if c != .Equal { c } else {
+            let d = std.bytes.cmp(a.path, b.path)
+            if d != .Equal { d } else if a.added != b.added { if b.added { .Less } else { .Greater } } else { a.mode.cmp(b.mode) }
+        }
+    }
+    let n = items.len()
+    let want = n
+    for i in 0..n { if items[i].added && items[i].path.view_of().eq(path) { want = i; break } }
+    if want == n { return .None }
+    let used = Vec.filled<bool>(n, false)
+    let done = Vec.filled<bool>(n, false)
+    let dsts: Vec<u64> = []
+    for i in 0..n { if items[i].added { dsts.push(i) } }
+    dsts.sort_by { (a: u64, b: u64) -> Ordering => std.bytes.cmp(items[a].path, items[b].path) }
+    // bgit.Files with the same content: an equal file name wins, then the first path.
+    for d in dsts {
+        let s = d
+        while s > 0 && items[s - 1].id.eq(items[d].id) { s -= 1 }
+        let best = n
+        let checked: u64 = 0
+        while s < n && items[s].id.eq(items[d].id) {
+            if !items[s].added && !used[s] && alike(items[s].mode, items[d].mode) {
+                let same = same_base(items, s, d)
+                if best == n || same { best = s }
+                checked += 1
+                if same || checked == 100 { break }
+            }
+            s += 1
+        }
+        if best < n {
+            if d == want { return source_of(items[best]) }
+            used[best] = true
+            done[d] = true
+        }
+    }
+    let srcs: Vec<u64> = []
+    for i in 0..n { if !items[i].added && !used[i] { srcs.push(i) } }
+    srcs.sort_by { (a: u64, b: u64) -> Ordering => std.bytes.cmp(items[a].path, items[b].path) }
+    let left: Vec<u64> = []
+    for d in dsts { if !done[d] { left.push(d) } }
+    // Nothing similar enough is left for this file: the other pairs do not matter.
+    let counts: Vec<u32> = []
+    let any = false
+    for s in srcs { if score(mut t, mut o, f, mut at, mut counts, mut items, s, want, RENAME)? >= RENAME.to_i64() { any = true; break } }
+    if !any { return .None }
+    // Unique equal file names. The order does not matter, so take the wanted file first.
+    if is_only(items, left, want).is_some() {
+        if is_only(items, srcs, want) is .Some(s) { if score(mut t, mut o, f, mut at, mut counts, mut items, s, want, BASENAME)? >= BASENAME.to_i64() { return source_of(items[s]) } }
+    }
+    let names: Map<Vec<u8>, [u64; 4]> = Map.new()
+    for side in 0u64..2 {
+        for i in if side == 0 { srcs.view_of() } else { left.view_of() } {
+            let key = base_of(items[i].path).to_vec()
+            let e = names.lookup(key) ?? [0, 0, 0, 0]
+            e[side * 2] += 1
+            e[side * 2 + 1] = i
+            names.insert(move key, e)
+        }
+    }
+    for s in srcs {
+        let .Some(e) = names.lookup(base_of(items[s].path).to_vec()) else { continue }
+        if e[0] != 1 || e[2] != 1 || e[3] == want { continue }
+        if score(mut t, mut o, f, mut at, mut counts, mut items, s, e[3], BASENAME)? >= BASENAME.to_i64() { used[s] = true; done[e[3]] = true }
+    }
+    srcs.retain { s => !used[s] }
+    left.retain { d => !done[d] }
+    if srcs.len() * left.len() > 1000000 { return .None }
+    let matrix: Vec<Pair> = []
+    let empty = Pair { src: UNKNOWN, dst: 0, score: 0, name: false, eligible: false }
+    for dst in left {
+        let best: [Pair; 4] = [empty; 4]
+        for src in srcs {
+            let s = score(mut t, mut o, f, mut at, mut counts, mut items, src, dst, RENAME)?
+            let p = Pair { src, dst, score: if s < 0 { 0 } else { s.to_u64() }, eligible: s >= RENAME.to_i64(), name: same_base(items, src, dst) }
+            let worst: u64 = 0
+            for i in 1u64..4 { if rank(best[i]) < rank(best[worst]) { worst = i } }
+            if rank(p) > rank(best[worst]) { best[worst] = p }
+        }
+        for p in best { if p.eligible { matrix.push(p) } }
+    }
+    matrix.sort_by { (a: Pair, b: Pair) -> Ordering => rank(b).cmp(rank(a)) }
+    for p in matrix {
+        if used[p.src] || done[p.dst] { continue }
+        if p.dst == want { return source_of(items[p.src]) }
+        used[p.src] = true
+        done[p.dst] = true
+    }
+    .None
+}

@@ -1,0 +1,305 @@
+/// `.gitattributes`: reading, and finding the attributes of a path. `conversion` is the fast way to those that change content.
+namespace bgit.attr
+
+/// 0 undecided, 1 set, 2 unset, 3 unspecified, 4 a value in the text of `file`.
+@derive(Copy)
+pub struct Val { kind: u8, file: u64, at: u64, len: u64 }
+
+const TEXT: u64 = 0
+const EOL: u64 = 1
+const CRLF: u64 = 2
+const IDENT: u64 = 3
+const FILTER: u64 = 4
+const ENCODING: u64 = 5
+const OTHER: u64 = 6
+
+/// One assignment; `which` is the attribute, or `OTHER` for another name, which may be a macro.
+@derive(Copy)
+priv struct Assign { which: u64, name: u64, nlen: u64, kind: u8, at: u64, len: u64 }
+@derive(Copy)
+priv struct Line { pat: Pat, from: u64, to: u64 }
+
+/// The rules of one file. `text` keeps their bytes.
+/// `names` has the places of all attribute names in it, macros included, in the order in which git gets to know them.
+pub struct AttrFile { text: Vec<u8>, lines: Vec<Line>, macros: Vec<Line>, sets: Vec<Assign>, names: Vec<(u64, u64)> }
+
+/// An attribute file that applies to a path, and the length of its directory.
+@derive(Copy)
+pub struct Layer { file: u64, base: u64 }
+
+priv fn space(c: u8) -> bool { c == ' ' || c == 9 || c == 13 || c == 10 }
+
+priv fn which(n: [u8]) -> u64 {
+    if std.bytes.eq(n, "text") { TEXT } else if std.bytes.eq(n, "eol") { EOL } else if std.bytes.eq(n, "crlf") { CRLF } else if std.bytes.eq(n, "ident") { IDENT }
+    else if std.bytes.eq(n, "filter") { FILTER } else if std.bytes.eq(n, "working-tree-encoding") { ENCODING } else { OTHER }
+}
+
+pub fn AttrFile.parse(move d: Vec<u8>, allow_macros: bool) -> AttrFile {
+    let lines: Vec<Line> = []
+    let macros: Vec<Line> = []
+    let sets: Vec<Assign> = []
+    let names: Vec<(u64, u64)> = []
+    // Quoted patterns are decoded after the end of the file's text.
+    let tail: Vec<u8> = []
+    let at: u64 = if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { 3 } else { 0 }
+    if d.len() >= 104857600 { return AttrFile { text: d, lines, macros, sets, names } }
+    while at < d.len() {
+        let i = at
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        at = end + 1
+        if end - i >= 2048 { continue }
+        while i < end && space(d[i]) { i += 1 }
+        if i == end || d[i] == '#' { continue }
+        let is_macro = false
+        let pat = Pat { at: 0, len: 0, plain: 0, flags: 0 }
+        let done = false
+        if d[i] == '"' {
+            let start = tail.len()
+            if unquote(d[0..end], i, mut tail) is .Some(e) {
+                pat = pattern(tail, start, tail.len())
+                pat.at += d.len().to_u32()
+                i = e
+                done = true
+            } else { tail.truncate(start) }
+        }
+        if !done {
+            let s = i
+            while i < end && !space(d[i]) { i += 1 }
+            if i - s > 6 && std.bytes.starts_with(d[s..end], "[attr]") {
+                if !allow_macros { continue }
+                is_macro = true
+                pat = Pat { at: s.to_u32() + 6, len: (i - s - 6).to_u32(), plain: 0, flags: 0 }
+            } else { pat = pattern(d, s, i) }
+        }
+        if pat.flags & NEG != 0 { continue }
+        let from = sets.len()
+        let good = true
+        loop {
+            while i < end && space(d[i]) { i += 1 }
+            if i == end { break }
+            let a = i
+            while i < end && !space(d[i]) { i += 1 }
+            let kind: u8 = 1
+            if d[a] == '-' { kind = 2; a += 1 } else if d[a] == '!' { kind = 3; a += 1 }
+            let e = std.bytes.find_byte(d, a, i, '=')
+            let s = Assign { which: which(d[a..e]), name: a, nlen: e - a, kind, at: 0, len: 0 }
+            if kind == 1 && e < i { s.kind = 4; s.at = e + 1; s.len = i - e - 1 }
+            if !name_ok(d[a..e]) { good = false; break }
+            sets.push(s)
+        }
+        // Like git, a line with a bad name counts for nothing.
+        if is_macro && !name_ok(d[pat.at.to_u64()..pat.at.to_u64() + pat.len.to_u64()]) { good = false }
+        if !good { sets.truncate(from); continue }
+        if is_macro { names.push((pat.at.to_u64(), pat.len.to_u64())) }
+        for k in from..sets.len() { names.push((sets[k].name, sets[k].nlen)) }
+        let l = Line { pat, from, to: sets.len() }
+        if is_macro { macros.push(l) } else { lines.push(l) }
+    }
+    d.push_bytes(tail)
+    AttrFile { text: d, lines, macros, sets, names }
+}
+
+/// Whether git takes `n` for the name of an attribute.
+pub fn name_ok(n: [u8]) -> bool {
+    if n.len() == 0 || n[0] == '-' { return false }
+    for c in n { if !(c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }
+    true
+}
+
+/// Decodes a C-quoted string at `at` into `o` and returns the position after it.
+pub fn unquote(d: [u8], at: u64, mut o: Vec<u8>) -> Option<u64> {
+    let i = at + 1
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == '"' { return .Some(i) }
+        if c != '\\' { o.push(c); continue }
+        if i >= d.len() { return .None }
+        let e = d[i]
+        i += 1
+        if e >= '0' && e <= '3' {
+            if i + 2 > d.len() || d[i] < '0' || d[i] > '7' || d[i + 1] < '0' || d[i + 1] > '7' { return .None }
+            o.push(((e - '0') << 6) | ((d[i] - '0') << 3) | (d[i + 1] - '0'))
+            i += 2
+            continue
+        }
+        o.push(if e == 'a' { 7 } else if e == 'b' { 8 } else if e == 'f' { 12 } else if e == 'n' { 10 } else if e == 'r' { 13 } else if e == 't' { 9 } else if e == 'v' { 11 } else if e == '\\' || e == '"' { e } else { return .None })
+    }
+    .None
+}
+
+/// The attributes of `path`. `layers` go from the strongest file to the weakest.
+priv fn attrs_of(files: [AttrFile], layers: [Layer], path: [u8], name: u64, fold: bool) -> [Val; 6] {
+    let out: [Val; 6] = [Val { kind: 0, file: 0, at: 0, len: 0 }; 6]
+    let seen: Vec<Vec<u8>> = []
+    for k in 0..layers.len() {
+        let f = files[layers[k].file]
+        let i = f.lines.len()
+        while i > 0 {
+            i -= 1
+            if matches(f.text, f.lines[i].pat, path, name, layers[k].base, false, fold) { fill_from(files, layers, layers[k].file, f.lines[i], mut out, mut seen) }
+        }
+    }
+    out
+}
+
+priv fn fill_from(files: [AttrFile], layers: [Layer], file: u64, l: Line, mut out: [Val; 6], mut seen: Vec<Vec<u8>>) {
+    let f = files[file]
+    let i = l.to
+    while i > l.from {
+        i -= 1
+        let s = f.sets[i]
+        let n = f.text[s.name..s.name + s.nlen]
+        if s.which < OTHER {
+            if out[s.which].kind != 0 { continue }
+            out[s.which] = Val { kind: s.kind, file, at: s.at, len: s.len }
+        } else {
+            // Another name may be a macro; its first decision counts, whatever it is.
+            let known = false
+            for k in 0..seen.len() { if std.bytes.eq(seen[k], n) { known = true } }
+            if known { continue }
+            seen.push(n.to_vec())
+        }
+        if s.kind != 1 { continue }
+        if find_macro(files, layers, n) is .Some(m) { fill_from(files, layers, m.0, m.1, mut out, mut seen) }
+    }
+}
+
+priv fn find_macro(files: [AttrFile], layers: [Layer], n: [u8]) -> Option<(u64, Line)> {
+    for k in 0..layers.len() {
+        let g = files[layers[k].file]
+        let i = g.macros.len()
+        while i > 0 {
+            i -= 1
+            let p = g.macros[i].pat
+            if std.bytes.eq(g.text[p.at.to_u64()..p.at.to_u64() + p.len.to_u64()], n) { return .Some((layers[k].file, g.macros[i])) }
+        }
+    }
+    .None
+}
+
+
+/// What an attribute is for a path.
+@derive(Eq, Show)
+pub enum State { Unspecified, Set, Unset, Value { v: Vec<u8> } }
+
+/// All attributes that the files decide for `path` (without a slash at its end), `Unspecified` ones included.
+pub fn all_of(files: [AttrFile], layers: [Layer], path: [u8], is_dir: bool, fold: bool) -> Vec<(Vec<u8>, State)> {
+    let out: Vec<(Vec<u8>, State)> = []
+    let name = base_at(path)
+    for k in 0..layers.len() {
+        let f = files[layers[k].file]
+        let i = f.lines.len()
+        while i > 0 {
+            i -= 1
+            if matches(f.text, f.lines[i].pat, path, name, layers[k].base, is_dir, fold) { decide(files, layers, layers[k].file, f.lines[i], mut out) }
+        }
+    }
+    out
+}
+priv fn decide(files: [AttrFile], layers: [Layer], file: u64, l: Line, mut out: Vec<(Vec<u8>, State)>) {
+    let f = files[file]
+    let i = l.to
+    while i > l.from {
+        i -= 1
+        let s = f.sets[i]
+        let n = f.text[s.name..s.name + s.nlen]
+        if out.any({ x => std.bytes.eq(x.0, n) }) { continue }
+        out.push((n.to_vec(), if s.kind == 1 { State.Set } else if s.kind == 2 { State.Unset } else if s.kind == 4 { State.Value { v: f.text[s.at..s.at + s.len].to_vec() } } else { State.Unspecified }))
+        if s.kind != 1 { continue }
+        if find_macro(files, layers, n) is .Some(m) { decide(files, layers, m.0, m.1, mut out) }
+    }
+}
+/// Where the last name of a path starts.
+pub fn base_at(path: [u8]) -> u64 { match std.bytes.rfind_byte(path, '/') { .Some(i) => i + 1, .None => 0 } }
+
+pub const BUILTIN: str = "[attr]binary -diff -merge -text\n"
+
+/// The attribute files of a repository. Those of folders come from the caller, who knows whether the worktree, the index or a tree
+/// counts. A path that ends in a slash is a folder, which patterns with a slash at their end match too. As long as `missing` names a file for a path, `put` it. `fold` is `core.ignoreCase`.
+pub struct Attributes { files: Vec<AttrFile>, outer: Vec<u64>, info: Option<u64>, dirs: Map<Vec<u8>, Option<u64>>, has_top: bool, pub fold: bool }
+
+/// Reads the files outside the worktree: of the installation (`system`), the user (`core.attributesFile`) and `<common dir>/info/attributes`.
+pub fn Attributes.new(common: [u8], system: Option<Vec<u8>>, user: Option<Vec<u8>>, fold: bool) -> Attributes needs { std.os.Libc } {
+    let a = Attributes { files: [AttrFile.parse(std.bytes.of_str(BUILTIN), true)], outer: [0], info: .None, dirs: Map.new(), has_top: false, fold }
+    for p in [system.clone(), user.clone()] { if p is .Some(x) { if a.read(x) is .Some(k) { a.outer.push(k) } } }
+    a.info = a.read(bgit.join(common, "info/attributes"))
+    a
+}
+priv fn Attributes.read(mut a: Attributes, p: [u8]) -> Option<u64> needs { std.os.Libc } {
+    let d = bgit.read_file(p) catch { _ => return .None }
+    a.files.push(AttrFile.parse(move d, true))
+    .Some(a.files.len() - 1)
+}
+priv fn above(path: [u8]) -> [u8] from { path } { path[0..std.num.max<u64>(base_at(path), 1) - 1] }
+
+/// `path` without the slash that marks a folder.
+priv fn bare(path: [u8]) -> [u8] from { path } { if path.len() > 0 && path[path.len() - 1] == '/' { path[0..path.len() - 1] } else { path } }
+
+/// The path of an attribute file that `path` needs and that was not `put` yet, the one nearest to the top first.
+pub fn Attributes.missing(a: Attributes, given: [u8]) -> Option<Vec<u8>> {
+    let path = bare(given)
+    if a.dirs.get_view(path[0..0].to_vec()).is_none() { return .Some(b".gitattributes".to_vec()) }
+    for i in 0..path.len() { if path[i] == '/' { if a.dirs.get_view(path[0..i].to_vec()).is_none() { return .Some(bgit.join(path[0..i], ".gitattributes")) } } }
+    .None
+}
+/// Tells the content of the file that `missing` named; `None` if there is none.
+pub fn Attributes.put(mut a: Attributes, file: [u8], text: Option<Vec<u8>>) {
+    let dir = above(file).to_vec()
+    let k: Option<u64> = .None
+    if text is .Some(t) { a.files.push(AttrFile.parse(t.clone(), dir.len() == 0)); k = .Some(a.files.len() - 1) }
+    if dir.len() == 0 { a.has_top = k.is_some() }
+    a.dirs.insert(dir, k)
+}
+/// The files that apply to `path`, the strongest first.
+pub fn Attributes.layers(a: Attributes, given: [u8]) -> Vec<Layer> {
+    let path = bare(given)
+    let v: Vec<Layer> = []
+    if a.info is .Some(k) { v.push(Layer { file: k, base: 0 }) }
+    let dir = above(path)
+    loop {
+        if a.dirs.get_view(dir.to_vec()) is .Some(x) { if x is .Some(k) { v.push(Layer { file: k, base: dir.len() }) } }
+        if dir.len() == 0 { break }
+        dir = above(dir)
+    }
+    let i = a.outer.len()
+    while i > 0 { i -= 1; v.push(Layer { file: a.outer[i], base: 0 }) }
+    v
+}
+/// How the content of `path` is converted.
+pub fn Attributes.conv(a: Attributes, path: [u8], e: Ends) -> Conv { conversion(a.files, a.layers(path), path, base_at(path), e, a.fold) }
+/// Every attribute that has a value for `path`, in the order in which git lists them: that in which it met the names in all files read
+/// so far.
+pub fn Attributes.all(a: Attributes, path: [u8]) -> Vec<(Vec<u8>, State)> {
+    let found = all_of(a.files, a.layers(path), bare(path), bare(path).len() < path.len(), a.fold)
+    let v: Vec<(Vec<u8>, State)> = []
+    let seen: Set<Vec<u8>> = Set.new()
+    // `info/attributes` is read after the file at the top.
+    let order = [i for i in 0..a.files.len()]
+    if a.info is .Some(k) { if a.has_top { order[k] = k + 1; order[k + 1] = k } }
+    for i in order {
+        for n in a.files[i].names {
+            let w = a.files[i].text[n.0..n.0 + n.1].to_vec()
+            if !seen.insert(w.clone()) { continue }
+            for x in found { if std.bytes.eq(x.0, w) && x.1 != .Unspecified { v.push((x.0.clone(), x.1.clone())) } }
+        }
+    }
+    v
+}
+/// One attribute.
+pub fn Attributes.get(a: Attributes, path: [u8], name: [u8]) -> State {
+    for x in all_of(a.files, a.layers(path), bare(path), bare(path).len() < path.len(), a.fold) { if std.bytes.eq(x.0, name) { return x.1.clone() } }
+    .Unspecified
+}
+
+priv fn lower(v: [u8]) -> Vec<u8> { let o = v.to_vec(); for i in 0..o.len() { o[i] = small_letter(o[i]) }; o }
+/// What the attributes say about line ends, in git's words for `ls-files --eol`; the configuration is left out.
+pub fn Attributes.ends_text(a: Attributes, path: [u8]) -> str {
+    let k = ends_word(a.get(path, b"text"))
+    if k == "" { k = ends_word(a.get(path, b"crlf")) }
+    if k == "-text" { return k }
+    let eol = match a.get(path, b"eol") { .Value(v) => if std.bytes.eq(v, "lf") { "lf" } else if std.bytes.eq(v, "crlf") { "crlf" } else { "" }, _ => "" }
+    if eol == "" { return k }
+    if k == "text=auto" { "text=auto eol=$eol" } else { "text eol=$eol" }
+}
+priv fn ends_word(s: State) -> str { match s { .Set => "text", .Unset => "-text", .Unspecified => "", .Value(v) => if std.bytes.eq(v, "input") { "text eol=lf" } else if std.bytes.eq(v, "auto") { "text=auto" } else { "" } } }

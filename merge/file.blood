@@ -1,0 +1,208 @@
+/// Three-way merge of texts: the base is cut into stretches that both sides kept and places between them, at which one side or both
+/// changed something. It follows gitoxide's text driver, with the levels and line ends of git.
+namespace bgit.merge
+
+/// What stands between the markers of a conflict; `Zdiff3` also takes out equal lines at the ends of the two sides.
+@derive(Copy, Eq, Show)
+pub enum Style { Merge, Diff3, Zdiff3 }
+/// What to take where both sides changed the same lines; `Union` takes both.
+@derive(Copy, Eq, Show)
+pub enum Favor { None, Ours, Theirs, Union }
+
+pub struct FileOptions {
+    pub style: Style = .Merge,
+    pub favor: Favor = .None,
+    /// 0 makes a conflict of all changes that touch, 1 only of different ones, 2 looks for the lines that really differ, 3 also
+    /// joins conflicts with only punctuation between them. `git merge-file` uses 3, merges of trees 2.
+    pub level: u8 = 3,
+    pub marker: u64 = 7,
+    /// Labels of our side, the base and their side.
+    pub names: [Vec<u8>; 3],
+}
+
+/// Lines `from..to`.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+priv fn Span.len(s: Span) -> u64 { s.to - s.from }
+@derive(Copy, Eq)
+priv enum Pick { Ours, Theirs, Same, Conflict }
+/// A place at which a side changed the base, and where it stands in the three texts.
+@derive(Copy)
+priv struct Place { pick: Pick, base: Span, ours: Span, theirs: Span }
+
+/// Merges texts, keeping its buffers. `ignore` is white space that makes no difference between lines.
+pub struct FileMerger { lines: bgit.diff.Lines, differ: bgit.diff.Differ, base: bgit.diff.Version, ours: bgit.diff.Version, theirs: bgit.diff.Version, algorithm: bgit.diff.Algorithm, pub ignore: bgit.diff.Ignore }
+pub fn FileMerger.new(algorithm: bgit.diff.Algorithm) -> FileMerger {
+    FileMerger { lines: bgit.diff.Lines.new(), differ: plain_differ(algorithm), base: bgit.diff.Version.new(), ours: bgit.diff.Version.new(), theirs: bgit.diff.Version.new(), algorithm, ignore: .Nothing }
+}
+priv fn plain_differ(a: bgit.diff.Algorithm) -> bgit.diff.Differ { let d = bgit.diff.Differ.new(a, .Git); d.indent = false; d }
+
+/// Walks over the changes of one side; `shift` is how much longer the side is than the base up to there.
+priv struct Side3 { changes: Vec<bgit.diff.Change>, at: u64, shift: i64 }
+priv fn Side3.new(changes: Vec<bgit.diff.Change>) -> Side3 { Side3 { changes: changes.clone(), at: 0, shift: 0 } }
+/// The line of the base at which the next change begins.
+priv fn Side3.next(s: Side3) -> u64 { if s.at < s.changes.len() { (s.changes[s.at].at.to_i64() - s.shift).to_u64() } else { std.u64.MAX } }
+/// Takes the next change; the line of the base at which it ends.
+priv fn Side3.take(mut s: Side3) -> u64 {
+    let c = s.changes[s.at]
+    let end = s.next() + c.del.to_u64()
+    s.at += 1
+    s.shift += c.len.to_i64() - c.del.to_i64()
+    end
+}
+priv fn Side3.of(s: Side3, base: u64) -> u64 { (base.to_i64() + s.shift).to_u64() }
+
+/// Changes that overlap or touch make one place.
+priv fn places(ours: Vec<bgit.diff.Change>, theirs: Vec<bgit.diff.Change>, a: [u32], b: [u32], level: u8) -> Vec<Place> {
+    let x = Side3.new(ours)
+    let y = Side3.new(theirs)
+    let out: Vec<Place> = []
+    loop {
+        let from = std.num.min<u64>(x.next(), y.next())
+        if from == std.u64.MAX { break }
+        let (i, j) = (x.at, y.at)
+        let (a0, b0) = (x.of(from), y.of(from))
+        let to = from
+        loop {
+            if x.next() <= to { to = std.num.max<u64>(to, x.take()) } else if y.next() <= to { to = std.num.max<u64>(to, y.take()) } else { break }
+        }
+        let p = Place { pick: .Conflict, base: Span { from, to }, ours: Span { from: a0, to: x.of(to) }, theirs: Span { from: b0, to: y.of(to) } }
+        if x.at == i { p.pick = .Theirs } else if y.at == j { p.pick = .Ours } else if level > 0 && a[p.ours.from..p.ours.to].eq(b[p.theirs.from..p.theirs.to]) { p.pick = .Same }
+        out.push(p)
+    }
+    out
+}
+
+/// Cuts a conflict down to the lines in which the sides differ.
+priv fn FileMerger.refine(mut m: FileMerger, p: Place, mut out: Vec<Place>) {
+    if p.ours.len() == 0 || p.theirs.len() == 0 { out.push(p); return }
+    m.differ.diff(m.lines, m.ours.toks.view_of()[p.ours.from..p.ours.to], m.theirs.toks.view_of()[p.theirs.from..p.theirs.to])
+    let s = Side3.new(m.differ.changes)
+    while s.at < s.changes.len() {
+        let c = s.changes[s.at]
+        let a = s.next()
+        let e = s.take()
+        let b = p.theirs.from + c.at.to_u64()
+        out.push(Place { pick: .Conflict, base: p.base, ours: Span { from: p.ours.from + a, to: p.ours.from + e }, theirs: Span { from: b, to: b + c.len.to_u64() } })
+    }
+}
+/// Moves equal lines at both ends out of a conflict.
+priv fn trim(p: Place, a: [u32], b: [u32]) -> Place {
+    let r = p
+    while r.ours.len() > 0 && r.theirs.len() > 0 && a[r.ours.from] == b[r.theirs.from] { r.ours.from += 1; r.theirs.from += 1 }
+    while r.ours.len() > 0 && r.theirs.len() > 0 && a[r.ours.to - 1] == b[r.theirs.to - 1] { r.ours.to -= 1; r.theirs.to -= 1 }
+    r
+}
+/// Joins conflicts with little between them, as markers would take more room than that.
+priv fn join_near(ps: Vec<Place>, d: [u8], v: bgit.diff.Version, dull: bool) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for p in ps {
+        // What both sides did alike is as good as unchanged here.
+        let n = out.len()
+        while n > 0 && p.pick == .Conflict && out[n - 1].pick == .Same { n -= 1 }
+        if n > 0 && p.pick == .Conflict && out[n - 1].pick == .Conflict {
+            let gap = Span { from: out[n - 1].ours.to, to: p.ours.from }
+            if gap.len() <= 3 || (dull && !has_word(text_of(d, v, gap))) {
+                out[n - 1].ours.to = p.ours.to
+                out[n - 1].theirs.to = p.theirs.to
+                out[n - 1].base.to = p.base.to
+                out.truncate(n)
+                continue
+            }
+        }
+        out.push(p)
+    }
+    out
+}
+priv fn has_word(d: [u8]) -> bool {
+    for c in d { if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return true } }
+    false
+}
+@inline
+priv fn text_of(d: [u8], v: bgit.diff.Version, s: Span) -> [u8] from { d } { let at = v.starts.view_of(); d[at[s.from].to_u64()..at[s.to].to_u64()] }
+
+/// Whether line `i` ends with CR LF, if the text can tell: a last line without an end asks the one before it.
+priv fn has_cr(d: [u8], v: bgit.diff.Version, i: u64) -> Option<bool> {
+    let n = v.toks.view_of().len()
+    if i >= n { return .None }
+    let l = text_of(d, v, Span { from: i, to: i + 1 })
+    if l[l.len() - 1] != '\n' {
+        if i == 0 { return .None }
+        l = text_of(d, v, Span { from: i - 1, to: i })
+    }
+    .Some(l.len() > 1 && l[l.len() - 2] == '\r')
+}
+priv fn before(i: u64) -> u64 { if i == 0 { 0 } else { i - 1 } }
+
+priv fn put_lines(mut out: Vec<u8>, d: [u8], end: [u8]) { out.push_bytes(d); if d.len() > 0 && d[d.len() - 1] != '\n' { out.push_bytes(end) } }
+priv fn put_marker(mut out: Vec<u8>, c: u8, size: u64, label: Option<view Vec<u8>>, end: [u8]) {
+    for _ in 0..size { out.push(c) }
+    if label is .Some(l) { out.push(' '); out.push_bytes(l.view_of()) }
+    out.push_bytes(end)
+}
+
+const MOST: u64 = 1072693248
+/// Merges `ours` and `theirs`, which both come from `base`, into `out`, and returns the number of conflicts. The caller has refused binary files.
+pub fn FileMerger.merge(mut m: FileMerger, base: [u8], ours: [u8], theirs: [u8], o: FileOptions, mut out: Vec<u8>) -> u64 fails { bgit.Fault } {
+
+    out.clear()
+    if base.len() > MOST || ours.len() > MOST || theirs.len() > MOST { fail bgit.fault("the file is too large to be merged") }
+    if m.lines.num() > 1000000 { m.lines = bgit.diff.Lines.new() }
+    if m.ignore == .Nothing {
+        bgit.diff.tokenise(mut m.lines, base, mut m.base)
+        bgit.diff.tokenise_like(mut m.lines, ours, mut m.ours, base, m.base)
+        bgit.diff.tokenise_like(mut m.lines, theirs, mut m.theirs, base, m.base)
+    } else {
+        bgit.diff.tokenise_loose(mut m.lines, base, mut m.base, m.ignore)
+        bgit.diff.tokenise_loose(mut m.lines, ours, mut m.ours, m.ignore)
+        bgit.diff.tokenise_loose(mut m.lines, theirs, mut m.theirs, m.ignore)
+    }
+    m.differ.diff(m.lines, m.base.toks.view_of(), m.ours.toks.view_of())
+    if m.differ.changes.len() == 0 { out.push_bytes(theirs); return 0 }
+    let first = m.differ.changes.clone()
+    m.differ.diff(m.lines, m.base.toks.view_of(), m.theirs.toks.view_of())
+    if m.differ.changes.len() == 0 { out.push_bytes(ours); return 0 }
+    let level = if o.style != .Merge && o.level > 1 { 1 } else { o.level }
+    let ps = places(first, m.differ.changes, m.ours.toks.view_of(), m.theirs.toks.view_of(), level)
+    if level > 1 {
+        let fine: Vec<Place> = []
+        for p in ps { if p.pick == .Conflict { m.refine(p, mut fine) } else { fine.push(p) } }
+        ps = join_near(fine, ours, m.ours, level > 2)
+    } else if o.style == .Zdiff3 {
+        for i in 0..ps.len() { if ps[i].pick == .Conflict { ps[i] = trim(ps[i], m.ours.toks.view_of(), m.theirs.toks.view_of()) } }
+    }
+    m.show(base, ours, theirs, o, ps, mut out)
+}
+priv fn FileMerger.show(m: FileMerger, base: [u8], ours: [u8], theirs: [u8], o: FileOptions, ps: Vec<Place>, mut out: Vec<u8>) -> u64 {
+    let size = if o.marker == 0 { 7 } else { o.marker }
+    let bad: u64 = 0
+    // Our lines before this one are written.
+    let at: u64 = 0
+    for p in ps {
+        out.push_bytes(text_of(ours, m.ours, Span { from: at, to: p.ours.from }))
+        at = p.ours.to
+        let a = text_of(ours, m.ours, p.ours)
+        let b = text_of(theirs, m.theirs, p.theirs)
+        if p.pick == .Ours || p.pick == .Same || (p.pick == .Conflict && o.favor == .Ours) { out.push_bytes(a); continue }
+        if p.pick == .Theirs || o.favor == .Theirs { out.push_bytes(b); continue }
+        // CR LF only if no text says otherwise and the base has it.
+        let cr = has_cr(ours, m.ours, before(p.ours.from))
+        if cr != .Some(false) { cr = has_cr(theirs, m.theirs, before(p.theirs.from)) }
+        if cr != .Some(false) { cr = has_cr(base, m.base, 0) }
+        let end: [u8] = b"\n"
+        if cr == .Some(true) { end = b"\r\n" }
+        if o.favor == .Union { put_lines(mut out, a, end); out.push_bytes(b); continue }
+        bad += 1
+        put_marker(mut out, '<', size, .Some(o.names[0]), end)
+        put_lines(mut out, a, end)
+        if o.style != .Merge {
+            put_marker(mut out, '|', size, .Some(o.names[1]), end)
+            put_lines(mut out, text_of(base, m.base, p.base), end)
+        }
+        put_marker(mut out, '=', size, .None, end)
+        put_lines(mut out, b, end)
+        put_marker(mut out, '>', size, .Some(o.names[2]), end)
+    }
+    out.push_bytes(text_of(ours, m.ours, Span { from: at, to: m.ours.toks.view_of().len() }))
+    bad
+}

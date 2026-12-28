@@ -1,0 +1,446 @@
+/// Branches, HEAD and the files of the worktree: checkout, switch, restore, reset, branch, worktree.
+namespace bgit.cli
+
+/// The repository opened for commands that change it. `s` writes objects, `g` answers questions about history.
+struct Bench { p: Place, t: bgit.worktree.Site, s: bgit.write.Store, g: bgit.rev.Store }
+fn Bench.open(c: Cx, mut f: bgit.Files) -> Bench needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    p.writable()?
+    if p.cfg.bool(b"core.ignorecase")? ?? false { fail unsupported("core.ignoreCase=true") }
+    let bare = p.repo.workdir.is_none()
+    let w = if bare { bgit.write.Worktree.new(p.repo.git_dir, p.repo, p.settings()?) } else { p.files()? }
+    let who = bgit.refs.committer(p.cfg) catch { e => {
+        if !e.msg.starts_with("no committer identity") { fail e }
+        let v = b"unknown <unknown@localhost> ".to_vec()
+        v.push_bytes(date_of(env("GIT_COMMITTER_DATE"))?)
+        v
+    } }
+    let t = bgit.worktree.Site.open(p.repo, p.cfg, w, who)?
+    if env("GIT_REFLOG_ACTION").len() > 0 { t.action = .Some(env("GIT_REFLOG_ACTION")) }
+    t.hooks = .Some(p.hooked()?)
+    let s = p.store(mut f)?
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    Bench { p, t, s, g }
+}
+/// What stands before the paths of submodules in messages: nothing, as they are told from the top.
+fn Bench.over(b: Bench) -> Vec<u8> { let _ = b; [] }
+/// `abc1234 subject`.
+fn Bench.brief(mut b: Bench, f: bgit.Files, id: [u8; 20]) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let x = bgit.write.Commit.parse(b.s.read(f, id, bgit.COMMIT)?)?
+    "${b.g.short(f, id, .None)?} ${t(subject(x.message()).0)}"
+}
+/// The branch or commit that was checked out before the last `n` moves.
+fn Bench.previous(b: Bench, n: u64) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(l) = b.t.refs.reflog(b"HEAD")? else { return .None }
+    let at = l.data.len()
+    let left = n
+    while l.back(mut at) is .Some(e) {
+        let m: [u8] = e.message
+        if !bgit.starts(m, 0, b"checkout: moving from ") { continue }
+        left -= 1
+        if left > 0 { continue }
+        let k = std.bytes.find(m, 22, m.len(), b" to ")
+        return .Some(m[22..k].to_vec())
+    }
+    .None
+}
+/// `-` and `@{-N}` as the name they stand for.
+fn Bench.unfold(b: Bench, w: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let n: u64 = 0
+    if w.eq(b"-") { n = 1 } else if bgit.starts(w, 0, b"@{-") && w[w.len() - 1] == '}' { n = bgit.write.decimal(w[3..w.len() - 1]) ?? 0 }
+    if n == 0 { return w.to_vec() }
+    b.previous(n)? ?? w.to_vec()
+}
+/// The full name of the ref that `w` means, by git's rules, if it is one.
+fn Bench.ref_named(mut b: Bench, w: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    for x in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        let n = std.bytes.of_str(x)
+        n.push_bytes(w)
+        if (x == "" && !bgit.starts(w, 0, b"refs/")) || !bgit.refs.valid_name(n, true, false) { continue }
+        if (b.t.refs.id(n) catch { _ => .None }).is_some() { return .Some(n) }
+    }
+    .None
+}
+priv fn valid_branch(n: [u8]) -> bool { n.len() > 0 && n[0] != '-' && !n.eq(b"HEAD") && bgit.refs.valid_name(bgit.join(b"refs/heads", n), false, false) }
+
+/// Prints `M<tab>path` for what is not as in `tree`.
+fn Bench.local_changes(mut b: Bench, f: bgit.Files, mut c: Cx, id: [u8; 20]) needs { std.sys.Env, std.sys.Threads, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let ix = b.t.last.clone() ?? bgit.write.read_index(b.p.repo.git_dir, 2)?
+    let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    defer bgit.attr.Converter.close(move v)
+    ix.refresh_with(mut b.t.w, mut b.s, f, mut v)?
+    let tree = bgit.worktree.tree_of(mut b.s, f, id)?
+    let none: Option<bgit.worktree.Scratch> = .None
+    let r = try b.t.tree_to_index(.Some(tree), ix, mut b.s, f, mut v, false, true, [], mut none)
+    if move none is .Some(x) { bgit.worktree.Scratch.close(move x) }
+    let dirt = b.dirt(f, ix, [], false, true)?
+    match r {
+        .Ok(list) => for x in with_dirt(list, ix, dirt) {
+            c.out.push_byte(x.pair.status)
+            c.out.push_byte('\t')
+            bgit.diff.quote(mut c.out, b"", x.pair.new.path)
+            c.out.push_byte('\n')
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+/// Tells why nothing was done; exit code 1.
+priv fn stopped(mut c: Cx, x: bgit.worktree.Stopped, cmd: str) -> u8 {
+    match x {
+        .Unmerged(paths) => {
+            for p in paths { c.out.push_bytes(p); c.out.push_str(": needs merge\n") }
+            c.err.push_str("error: you need to resolve your current index first\n")
+        },
+        .Loss(why) => c.err.push_str(why.text(cmd)),
+    }
+    1
+}
+
+/// What `checkout` and `switch` have in common once the options are read.
+priv struct Move { word: Option<Vec<u8>>, create: Option<Vec<u8>>, reset: bool, orphan: bool, detach: bool, force: bool, quiet: bool, guess: bool, track: Option<bool>, elsewhere: bool, switching: bool, subs: bool }
+
+priv fn go(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    c.say()?
+    let old = b.t.head()?.id
+    let new: Option<[u8; 20]> = .None
+    let code = go_there(mut c, mut b, mut f, m, mut new)?
+    if code != 0 { return code }
+    keep_autostash(mut c, b.p)?
+    if old.is_none() && new.is_none() { return 0 }
+    let h = b.p.hooked()?
+    let n = c.checked_out(mut h, old, new, true, false)?
+    // git has this only for a forced checkout.
+    if n == 0 && m.force && b.t.failed > 0 { 1 } else { n }
+}
+priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: Option<[u8; 20]>) -> u8 needs { std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let _ = b.p.top()?
+    if m.switching && !b.t.busy().is_empty() { let at = b.t.busy(); let how = match at { "merging" => "merge --quit", "rebasing" => "rebase --quit", "cherry-picking" => "cherry-pick --quit", "reverting" => "revert --quit", "in the middle of an am session" => "am --quit", _ => "" }; fail bgit.fault("cannot switch branch ${if at.starts_with("in ") { at.clone() } else { "while $at" }}${if how.len() > 0 { "\nConsider \"git $how\" or \"git worktree add\"." } else { "" }}") }
+    let head = b.t.head()?
+    let word = b.unfold(m.word ?? b"HEAD".to_vec())?
+    let create = m.create.clone()
+    let track_ref: Option<Vec<u8>> = .None
+    let goal = bgit.worktree.Goal { name: word.clone(), commit: .None, branch: .None }
+    let full = bgit.join(b"refs/heads", word)
+    let is_branch = valid_branch(word) && b.t.refs.id(full)?.is_some()
+    if m.orphan && m.switching && m.word.is_some() { fail bgit.fault("'--orphan' cannot take <start-point>") }
+    if is_branch { goal.commit = b.t.refs.id(full)?; goal.branch = .Some(full) } else if m.word.is_none() { goal.commit = head.id; goal.branch = head.branch.clone() } else {
+        let r = try b.g.resolve_commit(f, word)
+        if r is .Ok(n) { goal.commit = .Some(b.g.id_of(n)) } else {
+            let (hit, n) = if m.guess && create.is_none() && !m.detach { bgit.worktree.guess(b.p.cfg, mut b.t.refs, word)? } else { (Option<Vec<u8>>.None, 0u64) }
+            if hit is .Some(x) {
+                create = .Some(word.clone())
+                goal.commit = b.t.refs.id(x)?
+                goal.name = x.clone()
+                track_ref = .Some(x.clone())
+            } else {
+                if n > 1 { fail bgit.fault("'${t(word)}' matched multiple ($n) remote tracking branches") }
+                if m.switching || create.is_some() { fail bgit.fault(if create.is_some() { "'${t(word)}' is not a commit and a branch '${t(create ?? [])}' cannot be created from it" } else { "invalid reference: ${t(word)}" }) }
+                c.err.push_str("error: pathspec '${t(word)}' did not match any file(s) known to git\n")
+                return 1
+            }
+        }
+        if m.switching && !m.detach && create.is_none() {
+            let kind = if b.ref_named(word)? is .Some(x) { if bgit.starts(x, 0, b"refs/tags/") { "tag" } else if bgit.starts(x, 0, b"refs/remotes/") { "remote branch" } else { "'${t(x)}'" } } else { "commit" }
+            fail bgit.fault("a branch is expected, got $kind '${t(word)}'")
+        }
+    }
+    if m.detach { goal.branch = .None }
+    let o = bgit.worktree.SwitchOptions { force: m.force, reset: m.reset, orphan: m.orphan }
+    let existed = false
+    if create is .Some(n) {
+        if !valid_branch(n) { fail bgit.fault("'${t(n)}' is not a valid branch name") }
+        let name = bgit.join(b"refs/heads", n)
+        existed = b.t.refs.id(name)?.is_some()
+        if existed && !m.reset { fail bgit.fault("a branch named '${t(n)}' already exists") }
+        if existed { if bgit.worktree.holder(bgit.worktree.trees(b.p.repo, b.p.cfg)?, name, .Some(b.p.repo.git_dir.clone())) is .Some(at) { if !m.elsewhere { fail bgit.fault("'${t(n)}' is already used by worktree at '${t(at)}'") } } }
+        if track_ref.is_none() && !m.orphan && m.track != .Some(false) {
+            if b.ref_named(word)? is .Some(x) {
+                let remote = bgit.starts(x, 0, b"refs/remotes/")
+                let auto = bgit.config.lower(b.p.cfg.string(b"branch.autosetupmerge")? ?? b"true".to_vec())
+                if auto.eq(b"inherit") || auto.eq(b"simple") { fail unsupported("branch.autoSetupMerge=${t(auto)}") }
+                if m.track == .Some(true) || (remote && !(bgit.config.parse_bool(auto) == .Some(false))) || auto.eq(b"always") {
+                    if bgit.worktree.source_of(b.p.cfg, x)?.is_some() { track_ref = .Some(x.clone()) } else if m.track == .Some(true) { fail bgit.fault("cannot set up tracking information; starting point '${t(word)}' is not a branch") }
+                }
+            } else if m.track == .Some(true) { fail bgit.fault("cannot set up tracking information; starting point '${t(word)}' is not a branch") }
+        }
+        goal.branch = .Some(name)
+        o.create = true
+        if m.orphan && m.switching { goal.commit = .None }
+        if goal.commit.is_none() && !m.orphan && head.id.is_some() { fail bgit.fault("no commit to start from") }
+    } else if goal.branch is .Some(x) {
+        if !m.elsewhere && m.word.is_some() { if bgit.worktree.holder(bgit.worktree.trees(b.p.repo, b.p.cfg)?, x, .Some(b.p.repo.git_dir.clone())) is .Some(at) { if !(head.branch == .Some(x.clone())) { fail bgit.fault("'${t(word)}' is already used by worktree at '${t(at)}'") } } }
+    }
+    // Without a place to start from, git does not look at the files.
+    new = goal.commit
+    o.only_refs = m.word.is_none() && !m.orphan && goal.commit.is_some() && (if m.switching { create.is_some() || m.detach } else { create.is_some() && !m.reset && !m.force && !m.elsewhere && bgit.exists(bgit.join(b.p.repo.git_dir, "index")) })
+    // Without any commit only HEAD changes.
+    if head.id.is_none() && goal.commit.is_none() && create.is_some() && !m.orphan { o.only_refs = true }
+    let turns: Vec<Turn> = []
+    if m.subs && !o.only_refs {
+        let r = try subs_before(mut c, b.p.top()?, b.over(), head.id, goal.commit, m.force)
+        if r is .Err(e) { if e.msg.is_empty() { return 1 }; fail e.clone() }
+        turns = r?
+    }
+    if m.word.is_none() && create.is_none() && !m.detach {
+        // Nothing to move: only a look, or with force the files come back.
+        if !m.force {
+            let bad = bgit.worktree.unmerged_paths(bgit.write.read_index(b.p.repo.git_dir, 2)?)
+            if bad.len() > 0 { return stopped(mut c, bgit.worktree.Stopped.Unmerged { paths: bad }, "checkout") }
+            b.t.index_written()?
+        } else {
+            let tree: Option<[u8; 20]> = if head.id is .Some(id) { .Some(bgit.worktree.tree_of(mut b.s, f, id)?) } else { .None }
+            let r = try b.t.update(mut b.s, f, .None, tree, .Force)
+            c.tell(mut b.t.w.notes)
+            if r? is .Some(x) { return stopped(mut c, x, "checkout") }
+        }
+        // Even this ends a merge or the like.
+        b.t.clear_state()
+    } else {
+        let r = try b.t.switch(mut b.s, f, goal, o)
+        c.tell(mut b.t.w.notes)
+        if r? is .Some(x) { return stopped(mut c, x, "checkout") }
+    }
+    subs_after(mut c, b.p.top()?, b.over(), turns, m.force)?
+    if m.quiet && track_ref.is_none() { return 0 }
+    if goal.commit is .Some(id) { if !m.force && !m.quiet && !o.only_refs { b.local_changes(f, mut c, id)? } }
+    if track_ref is .Some(x) {
+        if goal.branch is .Some(n) {
+            let short = bgit.worktree.short_branch(n)
+            let _ = b.t.set_upstream(short, x)?
+            if !m.quiet { c.line("branch '${t(short)}' set up to track '${t(bgit.worktree.shown_ref(x))}'.") }
+        }
+    }
+    if m.quiet { return 0 }
+    if head.branch.is_none() { if head.id is .Some(old) { if goal.commit != .Some(old) { b.leaving(f, mut c, old, goal.commit)? } } }
+    if goal.branch is .Some(n) {
+        let short = bgit.worktree.short_branch(n)
+        if m.word.is_some() || create.is_some() {
+            let same = head.branch == .Some(n.clone())
+            c.err.push_str(if create.is_some() { if existed { if same { "Reset branch '${t(short)}'\n" } else { "Switched to and reset branch '${t(short)}'\n" } } else { "Switched to a new branch '${t(short)}'\n" } } else if same { "Already on '${t(short)}'\n" } else { "Switched to branch '${t(short)}'\n" })
+        }
+        if (create.is_none() || existed) && !m.orphan { if goal.commit is .Some(id) { c.out.push_str(b.t.tracking(mut b.g, f, short, id)?) } }
+    } else if (m.word.is_some() || m.detach) && goal.commit.is_some() {
+        let id = goal.commit ?? bgit.refs.ZERO
+        c.err.push_str("HEAD is now at ${b.brief(f, id)?}\n")
+    }
+    0
+}
+
+/// Index paths for the words of a command line.
+fn Bench.paths(b: Bench, words: [Vec<u8>]) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    for w in words { v.push(b.p.inside(w)?) }
+    v
+}
+priv fn put_back(mut c: Cx, mut b: Bench, r: bgit.worktree.Restored, tell: Option<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let code = restored(mut c, r, tell)
+    if b.t.failed > 0 { code = 255 }
+    if r is .Bad(_) { return code }
+    let h = b.p.hooked()?
+    let id = b.t.head()?.id
+    let n = c.checked_out(mut h, id, id, false, false)?
+    if code != 0 { code } else { n }
+}
+priv fn restored(mut c: Cx, r: bgit.worktree.Restored, tell: Option<str>) -> u8 {
+    match r {
+        .Bad(lines) => { for l in lines { c.err.push_str("$l\n") }; 1 },
+        .Files(n) => { if tell is .Some(from) { c.err.push_str("Updated $n path${if n == 1 { "" } else { "s" }} from $from\n") }; 0 },
+    }
+}
+
+const NOT_HERE: str = " -m|--merge --conflict: --recurse-submodules? -p|--patch --pathspec-from-file: --ignore-skip-worktree-bits"
+priv fn refuse(o: Opts, names: [str]) fails { bgit.Fault } { for n in names { if o.has(n) { fail unsupported("the option $n") } } }
+
+/// checkout [-q] [-f] [-b|-B NAME [-t|--no-track]] [--orphan NAME] [-d] [BRANCH|COMMIT] | checkout [-f|--ours|--theirs] [TREE] [--] PATH...
+fn checkout(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-b: -B: -f|--force -d|--detach -q|--quiet -t|--track? --no-track -2|--ours -3|--theirs --orphan: -l --guess --no-guess --ignore-other-worktrees --overwrite-ignore --no-overwrite-ignore --overlay --no-overlay --progress --no-progress --no-recurse-submodules$NOT_HERE")?
+    refuse(o, ["-m", "--conflict", "-p", "--pathspec-from-file", "--no-overwrite-ignore", "-l"])?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    let words = o.words.clone()
+    let create = o.get("-b") ?? (o.get("-B") ?? (o.get("--orphan") ?? []))
+    let making = o.has("-b") || o.has("-B") || o.has("--orphan")
+    let first: Option<Vec<u8>> = .None
+    let dashed = o.dash.is_some()
+    if dashed {
+        let k = o.dash ?? 0
+        if k > 1 { fail bgit.fault("only one reference expected, $k given.") }
+        if k == 1 { first = .Some(words[0].clone()); let _ = words.remove(0) catch { _ => [] } }
+    } else if words.len() > 0 {
+        let w = b.unfold(words[0])?
+        let known = (try b.g.resolve(f, w)).is_ok()
+        let file = bgit.lstat(c.path(words[0])).is_some()
+        if known && file && !making && words.len() == 1 { fail bgit.fault("'${t(words[0])}' could be both a local file and a tracking branch.\nPlease use -- (and optionally --no-guess) to disambiguate") }
+        if known && file && words.len() > 1 { fail bgit.fault("ambiguous argument '${t(words[0])}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+        let guessed = !known && !file && words.len() == 1 && !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true)
+        if known || making || guessed { first = .Some(words[0].clone()); let _ = words.remove(0) catch { _ => [] } }
+    }
+    if words.len() > 0 {
+        if recursing(o, b.p.cfg)? { fail unsupported("--recurse-submodules with paths") }
+        if making || o.has("-d") { fail bgit.fault("'--detach' and new branches cannot be used with updating paths") }
+        let ro = bgit.worktree.RestoreOptions { to_index: true, overlay: !o.has("--no-overlay"), skip_unmerged: o.has("-f") }
+        let from = "the index"
+        if o.has("-2") { ro.stage = 2 } else if o.has("-3") { ro.stage = 3 }
+        if first is .Some(w) {
+            if ro.stage != 0 { fail bgit.fault("'--ours/--theirs' cannot be used with a tree") }
+            let id = b.g.resolve(f, b.unfold(w)?)?
+            let .Some(tr) = b.g.peel(f, id, bgit.TREE)? else { fail bgit.fault("reference is not a tree: ${t(w)}") }
+            ro.tree = .Some(tr)
+            let at = b.g.peel(f, id, bgit.COMMIT) catch { _ => .None }
+            ro.named = at
+            ro.word = b.unfold(w)?
+            from = b.g.short(f, at ?? tr, .None)?
+        }
+        let _ = b.p.top()?
+        let ps = b.paths(words)?
+        let r = try b.t.restore(mut b.s, f, ps, ro)
+        c.tell(mut b.t.w.notes)
+        return put_back(mut c, mut b, r?, if o.has("-q") || dashed { .None } else { .Some(from) })?
+    }
+    // `checkout HEAD` stays on the branch, as `checkout` alone.
+    if first is .Some(w) { if w.eq(b"HEAD") && !making && !o.has("-d") { first = .None } }
+    if o.has("-2") || o.has("-3") { fail bgit.fault("'--ours/--theirs' cannot be used with switching branches") }
+    if making && o.has("-d") { fail bgit.fault("'--detach' cannot be used with '-b/-B/--orphan'") }
+    let track: Option<bool> = if o.has("--no-track") { .Some(false) } else if o.has("-t") { .Some(true) } else { .None }
+    if o.get("-t") is .Some(v) { if v.eq(b"inherit") { fail unsupported("--track=inherit") } }
+    let name: Option<Vec<u8>> = if making { .Some(create) } else { .None }
+    if track == .Some(true) && !making { name = .Some(tracked_name(first ?? [])?) }
+    go(mut c, mut b, mut f, Move { word: first, create: name, reset: o.has("-B"), orphan: o.has("--orphan"), detach: o.has("-d"), force: o.has("-f"), quiet: o.has("-q"),
+        guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true) && !dashed, track, elsewhere: o.has("--ignore-other-worktrees"), switching: false, subs: recursing(o, b.p.cfg)? })?
+}
+/// `--track origin/x` alone makes the branch `x`.
+priv fn tracked_name(w: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let v = if bgit.starts(w, 0, b"refs/") { w[5..w.len()].to_vec() } else { w.to_vec() }
+    if bgit.starts(v, 0, b"remotes/") { v = v[8..v.len()].to_vec() }
+    let k = std.bytes.find_byte(v, 0, v.len(), '/')
+    if k + 1 >= v.len() { fail bgit.fault("missing branch name; try -b") }
+    v[k + 1..v.len()].to_vec()
+}
+
+/// switch [-q] [-f] [-c|-C NAME] [-t|--no-track] [--orphan NAME] [-d] [BRANCH|COMMIT]
+fn switch_(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-c|--create: -C|--force-create: -f|--force|--discard-changes -d|--detach -q|--quiet -t|--track? --no-track --orphan: --guess --no-guess --ignore-other-worktrees --overwrite-ignore --no-overwrite-ignore --progress --no-progress --no-recurse-submodules$NOT_HERE")?
+    refuse(o, ["-m", "--conflict", "-p", "--no-overwrite-ignore"])?
+    if o.words.len() > 1 { fail bgit.fault("only one reference expected") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    let making = o.has("-c") || o.has("-C") || o.has("--orphan")
+    if o.words.len() == 0 && !making && !o.has("-d") { fail bgit.fault("missing branch or commit argument") }
+    if making && o.has("-d") { fail bgit.fault("'--detach' cannot be used with '-c/-C/--orphan'") }
+    let track: Option<bool> = if o.has("--no-track") { .Some(false) } else if o.has("-t") { .Some(true) } else { .None }
+    if o.get("-t") is .Some(v) { if v.eq(b"inherit") { fail unsupported("--track=inherit") } }
+    let word: Option<Vec<u8>> = if o.words.len() > 0 { .Some(o.words[0].clone()) } else { .None }
+    let name: Option<Vec<u8>> = if making { .Some(o.get("-c") ?? (o.get("-C") ?? (o.get("--orphan") ?? []))) } else { .None }
+    if track == .Some(true) && !making { name = .Some(tracked_name(word ?? [])?) }
+    go(mut c, mut b, mut f, Move { word, create: name, reset: o.has("-C"), orphan: o.has("--orphan"), detach: o.has("-d"), force: o.has("-f"), quiet: o.has("-q"),
+        guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true), track, elsewhere: o.has("--ignore-other-worktrees"), switching: true, subs: recursing(o, b.p.cfg)? })?
+}
+
+/// restore [-q] [-s TREE] [-S] [-W] [--ours|--theirs] [--overlay] [--] PATH...
+fn restore(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-s|--source: -S|--staged -W|--worktree -q|--quiet -2|--ours -3|--theirs --ignore-unmerged --overlay --no-overlay --progress --no-progress --no-recurse-submodules$NOT_HERE")?
+    refuse(o, ["-m", "--conflict", "--recurse-submodules", "-p", "--pathspec-from-file"])?
+    if o.words.len() == 0 { fail bgit.fault("you must specify path(s) to restore") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    let _ = b.p.top()?
+    let r = bgit.worktree.RestoreOptions { to_index: o.has("-S"), to_files: o.has("-W") || !o.has("-S"), overlay: o.has("--overlay"), skip_unmerged: o.has("--ignore-unmerged") }
+    if o.has("-2") { r.stage = 2 } else if o.has("-3") { r.stage = 3 }
+    let source: Option<Vec<u8>> = o.get("-s")
+    if source.is_none() && r.to_index { source = .Some(b"HEAD".to_vec()) }
+    if r.stage != 0 && (r.to_index || source.is_some()) { fail bgit.fault("'--ours' or '--theirs' cannot be used with --staged or --source") }
+    if source is .Some(w) {
+        let id = b.g.resolve(f, b.unfold(w)?) catch { _ => fail bgit.fault("could not resolve ${t(w)}") }
+        let .Some(tr) = b.g.peel(f, id, bgit.TREE)? else { fail bgit.fault("reference is not a tree: ${t(w)}") }
+        r.tree = .Some(tr)
+        r.word = b.unfold(w)?
+        r.named = b.g.peel(f, id, bgit.COMMIT) catch { _ => .None }
+    }
+    let ps = b.paths(o.words)?
+    let done = try b.t.restore(mut b.s, f, ps, r)
+    c.tell(mut b.t.w.notes)
+    put_back(mut c, mut b, done?, .None)?
+}
+
+/// reset [-q] [--soft|--mixed|--hard|--merge|--keep] [COMMIT] | reset [-q] [TREE] [--] PATH...
+fn reset(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-q|--quiet --no-quiet --soft --mixed --hard --merge --keep --refresh --no-refresh -N|--intent-to-add -p|--patch --pathspec-from-file: --recurse-submodules? --no-recurse-submodules")?
+    refuse(o, ["-N", "-p", "--pathspec-from-file"])?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    let words = o.words.clone()
+    let rev = b"HEAD".to_vec()
+    let given = false
+    if o.dash is .Some(k) { if k > 0 { rev = words[0].clone(); given = true; let _ = words.remove(0) catch { _ => [] } } } else if words.len() > 0 {
+        let known = (try b.g.resolve(f, b.unfold(words[0])?)).is_ok()
+        let file = b.p.repo.workdir.is_some() && bgit.lstat(c.path(words[0])).is_some()
+        if known && file { fail bgit.fault("ambiguous argument '${t(words[0])}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+        if known { rev = words[0].clone(); given = true; let _ = words.remove(0) catch { _ => [] } } else if !file { fail bgit.fault("ambiguous argument '${t(words[0])}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+    }
+    let mode: Option<bgit.worktree.ResetMode> = .None
+    for g in o.got {
+        let m: Option<bgit.worktree.ResetMode> = if g.0 == "--soft" { .Some(.Soft) } else if g.0 == "--mixed" { .Some(.Mixed) } else if g.0 == "--hard" { .Some(.Hard) } else if g.0 == "--merge" { .Some(.Merge) } else if g.0 == "--keep" { .Some(.Keep) } else { .None }
+        if m.is_some() { mode = m }
+    }
+    let quiet = o.has("-q") || (!o.has("--no-quiet") && (b.p.cfg.bool(b"reset.quiet")? ?? false))
+    let unborn = !given && b.t.head()?.id.is_none()
+    if words.len() > 0 {
+        if mode is .Some(m) { if m != .Mixed { fail bgit.fault("Cannot do ${if m is .Soft { "soft" } else if m is .Hard { "hard" } else if m is .Merge { "merge" } else { "keep" }} reset with paths.") } }
+        let tr: Option<[u8; 20]> = .None
+        if !unborn {
+            let id = b.g.resolve(f, b.unfold(rev)?)?
+            let .Some(x) = b.g.peel(f, id, bgit.TREE)? else { fail bgit.fault("Could not parse object '${t(rev)}'.") }
+            tr = .Some(x)
+        }
+        let ps = b.paths(words)?
+        let r = try b.t.set_index(mut b.s, f, tr, .Some(ps), true)
+        c.tell(mut b.t.w.notes)
+        r?
+        if !o.has("--no-refresh") {
+            if quiet {
+                // Even then git names the paths that still have a conflict.
+                for q in bgit.worktree.unmerged_paths(bgit.write.read_index(b.p.repo.git_dir, 2)?) { c.out.push_bytes(q); c.out.push_str(": needs merge\n") }
+            } else { b.tell_leftovers(f, mut c, [])? }
+        }
+        return 0
+    }
+    let how = mode ?? bgit.worktree.ResetMode.Mixed
+    if b.p.repo.workdir.is_none() && !(how is .Soft) { fail bgit.fault(if how is .Mixed { "mixed reset is not allowed in a bare repository" } else { "this operation must be run in a work tree" }) }
+    let id: Option<[u8; 20]> = .None
+    if !unborn {
+        let n = b.g.resolve_commit(f, b.unfold(rev)?) catch { _ => fail bgit.fault("Could not parse object '${t(rev)}'.") }
+        id = .Some(b.g.id_of(n))
+    }
+    let subs = recursing(o, b.p.cfg)? && (how is .Hard | .Merge | .Keep)
+    let turns: Vec<Turn> = []
+    if subs {
+        let r = try subs_before(mut c, b.p.top()?, b.over(), b.t.head()?.id, id, how is .Hard)
+        if r is .Err(e) { fail if e.msg.is_empty() { bgit.fault("Could not reset index file to revision '${t(rev)}'.") } else { e.clone() } }
+        turns = r?
+    }
+    // Of a conflict outside the patterns of a sparse checkout git says nothing afterwards.
+    let hushed: Vec<Vec<u8>> = []
+    if b.t.sparse is .Some(m) { for x in bgit.worktree.unmerged_paths(bgit.write.read_index(b.p.repo.git_dir, 2)?) { if !m.wants(x) { hushed.push(x.clone()) } } }
+    let done = try b.t.reset(mut b.s, f, id, rev, how)
+    c.tell(mut b.t.w.notes)
+    if b.t.failed > 0 { fail bgit.fault("Could not reset index file to revision '${t(rev)}'.") }
+    if done? is .Some(x) {
+        if x is .Loss(why) { c.err.push_str("error: ${why.first()}\n") } else { let _ = stopped(mut c, x, "reset") }
+        fail bgit.fault("Could not reset index file to revision '${t(rev)}'.")
+    }
+    if b.p.repo.workdir.is_some() { keep_autostash(mut c, b.p)? }
+    if subs { subs_after(mut c, b.p.top()?, b.over(), turns, how is .Hard)? }
+    if how is .Mixed && !quiet && !o.has("--no-refresh") { b.tell_leftovers(f, mut c, hushed)? }
+    if how is .Hard && !quiet { if id is .Some(x) { c.line("HEAD is now at ${b.brief(f, x)?}") } }
+    0
+}
+fn Bench.tell_leftovers(mut b: Bench, f: bgit.Files, mut c: Cx, but: [Vec<u8>]) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = b.t.leftovers(mut b.s, f)?
+    v.retain({ x => !but.any({ q => q.eq(x.1) }) })
+    if v.len() > 0 { c.line("Unstaged changes after reset:") }
+    for x in v { c.out.push_byte(x.0); c.out.push_byte('\t'); c.out.push_bytes(x.1); c.out.push_byte('\n') }
+}

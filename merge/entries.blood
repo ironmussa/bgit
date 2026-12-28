@@ -1,0 +1,246 @@
+/// What becomes of each path. Follows gitoxide's `gix-merge/src/tree/function/pipeline.rs` (paths from the last to the first, so that a file knows
+/// whether anything is left of a folder in its place) and `entry.rs` (modes and contents).
+namespace bgit.merge
+
+/// Three versions of a file made one. `side_taken`: the contents could not be merged, so one version stands as it is.
+@derive(Copy)
+struct Blend { v: Ver, clean: bool, side_taken: bool }
+
+fn blob(mut s: bgit.rev.Store, f: bgit.Files, v: Ver) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if v.mode == 0 || v.id == bgit.write.EMPTY_BLOB { return [] }
+    let h = s.odb.need(f, v.id, 0)?
+    let i = s.odb.load(f, mut s.cache, h, bgit.BLOB, bgit.NOPIN)?
+    s.cache.bytes(i).to_vec()
+}
+
+/// The one of the three that both sides can agree on.
+priv fn agreed<T: std.Eq + std.Copy>(o: T, a: T, b: T) -> Option<T> { if a == b || b == o { .Some(a) } else if a == o { .Some(b) } else { .None } }
+
+/// What a path becomes if that needs no merge. As in git, what both sides had alike is not looked at again, also if a rename has since brought
+/// changes to one of the two.
+priv fn settled(r: Rec) -> Option<Ver> { if is_file(r.was[1]) && r.was[1] == r.was[2] && r.now[1].mode != 0 { .Some(r.now[1]) } else { agreed(r.now[0], r.now[1], r.now[2]) } }
+
+/// Merges the versions of one file, both of the same type, for `path`. `names` is where they were. `extra` makes the markers longer.
+fn Merger.blend(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, path: u32, o: Ver, a: Ver, b: Ver, names: [u32; 3], extra: u64) -> Blend needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    // A base of another type says nothing about modes, nor about contents that both sides changed.
+    let base = if kind(o.mode) == kind(a.mode) { o } else { NOTHING }
+    let r = Blend { v: a, clean: true, side_taken: false }
+    match agreed(base.mode, a.mode, b.mode) { .Some(x) => r.v.mode = x, .None => { r.clean = false } }
+    if agreed(o.id, a.id, b.id) is .Some(x) { r.v.id = x; return r }
+    if regular(a.mode) { return m.blend_text(mut s, f, mut w, path, base, a, b, names, extra, r)? }
+    if kind(a.mode) == bgit.rev.GITLINK {
+        let v = a
+        if m.submodule(path, base, a, b, mut v)? { r.v = v } else { r.v.id = if m.depth > 0 { base.id } else { a.id }; r.clean = false; r.side_taken = true }
+        return r
+    }
+    // Links.
+    if m.depth > 0 { r.v = o; r.clean = false; r.side_taken = true; return r }
+    if m.o.favor == .Theirs { r.v.id = b.id } else if m.o.favor != .Ours { r.clean = false; r.side_taken = true }
+    r
+}
+
+priv fn Merger.blend_text(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, path: u32, o: Ver, a: Ver, b: Ver, names: [u32; 3], extra: u64, start: Blend) -> Blend needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = start
+    let text = m.full(path)
+    let (how, size) = m.o.rules.of(mut s, f, text, m.depth > 0)?
+    size += extra + 2 * m.depth
+    let d: [Vec<u8>; 3] = [blob(mut s, f, o)?, blob(mut s, f, a)?, blob(mut s, f, b)?]
+    if m.o.renormalize.is_some() { for i in 0u64..3 { if i > 0 || o.mode != 0 { d[i] = m.normal(mut s, f, text, std.mem.take(mut d[i]))? } } }
+    let labels: [Vec<u8>; 3] = [m.branch[0].clone(), m.branch[1].clone(), m.branch[2].clone()]
+    if names[1] != names[2] || names[0] != names[1] { for i in 0u64..3 { labels[i].push(':'); labels[i].push_bytes(m.full(names[i])) } }
+    if how is .Own(i) {
+        let line = m.o.rules.line(i)?
+        let (out, ok) = m.run_driver(line, text, d, size)?
+        r.v.id = w.write(bgit.BLOB, out)?
+        m.tell(.AutoMerging, path, [], say("Auto-merging ").b(text))
+        if !ok { r.clean = false }
+        return r
+    }
+    if how == .Binary || bgit.diff.is_binary(d[0]) || bgit.diff.is_binary(d[1]) || bgit.diff.is_binary(d[2]) {
+        r.side_taken = true
+        if m.o.favor != .Ours && m.o.favor != .Theirs { m.tell(.Binary, path, [], say("warning: Cannot merge binary files: ").b(text).t(" (").b(labels[1]).t(" vs. ").b(labels[2]).t(")")) }
+        m.tell(.AutoMerging, path, [], say("Auto-merging ").b(text))
+        if m.depth > 0 { r.v.id = if o.mode != 0 { o.id } else { w.write(bgit.BLOB, [])? }; r.clean = false; return r }
+        if m.o.favor == .Theirs { r.v.id = b.id; return r }
+        if m.o.favor == .Ours { return r }
+        r.clean = false
+        return r
+    }
+    let fo = FileOptions { style: m.o.style, favor: if how == .Union { Favor.Union } else if m.depth > 0 { Favor.None } else { m.o.favor }, level: 2, marker: size, names: [labels[1].clone(), labels[0].clone(), labels[2].clone()] }
+    let out: Vec<u8> = []
+    m.file.ignore = m.o.ignore
+    if m.file.merge(d[0], d[1], d[2], fo, mut out)? > 0 { r.clean = false }
+    r.v.id = w.write(bgit.BLOB, out)?
+    m.tell(.AutoMerging, path, [], say("Auto-merging ").b(text))
+    r
+}
+
+/// A path that is still free, made of `path` and the label of `side`.
+fn Merger.aside(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, path: u32, side: u64) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    let name = m.names.name(path).to_vec()
+    name.push('~')
+    for c in m.branch[side] { name.push(if c == '/' { '_' } else { c }) }
+    let dir = m.names.folder(path)
+    let n: u64 = 0
+    let k = name.clone()
+    loop {
+        let p = m.names.child(dir, k)
+        if !m.reserved.contains(p) && m.at(mut s, f, p, 0)?.mode == 0 && m.at(mut s, f, p, 1)?.mode == 0 && m.at(mut s, f, p, 2)?.mode == 0 {
+            let taken = match m.find(p) { .Some(i) => m.recs[i].now[0].mode != 0 || m.recs[i].now[1].mode != 0 || m.recs[i].now[2].mode != 0, .None => false }
+            if !taken { let _ = m.reserved.insert(p); return p }
+        }
+        k = name.clone()
+        k.push_bytes(std.bytes.of_str("_$n"))
+        n += 1
+    }
+}
+
+/// Makes `v` the result at `path`; nothing if there is no `v`.
+fn Merger.give(mut m: Merger, path: u32, v: Ver) {
+    if v.mode != 0 { m.enliven(path) }
+    if m.find(path) is .Some(i) {
+        let old = m.recs[i].was[1]
+        if v.mode == 0 && is_dir(old) { return }
+    }
+    m.edit(path, v)
+}
+/// Notes the index entries of a conflict.
+fn Merger.unmerged(mut m: Merger, path: u32, v: [Ver; 3]) {
+    m.clean = false
+    if m.depth > 0 { return }
+    let p = m.full(path)
+    for i in 0u64..3 { if v[i].mode != 0 { m.conflicts.push(Unmerged { path: p.clone(), mode: if v[i].mode == GHOST { 0 } else { v[i].mode }, id: v[i].id, stage: i.to_u8() + 1 }) } }
+}
+
+/// Decides all paths.
+fn Merger.settle(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for i in std.mem.take(mut m.held) {
+        let r = m.recs[i.to_u64()]
+        let side = changed_by(r.was)
+        m.recs[i.to_u64()].basis = side.to_u8()
+        if is_dir(r.was[side]) { set_flag(mut m.lively, r.path) }
+        if r.was[side].mode != 0 { m.enliven(r.path) }
+        if side == 2 { m.edit(r.path, r.was[2]) }
+    }
+    // Where files and folders cannot meet, the order does not matter.
+    let hard: Vec<(Vec<u8>, u64)> = []
+    for i in 0..m.recs.len() {
+        let r = m.recs[i]
+        if r.held { continue }
+        if !flag(m.mixed, r.path) && !r.clash && !r.lost && !is_dir(r.was[0]) && !is_dir(r.was[1]) && !is_dir(r.was[2]) {
+            if settled(r) is .Some(v) { m.give(r.path, v); continue }
+        }
+        if r.now[0].mode != 0 || r.now[1].mode != 0 || r.now[2].mode != 0 || is_file(r.was[1]) || flag(m.mixed, r.path) { hard.push((m.full(r.path), i)) }
+    }
+    hard.sort_by({ a, b => std.bytes.cmp(b.0, a.0) })
+    for x in hard { m.decide(mut s, f, mut w, x.1)? }
+}
+
+priv fn Merger.decide(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, i: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = m.recs[i]
+    let path = r.path
+    let v = r.now
+    // As in git, only a folder that a tree has counts. Where files merely follow a renamed folder to below a file, the file keeps the name
+    // and they are missing in the result, though not in the index if that is a conflict.
+    let alive = flag(m.lively, path) && (is_dir(r.was[0]) || is_dir(r.was[1]) || is_dir(r.was[2]))
+    if !r.clash && !r.lost {
+        if settled(r) is .Some(x) {
+            if x.mode == 0 || !alive {
+                m.give(path, x)
+                // The file goes. If renames were searched for on the side with the folder, git yet tells that it would stand in the way.
+                if alive && (v[1].mode != 0 || v[2].mode != 0) && m.sought[3 - beside(r)] { let k = beside(r); let to = m.aside(mut s, f, path, k)?; m.tell_aside(path, to, k) }
+                return
+            }
+        }
+    }
+    if v[1].mode == 0 && v[2].mode == 0 {
+        // A file that both sides renamed, each to another path.
+        m.give(path, NOTHING)
+        if r.clash && v[0].mode != 0 && !alive { m.unmerged(path, [v[0], NOTHING, NOTHING]) }
+        return
+    }
+    if !alive { let _ = m.decide_at(mut s, f, mut w, path, r, false)?; return }
+    // A folder has the name, so the file goes aside.
+    let side = beside(r)
+    let to = m.aside(mut s, f, path, side)?
+    m.give(path, NOTHING)
+    let n = m.conflicts.len()
+    let told = m.messages.len()
+    if m.decide_at(mut s, f, mut w, to, r, true)? is .Some(x) {
+        if x.mode == 0 { return }
+        if m.conflicts.len() == n { let e: [Ver; 3] = [NOTHING; 3]; e[if v[1].mode == 0 { 2 } else if v[2].mode == 0 { 1 } else { side }] = x; m.unmerged(to, e) }
+    }
+    m.clean = false
+    // This comes before what was said about the contents.
+    m.tell_aside(path, to, side)
+    for k in told + 1..m.messages.len() { let i = m.messages.len() + told - k; m.messages.swap(i - 1, i) }
+}
+
+/// The side whose file meets a folder. If only the base had that, git says ours.
+priv fn beside(r: Rec) -> u64 { if is_dir(r.was[1]) { 2 } else { 1 } }
+priv fn Merger.tell_aside(mut m: Merger, path: u32, to: u32, side: u64) {
+    m.tell(.FileDirectory, to, [path], say("CONFLICT (file/directory): directory in the way of ").b(m.full(path)).t(" from ").b(m.branch[side]).t("; moving it to ").b(m.full(to)).t(" instead."))
+}
+
+/// Decides the versions of record `r`, whose result goes to `path`, which with `aside` is not where it belongs: that result if all went well, `None` if there was a conflict.
+priv fn Merger.decide_at(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, path: u32, r: Rec, aside: bool) -> Option<Ver> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = r.now
+    if r.clash && is_file(r.was[1]) && r.was[1] == r.was[2] && v[1].mode != 0 && v[2].mode != 0 {
+        // Both sides had this file alike, and one of them also moved another file here: a conflict without a merge, see `settled`.
+        m.give(path, v[1])
+        m.unmerged(path, v)
+        return .None
+    }
+    if r.clash && is_file(r.was[0]) && (r.was[0] == r.was[1] || r.was[0] == r.was[2]) {
+        // A file that follows a folder to where the other side had left a file as it was takes its place, whatever the types are.
+        m.give(path, if r.was[0] == r.was[2] { v[1] } else { v[2] })
+        m.unmerged(path, v)
+        return .None
+    }
+    if v[1].mode != 0 && v[2].mode != 0 {
+        if kind(v[1].mode) != kind(v[2].mode) { m.part(mut s, f, path, r)?; return .None }
+        let x = m.blend(mut s, f, mut w, path, v[0], v[1], v[2], r.from, 0)?
+        m.give(path, x.v)
+        if x.clean && (!r.clash || aside) { return .Some(x.v) }
+        m.unmerged(path, v)
+        if !x.clean {
+            let why = if kind(v[1].mode) == bgit.rev.GITLINK { "submodule" } else if v[0].mode == 0 { "add/add" } else { "content" }
+            m.tell(.Contents, path, [], say("CONFLICT ($why): Merge conflict in ").b(m.full(path)))
+        }
+        return .None
+    }
+    let side: u64 = if v[1].mode != 0 { 1 } else { 2 }
+    if v[0].mode == 0 || (r.clash && v[side].id == v[0].id) {
+        m.give(path, v[side])
+        if !r.clash { return .Some(v[side]) }
+        m.unmerged(path, v)
+        return .None
+    }
+    // One side changed what the other one deleted.
+    if !r.clash && !r.lost && m.only_normal(mut s, f, m.full(path), v[0], v[side])? { m.give(path, NOTHING); return .Some(NOTHING) }
+    m.give(path, if m.depth > 0 { v[0] } else { v[side] })
+    m.unmerged(path, v)
+    let name = m.full(path)
+    m.tell(.ModifyDelete, path, [], say("CONFLICT (modify/delete): ").b(name).t(" deleted in ").b(m.branch[3 - side]).t(" and modified in ").b(m.branch[side]).t(".  Version ").b(m.branch[side]).t(" of ").b(name).t(" left in tree."))
+    .None
+}
+
+/// Two versions of different types cannot be one: a regular file goes aside, or both if none is.
+priv fn Merger.part(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, path: u32, r: Rec) needs { std.os.Libc } fails { bgit.Fault } {
+    let v = r.now
+    if m.depth > 0 { m.give(path, v[0]); m.clean = false; return }
+    let aside: [bool; 3] = [false, regular(v[1].mode) || !regular(v[2].mode), regular(v[2].mode) || !regular(v[1].mode)]
+    let to: [u32; 3] = [path; 3]
+    for k in 1u64..3 { if aside[k] { to[k] = m.aside(mut s, f, path, k)? } }
+    if aside[1] && aside[2] { m.give(path, NOTHING) }
+    for k in 1u64..3 {
+        m.give(to[k], v[k])
+        let e: [Ver; 3] = [NOTHING; 3]
+        e[k] = v[k]
+        if kind(v[0].mode) == kind(v[k].mode) { e[0] = v[0] }
+        m.unmerged(to[k], e)
+    }
+    let others: Vec<u32> = []
+    for k in 1u64..3 { if aside[k] { others.push(to[k]) } }
+    m.tell(.DistinctModes, path, others, say("CONFLICT (distinct types): ").b(m.full(path)).t(" had different types on each side; renamed ").t(if others.len() == 2 { "both" } else { "one" }).t(" of them so each can be recorded somewhere."))
+}

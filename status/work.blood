@@ -1,0 +1,819 @@
+/// What one thread does: lists directories, compares files with their entries and looks at untracked names.
+namespace bgit.status
+
+pub const GITLINK: u32 = 0o160000
+const EMPTY_BLOB: [u8; 20] = [0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2, 0xe4, 0x8c, 0x53, 0x91]
+
+/// `Sum` checks the index checksum and `Head` compares HEAD with the index. `Dir` lists directory `d` and compares
+/// its files; `List` only lists it and `Files` only compares the files `kids[a..b]`.
+@derive(Copy)
+pub enum Job { Sum, Head, Dir { d: u32 }, List { d: u32 }, Files { d: u32, a: u32, b: u32 } }
+
+/// `low` and `low_dirs` have the tracked files and their folders in small letters, if the case does not count.
+pub struct Ctx { data: [u8], ix: view Index, cfg: view Cfg, root: std.os.BorrowedDirFd, path: [u8], gitdir: [u8], common: [u8], jobs: [Job], low: view std.Set<Vec<u8>>, low_dirs: view std.Set<Vec<u8>> }
+
+/// A path with the entry or directory it belongs to.
+pub struct Found { dir: u32, path: Vec<u8> }
+@derive(Copy)
+pub struct Change { ent: u32, code: u8 }
+
+/// `filtered` has the entries whose files need a filter program, which only one thread runs; `notes` what to tell on the side.
+pub struct Out { changes: Vec<Change>, untracked: Vec<Found>, real: Vec<u32>, failed: Vec<u32>, subs: Vec<u32>, staged: Vec<Change>, deleted: Vec<Vec<u8>>, filtered: Vec<u32>, notes: Vec<str>, states: Vec<SubState> }
+
+@derive(Copy)
+priv struct Name { at: u64, len: u64, kind: u8 }
+priv struct IgnoreFile { text: Vec<u8>, pats: Vec<bgit.attr.Pat> }
+/// Ignore files read so far. Directory states: 0 unknown, 1 excluded, 2 no file, otherwise 3 + file.
+priv struct Ignores { files: Vec<IgnoreFile>, dirs: Vec<u32>, global: Vec<u64>, ready: bool }
+/// Attribute files read so far. Directory states: 0 unknown, 1 no file, otherwise 2 + file.
+priv struct Attrs { files: Vec<bgit.attr.AttrFile>, dirs: Vec<u32>, info: Vec<u64>, global: Vec<u64>, ready: bool }
+
+pub linear struct Work { buf: std.bytes.Bytes, seen: Vec<bool>, names: std.bytes.Bytes, list: Vec<Name>, ig: Ignores, at: Attrs, lanes: bgit.Lanes, odb: Objects, out: Out }
+
+const DIRENTS: u64 = 32768
+const DT_FIFO: u8 = 1
+const DT_DIR: u8 = 4
+const DT_REG: u8 = 8
+const DT_LNK: u8 = 10
+
+priv fn kind_of(mode: u32) -> u8 {
+    let f = mode & bgit.FMT
+    if f == bgit.DIR { DT_DIR } else if f == bgit.REG { DT_REG } else if f == bgit.LNK { DT_LNK } else { DT_FIFO }
+}
+
+/// The commit in a repository's HEAD, or `None` when unborn.
+pub fn head(gitdir: [u8], common: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let name: Vec<u8> = std.bytes.of_str("HEAD")
+    for _ in 0..6 {
+        let is_head = std.bytes.eq(name, "HEAD")
+        let own = is_head || std.bytes.starts_with(name, "refs/bisect/") || std.bytes.starts_with(name, "refs/worktree/") || std.bytes.starts_with(name, "refs/rewritten/")
+        let r: Result<Vec<u8>, i32> = try { .Ok(bgit.read_file(bgit.join(if own { gitdir } else { common }, name))?) } catch { std.os.Errno { code } => .Err(code) }
+        match r {
+            .Ok(d) => {
+                let t = std.bytes.trim_ascii(d)
+                if std.bytes.starts_with(t, "ref:") { let n = std.bytes.trim_ascii(t[4..t.len()]).to_vec(); name = move n; continue }
+                let .Some(id) = unhex(t) else { fail bgit.fault("bad ref") }
+                return .Some(id)
+            },
+            .Err(code) => {
+                if is_head || (code != std.os.ENOENT && code != std.os.ENOTDIR && code != std.os.EISDIR) { fail bgit.fault("cannot read ${bgit.text(name)}: errno $code") }
+                let d = bgit.read_file(bgit.join(common, "packed-refs")) catch { _ => return .None }
+                let at: u64 = 0
+                while at < d.len() {
+                    let from = at
+                    let end = std.bytes.next_line(d, mut at)
+                    if end - from > 41 && d[from + 40] == ' ' && std.bytes.eq(d[from + 41..end], name) { return unhex(d[from..end]) }
+                }
+                return .None
+            },
+        }
+    }
+    fail bgit.fault("symbolic refs nest too deeply")
+}
+
+/// Whether `git replace` has been used here, loose or packed.
+priv fn replaced(common: [u8]) -> bool needs { std.os.Libc } {
+    let r: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(bgit.join(common, "refs/replace"))?) } catch { std.os.Errno { code } => .Err(code) }
+    if move r is .Ok(fd) {
+        let buf = std.bytes.Bytes.zeroed(4096)
+        let cur = std.os.DirCursor.new()
+        let some = (cur.next(fd, mut buf, 4096) catch { _ => .None }).is_some()
+        std.os.DirFd.close_quiet(move fd)
+        if some { return true }
+    }
+    let t: Vec<u8> = bgit.read_file(bgit.join(common, "packed-refs")) catch { _ => [] }
+    std.bytes.find(t, 0, t.len(), " refs/replace/") < t.len()
+}
+
+/// The directory shared by linked worktrees.
+pub fn common_dir(gitdir: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let d = bgit.read_file(bgit.join(gitdir, "commondir")) catch { _ => return gitdir.to_vec() }
+    let t = std.bytes.trim_ascii_end(d)
+    if std.bytes.starts_with(t, "/") { t.to_vec() } else { bgit.join(gitdir, t) }
+}
+
+priv fn is_git_dir(p: [u8]) -> bool needs { std.os.Libc } {
+    let h = bgit.join(p, "HEAD")
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let l: Option<Vec<u8>> = try { .Some(bgit.read_link(cwd.borrow_dir(), h)?) } catch { std.os.Errno { .. } => .None }
+    let _ = std.os.DirFd.into_raw(move cwd)
+    let ok = if l is .Some(t) { std.bytes.starts_with(t, "refs/") } else {
+        let d: Vec<u8> = bgit.read_file(h) catch { _ => [] }
+        (std.bytes.starts_with(d, "ref:") && std.bytes.starts_with(std.bytes.trim_ascii_start(d[4..d.len()]), "refs/")) || unhex(d).is_some()
+    }
+    if !ok { return false }
+    let c = common_dir(p)
+    bgit.exec_ok(bgit.join(c, "objects")) && bgit.exec_ok(bgit.join(c, "refs"))
+}
+
+/// The git directory of the worktree at `top`, through a `gitdir:` file when there is one.
+pub fn git_dir(top: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let p = bgit.join(top, ".git")
+    let .Some(m) = bgit.stat(p) else { return .None }
+    if m.mode & bgit.FMT == bgit.DIR { return if is_git_dir(p) { .Some(p) } else { .None } }
+    if m.mode & bgit.FMT != bgit.REG || m.size > 1048576 { return .None }
+    let d = bgit.read_file(p) catch { _ => return .None }
+    if !std.bytes.starts_with(d, "gitdir: ") { return .None }
+    let end = d.len()
+    while end > 8 && (d[end - 1] == '\n' || d[end - 1] == '\r') { end -= 1 }
+    if end == 8 { return .None }
+    let g = if d[8] == '/' { d[8..end].to_vec() } else { bgit.join(top, d[8..end]) }
+    if is_git_dir(g) { .Some(g) } else { .None }
+}
+
+pub fn Work.new(c: Ctx) -> Work {
+    Work {
+        buf: std.bytes.Bytes.zeroed(DIRENTS + 64), seen: Vec.filled<bool>(c.ix.ents.len(), false), names: std.bytes.Bytes.new(), list: []
+        ig: Ignores { files: [], dirs: [], global: [], ready: false }, at: Attrs { files: [], dirs: [], info: [], global: [], ready: false }
+        lanes: bgit.Lanes.new(), odb: Objects.new(c.common), out: Out { changes: [], untracked: [], real: [], failed: [], subs: [], staged: [], deleted: [], filtered: [], notes: [], states: [] },
+    }
+}
+
+pub fn Work.close(move w: Work) -> Out needs { std.os.Libc } {
+    let Work { odb, out, .. } = move w
+    Objects.close(move odb)
+    out
+}
+
+pub fn Work.run(mut w: Work, c: Ctx, turn: std.sync.Atomic<u64>) needs { std.os.Libc } fails { bgit.Fault } {
+    loop {
+        let i = turn.fetch_add(1, std.sync.Ordering.Relaxed)
+        if i >= c.jobs.len() { break }
+        match c.jobs[i] {
+            .Sum => checksum(mut w, c)?,
+            .Head => head_diff(mut w, c)?,
+            .Dir { d } => list_dir(mut w, c, d, true)?,
+            .List { d } => list_dir(mut w, c, d, false)?,
+            .Files { d, a, b } => files(mut w, c, d, a, b)?,
+        }
+    }
+    w.lanes.flush()
+    settle(mut w, c)?
+}
+
+priv fn checksum(mut w: Work, c: Ctx) fails { bgit.Fault } {
+    let n = c.data.len() - 20
+    let zero = true
+    for i in n..n + 20 { if c.data[i] != 0 { zero = false } }
+    if zero { return }
+    let h = bgit.digest(c.data[0..n], mut w.lanes.q)
+    w.lanes.q.finish()
+    if w.lanes.q.hits.len() > 0 { fail bgit.fault("SHA-1 collision attack detected in the index") }
+    if bgit.differs(h, c.data[n..n + 20]) { fail bgit.fault("index checksum mismatch") }
+}
+
+/// Turns finished digests into changes.
+priv fn settle(mut w: Work, c: Ctx) fails { bgit.Fault } {
+    if w.lanes.q.hits.len() > 0 { fail bgit.fault("SHA-1 collision attack detected in a worktree file") }
+    for i in 0..w.lanes.done.len() {
+        let d = w.lanes.done[i]
+        if bgit.differs(d.h, id_of(c.data, c.ix.ents[d.tag])) { w.out.changes.push(Change { ent: d.tag.to_u32(), code: 'M' }) }
+    }
+    w.lanes.done.clear()
+}
+
+priv fn blob(mut w: Work, id: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    if w.odb.read(id, mut v)? != bgit.BLOB { fail bgit.fault("expected a blob") }
+    v
+}
+
+// ---- tracked files ----
+
+priv fn open_dir(c: Ctx, d: Dir) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if d.len == 0 { return c.root.open_dir_at(".")? }
+    c.root.open_dir_at_nofollow_bytes(c.ix.dir_path(c.data, d))?
+}
+
+priv fn list_dir(mut w: Work, c: Ctx, di: u32, compare: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let d = c.ix.dirs[di.to_u64()]
+    let r: Result<std.os.DirFd, i32> = try { .Ok(open_dir(c, d)?) } catch { std.os.Errno { code } => .Err(code) }
+    let fd = match move r {
+        .Ok(fd) => fd,
+        .Err(code) => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { w.out.failed.push(di); return }
+            std.os.write_stderr("warning: could not open directory '${bgit.text(c.ix.dir_path(c.data, d))}/': errno $code\n")
+            if code != std.os.EACCES { fail bgit.fault("cannot list a directory") }
+            for i in 0..c.ix.dirs.len() { if c.ix.dirs[i].up == di { w.out.real.push(i.to_u32()) } }
+            if compare { by_path(mut w, c, d)? }
+            return
+        },
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+    w.names.clear()
+    w.list.clear()
+    let left = d.kids
+    let cur = std.os.DirCursor.new()
+    while (cur.read_chunk(fd, mut w.buf, DIRENTS) catch { std.os.Errno { code } => fail bgit.fault("cannot list a directory: errno $code") }) {
+        chunk(mut w, c, fd.borrow_dir(), d, compare, cur.chunk_bytes(), mut left)?
+    }
+    if compare && left > 0 {
+        for k in d.kid..d.kid + d.kids {
+            let i = c.ix.kids[k.to_u64()]
+            if !w.seen[i.to_u64()] && c.ix.ents[i.to_u64()].flags & (STAGES | VALID | SKIP) == 0 { w.out.changes.push(Change { ent: i, code: 'D' }) }
+        }
+    }
+    if w.list.len() > 0 && c.cfg.untracked != NO { untracked(mut w, c, di, fd.borrow_dir())? }
+}
+
+const CLEAN: u8 = 0
+const CONTENT: u8 = 1
+const MODULE: u8 = 2
+const FOLDER: u8 = 3
+
+/// Handles `filled` bytes of `linux_dirent64` records: inode, offset, length (u16 at 16), type (18) and name (19).
+priv fn chunk(mut w: Work, c: Ctx, fd: std.os.BorrowedDirFd, d: Dir, compare: bool, filled: u64, mut left: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let st = std.sys.zero_stat()
+    let at: u64 = 0
+    while at < filled {
+        let b = w.buf.view_of()
+        let rl = std.bytes.load_u16_le(b, at + 16).to_u64()
+        let kind = b[at + 18]
+        let na = at + 19
+        at += rl
+        if rl < 20 { fail bgit.fault("malformed directory record") }
+        if b[na] == '.' && (b[na + 1] == 0 || (b[na + 1] == '.' && b[na + 2] == 0)) { continue }
+        let len = name_len(b, na)
+        let (f, g) = c.ix.find(c.data, d, b, na, len)
+        if f != NONE {
+            w.seen[f.to_u64()] = true
+            left -= 1
+            let e = c.ix.ents[f.to_u64()]
+            if compare && e.flags & (STAGES | VALID) == 0 && (e.flags & SKIP == 0 || c.cfg.sparse) {
+                let code: i32 = try { fd.fstatat_in(w.buf, na, len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; 0 } catch { std.os.Errno { code } => code }
+                if code != 0 { missing(mut w, f, code); continue }
+                let m = bgit.meta(st)
+                let v = verdict(c, e, m)
+                if v != CLEAN {
+                    let name: Vec<u8> = w.buf.view_range(na, na + len).to_vec()
+                    act(mut w, c, f, v, m, fd, name)?
+                }
+                kind = kind_of(m.mode)
+            }
+        }
+        if kind == 0 {
+            let code: i32 = try { fd.fstatat_in(w.buf, na, len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; 0 } catch { std.os.Errno { code } => code }
+            if code != 0 { continue }
+            kind = kind_of(std.sys.stat_mode(st).to_u32())
+        }
+        if g != NONE && kind == DT_DIR { w.out.real.push(g); continue }
+        // git hides a directory that took the place of a tracked file, but `all` lists what is in it.
+        if f != NONE && (kind != DT_DIR || c.cfg.untracked != ALL || mode_of(c.data, c.ix.ents[f.to_u64()]) == GITLINK) { continue }
+        if kind != DT_DIR && kind != DT_REG && kind != DT_LNK { continue }
+        let name = w.buf.view_range(na, na + len)
+        if std.bytes.eq(name, ".git") { continue }
+        w.list.push(Name { at: w.names.len(), len, kind })
+        w.names.push_bytes(name)
+        w.names.push_byte(0)
+    }
+}
+
+/// Length of the NUL-terminated name at `at`; `b` has 8 readable bytes past every record.
+@inline(always) @overflow(wrap)
+priv fn name_len(b: [u8], at: u64) -> u64 {
+    let i = at
+    loop {
+        let x = std.bytes.load_u64_le(b, i)
+        let z = (x - 0x0101010101010101) & ~x & 0x8080808080808080
+        if z != 0 { return i - at + (z.trailing_zeros() >> 3) }
+        i += 8
+    }
+}
+
+@cold
+priv fn missing(mut w: Work, i: u32, code: i32) needs { std.os.Libc } {
+    if code == std.os.ENOENT || code == std.os.ENOTDIR { w.out.changes.push(Change { ent: i, code: 'D' }) } else { std.os.write_stderr("cannot stat a tracked file: errno $code\n") }
+}
+
+priv fn files(mut w: Work, c: Ctx, di: u32, a: u32, b: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let d = c.ix.dirs[di.to_u64()]
+    let r: Result<std.os.DirFd, i32> = try { .Ok(open_dir(c, d)?) } catch { std.os.Errno { code } => .Err(code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(_) => return }
+    defer std.os.DirFd.close_quiet(move fd)
+    for k in a..b { one_file(mut w, c, c.ix.kids[k.to_u64()], fd.borrow_dir(), false)? }
+}
+
+/// For a directory that can be entered but not listed.
+priv fn by_path(mut w: Work, c: Ctx, d: Dir) needs { std.os.Libc } fails { bgit.Fault } {
+    for k in d.kid..d.kid + d.kids { one_file(mut w, c, c.ix.kids[k.to_u64()], c.root, true)? }
+}
+
+priv fn one_file(mut w: Work, c: Ctx, i: u32, dir: std.os.BorrowedDirFd, whole: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let e = c.ix.ents[i.to_u64()]
+    if e.flags & (STAGES | VALID) != 0 || (e.flags & SKIP != 0 && !c.cfg.sparse) { return }
+    let p = c.ix.path(c.data, e)
+    let name = if whole { p } else { p[e.name.to_u64()..p.len()] }
+    let st = std.sys.zero_stat()
+    let code: i32 = try { st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 { if e.flags & SKIP == 0 { missing(mut w, i, code) }; return }
+    let m = bgit.meta(st)
+    let v = verdict(c, e, m)
+    if v != CLEAN { act(mut w, c, i, v, m, dir, name)? }
+}
+
+/// Decides from the stat data whether entry `e` changed: `CLEAN`, a status letter, or what is left to look at.
+@inline
+priv fn verdict(c: Ctx, e: Ent, m: bgit.Meta) -> u8 {
+    let d = c.data
+    let at = e.at.to_u64()
+    let mode = be32(d, at + 24)
+    let fmt = m.mode & bgit.FMT
+    if fmt == bgit.DIR { return if mode == GITLINK { MODULE } else { FOLDER } }
+    if e.flags & ITA != 0 { return 'A' }
+    if mode == GITLINK { return 'T' }
+    if mode == bgit.LNK {
+        if fmt != bgit.LNK && !(c.cfg.no_symlinks && fmt == bgit.REG) { return 'T' }
+    } else if fmt != bgit.REG { return if fmt == bgit.LNK { 'T' } else { 'M' } }
+    else if !c.cfg.no_filemode && (mode ^ m.mode) & 0o100 != 0 { return 'M' }
+    let size = be32(d, at + 36)
+    let mtime = be32(d, at + 8)
+    let check = !c.cfg.minimal
+    let same = mtime == m.mtime.to_u32() && (c.cfg.no_ctime || !check || be32(d, at) == m.ctime.to_u32()) && (!check || (be32(d, at + 28) == m.uid && be32(d, at + 32) == m.gid && be32(d, at + 20) == m.ino.to_u32()))
+    let resized = size != m.size.to_u32() || (size == 0 && !std.bytes.eq(d[at + 40..at + 60], EMPTY_BLOB))
+    if same && !resized && c.ix.mtime.to_u32() > mtime { return CLEAN }
+    if resized && size != 0 { return 'M' }
+    CONTENT
+}
+
+priv fn act(mut w: Work, c: Ctx, i: u32, v: u8, m: bgit.Meta, dir: std.os.BorrowedDirFd, name: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let e = c.ix.ents[i.to_u64()]
+    if v == MODULE { w.out.subs.push(i); return }
+    if v == FOLDER {
+        let repo = false
+        if git_dir(bgit.join(c.path, c.ix.path(c.data, e))) is .Some(g) { repo = (head(g, common_dir(g)) catch { _ => .None }).is_some() }
+        w.out.changes.push(Change { ent: i, code: if repo { 'T' } else { 'D' } })
+        return
+    }
+    if v != CONTENT { w.out.changes.push(Change { ent: i, code: v }); return }
+    if m.mode & bgit.FMT == bgit.LNK {
+        let t = bgit.read_link(dir, name) catch { std.os.Errno { code } => {
+            let why = if code == 84 { "unsupported: a changed link whose name is not UTF-8" } else { "cannot read a link" }
+            fail bgit.fault("$why: '${bgit.text(c.ix.path(c.data, e))}'")
+        } }
+        let b: Vec<u8> = w.lanes.pool.pop() ?? []
+        b.clear()
+        b.resize_u8(bgit.PRE, 0)
+        b.push_bytes(t)
+        b.resize_u8(bgit.PRE + t.len() + 72, 0)
+        w.lanes.submit(move b, bgit.BLOB, t.len(), i.to_u64())
+        return
+    }
+    content(mut w, c, i, m.size, dir, name)?
+}
+
+/// Reads up to `max` bytes to the end of `out`, stopping early at the end of the file.
+priv fn read_upto(fd: std.os.Fd, mut out: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let n: u64 = 0
+    let end = out.len()
+    while n < end {
+        let k = fd.read(mut out[n..end])?
+        if k == 0 { break }
+        n += k
+    }
+    n
+}
+
+priv fn content(mut w: Work, c: Ctx, i: u32, size: u64, dir: std.os.BorrowedDirFd, name: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let e = c.ix.ents[i.to_u64()]
+    let path = c.ix.path(c.data, e)
+    let v = conv(mut w, c, e, path)?
+    if c.cfg.convert.runs(v) { w.out.filtered.push(i); return }
+    if v.bad_encoding { fail bgit.fault("true/false are no valid working-tree-encodings") }
+    let r: Result<std.os.Fd, i32> = try { .Ok(dir.open_at_bytes(name, std.os.O_RDONLY | std.os.o_nofollow(), 0)?) } catch { std.os.Errno { code } => .Err(code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(_) => { w.out.changes.push(Change { ent: i, code: 'M' }); return } }
+    defer std.os.close_quiet(move fd)
+    if size > 8388608 && v.ends == .Keep && !v.ident && v.encoding.len() == 0 {
+        if large(mut w, size, fd, id_of(c.data, e)) catch { std.os.Errno { code } => fail bgit.fault("cannot read '${bgit.text(path)}': errno $code") } { w.out.changes.push(Change { ent: i, code: 'M' }) }
+        return
+    }
+    let b: Vec<u8> = w.lanes.pool.pop() ?? []
+    if b.len() < bgit.PRE + size + 72 { b.resize_u8(bgit.PRE + size + 72, 0) }
+    let got = read_upto(fd, mut b.slice_mut(bgit.PRE, bgit.PRE + size)) catch { std.os.Errno { code } => fail bgit.fault("cannot read '${bgit.text(path)}': errno $code") }
+    if got < size { w.out.changes.push(Change { ent: i, code: 'M' }); return } // it shrank meanwhile
+    let n = size
+    if v.encoding.len() > 0 {
+        let old = b[bgit.PRE..bgit.PRE + n].to_vec()
+        let x = bgit.attr.encoding_to_git(v.encoding, path, move old, false, mut w.out.notes)?
+        n = x.len()
+        b.clear()
+        b.resize_u8(bgit.PRE, 0)
+        b.push_bytes(x)
+        b.resize_u8(bgit.PRE + n + 72, 0)
+    }
+    if v.ends != .Keep && std.bytes.find_byte(b, bgit.PRE, bgit.PRE + n, 13) < bgit.PRE + n {
+        let s = bgit.attr.Stats.of(b[bgit.PRE..bgit.PRE + n])
+        let go = s.crlf > 0
+        if go && v.ends.guesses() {
+            go = !s.binary()
+            if go {
+                let old = blob(mut w, id_of(c.data, e))?
+                go = !bgit.attr.has_crlf(old)
+            }
+        }
+        if go {
+            let to = bgit.PRE
+            for r in bgit.PRE..bgit.PRE + n {
+                let x = b[r]
+                if x == 13 && (v.ends.guesses() || (r + 1 < bgit.PRE + n && b[r + 1] == 10)) { continue }
+                b[to] = x
+                to += 1
+            }
+            n = to - bgit.PRE
+        }
+    }
+    if v.ident && std.bytes.find(b, bgit.PRE, bgit.PRE + n, "$$Id:") < bgit.PRE + n {
+        let x = bgit.attr.ident_to_git(b[bgit.PRE..bgit.PRE + n].to_vec())
+        // It only gets shorter.
+        n = x.len()
+        b.copy_from_slice(bgit.PRE, x, 0, n)
+    }
+    w.lanes.submit(move b, bgit.BLOB, n, i.to_u64())
+    if w.lanes.done.len() > 64 { settle(mut w, c)? }
+}
+
+/// Hashes a big file in pieces; true when it differs from `id`.
+priv fn large(mut w: Work, size: u64, fd: std.os.Fd, id: [u8]) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let b: Vec<u8> = Vec.zeroed_u8(bgit.PRE + 1048576)
+    let from = bgit.header(mut b, bgit.BLOB, size)
+    let total = bgit.PRE - from + size
+    let h = bgit.IV
+    let left = size
+    let fill = bgit.PRE
+    // The first piece ends on a block boundary, so later ones do too.
+    loop {
+        let room = from + ((b.len() - from) & ~63u64) - fill
+        let want = std.num.min<u64>(left, room)
+        if read_upto(fd, mut b.slice_mut(fill, fill + want))? < want { return true }
+        left -= want
+        fill += want
+        if left == 0 { break }
+        bgit.stream(mut h, b[from..fill], 0, mut w.lanes.q)
+        from = 0
+        fill = 0
+    }
+    let whole = from + ((fill - from) & ~63u64)
+    bgit.stream(mut h, b[from..whole], 0, mut w.lanes.q)
+    let tail: Vec<u8> = b[whole..fill].to_vec()
+    bgit.close_digest(mut h, mut tail, total, mut w.lanes.q)
+    bgit.differs(h, id)
+}
+
+// ---- attributes ----
+
+priv fn attr_file(mut w: Work, p: [u8]) -> Option<u64> needs { std.os.Libc } {
+    let d = bgit.read_file(p) catch { _ => return .None }
+    w.at.files.push(bgit.attr.AttrFile.parse(move d, true))
+    .Some(w.at.files.len() - 1)
+}
+
+priv fn conv(mut w: Work, c: Ctx, e: Ent, path: [u8]) -> bgit.attr.Conv needs { std.os.Libc } fails { bgit.Fault } {
+    if !w.at.ready {
+        w.at.ready = true
+        w.at.dirs = Vec.filled<u32>(c.ix.dirs.len(), 0)
+        if attr_file(mut w, bgit.join(c.common, "info/attributes")) is .Some(k) { w.at.info.push(k) }
+        if c.cfg.attributes is .Some(p) { if attr_file(mut w, p) is .Some(k) { w.at.global.push(k) } }
+        if attr_file(mut w, "/etc/gitattributes") is .Some(k) { w.at.global.push(k) }
+        w.at.files.push(bgit.attr.AttrFile.parse(std.bytes.of_str(bgit.attr.BUILTIN), true))
+        w.at.global.push(w.at.files.len() - 1)
+    }
+    let layers: Vec<bgit.attr.Layer> = []
+    for k in 0..w.at.info.len() { layers.push(bgit.attr.Layer { file: w.at.info[k], base: 0 }) }
+    let di = e.dir
+    while di != NONE {
+        let d = c.ix.dirs[di.to_u64()]
+        if w.at.dirs[di.to_u64()] == 0 {
+            let p = bgit.join(c.ix.dir_path(c.data, d), ".gitattributes")
+            let t: Option<Vec<u8>> = try { .Some(bgit.read_file_at(c.root, p)?) } catch { std.os.Errno { .. } => .None }
+            if t.is_none() {
+                let k = c.ix.lookup(c.data, p)
+                if k != NONE && c.ix.ents[k.to_u64()].flags & STAGES == 0 { t = .Some(blob(mut w, id_of(c.data, c.ix.ents[k.to_u64()]))?) }
+            }
+            w.at.dirs[di.to_u64()] = match move t { .None => 1, .Some(t) => { w.at.files.push(bgit.attr.AttrFile.parse(move t, di == 0)); w.at.files.len().to_u32() + 1 } }
+        }
+        let s = w.at.dirs[di.to_u64()]
+        if s > 1 { layers.push(bgit.attr.Layer { file: s.to_u64() - 2, base: d.len.to_u64() }) }
+        di = d.up
+    }
+    for k in 0..w.at.global.len() { layers.push(bgit.attr.Layer { file: w.at.global[k], base: 0 }) }
+    bgit.attr.conversion(w.at.files, layers, path, e.name.to_u64(), c.cfg.convert.ends, c.cfg.fold)
+}
+
+// ---- untracked files ----
+
+priv fn ignore_file(mut ig: Ignores, move d: Vec<u8>) -> Option<u64> {
+    let v = bgit.attr.lines(d)
+    if v.len() == 0 { return .None }
+    ig.files.push(IgnoreFile { text: d, pats: v })
+    .Some(ig.files.len() - 1)
+}
+
+/// 0 no rule, 1 ignored, 2 re-included.
+priv fn look(f: IgnoreFile, path: [u8], name: u64, base: u64, is_dir: bool, fold: bool) -> u8 {
+    let i = f.pats.len()
+    while i > 0 {
+        i -= 1
+        if bgit.attr.matches(f.text, f.pats[i], path, name, base, is_dir, fold) { return if f.pats[i].flags & bgit.attr.NEG == 0 { 1 } else { 2 } }
+    }
+    0
+}
+
+/// The last rule for `path` decides, looking in `frames`, then in directory `di` and above, then in the global files.
+priv fn ignored(ig: Ignores, c: Ctx, frames: [bgit.attr.Layer], from: u32, path: [u8], is_dir: bool) -> bool {
+    let name = match std.bytes.rfind_byte(path, '/') { .Some(i) => i + 1, .None => 0 }
+    let k = frames.len()
+    while k > 0 {
+        k -= 1
+        let r = look(ig.files[frames[k].file], path, name, frames[k].base, is_dir, c.cfg.fold)
+        if r != 0 { return r == 1 }
+    }
+    let di = from
+    while di != NONE {
+        let d = c.ix.dirs[di.to_u64()]
+        let s = ig.dirs[di.to_u64()]
+        if s > 2 {
+            let r = look(ig.files[s.to_u64() - 3], path, name, d.len.to_u64(), is_dir, c.cfg.fold)
+            if r != 0 { return r == 1 }
+        }
+        di = d.up
+    }
+    for j in 0..ig.global.len() {
+        let r = look(ig.files[ig.global[j]], path, name, 0, is_dir, c.cfg.fold)
+        if r != 0 { return r == 1 }
+    }
+    false
+}
+
+priv fn ignore_state(mut w: Work, c: Ctx, di: u32) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    if !w.ig.ready {
+        w.ig.ready = true
+        w.ig.dirs = Vec.filled<u32>(c.ix.dirs.len(), 0)
+        let a: Vec<u8> = bgit.read_file(bgit.join(c.common, "info/exclude")) catch { _ => [] }
+        if ignore_file(mut w.ig, move a) is .Some(k) { w.ig.global.push(k) }
+        if c.cfg.excludes is .Some(p) {
+            let b: Vec<u8> = bgit.read_file(p) catch { _ => [] }
+            if ignore_file(mut w.ig, move b) is .Some(k) { w.ig.global.push(k) }
+        }
+    }
+    if w.ig.dirs[di.to_u64()] != 0 { return w.ig.dirs[di.to_u64()] }
+    let d = c.ix.dirs[di.to_u64()]
+    let path = c.ix.dir_path(c.data, d)
+    let s: u32 = 2
+    if d.up != NONE && (ignore_state(mut w, c, d.up)? == 1 || ignored(w.ig, c, [], d.up, path, true)) { s = 1 } else {
+        let p = bgit.join(path, ".gitignore")
+        let t: Option<Vec<u8>> = try { .Some(bgit.read_file_at(c.root, p)?) } catch { std.os.Errno { .. } => .None }
+        if t.is_none() {
+            let k = c.ix.lookup(c.data, p)
+            if k != NONE && c.ix.ents[k.to_u64()].flags & SKIP != 0 { t = .Some(blob(mut w, id_of(c.data, c.ix.ents[k.to_u64()]))?) }
+        }
+        if move t is .Some(t) { if ignore_file(mut w.ig, move t) is .Some(k) { s = k.to_u32() + 3 } }
+    }
+    w.ig.dirs[di.to_u64()] = s
+    s
+}
+
+priv fn untracked(mut w: Work, c: Ctx, di: u32, fd: std.os.BorrowedDirFd) needs { std.os.Libc } fails { bgit.Fault } {
+    if ignore_state(mut w, c, di)? == 1 { return }
+    let list = std.mem.take(mut w.list)
+    let names = std.mem.replace(mut w.names, std.bytes.Bytes.new())
+    let path: Vec<u8> = c.ix.dir_path(c.data, c.ix.dirs[di.to_u64()]).to_vec()
+    if path.len() > 0 { path.push('/') }
+    let keep = path.len()
+    for k in 0..list.len() {
+        let n = list[k]
+        path.truncate(keep)
+        path.push_bytes(names.view_range(n.at, n.at + n.len))
+        let is_dir = n.kind == DT_DIR
+        if ignored(w.ig, c, [], di, path, is_dir) { continue }
+        if c.cfg.fold {
+            // A file the index has in other letters is tracked; a folder is one of the index then.
+            let low = lower(path)
+            if !is_dir && c.low.contains(low) { continue }
+            if is_dir && c.low_dirs.contains(low) { let frames: Vec<bgit.attr.Layer> = []; inside(mut w, c, di, mut path, mut frames, 0)?; continue }
+        }
+        if is_dir {
+            let frames: Vec<bgit.attr.Layer> = []
+            if !descend(mut w, c, di, fd, names, n, mut path, mut frames)? || c.ix.lookup(c.data, path) != NONE { continue }
+            path.push('/')
+        }
+        w.out.untracked.push(Found { dir: di, path: path.clone() })
+    }
+    w.list = move list
+    w.names = move names
+}
+
+/// Lists what is untracked in a folder that the index has in other letters.
+priv fn inside(mut w: Work, c: Ctx, di: u32, mut path: Vec<u8>, mut frames: Vec<bgit.attr.Layer>, depth: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 512 { fail bgit.fault("folders nest too deeply") }
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(bgit.join(c.path, path)) catch { _ => return }
+    defer std.os.DirFd.close_quiet(move dir)
+    let mark = frames.len()
+    if (try bgit.read_file_at(dir.borrow_dir(), ".gitignore")) is .Ok(t) { if ignore_file(mut w.ig, t.clone()) is .Some(k) { frames.push(bgit.attr.Layer { file: k, base: path.len() }) } }
+    let names = bgit.list_names(bgit.join(c.path, path)) catch { e => fail bgit.fault_io("cannot list", path, e) }
+    let keep = path.len()
+    for n in names {
+        if std.bytes.eq(n, ".git") { continue }
+        let .Some(m) = bgit.lstat(bgit.join(bgit.join(c.path, path[0..keep]), n)) else { continue }
+        let kind = kind_of(m.mode)
+        if kind == DT_FIFO { continue }
+        path.truncate(keep)
+        path.push('/')
+        path.push_bytes(n)
+        let is_dir = kind == DT_DIR
+        if ignored(w.ig, c, frames, di, path, is_dir) { continue }
+        let low = lower(path)
+        if !is_dir && c.low.contains(low) { continue }
+        if is_dir && c.low_dirs.contains(low) { inside(mut w, c, di, mut path, mut frames, depth + 1)?; continue }
+        if is_dir {
+            let one = std.bytes.Bytes.new()
+            one.push_bytes(n)
+            one.push_byte(0)
+            if !descend(mut w, c, di, dir.borrow_dir(), one, Name { at: 0, len: n.len(), kind }, mut path, mut frames)? { continue }
+            path.push('/')
+        }
+        w.out.untracked.push(Found { dir: di, path: path.clone() })
+    }
+    path.truncate(keep)
+    frames.truncate(mark)
+}
+
+/// Whether the untracked directory `path` should be reported as one line. In `all` mode its files are reported here instead.
+priv fn descend(mut w: Work, c: Ctx, di: u32, parent: std.os.BorrowedDirFd, pn: std.bytes.Bytes, me: Name, mut path: Vec<u8>, mut frames: Vec<bgit.attr.Layer>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let r: Result<std.os.DirFd, i32> = try { .Ok(parent.open_dir_at_nofollow_in(pn, me.at, me.len)?) } catch { std.os.Errno { code } => .Err(code) }
+    let fd = match move r {
+        .Ok(fd) => fd,
+        .Err(code) => {
+            if code == std.os.EMFILE || code == std.os.ENFILE { fail bgit.fault("unsupported: untracked directories nest too deeply") }
+            std.os.write_stderr("warning: could not open directory '${bgit.text(path)}/': errno $code\n")
+            return false
+        },
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+    let names = std.bytes.Bytes.new()
+    let list: Vec<Name> = []
+    let dot = false
+    let ign = false
+    let cur = std.os.DirCursor.new()
+    while (cur.next(fd, mut w.buf, DIRENTS) catch { std.os.Errno { code } => fail bgit.fault("cannot list a directory: errno $code") }) is .Some(e) {
+        let s = w.buf.view_range(e.name_off, e.name_off + e.name_len)
+        if std.bytes.eq(s, ".git") { dot = true; continue }
+        if std.bytes.eq(s, ".gitignore") { ign = true }
+        list.push(Name { at: names.len(), len: e.name_len, kind: e.dtype })
+        names.push_bytes(s)
+        names.push_byte(0)
+    }
+    if dot && git_dir(bgit.join(c.path, path)).is_some() { return true }
+    let depth = frames.len()
+    if ign {
+        let t: Vec<u8> = bgit.read_file_at(fd.borrow_dir(), ".gitignore") catch { _ => [] }
+        if ignore_file(mut w.ig, move t) is .Some(k) { frames.push(bgit.attr.Layer { file: k, base: path.len() }) }
+    }
+    let keep = path.len()
+    path.push('/')
+    let found = false
+    // Files first: one of them settles the question without going deeper.
+    for pass in 0..2 {
+        for j in 0..list.len() {
+            if found { break }
+            let n = list[j]
+            if n.kind == 0 {
+                let st = std.sys.zero_stat()
+                n.kind = try { fd.fstatat_in(names, n.at, n.len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; kind_of(std.sys.stat_mode(st).to_u32()) } catch { std.os.Errno { .. } => DT_FIFO }
+                list[j] = n
+            }
+            let is_dir = n.kind == DT_DIR
+            if is_dir != (pass == 1) || (!is_dir && n.kind != DT_REG && n.kind != DT_LNK) { continue }
+            path.truncate(keep + 1)
+            path.push_bytes(names.view_range(n.at, n.at + n.len))
+            if ignored(w.ig, c, frames, di, path, is_dir) { continue }
+            if is_dir && !descend(mut w, c, di, fd.borrow_dir(), names, n, mut path, mut frames)? { continue }
+            if c.cfg.untracked != ALL { found = true; break }
+            if is_dir { path.push('/') }
+            w.out.untracked.push(Found { dir: di, path: path.clone() })
+        }
+    }
+    path.truncate(keep)
+    frames.truncate(depth)
+    found
+}
+
+// ---- HEAD against the index ----
+
+priv fn head_diff(mut w: Work, c: Ctx) needs { std.os.Libc } fails { bgit.Fault } {
+    if replaced(c.common) { fail bgit.fault("unsupported: replacement objects (refs/replace)") }
+    let tree: Option<[u8; 20]> = .None
+    let from = match c.cfg.base { .Some(b) => b, .None => head(c.gitdir, c.common)? }
+    if from is .Some(id) {
+        let o: Vec<u8> = []
+        if w.odb.read(id, mut o)? != bgit.COMMIT { fail bgit.fault("HEAD is not a commit") }
+        if !std.bytes.starts_with(o, "tree ") { fail bgit.fault("corrupt commit") }
+        tree = unhex(o[5..o.len()])
+        let .Some(t) = tree else { fail bgit.fault("corrupt commit") }
+        if c.ix.tree.len() > 0 && c.ix.tree[0].valid {
+            let at = c.ix.tree[0].id.to_u64()
+            if std.bytes.eq(c.data[at..at + 20], t) { return }
+        }
+    }
+    let path: Vec<u8> = []
+    level(mut w, c, tree, 0, mut path, if c.ix.tree.len() == 0 { NONE } else { 0 })?
+}
+
+priv fn added(mut w: Work, c: Ctx, a: u32, b: u32) {
+    for i in a..b { if c.ix.ents[i.to_u64()].flags & (STAGES | ITA) == 0 { w.out.staged.push(Change { ent: i, code: 'A' }) } }
+}
+
+/// Orders two names as git does, where a directory's ends with a slash.
+priv fn order(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    match std.bytes.cmp(a[0..n], b[0..n]) { .Equal => {}, o => return o }
+    // Past the shorter name comes its slash or its end.
+    let x: u32 = if a.len() > n { a[n].to_u32() + 1 } else if a_dir { 48 } else { 0 }
+    let y: u32 = if b.len() > n { b[n].to_u32() + 1 } else if b_dir { 48 } else { 0 }
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// Compares one tree with index directory `di`; either may be missing.
+priv fn level(mut w: Work, c: Ctx, tree: Option<[u8; 20]>, di: u32, mut path: Vec<u8>, node: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let ix = c.ix
+    let t: Vec<u8> = []
+    if tree is .Some(id) { if w.odb.read(id, mut t)? != bgit.TREE { fail bgit.fault("corrupt tree") } }
+    let keep = path.len()
+    if keep > 1048576 { fail bgit.fault("corrupt tree") }
+    let i: u32 = if di == NONE { 0 } else { ix.dirs[di.to_u64()].from }
+    let to: u32 = if di == NONE { 0 } else { ix.dirs[di.to_u64()].to }
+    let skip: u64 = if di == NONE || di == 0 { 0 } else { ix.dirs[di.to_u64()].len.to_u64() + 1 }
+    let at: u64 = 0
+    while at < t.len() || i < to {
+        // The next tree entry: mode, name and id.
+        let m: u32 = 0
+        let a: u64 = 0
+        let z: u64 = 0
+        if at < t.len() {
+            let sp = std.bytes.find_byte(t, at, t.len(), ' ')
+            z = std.bytes.find_byte(t, sp, t.len(), 0)
+            if sp - at > 6 || z + 21 > t.len() { fail bgit.fault("corrupt tree") }
+            for k in at..sp { m = (m << 3) | (t[k] & 7).to_u32() }
+            a = sp + 1
+        }
+        // The next name in the index, and its directory when it is one.
+        let x = NONE
+        let b: u64 = 0
+        let end: u64 = 0
+        if i < to {
+            let e = ix.ents[i.to_u64()]
+            b = e.path.to_u64() + skip
+            end = e.path.to_u64() + e.len.to_u64()
+            if e.dir != di {
+                x = e.dir
+                while ix.dirs[x.to_u64()].up != di { x = ix.dirs[x.to_u64()].up }
+                end = e.path.to_u64() + ix.dirs[x.to_u64()].len.to_u64()
+            }
+        }
+        let o: Ordering = if i >= to { .Less } else if at >= t.len() { .Greater } else { order(t[a..z], m == 0o40000, ix.paths(c.data)[b..end], x != NONE) }
+        if o is .Greater {
+            let next = if x == NONE { i + 1 } else { ix.dirs[x.to_u64()].to }
+            added(mut w, c, i, next)
+            i = next
+            continue
+        }
+        let id: [u8; 20] = [0; 20]
+        for k in 0..20 { id[k] = t[z + 1 + k] }
+        at = z + 21
+        if o is .Less {
+            path.push_bytes(t[a..z])
+            if m == 0o40000 { path.push('/'); level(mut w, c, .Some(id), NONE, mut path, NONE)? } else { w.out.deleted.push(path.clone()) }
+            path.truncate(keep)
+            continue
+        }
+        if x != NONE {
+            i = ix.dirs[x.to_u64()].to
+            let sub = child(c, node, t[a..z])
+            if sub != NONE && ix.tree[sub.to_u64()].valid {
+                let q = ix.tree[sub.to_u64()].id.to_u64()
+                if std.bytes.eq(c.data[q..q + 20], id) { continue }
+            }
+            path.push_bytes(t[a..z])
+            path.push('/')
+            level(mut w, c, .Some(id), x, mut path, sub)?
+            path.truncate(keep)
+            continue
+        }
+        let e = ix.ents[i.to_u64()]
+        let mode = mode_of(c.data, e)
+        let was: u32 = if m & bgit.FMT != bgit.REG { m } else if m & 0o100 != 0 { 0o100755 } else { 0o100644 }
+        let code: u8 = if e.flags & STAGES != 0 { 0 } else if e.flags & ITA != 0 { 'D' } else if was & bgit.FMT != mode & bgit.FMT { 'T' } else if was != mode || !std.bytes.eq(id_of(c.data, e), id) { 'M' } else { 0 }
+        if code != 0 { w.out.staged.push(Change { ent: i, code }) }
+        i += 1
+    }
+}
+
+/// The cache-tree child of `node` called `name`.
+priv fn child(c: Ctx, node: u32, name: [u8]) -> u32 {
+    if node == NONE { return NONE }
+    let k = node + 1
+    for _ in 0..c.ix.tree[node.to_u64()].subs {
+        let s = c.ix.tree[k.to_u64()]
+        if std.bytes.eq(c.data[s.name.to_u64()..s.name.to_u64() + s.len.to_u64()], name) { return k }
+        k = s.end
+    }
+    NONE
+}

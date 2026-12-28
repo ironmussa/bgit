@@ -1,0 +1,337 @@
+/// Which files and folders each side renamed. The choice among candidates is that of gitoxide's `gix-diff/src/rewrites/tracker.rs`, the votes for
+/// folders are those of its `gix-merge/src/tree/function/directories.rs`.
+namespace bgit.merge
+
+const FULL: u32 = 60000
+/// Whether a folder is asked where it went: not at all, for the sake of a folder above it, or because something was added to it.
+const NOT_ASKED: u8 = 0
+const FOR_ABOVE: u8 = 1
+const FOR_ITSELF: u8 = 2
+
+/// A deleted or added file, whose path ends in `name`. `wanted` says that its rename could matter.
+priv struct Loose { rec: u64, id: [u8; 20], mode: u32, name: Vec<u8>, taken: bool, wanted: bool, known: bgit.diff.Known }
+/// A source for a target, both numbers in their lists. `fits` is whether it is similar enough.
+@derive(Copy)
+priv struct Offer { source: u32, target: u32, score: u32, named: bool, fits: bool }
+priv fn Offer.below(a: Offer, b: Offer) -> bool {
+    if a.fits != b.fits { return b.fits }
+    if a.score != b.score { return a.score < b.score }
+    !a.named && b.named
+}
+
+/// How many files went from a folder to another one.
+@derive(Copy)
+struct Vote { to: u32, count: u64 }
+/// For each folder that is asked where it went, by path.
+struct Votes { asked: Vec<u8>, of: Map<u32, Vec<Vote>> }
+
+priv fn asked_at(v: Vec<u8>, p: u32) -> u8 { if p.to_u64() < v.len() { v[p.to_u64()] } else { NOT_ASKED } }
+
+/// Whether a folder of the base is missing on `side`.
+priv fn Merger.gone(m: Merger, dir: u32, side: u64) -> bool { match m.find(dir) { .Some(i) => is_dir(m.recs[i].was[0]) && !is_dir(m.recs[i].was[side]), .None => false } }
+
+/// The folders of the base to which one side added a file directly while the other has them no more, and those below them.
+priv fn Merger.ask(m: Merger) -> Vec<u8> {
+    let out = Vec.filled<u8>(m.names.len(), NOT_ASKED)
+    let grown = Vec.filled<bool>(m.names.len(), false)
+    for r in m.recs { if !is_file(r.was[0]) && is_file(r.was[1]) != is_file(r.was[2]) { grown[m.names.folder(r.path).to_u64()] = true } }
+    // Folders come after those they are in.
+    for p in 0..m.names.len() {
+        let .Some(i) = m.find(p.to_u32()) else { continue }
+        let w = m.recs[i].was
+        if !is_dir(w[0]) || (is_dir(w[1]) && is_dir(w[2])) { continue }
+        if grown[p] { out[p] = FOR_ITSELF } else if p != 0 && out[m.names.folder(p.to_u32()).to_u64()] != NOT_ASKED { out[p] = FOR_ABOVE }
+    }
+    out
+}
+
+/// Folders above the file `path`, from below, that are asked and gone on `side`.
+priv fn Merger.ways(m: Merger, asked: Vec<u8>, path: u32, side: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p = path
+    while p != TOP {
+        p = m.names.folder(p)
+        if asked_at(asked, p) == NOT_ASKED || !m.gone(p, side) { break }
+        out.push(p)
+    }
+    out
+}
+
+/// Counts for each folder where its files went. A folder counts for the one above it as long as the ends of the paths agree.
+/// With `all` other folders that are gone on `side` count too, by their own files.
+priv fn Merger.count(m: Merger, asked: Vec<u8>, pairs: Vec<(u32, u32)>, side: u64, all: bool) -> Votes {
+    let out = Votes { asked: asked.clone(), of: Map.new() }
+    for x in pairs {
+        let from = m.names.folder(x.0)
+        let to = m.names.folder(x.1)
+        let direct = true
+        loop {
+            let a = asked_at(asked, from)
+            if (a == NOT_ASKED && !all) || !m.gone(from, side) { break }
+            if a == FOR_ITSELF || direct {
+                let v = out.of.remove(from) ?? []
+                let hit = false
+                for i in 0..v.len() { if v[i].to == to { v[i].count += 1; hit = true } }
+                if !hit { v.push(Vote { to, count: 1 }) }
+                out.of.insert(from, v)
+            }
+            direct = false
+            if from == TOP || to == TOP || !m.names.name(from).eq(m.names.name(to)) { break }
+            from = m.names.folder(from)
+            to = m.names.folder(to)
+        }
+    }
+    out
+}
+/// The highest number of votes, how many have it, and the first of those.
+priv fn most(v: Vec<Vote>) -> (u64, u64, u32) {
+    let r: (u64, u64, u32) = (0, 0, TOP)
+    for x in v { if x.count > r.0 { r = (x.count, 1, x.to) } else if x.count == r.0 { r = (r.0, r.1 + 1, r.2) } }
+    r
+}
+
+/// Whether a rename of what `side` deleted could change the result: the other side changed that file, or its folder is asked.
+priv fn Merger.matters(m: Merger, asked: Vec<u8>, r: Rec, side: u64) -> bool {
+    r.was[3 - side] != r.was[0] || (asked_at(asked, m.names.folder(r.path)) != NOT_ASKED && m.gone(m.names.folder(r.path), side))
+}
+/// Whether files follow folders in this merge.
+fn Merger.follows(m: Merger) -> bool { m.depth == 0 && m.o.dir_renames != .Off }
+
+/// Finds the renames of both sides. Folders that were left closed are looked at if there is something to search for in them.
+fn Merger.find_moves(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files) -> [Votes; 2] needs { std.os.Libc } fails { bgit.Fault } {
+    let asked = m.ask()
+    for side in 1u64..3 {
+        let need = false
+        for r in m.recs {
+            if r.held { if changed_by(r.was) == side && asked_at(asked, r.path) != NOT_ASKED && !is_dir(r.was[side]) { need = true; break } } else if is_file(r.was[0]) && !is_file(r.was[side]) && m.matters(asked, r, side) { need = true; break }
+        }
+        if !need { continue }
+        m.sought[side] = true
+        let rest: Vec<u32> = []
+        let open: Vec<(Vec<u32>, u32)> = []
+        for i in std.mem.take(mut m.held) { if changed_by(m.recs[i.to_u64()].was) == side { open.push((m.place_in_order(m.recs[i.to_u64()].path), i)) } else { rest.push(i) } }
+        open.sort_by({ a, b => a.0.cmp(b.0) })
+        let turn = turns([m.full(m.recs[x.1.to_u64()].path) for x in open])
+        for k in 0..open.len() {
+            let i = open[k].1.to_u64()
+            let n = m.recs.len()
+            m.recs[i].held = false
+            m.walk_folder(mut s, f, m.recs[i].path, m.recs[i].was, false)?
+            for j in n..m.recs.len() { m.recs[j].turn = turn[k] }
+        }
+        m.held = rest
+    }
+    asked = m.ask()
+    [m.pair(mut s, f, asked, 1)?, m.pair(mut s, f, asked, 2)?]
+}
+
+/// Pairs what `side` deleted with what it added; `to` and `origin` of the records have the result.
+priv fn Merger.pair(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, asked: Vec<u8>, side: u64) -> Votes needs { std.os.Libc } fails { bgit.Fault } {
+    let sources: Vec<Loose> = []
+    let targets: Vec<Loose> = []
+    for i in 0..m.recs.len() {
+        let r = m.recs[i]
+        if r.held { continue }
+        let gone = is_file(r.was[0]) && !is_file(r.was[side])
+        let came = is_file(r.was[side]) && !is_file(r.was[0])
+        if !gone && !came { continue }
+        let v = if gone { r.was[0] } else { r.was[side] }
+        if v.id == bgit.write.EMPTY_BLOB { continue }
+        let x = Loose { rec: i, id: v.id, mode: v.mode, name: [], taken: false, wanted: gone && m.matters(asked, r, side), known: bgit.diff.Known.new() }
+        if gone { sources.push(x) } else { targets.push(x) }
+    }
+    let pairs: Vec<(u32, u32)> = []
+    if !m.sought[side] || targets.len() == 0 { return Votes { asked: [], of: Map.new() } }
+    m.in_order(mut sources)
+    m.in_order(mut targets)
+    let least = if m.o.similarity == 0 { FULL / 2 } else { m.o.similarity }
+    m.equal_pairs(mut sources, mut targets, side, mut pairs)
+    if least < FULL {
+        m.named_pairs(mut s, f, asked, mut sources, mut targets, side, least + (FULL - least) / 2, mut pairs)?
+        if m.follows() { m.drop_settled(asked, mut sources, side, pairs) }
+        m.similar_pairs(mut s, f, mut sources, mut targets, side, least, mut pairs)?
+    }
+    m.count(asked, pairs, side, false)
+}
+/// Where a path comes up: the ranks of its folders from the top, and its own.
+priv fn Merger.place_in_order(m: Merger, path: u32) -> Vec<u32> {
+    let k: Vec<u32> = []
+    let p = path
+    while p != TOP { k.push(if p.to_u64() < m.rank.len() { m.rank[p.to_u64()] } else { 0 }); p = m.names.folder(p) }
+    k.reverse()
+    k
+}
+/// Sorts in the order in which the paths came up in the trees, but what is in folders that were first left closed comes after the rest, by the turn of
+/// that folder; and fills in the names.
+priv fn Merger.in_order(m: Merger, mut v: Vec<Loose>) {
+    let keys: Vec<(Vec<u32>, u64)> = []
+    for i in 0..v.len() {
+        let r = m.recs[v[i].rec]
+        let k: Vec<u32> = [r.turn]
+        k.append_move(m.place_in_order(r.path))
+        keys.push((k, i))
+        v[i].name = m.names.name(r.path).to_vec()
+    }
+    keys.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<Loose> = []
+    for k in keys { out.push(v[k.1].clone()) }
+    v = out
+}
+/// The turns of folders that are opened late. Nothing but the choice among equal files depends on them; they are those of gitoxide
+/// (`git_hashmap_order` in `directories.rs`), which has them so that the choice is that of git.
+@overflow(wrap)
+priv fn turns(paths: Vec<Vec<u8>>) -> Vec<u32> {
+    let hash: Vec<u64> = []
+    for p in paths { let h: u32 = 0x811c9dc5; for c in p { h = (h * 0x01000193) ^ c.to_u32() }; hash.push(h.to_u64()) }
+    let size: u64 = 64
+    let order: Vec<u64> = []
+    // The last ones first in each of the places; at each growth they change their order.
+    for i in 0..paths.len() {
+        order.push(i)
+        if i + 1 > size * 80 / 100 { order = in_places(order, hash, size); size *= 4 }
+    }
+    let out = Vec.filled<u32>(paths.len(), 0)
+    let n: u32 = 0
+    for i in in_places(order, hash, size) { n += 1; out[i] = n }
+    out
+}
+/// The order in which a table of `size` places is visited: of those in one place the last come first.
+priv fn in_places(order: Vec<u64>, hash: Vec<u64>, size: u64) -> Vec<u64> {
+    let at: Vec<(u64, u64, u64)> = []
+    for k in 0..order.len() { at.push((hash[order[k]] % size, order.len() - k, order[k])) }
+    at.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+    [x.2 for x in at]
+}
+
+priv fn Merger.take_pair(mut m: Merger, mut x: Loose, mut y: Loose, side: u64, mut pairs: Vec<(u32, u32)>) {
+    x.taken = true
+    y.taken = true
+    m.recs[x.rec].to[side] = y.rec.to_u32()
+    m.recs[y.rec].origin[side] = x.rec.to_u32()
+    pairs.push((m.recs[x.rec].path, m.recs[y.rec].path))
+}
+priv fn alike(a: u32, b: u32) -> bool { if regular(a) || regular(b) { regular(a) && regular(b) } else { a == b } }
+
+/// Files with the same content; among several the one with the same name, else the first.
+priv fn Merger.equal_pairs(mut m: Merger, mut sources: Vec<Loose>, mut targets: Vec<Loose>, side: u64, mut pairs: Vec<(u32, u32)>) {
+    let wanted: Set<u64> = Set.new()
+    for t in targets { let _ = wanted.insert(std.bytes.load_u64_le(t.id, 0)) }
+    let same: Map<u64, Vec<u32>> = Map.new()
+    for i in 0..sources.len() {
+        let k = std.bytes.load_u64_le(sources[i].id, 0)
+        if !wanted.contains(k) { continue }
+        let l = same.remove(k) ?? []
+        l.push(i.to_u32())
+        same.insert(k, l)
+    }
+    for j in 0..targets.len() {
+        let .Some(l) = same.get_view(std.bytes.load_u64_le(targets[j].id, 0)) else { continue }
+        let best: Option<u64> = .None
+        let looked: u64 = 0
+        for k in l {
+            let i = k.to_u64()
+            if sources[i].taken || sources[i].id != targets[j].id || !alike(sources[i].mode, targets[j].mode) { continue }
+            if std.bytes.eq(sources[i].name, targets[j].name) { best = .Some(i); break }
+            if best.is_none() { best = .Some(i) }
+            looked += 1
+            if looked == 100 { break }
+        }
+        if best is .Some(i) { m.take_pair(mut sources[i], mut targets[j], side, mut pairs) }
+    }
+}
+
+priv fn Merger.compare(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut x: Loose, mut y: Loose, least: u32) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    if !regular(x.mode) || !regular(y.mode) { return 0 }
+    m.measure.score(mut s, f, x.id, y.id, mut x.known, mut y.known, least)?
+}
+
+const SEVERAL: u32 = 0xffffffff
+priv fn single_names(v: Vec<Loose>) -> Map<Vec<u8>, u32> {
+    let out: Map<Vec<u8>, u32> = Map.new()
+    for i in 0..v.len() { if !v[i].taken { out.insert(v[i].name.clone(), if out.contains(v[i].name) { SEVERAL } else { i.to_u32() }) } }
+    out
+}
+/// Files that kept a name which no other open file has, or which are where most files of their folder went.
+priv fn Merger.named_pairs(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, asked: Vec<u8>, mut sources: Vec<Loose>, mut targets: Vec<Loose>, side: u64, least: u32, mut pairs: Vec<(u32, u32)>) needs { std.os.Libc } fails { bgit.Fault } {
+    let ours = single_names(sources)
+    let theirs = single_names(targets)
+    // Only files with the same content say where a folder went.
+    let equal = [x for x in pairs]
+    let guess: Option<Votes> = .None
+    let at: Map<u32, u32> = Map.new()
+    for i in 0..sources.len() {
+        if sources[i].taken || !sources[i].wanted { continue }
+        let .Some(j) = theirs.lookup(sources[i].name) else { continue }
+        if j == SEVERAL || ours.lookup(sources[i].name) == .Some(SEVERAL) {
+            if guess.is_none() {
+                guess = .Some(m.count(asked, equal, side, true))
+                for k in 0..targets.len() { if !targets[k].taken { at.insert(m.recs[targets[k].rec].path, k.to_u32()) } }
+            }
+            let .Some(g) = guess else { continue }
+            let .Some(v) = g.of.lookup(m.names.folder(m.recs[sources[i].rec].path)) else { continue }
+            // A folder whose files went to the top is no hint for git.
+            if most(v).2 == TOP { continue }
+            let to = m.names.child(most(v).2, sources[i].name)
+            let .Some(k) = at.lookup(to) else { continue }
+            j = k
+        }
+        let k = j.to_u64()
+        if targets[k].taken { continue }
+        if m.compare(mut s, f, mut sources[i], mut targets[k], least)? >= least { m.take_pair(mut sources[i], mut targets[k], side, mut pairs) }
+    }
+}
+
+/// Files that only matter for the way of their folders need no search once those have a sure winner.
+priv fn Merger.drop_settled(mut m: Merger, asked: Vec<u8>, mut sources: Vec<Loose>, side: u64, pairs: Vec<(u32, u32)>) {
+    let votes = m.count(asked, pairs, side, false)
+    if votes.of.len() == 0 { return }
+    let open: Map<u32, u64> = Map.new()
+    for x in sources { if !x.taken && x.wanted { for d in m.ways(asked, m.recs[x.rec].path, side) { if asked_at(asked, d) == FOR_ITSELF { open.insert(d, (open.lookup(d) ?? 0) + 1) } } } }
+    let sure: Set<u32> = Set.new()
+    for k in votes.of.keys_view() {
+        let .Some(v) = votes.of.lookup(k) else { continue }
+        let .Some(n) = open.lookup(k) else { continue }
+        let first: u64 = 0
+        let second: u64 = 0
+        for x in v { if x.count > first { second = first; first = x.count } else if x.count > second { second = x.count } }
+        if first - second > n { let _ = sure.insert(k) }
+    }
+    if sure.len() == 0 { return }
+    for i in 0..sources.len() {
+        let r = m.recs[sources[i].rec]
+        if sources[i].taken || !sources[i].wanted || r.was[3 - side] != r.was[0] { continue }
+        let keep = false
+        for d in m.ways(asked, r.path, side) { if asked_at(asked, d) == FOR_ITSELF && !sure.contains(d) { keep = true } }
+        if !keep { sources[i].wanted = false }
+    }
+}
+
+/// The best pairs of all that are left, unless there are too many.
+priv fn Merger.similar_pairs(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut sources: Vec<Loose>, mut targets: Vec<Loose>, side: u64, least: u32, mut pairs: Vec<(u32, u32)>) needs { std.os.Libc } fails { bgit.Fault } {
+    let xs: Vec<u64> = []
+    let ys: Vec<u64> = []
+    for i in 0..sources.len() { if !sources[i].taken && sources[i].wanted { xs.push(i) } }
+    for j in 0..targets.len() { if !targets[j].taken { ys.push(j) } }
+    if xs.len() == 0 || ys.len() == 0 { return }
+    let limit: u64 = if m.o.limit <= 0 { 7000 } else { m.o.limit.to_u64() }
+    if xs.len() * ys.len() > limit.saturating_mul(limit) { m.needed = std.num.max<u64>(m.needed, std.num.max<u64>(xs.len(), ys.len())); return }
+    let all: Vec<Offer> = []
+    for j in ys {
+        // Four for each target are enough; what does not fit still takes a place, which decides the order of equal ones.
+        let best: Vec<Offer> = []
+        for i in xs {
+            let score = m.compare(mut s, f, mut sources[i], mut targets[j], least)?
+            let c = Offer { source: i.to_u32(), target: j.to_u32(), score, named: std.bytes.eq(sources[i].name, targets[j].name), fits: score >= least }
+            if best.len() < 4 { best.push(c); continue }
+            let w: u64 = 0
+            for k in 1u64..4 { if best[k].below(best[w]) { w = k } }
+            if best[w].below(c) { best[w] = c }
+        }
+        for c in best { if c.fits { all.push(c) } }
+    }
+    all.sort_by({ a, b => if a.score != b.score { if a.score > b.score { Ordering.Less } else { Ordering.Greater } } else if a.named != b.named { if a.named { Ordering.Less } else { Ordering.Greater } } else { Ordering.Equal } })
+    for c in all {
+        let (i, j) = (c.source.to_u64(), c.target.to_u64())
+        if !sources[i].taken && !targets[j].taken { m.take_pair(mut sources[i], mut targets[j], side, mut pairs) }
+    }
+}

@@ -1,0 +1,473 @@
+/// Putting changes aside and bringing them back. A stash is a commit of the files whose parents are HEAD, a
+/// commit of the index and, if they were taken along, one of the untracked files. The reflog of `refs/stash` is the list.
+namespace bgit.merge
+
+priv const STASH: str = "refs/stash"
+
+/// Which untracked files go into the stash.
+@derive(Copy, Eq, Show)
+pub enum Others { None, Untracked, Ignored }
+
+/// `keep_index` leaves what is staged in place, `staged` takes only that. `paths` limits it; without any pathspec all is taken.
+pub struct StashOptions { pub message: Option<Vec<u8>> = .None, pub keep_index: bool = false, pub staged: bool = false, pub others: Others = .None, pub quiet: bool = false, pub specs: Option<bgit.attr.Specs> = .None }
+
+/// A stash. `name` is how it is called, `listed` whether it is an entry of the list.
+pub struct Stash { pub name: Vec<u8>, pub id: [u8; 20], pub base: [u8; 20], pub base_tree: [u8; 20], pub index_tree: [u8; 20], pub tree: [u8; 20], pub others: Option<[u8; 20]>, pub listed: bool }
+
+/// The stash that a word names: a number is a place in the list, nothing the youngest. `None`, with the reason told, if there is none.
+pub fn Work.find_stash(mut k: Work, word: Option<[u8]>) -> Option<Stash> needs { std.os.Libc } fails { bgit.Fault } {
+    let there = k.id(std.bytes.of_str(STASH))?.is_some()
+    let name = b"refs/stash@{0}".to_vec()
+    if word is .Some(w) { name = if bgit.write.decimal(w).is_some() { say("$STASH@{").b(w).t("}").v } else { w.to_vec() } } else if !there { k.err("No stash entries found.\n"); return .None }
+    let r = try k.g.resolve(k.f, name)
+    let id = match r {
+        .Ok(x) => x,
+        .Err(e) => { if e.msg.starts_with("log for ") { fail e.clone() }; k.put(true, say("error: ").b(name).t(" is not a valid reference\n").v.clone()); return .None },
+    }
+    // An entry of the list is what the reflog of that ref has, and not something derived from it.
+    let at = std.bytes.find(name, 0, name.len(), b"@{")
+    let listed = there && k.g.name_of_ref(name[0..at])? == .Some(std.bytes.of_str(STASH)) && (at == name.len() || name[name.len() - 1] == '}')
+    .Some(k.read_stash(name, id, listed)?)
+}
+/// The parts of a stash: a merge of HEAD, the index, and perhaps files that were not tracked.
+fn Work.read_stash(mut k: Work, name: [u8], given: [u8; 20], listed: bool) -> Stash needs { std.os.Libc } fails { bgit.Fault } {
+    let wrong = "'${bgit.text(name)}' is not a stash-like commit"
+    let .Some(id) = (k.g.peel(k.f, given, bgit.COMMIT) catch { _ => .None }) else { fail bgit.fault(wrong) }
+    let c = k.load(id)?
+    let n = c.parents.len()
+    if n != 2 && n != 3 { fail bgit.fault(wrong) }
+    let trees: Vec<[u8; 20]> = []
+    for p in c.parents { trees.push(k.load(p)?.tree) }
+    Stash { name: name.to_vec(), id, base: c.parents[0], base_tree: trees[0], index_tree: trees[1], tree: c.tree, others: if n == 3 { .Some(trees[2]) } else { .None }, listed }
+}
+
+priv fn takes(mut o: StashOptions, mut k: Work, ix: bgit.write.Index, path: [u8], link: bool) -> bool needs { std.os.Libc } {
+    let .Some(s) = o.specs else { return true }
+    let a = bgit.write.attributes_for(s, mut k.t.w, ix, mut k.w.s, k.w.f, path)
+    let m = s.clone()
+    let hit = m.matches(path, link, a)
+    o.specs = .Some(m)
+    hit
+}
+/// Tracked paths whose content or mode differs from HEAD or from the index. Submodules do not count.
+priv fn Work.has_changes(mut k: Work, ix: bgit.write.Index, head_tree: [u8; 20], mut o: StashOptions) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    for p in k.staged(ix, head_tree)? {
+        let link = match ix.any_stage(p) { .Some(e) => e.mode == bgit.write.GITLINK, .None => false }
+        if !link && takes(mut o, mut k, ix, p, link) { return true }
+    }
+    for e in ix.entries {
+        if e.mode == bgit.write.GITLINK || !(ix.is_stale(e) || e.stage != 0) { continue }
+        let p = ix.path(e).to_vec()
+        if takes(mut o, mut k, ix, p, false) { return true }
+    }
+    false
+}
+priv fn Work.untracked(mut k: Work, ix: bgit.write.Index, o: StashOptions) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    if o.others == .None { return [] }
+    let rules = if o.others == .Ignored { bgit.attr.Rules.new(k.t.w.top, b"", k.t.w.set.fold) } else { bgit.write.rules_of(k.t.w)? }
+    let specs = o.specs ?? bgit.attr.Specs.parse([], [], [], false)?
+    bgit.write.Walk.run(mut k.t.w, ix, mut k.w.s, k.w.f, bgit.write.WalkOptions {}, rules, specs)?.found
+}
+
+/// The trees of the files and of the untracked ones.
+priv fn Work.fill_trees(mut k: Work, mut c: bgit.attr.Converter, given: bgit.write.Index, move o: StashOptions, head_tree: [u8; 20], staged: [u8; 20], files: Vec<Vec<u8>>) -> ([u8; 20], Option<[u8; 20]>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let others: Option<[u8; 20]> = .None
+    if o.others != .None {
+        let ix = bgit.write.Index.new(2)
+        for p in files { if p[p.len() - 1] == '/' { k.err("Ignoring path ${bgit.text(p)}\n") } else { bgit.write.update_path(mut k.t.w, mut ix, mut k.w.s, k.w.f, mut c, p, true, true, false)? } }
+        others = .Some(bgit.write.write_tree(mut ix, mut k.w.s, k.w.f)?)
+    }
+    if o.staged { return (staged, others) }
+    let ix = given.clone()
+    let y = bgit.write.read_tree(mut k.w.s, k.w.f, head_tree, 2)?
+    let all: Vec<(Vec<u8>, bool)> = []
+    for e in given.entries { all.push((given.path(e).to_vec(), e.mode == bgit.write.GITLINK)) }
+    for e in y.entries { let p = y.path(e).to_vec(); if !given.find(p, 0).1 { all.push((p, e.mode == bgit.write.GITLINK)) } }
+    all.sort_by { (a: (Vec<u8>, bool), b: (Vec<u8>, bool)) -> Ordering => std.bytes.cmp(a.0, b.0) }
+    for x in all {
+        if !takes(mut o, mut k, given, x.0, x.1) { continue }
+        if !x.1 { if bgit.lstat(bgit.join(k.t.w.top, x.0)) is .Some(m) { if m.mode & bgit.FMT == bgit.DIR { continue } } }
+        bgit.write.update_path(mut k.t.w, mut ix, mut k.w.s, k.w.f, mut c, x.0, true, true, false)?
+    }
+    (bgit.write.write_tree(mut ix, mut k.w.s, k.w.f)?, others)
+}
+
+/// `stash create`: the id of a new stash that is in no list, or `None` if there is nothing to put aside.
+pub fn Work.stash_create(mut k: Work, message: [u8]) -> Result<Option<[u8; 20]>, i32> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let ix = k.refresh()?
+    let .Some(h) = k.id(b"HEAD")? else { k.err("You do not have the initial commit yet\n"); return .Err(1) }
+    let head = k.load(h)?
+    let o = StashOptions { message: .Some(message.to_vec()) }
+    if !k.has_changes(ix, head.tree, mut o)? { return .Ok(.None) }
+    k.tell_unmerged(ix)
+    match k.make_stash(ix, o, head, [])? { .Ok(x) => .Ok(.Some(x.0)), .Err(m) => { k.err("$m\n"); .Err(1) } }
+}
+/// `stash store`: puts a commit made by `stash create` on the list.
+pub fn Work.stash_store(mut k: Work, id: [u8; 20], message: Option<Vec<u8>>) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let s = k.read_stash(std.bytes.of_str(bgit.hex(id)), id, false)?
+    k.list_stash(s.id, message ?? b"Created via \"git stash store\".".to_vec())?
+}
+priv fn Work.list_stash(mut k: Work, id: [u8; 20], text: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.t.who = bgit.refs.committer(k.t.cfg)?
+    k.change([bgit.refs.Edit { name: std.bytes.of_str(STASH), change: .Set { id }, expect: .Any, deref: true }], text, true)?
+}
+
+/// A pathspec as git passes it on: with its magic, and with how much of it is the folder the user is in.
+priv fn spelled(x: bgit.attr.Spec, stay: [u8]) -> Vec<u8> {
+    let magic: Vec<u8> = []
+    if bgit.starts(x.given, 0, b":(") { let e = std.bytes.find_byte(x.given, 0, x.given.len(), ')'); magic = x.given[2..e].to_vec() }
+    let n = if stay.len() > 0 { stay.len() + 1 } else { 0 }
+    say(":(").b(magic).t(",prefix:$n)").b(x.text).v
+}
+
+/// The commits of a stash: one of the index, one of files that are not tracked if there are any, and the one that stands for all. The result is
+/// the last one with its text and the tree of the index, or why there is none.
+priv fn Work.make_stash(mut k: Work, ix: bgit.write.Index, o: StashOptions, head: Item, files: Vec<Vec<u8>>) -> Result<([u8; 20], Vec<u8>, [u8; 20]), str> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let at = k.t.head()?
+    let place = say("").b(if at.branch is .Some(b) { bgit.worktree.short_branch(b) } else { b"(no branch)".to_vec() }).t(": ")
+    let what = say("").b(place.v).t("${k.short(head.id)?} ").b(title(head.message)).v
+    let me = k.author.clone()
+    if ix.unmerged().is_some() { k.tell_stages(ix); return .Err("Cannot save the current index state") }
+    let staged = k.save_tree()?
+    let index = k.make(staged, [head.id], me, [], say("index on ").b(what).t("\n").v, .None)?
+    let c = bgit.attr.Converter.new(k.t.w.set.convert.clone())
+    let r = try k.fill_trees(mut c, ix, o.clone(), head.tree, staged, files)
+    bgit.attr.Converter.close(move c)
+    let (tree, others): ([u8; 20], Option<[u8; 20]>) = match r { .Ok(x) => x, .Err(e) => fail e.clone() }
+    let parents: Vec<[u8; 20]> = [head.id, index]
+    if others is .Some(t) { parents.push(k.make(t, [], me, [], say("untracked files on ").b(what).t("\n").v, .None)?) }
+    let own = o.message.clone() ?? []
+    let text = if own.len() > 0 { say("On ").b(place.v).b(own).v } else { say("WIP on ").b(what).v }
+    .Ok((k.make(tree, parents, me, [], text, .None)?, text, staged))
+}
+
+/// `stash push`: puts changes on the list and takes them out of index and files.
+pub fn Work.stash_push(mut k: Work, given: StashOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let o = given.clone()
+    if o.staged && o.others != .None { k.err("Can't use --staged and --include-untracked or --all at the same time\n"); return 1 }
+    let ix = k.refresh()?
+    if o.specs is .Some(s) { if o.others == .None {
+        // Each has to name something that git knows.
+        let bad = false
+        for x in s.list {
+            let one = bgit.attr.Specs { list: [x.clone()], ..s.clone() }
+            let q = StashOptions { specs: .Some(one) }
+            let hit = false
+            for e in ix.entries { if takes(mut q, mut k, ix, ix.path(e).to_vec(), e.mode == bgit.write.GITLINK) { hit = true; break } }
+            if !hit { bad = true; k.put(true, say("error: pathspec '").b(spelled(x, k.t.w.stay)).t("' did not match any file(s) known to git\n").v.clone()) }
+        }
+        if bad { k.err("Did you forget to 'git add'?\n"); return 1 }
+    } }
+    let .Some(h) = k.id(b"HEAD")? else { k.err("You do not have the initial commit yet\n"); return 1 }
+    if ix.unmerged().is_some() { k.tell_unmerged(ix); return 1 }
+    let head = k.load(h)?
+    let files = k.untracked(ix, o)?
+    if !k.has_changes(ix, head.tree, mut o)? && files.len() == 0 { if !o.quiet { k.out("No local changes to save\n") }; return 0 }
+    if o.staged && k.staged(ix, head.tree)?.len() == 0 { if !o.quiet { k.err("No staged changes\n") }; return 1 }
+    let (id, text, staged): ([u8; 20], Vec<u8>, [u8; 20]) = match k.make_stash(ix, o, head, files)? { .Ok(x) => x.clone(), .Err(m) => { k.err("$m\n"); return 1 } }
+    k.list_stash(id, text)?
+    if !o.quiet { k.put(false, say("Saved working directory and index state ").b(text).t("\n").v.clone()) }
+    // From here on what is taken away is safe.
+    if o.staged {
+        if !k.take_back(head.tree, staged)? { k.err("Cannot remove worktree changes\n"); return 1 }
+        if o.specs.is_none() { return if k.back_to_head(h, .Mixed)? { 0 } else { 1 } }
+        // The stash has all that was staged; with paths only these are taken out of the index.
+        let paths: Vec<Vec<u8>> = []
+        for p in k.staged(ix, head.tree)? { if takes(mut o, mut k, ix, p, false) { paths.push(p.clone()) } }
+        if paths.len() > 0 {
+            k.look_again()
+            let _ = k.t.restore(mut k.w.s, k.w.f, paths, bgit.worktree.RestoreOptions { tree: .Some(head.tree), to_index: true, to_files: false, overlay: false })?
+            k.look_again()
+        }
+        return 0
+    }
+    let plain: Vec<Vec<u8>> = []
+    for p in files { if p[p.len() - 1] != '/' { plain.push(p.clone()) } }
+    if o.specs is .Some(_) {
+        bgit.write.delete_files(mut k.t.w, plain)?
+        let paths: Vec<Vec<u8>> = []
+        for e in ix.entries { let p = ix.path(e).to_vec(); if takes(mut o, mut k, ix, p, e.mode == bgit.write.GITLINK) { paths.push(p) } }
+        for p in k.staged(ix, head.tree)? { if !ix.find(p, 0).1 && takes(mut o, mut k, ix, p, false) { paths.push(p.clone()) } }
+        k.bring(head.tree, paths, true)?
+    } else {
+        if !k.back_to_head(h, .Hard)? { return 1 }
+        if plain.len() > 0 { bgit.write.delete_files(mut k.t.w, plain)?; k.look_again() }
+    }
+    if o.keep_index {
+        let paths: Vec<Vec<u8>> = []
+        for x in bgit.diff.trees(mut k.g, k.f, .Some(head.tree), .Some(staged), bgit.diff.TreeOptions {})? {
+            let p = if x.new.mode != 0 { x.new.path.clone() } else { x.old.path.clone() }
+            if takes(mut o, mut k, ix, p, false) { paths.push(p) }
+        }
+        k.bring(staged, paths, true)?
+    }
+    0
+}
+/// False, with the reason told, if a file cannot be written.
+priv fn Work.back_to_head(mut k: Work, head: [u8; 20], mode: bgit.worktree.ResetMode) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.look_again()
+    k.t.who = bgit.refs.committer(k.t.cfg)?
+    let r = try k.t.reset(mut k.w.s, k.w.f, .Some(head), b"HEAD", mode)
+    if !k.has_written(r.is_err(), b"HEAD") { return false }
+    let _ = r?
+    // The reset has ended a merge that was under way.
+    k.keep_autostash()?
+    true
+}
+/// After a reset to `name`: tells what filters, hooks and the system had to say; false if that is that files could not be written.
+fn Work.has_written(mut k: Work, failed: bool, name: [u8]) -> bool {
+    for n in std.mem.take(mut k.t.w.notes) { k.err("$n\n") }
+    k.hear()
+    k.look_again()
+    if !failed || k.t.failed == 0 { return true }
+    k.err("fatal: Could not reset index file to revision '${bgit.text(name)}'.\n")
+    false
+}
+/// Makes the paths in the files (and with `index` in the index) as in `tree`; those that it does not have go.
+priv fn Work.bring(mut k: Work, tree: [u8; 20], paths: Vec<Vec<u8>>, index: bool) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if paths.len() == 0 { return }
+    k.look_again()
+    let r = k.t.restore(mut k.w.s, k.w.f, paths, bgit.worktree.RestoreOptions { tree: .Some(tree), to_index: index, overlay: !index })?
+    k.look_again()
+    if r is .Bad(lines) { fail bgit.fault(if lines.len() > 0 { lines[0].clone() } else { "cannot write the files" }) }
+}
+
+/// Undoes in the files what leads from tree `a` to tree `b`, as `git apply -R` does with a patch with one line of context. All or nothing.
+priv fn Work.take_back(mut k: Work, a: [u8; 20], b: [u8; 20]) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let c = bgit.attr.Converter.new(k.t.w.set.convert.clone())
+    let r = try k.taken_back(mut c, a, b)
+    bgit.attr.Converter.close(move c)
+    let (new, gone, ok): (bgit.write.Index, Vec<Vec<u8>>, bool) = r?
+    if !ok { return false }
+    bgit.write.delete_files(mut k.t.w, gone)?
+    let ix = new.clone()
+    if ix.entries.len() > 0 {
+        let paths = [ix.path(e).to_vec() for e in ix.entries]
+        let t = bgit.write.write_tree(mut ix, mut k.w.s, k.w.f)?
+        k.bring(t, paths, false)?
+    }
+    true
+}
+priv fn Work.taken_back(mut k: Work, mut c: bgit.attr.Converter, a: [u8; 20], b: [u8; 20]) -> (bgit.write.Index, Vec<Vec<u8>>, bool) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out = bgit.write.Index.new(2)
+    let gone: Vec<Vec<u8>> = []
+    let ok = true
+    // Files that come back where a folder is now.
+    let folders: Vec<Vec<u8>> = []
+    let none = bgit.write.Index.new(2)
+    for x in bgit.diff.trees(mut k.g, k.f, .Some(a), .Some(b), bgit.diff.TreeOptions {})? {
+        let p = if x.new.mode != 0 { x.new.path.clone() } else { x.old.path.clone() }
+        let there = bgit.lstat(bgit.join(k.t.w.top, p))
+        let before = blob_of(mut k, x.old)?
+        let after = blob_of(mut k, x.new)?
+        let binary = bgit.diff.is_binary(before) || bgit.diff.is_binary(after)
+        let now: Vec<u8> = []
+        if x.new.mode != 0 {
+            let .Some(m) = there else { k.put(true, say("error: ").b(p).t(": No such file or directory\n").v.clone()); ok = false; continue }
+            if m.mode & bgit.FMT == bgit.DIR { k.put(true, say("error: ").b(p).t(": wrong type\n").v.clone()); ok = false; continue }
+            now = bgit.worktree.content_of(mut k.t.w, none, mut k.w.s, k.w.f, mut c, p, m.mode)?
+        } else if there.is_some() && !(there is .Some(m) && m.mode & bgit.FMT == bgit.DIR) { k.put(true, say("error: ").b(p).t(": already exists in working directory\n").v.clone()); ok = false; continue } else if there.is_some() { folders.push(p.clone()) }
+        if binary { k.put(true, say("error: cannot apply binary patch to '").b(p).t("' without full index line\nerror: ").b(p).t(": patch does not apply\n").v.clone()); ok = false; continue }
+        if x.new.mode != 0 && x.old.mode == 0 {
+            if !std.bytes.eq(now, after) { k.put(true, say("error: patch failed: ").b(p).t(":1\nerror: ").b(p).t(": patch does not apply\n").v.clone()); ok = false } else { gone.push(p) }
+            continue
+        }
+        let d = before.clone()
+        if x.new.mode != 0 {
+            match apply_changes(before, after, now, 1, true) {
+                .Fits { d: y } => d = y.clone(),
+                .Fails { line } => { k.put(true, say("error: patch failed: ").b(p).t(":$line\nerror: ").b(p).t(": patch does not apply\n").v.clone()); ok = false; continue },
+            }
+        }
+        let e = bgit.write.Entry.new(x.old.mode, k.w.write(bgit.BLOB, d)?, bgit.write.NO_STAT)
+        let _ = out.put(p, e, true, true)
+    }
+    for p in folders { if !emptied(k.t.w.top, p, gone) { k.put(true, say("error: ").b(p).t(": already exists in working directory\n").v.clone()); ok = false } }
+    (out, gone, ok)
+}
+/// Whether nothing is left in a folder when the files `gone` are.
+priv fn emptied(top: [u8], dir: [u8], gone: Vec<Vec<u8>>) -> bool needs { std.os.Libc } {
+    for n in (bgit.list_names(bgit.join(top, dir)) catch { _ => return false }) {
+        let p = bgit.join(dir, n)
+        let .Some(m) = bgit.lstat(bgit.join(top, p)) else { continue }
+        if m.mode & bgit.FMT == bgit.DIR { if !emptied(top, p, gone) { return false } } else if !gone.any({ x => std.bytes.eq(x, p) }) { return false }
+    }
+    true
+}
+priv fn blob_of(mut k: Work, x: bgit.diff.Side) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if x.mode == 0 { return [] }
+    if x.mode == bgit.write.GITLINK { return std.bytes.of_str("Subproject commit ${bgit.hex(x.id)}\n") }
+    k.w.s.read(k.w.f, x.id, bgit.BLOB)?
+}
+
+/// The index with what leads from the stash's HEAD to its index, or `None`, with the reasons told, if that does not fit.
+priv fn Work.with_index(mut k: Work, ix: bgit.write.Index, s: Stash) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let out = ix.clone()
+    let ok = true
+    let new: Vec<(Vec<u8>, bgit.write.Entry)> = []
+    for x in bgit.diff.trees(mut k.g, k.f, .Some(s.base_tree), .Some(s.index_tree), bgit.diff.TreeOptions {})? {
+        let p = if x.new.mode != 0 { x.new.path.clone() } else { x.old.path.clone() }
+        let (i, hit) = ix.find(p, 0)
+        if x.old.mode == 0 {
+            if hit { k.put(true, say("error: ").b(p).t(": already exists in index\n").v.clone()); ok = false; continue }
+            new.push((p, bgit.write.Entry.new(x.new.mode, x.new.id, bgit.write.NO_STAT)))
+            continue
+        }
+        if !hit { k.put(true, say("error: ").b(p).t(": does not exist in index\n").v.clone()); ok = false; continue }
+        let e = ix.entries[i]
+        let id = x.new.id
+        if e.id != x.old.id {
+            let before = blob_of(mut k, x.old)?
+            let after = blob_of(mut k, x.new)?
+            let now = blob_of(mut k, bgit.diff.Side { mode: e.mode, id: e.id, path: p.clone() })?
+            if bgit.diff.is_binary(before) || bgit.diff.is_binary(after) {
+                k.put(true, say("error: the patch applies to '").b(p).t("' (${bgit.hex(x.old.id)}), which does not match the current contents.\nerror: ").b(p).t(": patch does not apply\n").v.clone())
+                ok = false
+                continue
+            }
+            let bad: u64 = 0
+            if x.new.mode == 0 { bad = 1 } else {
+                match apply_changes(before, after, now, 3, false) { .Fits { d } => id = k.w.write(bgit.BLOB, d)?, .Fails { line } => bad = line }
+            }
+            if bad > 0 { k.put(true, say("error: patch failed: ").b(p).t(":$bad\nerror: ").b(p).t(": patch does not apply\n").v.clone()); ok = false; continue }
+        }
+        if x.new.mode == 0 { let _ = out.remove(p) } else { new.push((p, bgit.write.Entry.new(x.new.mode, id, bgit.write.NO_STAT))) }
+    }
+    if !ok { return .None }
+    for n in new { if !(out.put(n.0, n.1, true, true) is .Done) { return .None } }
+    .Some(bgit.write.write_tree(mut out, mut k.w.s, k.w.f)?)
+}
+
+/// Brings a stash back into the files, and with `index` what was staged into the index. The result is 0, 1 for conflicts, or -1.
+pub fn Work.stash_apply(mut k: Work, s: Stash, index: bool, quiet: bool) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let ix = k.refresh()?
+    if ix.unmerged().is_some() {
+        k.tell_unmerged(ix)
+        return -1
+    }
+    let now = k.save_tree()?
+    let staged: Option<[u8; 20]> = .None
+    if index && s.base_tree != s.index_tree && now != s.index_tree {
+        staged = k.with_index(ix, s)?
+        if staged.is_none() { k.err("error: conflicts in index. Try without --index.\n"); return -1 }
+        // git goes back to HEAD here, and fails if something else is staged. That is found out before anything is lost.
+        let .Some(h) = k.id(b"HEAD")? else { fail bgit.fault("no HEAD") }
+        let tree = k.load(h)?.tree
+        if tree != now { let d = k.staged(ix, tree)?; k.tell_dirty(ix, d, tree)?; k.err("Index was not unstashed.\n"); return -1 }
+        if !k.back_to_head(h, .Mixed)? { return -1 }
+    }
+    let ours = if s.base_tree == now { b"Version stash was based on".to_vec() } else { b"Updated upstream".to_vec() }
+    let ret: i32 = 0
+    if s.base_tree == s.tree { k.out("Already up to date.\n") } else {
+        let r = k.m.merge_trees(mut k.g, k.f, mut k.w, s.base_tree, now, s.tree, [ours, b"Stash base".to_vec(), b"Stashed changes".to_vec()])?
+        if !k.land(r, now, true)? { ret = -1 } else if !r.clean { ret = 1 }
+    }
+    if ret != 0 { k.rerere(.None)?; if index { k.err("Index was not unstashed.\n") } } else if staged is .Some(t) {
+        k.look_again()
+        k.t.set_index(mut k.w.s, k.w.f, .Some(t), .None, false)?
+    } else { k.unstage(ix)? }
+    if s.others is .Some(t) { if !k.restore_others(t)? { k.err("error: could not restore untracked files from stash\n"); ret = -1 } }
+    if !quiet { k.log.push(Line.Status) }
+    ret
+}
+/// Takes changes out of the index again, except files that were not in `old`.
+priv fn Work.unstage(mut k: Work, old: bgit.write.Index) needs { std.os.Libc } fails { bgit.Fault } {
+    let e = bgit.write.Edit.open(k.t.repo.git_dir, k.t.w.set.index_version)?
+    for x in old.entries {
+        let p = old.path(x).to_vec()
+        let (i, hit) = e.ix.find(p, 0)
+        if hit { if e.ix.entries[i].id == x.id && e.ix.entries[i].mode == x.mode { continue } }
+        let _ = e.ix.put(p, bgit.write.Entry.new(x.mode, x.id, bgit.write.NO_STAT), true, hit)
+    }
+    bgit.write.Edit.save(move e, .Some(k.t.w.clone()), k.t.w.set.skip_hash, mut k.w.s, k.w.f)?
+}
+/// Writes the untracked files of a stash, but none over a file that is there.
+priv fn Work.restore_others(mut k: Work, tree: [u8; 20]) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let y = if tree == bgit.write.EMPTY_TREE { bgit.write.Index.new(2) } else { bgit.write.read_tree(mut k.w.s, k.w.f, tree, 2)? }
+    let ok = true
+    let paths: Vec<Vec<u8>> = []
+    for e in y.entries {
+        let p = y.path(e).to_vec()
+        // A file or link where a folder has to be stops everything.
+        let wall: u64 = 0
+        for i in 0..p.len() { if p[i] == '/' && wall == 0 { if bgit.lstat(bgit.join(k.t.w.top, p[0..i])) is .Some(m) { if m.mode & bgit.FMT != bgit.DIR { wall = i } } } }
+        if wall > 0 { k.put(true, say("fatal: cannot create directory at '").b(p[0..wall]).t("': File exists\n").v.clone()); ok = false; break }
+        if bgit.lstat(bgit.join(k.t.w.top, p)).is_some() { k.put(true, say("").b(p).t(" already exists, no checkout\n").v.clone()); ok = false } else { paths.push(p) }
+    }
+    k.bring(tree, paths, false)?
+    ok
+}
+
+/// Takes a stash off the list; the numbers of older ones go down.
+pub fn Work.stash_drop(mut k: Work, s: Stash, quiet: bool) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !s.listed { k.put(true, say("error: '").b(s.name).t("' is not a stash reference\n").v.clone()); return 1 }
+    let n = entry_number(s.name)
+    if !k.cut_log(n)? { k.put(true, say("error: ").b(s.name).t(": Could not drop stash entry\n").v.clone()); return 1 }
+    if !quiet { k.put(false, say("Dropped ").b(s.name).t(" (${bgit.hex(s.id)})\n").v.clone()) }
+    0
+}
+priv fn entry_number(name: [u8]) -> u64 {
+    let at = std.bytes.find(name, 0, name.len(), b"@{")
+    if at + 3 > name.len() { return 0 }
+    bgit.write.decimal(name[at + 2..name.len() - 1]) ?? 0
+}
+/// Removes the `n`th youngest line of the reflog; the next younger one then follows on the one before.
+priv fn Work.cut_log(mut k: Work, n: u64) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let name = std.bytes.of_str(STASH)
+    let ref_path = bgit.join(k.t.repo.common, STASH)
+    let log_path = bgit.join(k.t.repo.common, "logs/$STASH")
+    let l = bgit.Lock.take(ref_path)?
+    let r: Result<(bool, Option<Vec<u8>>), bgit.Fault> = try {
+        let d = bgit.read_optional(log_path)? ?? []
+        let lines: Vec<Vec<u8>> = []
+        let at: u64 = 0
+        while at < d.len() { let e = std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len()); if e - at > 82 { lines.push(d[at..e].to_vec()) }; at = e }
+        if n >= lines.len() { (false, Option<Vec<u8>>.None) } else {
+            let cut = lines.len() - 1 - n
+            let out: Vec<u8> = []
+            let last = b"0000000000000000000000000000000000000000".to_vec()
+            for i in 0..lines.len() {
+                if i == cut { continue }
+                out.push_bytes(last)
+                out.push_bytes(lines[i][40..lines[i].len()])
+                last = lines[i][41..81].to_vec()
+            }
+            let g = bgit.Lock.take(log_path)?
+            let w = try g.write(out)
+            if w is .Err(e) { bgit.Lock.rollback(move g); fail e.clone() }
+            bgit.Lock.commit(move g)?
+            (true, if lines.len() > 1 { Option<Vec<u8>>.Some(last) } else { Option<Vec<u8>>.None })
+        }
+    }
+    match r {
+        .Err(e) => { bgit.Lock.rollback(move l); fail e.clone() },
+        .Ok((false, _)) => { bgit.Lock.rollback(move l); false },
+        .Ok((true, .Some(id))) => { let v = id.clone(); v.push('\n'); let w = try l.write(v); if w is .Err(e) { bgit.Lock.rollback(move l); fail e.clone() }; bgit.Lock.commit(move l)?; true },
+        .Ok((true, .None)) => { bgit.Lock.rollback(move l); k.stash_clear()?; true },
+    }
+}
+/// `stash clear`: forgets all of them.
+pub fn Work.stash_clear(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let name = std.bytes.of_str(STASH)
+    if k.id(name)? is .Some(id) { k.change([bgit.refs.Edit { name, change: .Delete, expect: .Is { id }, deref: false }], b"", false)? }
+}
+/// The list, youngest first: the text of each entry.
+pub fn Work.stashes(k: Work) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Vec<u8>> = []
+    let .Some(l) = k.t.refs.reflog(std.bytes.of_str(STASH))? else { return out }
+    let at = l.data.len()
+    while l.back(mut at) is .Some(e) { out.push(e.message.clone()) }
+    out
+}
+/// A tree with the files of a stash and its untracked ones.
+pub fn Work.stash_with_others(mut k: Work, s: Stash) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(t) = s.others else { return s.tree }
+    let ix = bgit.write.read_tree(mut k.w.s, k.w.f, s.tree, 2)?
+    let y = if t == bgit.write.EMPTY_TREE { bgit.write.Index.new(2) } else { bgit.write.read_tree(mut k.w.s, k.w.f, t, 2)? }
+    for e in y.entries {
+        let p = y.path(e).to_vec()
+        if ix.find(p, 0).1 { fail bgit.fault("worktree and untracked commit have duplicate entries: ${bgit.text(p)}") }
+        if !(ix.put(p, e, true, false) is .Done) { fail bgit.fault("failed to unpack trees") }
+    }
+    bgit.write.write_tree(mut ix, mut k.w.s, k.w.f)?
+}

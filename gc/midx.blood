@@ -1,0 +1,307 @@
+/// The multi-pack-index: one index over many packs. Written byte for byte as git 2.43 does.
+namespace bgit.gc
+
+const PNAM: u64 = 0x504e414d
+const OIDF: u64 = 0x4f494446
+const OIDL: u64 = 0x4f49444c
+const OOFF: u64 = 0x4f4f4646
+const LOFF: u64 = 0x4c4f4646
+
+/// A multi-pack-index in memory. `names` are those of the `.idx` files, in order.
+pub struct Midx { pub names: Vec<Vec<u8>>, pub n: u64, d: Vec<u8>, fan: u64, ids: u64, off: u64, large: u64, large_end: u64 }
+
+fn midx_path(objects: [u8]) -> Vec<u8> { bgit.join(objects, "pack/multi-pack-index") }
+/// The file of an object folder, or `None` without one. Fails if its parts do not fit together.
+pub fn Midx.open(objects: [u8]) -> Option<Midx> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = bgit.read_optional(midx_path(objects))? else { return .None }
+    .Some(Midx.parse(d)?)
+}
+pub fn Midx.parse(move d: Vec<u8>) -> Midx fails { bgit.Fault } {
+    if d.len() < 32 || !bgit.starts(d, 0, b"MIDX") { fail bgit.fault("multi-pack-index file has a bad signature or is too small") }
+    if d[4] != 1 { fail bgit.fault("multi-pack-index version ${d[4]} not recognized") }
+    if d[5] != 1 { fail bgit.fault("multi-pack-index hash version ${d[5]} does not match version 1") }
+    if d[7] != 0 { fail bgit.fault("unsupported: multi-pack-index with base files") }
+    let chunks = d[6].to_u64()
+    let packs = bgit.be32(d, 8)
+    let end = d.len() - 20
+    if 12 + (chunks + 1) * 12 > end { fail bgit.fault("multi-pack-index table of contents is damaged") }
+    let m = Midx { names: [], n: 0, d: [], fan: 0, ids: 0, off: 0, large: 0, large_end: 0 }
+    let name: (u64, u64) = (0, 0)
+    let sizes: [u64; 3] = [0; 3]
+    for i in 0..chunks {
+        let id = bgit.be32(d, 12 + i * 12)
+        let a = bgit.be64(d, 16 + i * 12)
+        let b = bgit.be64(d, 28 + i * 12)
+        if id == 0 { fail bgit.fault("terminating chunk id appears earlier than expected in the multi-pack-index") }
+        if a > b || b > end || a < 12 + (chunks + 1) * 12 { fail bgit.fault("improper chunk offset(s) in the multi-pack-index") }
+        if id == PNAM { name = (a, b) } else if id == OIDF { m.fan = a; sizes[0] = b - a } else if id == OIDL { m.ids = a; sizes[1] = b - a } else if id == OOFF { m.off = a; sizes[2] = b - a } else if id == LOFF { m.large = a; m.large_end = b }
+    }
+    if bgit.be32(d, 12 + chunks * 12) != 0 { fail bgit.fault("final chunk of the multi-pack-index has a non-zero id") }
+    if name.0 == 0 || m.fan == 0 || m.ids == 0 || m.off == 0 { fail bgit.fault("multi-pack-index required chunk missing or corrupted") }
+    if sizes[0] != 1024 { fail bgit.fault("multi-pack-index OID fanout is of the wrong size") }
+    m.n = bgit.be32(d, m.fan + 1020)
+    if sizes[1] != m.n * 20 { fail bgit.fault("multi-pack-index OID lookup chunk is the wrong size") }
+    if sizes[2] != m.n * 8 { fail bgit.fault("multi-pack-index object offset chunk is the wrong size") }
+    let at = name.0
+    for _ in 0..packs {
+        let e = std.bytes.find_byte(d, at, name.1, 0)
+        if e >= name.1 { fail bgit.fault("multi-pack-index pack-name chunk is too short") }
+        let x = d[at..e].to_vec()
+        if m.names.len() > 0 { if !(std.bytes.cmp(m.names[m.names.len() - 1], x) is .Less) { fail bgit.fault("multi-pack-index pack names out of order: '${bgit.text(m.names[m.names.len() - 1])}' before '${bgit.text(x)}'") } }
+        m.names.push(x)
+        at = e + 1
+    }
+    m.d = d
+    m
+}
+pub fn Midx.id(m: Midx, i: u64) -> [u8; 20] { bgit.to_id(m.d, m.ids + i * 20) }
+/// The pack of an object and where it is in there. Fails if the file points outside of itself.
+pub fn Midx.place(m: Midx, i: u64) -> (u64, u64) fails { bgit.Fault } {
+    let k = bgit.be32(m.d, m.off + i * 8)
+    let x = bgit.be32(m.d, m.off + i * 8 + 4)
+    if k >= m.names.len() { fail bgit.fault("bad pack-int-id: $k (${m.names.len()} total packs)") }
+    if m.large == 0 || x & 0x80000000 == 0 { return (k, x) }
+    let at = m.large + (x & 0x7fffffff) * 8
+    if at + 8 > m.large_end { fail bgit.fault("multi-pack-index large offset out of bounds") }
+    (k, bgit.be64(m.d, at))
+}
+priv fn Midx.sum_ok(m: Midx) -> bool fails { bgit.Fault } { bgit.sha1(m.d[0..m.d.len() - 20])? == bgit.to_id(m.d, m.d.len() - 20) }
+
+/// Which packs go into the file.
+pub struct MidxOptions {
+    /// Names of `.idx` files: only these, or none of those.
+    pub only: Option<Vec<Vec<u8>>> = .None,
+    pub drop: Vec<Vec<u8>> = [],
+    /// The pack whose copy of an object counts, with either ending; else it is that of the youngest pack, but one that was in the file
+    /// before comes last.
+    pub preferred: Option<Vec<u8>> = .None,
+}
+/// Writes the multi-pack-index of an object folder. False if there is no pack; the file that is there stays if it has the same packs.
+pub fn write_midx(objects: [u8], o: MidxOptions, mut notes: Vec<str>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let l = bgit.Lock.take(midx_path(objects))?
+    let r = try build_midx(objects, o, mut notes)
+    match move r {
+        .Err(e) => { bgit.Lock.rollback(move l); fail e },
+        .Ok(x) => {
+            let (some, data) = x
+            if data.len() == 0 { bgit.Lock.rollback(move l); return some }
+            let w = try l.write(data)
+            if w is .Err(e) { let y = e.clone(); bgit.Lock.rollback(move l); fail y }
+            bgit.Lock.commit(move l)?
+            // Files that belonged to the one before.
+            let d = bgit.join(objects, "pack")
+            for n in (bgit.list_names(d) catch { _ => [] }) { if bgit.starts(n, 0, b"multi-pack-index-") { std.os.unlink_bytes_quiet(bgit.join(d, n)) } }
+            true
+        },
+    }
+}
+@derive(Copy)
+priv struct One { id: [u8; 20], k: u32, off: u64 }
+priv fn build_midx(objects: [u8], o: MidxOptions, mut notes: Vec<str>) -> (bool, Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
+    let q = Packs.open(objects)?
+    let r = try {
+        let names: Vec<Vec<u8>> = []
+        let from: Vec<u64> = []
+        let first: Option<u64> = .None
+        for k in 0..q.list.len() {
+            let n = with_end(last_name(q.list[k].base), ".idx")
+            let in_ = !o.drop.contains(n)
+            if o.only is .Some(v) { if !v.contains(n) { in_ = false } }
+            if !in_ { continue }
+            if o.preferred is .Some(p) { if n.eq(p) || with_end(last_name(q.list[k].base), ".pack").eq(p) { first = .Some(from.len()) } }
+            names.push(n)
+            from.push(k)
+        }
+        if o.preferred is .Some(p) { if first.is_none() { notes.push("warning: unknown preferred pack: '${bgit.text(p)}'") } }
+        if first is .Some(k) { if q.list[from[k]].n == 0 { fail bgit.fault("cannot select preferred pack ${bgit.text(names[k])} with no objects") } }
+        let had: Option<Midx> = if o.only.is_none() { Midx.open(objects) catch { _ => .None } } else { .None }
+        if had is .Some(m) {
+            if !m.sum_ok()? { notes.push("warning: ignoring existing multi-pack-index; checksum mismatch"); had = .None } else if m.names.eq(names) { return_same(mut names) }
+        }
+        let data: Vec<u8> = if names.len() == 0 { [] } else { midx_bytes(q, names, from, first, had)? }
+        (from.len() > 0, data)
+    }
+    Packs.close(move q)
+    match move r { .Ok(v) => v, .Err(e) => fail e }
+}
+priv fn return_same(mut names: Vec<Vec<u8>>) { names = [] }
+priv fn midx_bytes(q: Packs, names: [Vec<u8>], from: [u64], first: Option<u64>, had: Option<Midx>) -> Vec<u8> fails { bgit.Fault } {
+    // What the file so far says about its packs stays, but any other pack wins over it.
+    let old: Vec<bool> = [false for _ in from]
+    let chosen: Vec<u64> = []
+    if had is .Some(m) {
+        let to: Vec<Option<u64>> = []
+        for x in m.names { let at: Option<u64> = .None; for j in 0..names.len() { if names[j].eq(x) { at = .Some(j) } }; to.push(at) }
+        let whole = true
+        for i in 0..m.n { if to[m.place(i)?.0] is .Some(j) { if q.find(from[j], m.id(i)).is_none() { whole = false } ; chosen.push(j) } else { whole = false; break } }
+        if whole { for x in to { if x is .Some(j) { if first != .Some(j) { old[j] = true } } } } else { chosen.clear() }
+    }
+    let next: u64 = 0
+    let all: Vec<One> = []
+    let fan: Vec<u8> = []
+    let at: Vec<u64> = Vec.filled<u64>(from.len(), 0)
+    let part: Vec<One> = []
+    for b in 0u64..256 {
+        part.clear()
+        if had is .Some(m) { while next < chosen.len() && m.id(next)[0].to_u64() == b {
+            let j = chosen[next]
+            if old[j] { if q.find(from[j], m.id(next)) is .Some(i) { part.push(One { id: m.id(next), k: j.to_u32(), off: bgit.pack_offset(q.idx(from[j]), q.list[from[j]].n, i) }) } }
+            next += 1
+        } }
+        for j in 0..from.len() {
+            if old[j] { continue }
+            let d = q.idx(from[j])
+            let n = q.list[from[j]].n
+            let end = bgit.be32(d, 8 + b * 4)
+            for i in at[j]..end { part.push(One { id: bgit.to_id(d, 1032 + i * 20), k: j.to_u32(), off: bgit.pack_offset(d, n, i) }) }
+            at[j] = end
+        }
+        part.sort_unstable_by({ (x: One, y: One) -> Ordering =>
+            let c = std.bytes.cmp(x.id, y.id)
+            if !(c is .Equal) { return c }
+            if first is .Some(p) { let u = x.k.to_u64() == p; let v = y.k.to_u64() == p; if u != v { return if u { .Less } else { .Greater } } }
+            if old[x.k.to_u64()] != old[y.k.to_u64()] { return if old[x.k.to_u64()] { .Greater } else { .Less } }
+            let u = q.list[from[x.k.to_u64()]].mtime
+            let v = q.list[from[y.k.to_u64()]].mtime
+            if u != v { v.cmp(u) } else { x.k.cmp(y.k) }
+        })
+        for i in 0..part.len() { if i == 0 { all.push(part[0]) } else if part[i].id != part[i - 1].id { all.push(part[i]) } }
+        fan.push_u32_be(all.len().to_u32())
+    }
+    let name: Vec<u8> = []
+    for n in names { name.push_bytes(n); name.push(0) }
+    while name.len() % 4 != 0 { name.push(0) }
+    // Only offsets above four gigabytes need the large ones, but then all above two use them.
+    let wide = false
+    for x in all { if x.off > 0xffffffff { wide = true } }
+    let far: Vec<u8> = []
+    let places: Vec<u8> = Vec.with_capacity_u8(all.len() * 8)
+    let ids: Vec<u8> = Vec.with_capacity_u8(all.len() * 20)
+    for x in all {
+        ids.push_bytes(x.id)
+        places.push_u32_be(x.k)
+        if wide && x.off > 0x7fffffff { places.push_u32_be((0x80000000 | (far.len() / 8)).to_u32()); far.push_u64_be(x.off) } else { places.push_u32_be(x.off.to_u32()) }
+    }
+    let chunks: Vec<(u64, Vec<u8>)> = [(PNAM, name), (OIDF, fan), (OIDL, ids), (OOFF, places)]
+    if wide { chunks.push((LOFF, far)) }
+    let v: Vec<u8> = b"MIDX\x01\x01".to_vec()
+    v.push(chunks.len().to_u8())
+    v.push(0)
+    v.push_u32_be(names.len().to_u32())
+    let pos = 12 + (chunks.len() + 1) * 12
+    for c in chunks { v.push_u32_be(c.0.to_u32()); v.push_u64_be(pos); pos += c.1.len() }
+    v.push_u32_be(0)
+    v.push_u64_be(pos)
+    for c in chunks { v.push_bytes(c.1) }
+    v.push_bytes(bgit.sha1(v)?)
+    v
+}
+
+priv fn hex_of(n: u64) -> str { let v: Vec<u8> = []; let x = n; loop { v.insert(0, b"0123456789abcdef"[x & 15]) catch { _ => {} }; x = x >> 4; if x == 0 { break } }; bgit.text(v) }
+/// What is wrong with the multi-pack-index, as git words it; nothing if there is none.
+pub fn verify_midx(objects: [u8]) -> Vec<str> needs { std.os.Libc } fails { bgit.Fault } {
+    let bad: Vec<str> = []
+    let .Some(m) = Midx.open(objects)? else { return bad }
+    if !m.sum_ok()? { bad.push("incorrect checksum") }
+    let q = Packs.open(objects)?
+    let r = try m.check(q, mut bad)
+    Packs.close(move q)
+    if r is .Err(e) { fail e.clone() }
+    bad
+}
+priv fn Midx.check(m: Midx, q: Packs, mut bad: Vec<str>) fails { bgit.Fault } {
+    let of: Vec<Option<u64>> = []
+    for i in 0..m.names.len() {
+        let k: Option<u64> = .None
+        for j in 0..q.list.len() { if with_end(last_name(q.list[j].base), ".idx").eq(m.names[i]) { k = .Some(j) } }
+        if k.is_none() { bad.push("failed to load pack in position $i") }
+        of.push(k)
+    }
+    for i in 0u64..255 {
+        let a = bgit.be32(m.d, m.fan + i * 4)
+        let b = bgit.be32(m.d, m.fan + i * 4 + 4)
+        if a > b { bad.push("oid fanout out of order: fanout[$i] = ${hex_of(a)} > ${hex_of(b)} = fanout[${i + 1}]") }
+    }
+    if m.n == 0 { bad.push("the midx contains no oid"); return }
+    for i in 1..m.n { if !(std.bytes.cmp(m.id(i - 1), m.id(i)) is .Less) { bad.push("oid lookup out of order: oid[${i - 1}] = ${bgit.hex(m.id(i - 1))} >= ${bgit.hex(m.id(i))} = oid[$i]") } }
+    for i in 0..m.n {
+        let id = m.id(i)
+        let (k, off) = m.place(i)?
+        let .Some(j) = of[k] else { bad.push("failed to load pack entry for oid[$i] = ${bgit.hex(id)}"); continue }
+        let real = match q.find(j, id) { .Some(x) => bgit.pack_offset(q.idx(j), q.list[j].n, x), .None => 0 }
+        if real != off { bad.push("incorrect object offset for oid[$i] = ${bgit.hex(id)}: ${hex_of(off)} != ${hex_of(real)}") }
+    }
+}
+
+/// `git multi-pack-index expire`: removes the packs that the index has no object from, and returns how many.
+pub fn expire_midx(objects: [u8], mut notes: Vec<str>) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(m) = Midx.open(objects)? else { return 0 }
+    let used: Vec<u64> = Vec.filled<u64>(m.names.len(), 0)
+    for i in 0..m.n { used[m.place(i)?.0] += 1 }
+    let q = Packs.open(objects)?
+    let drop: Vec<Vec<u8>> = []
+    let base: Vec<Vec<u8>> = []
+    let r = try { for p in q.list {
+        let n = with_end(last_name(p.base), ".idx")
+        for i in 0..m.names.len() { if used[i] == 0 && m.names[i].eq(n) && !p.keep && p.times.is_none() { drop.push(n.clone()); base.push(p.base.clone()) } }
+    }
+        // Nothing goes that is not in another pack of the index, whatever the file says.
+        for k in 0..q.list.len() { if base.contains(q.list[k].base) { for i in 0..q.list[k].n {
+            let other = false
+            for j in 0..q.list.len() { if !base.contains(q.list[j].base) && q.find(j, q.id(k, i)).is_some() { other = true; break } }
+            if !other { fail bgit.fault("the multi-pack-index does not know object ${bgit.hex(q.id(k, i))} of ${bgit.text(q.list[k].base)}") }
+        } } }
+    }
+    Packs.close(move q)
+    if r is .Err(e) { fail e.clone() }
+    if drop.len() == 0 { return 0 }
+    let _ = write_midx(objects, MidxOptions { drop }, mut notes)?
+    for b in base { remove_pack(b) }
+    base.len()
+}
+
+/// `git multi-pack-index repack`: joins small packs, together of about `batch` bytes, or with 0 all, into a new one, and writes the index
+/// anew. The old packs stay for `expire_midx`. False if there was nothing to join.
+pub fn repack_midx(repo: bgit.Repo, cfg: bgit.config.Config, batch: u64, mut notes: Vec<str>) -> bool needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let objects = bgit.join(repo.common, "objects")
+    let .Some(m) = Midx.open(objects)? else { return false }
+    let used: Vec<u64> = Vec.filled<u64>(m.names.len(), 0)
+    for i in 0..m.n { used[m.place(i)?.0] += 1 }
+    let kept = cfg.bool(b"repack.packkeptobjects")? ?? false
+    let q = Packs.open(objects)?
+    let take: Vec<bool> = [false for _ in m.names]
+    let list: Vec<(i64, u64, u64, u64)> = []
+    for p in q.list {
+        let n = with_end(last_name(p.base), ".idx")
+        for i in 0..m.names.len() { if m.names[i].eq(n) && (kept || !p.keep) && p.times.is_none() { list.push((p.mtime, i, p.size, p.n)) } }
+    }
+    Packs.close(move q)
+    let count: u64 = 0
+    if batch == 0 { for x in list { take[x.1] = true; count += 1 }; if count < 2 { return false } } else {
+        list.sort()
+        let total: u64 = 0
+        for x in list {
+            if total >= batch { break }
+            if x.3 == 0 { continue }
+            let size = (x.2.to_f64() * used[x.1].to_f64() / x.3.to_f64()).to_u64()
+            if size >= batch { continue }
+            total += size
+            take[x.1] = true
+            count += 1
+        }
+        if count < 2 { return false }
+    }
+    let items: Vec<bgit.pack.Item> = []
+    for i in 0..m.n { if take[m.place(i)?.0] { items.push(bgit.pack.Item { id: m.id(i), path: [] }) } }
+    // Git would write a pack without objects here.
+    if items.len() == 0 { return false }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(objects, mut f)?
+    let c = bgit.Cache.new(10, 100663296)
+    let opt = pack_options(cfg)?
+    let p = bgit.pack.Packer.new(objects, items, [], opt, mut o, f, mut c)?
+    p.rev = cfg.bool(b"pack.writereverseindex")? ?? true
+    let _ = p.save(bgit.join(objects, "pack/pack"), mut o, f, mut c)?
+    write_midx(objects, MidxOptions {}, mut notes)?
+}

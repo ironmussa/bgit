@@ -1,0 +1,269 @@
+/// `add` and `rm`.
+namespace bgit.cli
+
+const FROM_FILE: str = " --pathspec-from-file: --pathspec-file-nul"
+/// The pathspecs of a command: its words, or the lines of `--pathspec-from-file`.
+fn Cx.pathspecs(mut c: Cx, o: Opts) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(file) = o.get("--pathspec-from-file") else {
+        if o.has("--pathspec-file-nul") { fail bgit.fault("the option '--pathspec-file-nul' requires '--pathspec-from-file'") }
+        return o.words.clone()
+    }
+    if o.words.len() > 0 { fail bgit.fault("'--pathspec-from-file' and pathspec arguments cannot be used together") }
+    let zero = o.has("--pathspec-file-nul")
+    let v: Vec<Vec<u8>> = []
+    for l in lines_of(c.file(file)?, if zero { 0 } else { '\n' }) {
+        let x = l.clone()
+        if !zero && x.len() > 0 && x[x.len() - 1] == '\r' { x.truncate(x.len() - 1) }
+        v.push(if zero { x } else { unquoted(x)? })
+    }
+    v
+}
+
+/// Hides entries of the index from a command by the skip-worktree bit; `show` takes it from these again.
+priv struct Veil { paths: Set<Vec<u8>> }
+priv fn Veil.hide(mut v: Veil, mut ix: bgit.write.Index, i: u64) { if !ix.entries[i].skip { let _ = v.paths.insert(ix.path(ix.entries[i]).to_vec()); ix.entries[i].skip = true } }
+priv fn Veil.show(v: Veil, mut ix: bgit.write.Index) { if v.paths.len() == 0 { return }; for i in 0..ix.entries.len() { if ix.entries[i].skip && v.paths.contains(ix.path(ix.entries[i]).to_vec()) { ix.entries[i].skip = false } } }
+/// The patterns of a sparse checkout. Entries that have a file after all are treated as such, and without `all` those that the patterns leave out are hidden.
+priv fn thinned(p: Place, w: bgit.write.Worktree, mut ix: bgit.write.Index, mut v: Veil, all: bool) -> Option<bgit.worktree.Sparse> needs { std.os.Libc } fails { bgit.Fault } {
+    let s = bgit.worktree.Sparse.load(p.repo.git_dir, p.cfg)?
+    if s is .Some(m) {
+        bgit.worktree.show_present(w, mut ix)
+        if !all { for i in 0..ix.entries.len() { if !ix.entries[i].skip && !m.wants(ix.path(ix.entries[i])) { v.hide(mut ix, i) } } }
+    }
+    s
+}
+
+/// What an `add` does to a path. `gone` paths leave the index.
+priv struct Doing { path: Vec<u8>, gone: bool }
+/// Finds it out before anything changes: first what is tracked, in the order of the index, then what is new. With `all` unchanged files count, too.
+priv fn doings(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut specs: bgit.attr.Specs, new: [Vec<u8>], all: bool, removals: bool) -> Vec<Doing> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<Doing> = []
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        if e.valid || e.skip || (i > 0 && ix.at_path(i - 1, ix.path(e))) { continue }
+        let p = ix.path(e).to_vec()
+        if !specs.is_empty() { let a = bgit.write.attributes_for(specs, mut w, ix, mut s, f, p); if !specs.matches(p, e.mode == bgit.write.GITLINK, a) { continue } }
+        let m: Option<bgit.Meta> = if bgit.worktree.real_folder(w, p) { bgit.lstat(bgit.join(w.top, p)) } else { .None }
+        let gone = match m { .Some(x) => x.mode & bgit.FMT == bgit.DIR && e.mode != bgit.write.GITLINK, .None => true }
+        if gone { if removals { out.push(Doing { path: p, gone: true }) }; continue }
+        if !all && e.stage == 0 && !(ix.differs_now(mut w, mut s, f, mut v, i)? ?? false) { continue }
+        out.push(Doing { path: p, gone: false })
+    }
+    for x in new { out.push(Doing { path: if x[x.len() - 1] == '/' { x[0..x.len() - 1].to_vec() } else { x.clone() }, gone: false }) }
+    out
+}
+
+/// add [-n] [-v] [-f] [-A | --no-all | -u] [-N] [--refresh] [--renormalize] [--chmod=(+|-)x] [--ignore-missing] [--sparse] [--pathspec-from-file=FILE [--pathspec-file-nul]] [--] [PATHSPEC...]
+fn add(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-n|--dry-run -v|--verbose -i|--interactive -p|--patch -e|--edit -f|--force -A|--all|--no-ignore-removal --no-all|--ignore-removal -u|--update -N|--intent-to-add --refresh --renormalize --ignore-errors --ignore-missing --chmod: --sparse --no-warn-embedded-repo$FROM_FILE")?
+    refuse(o, ["-i", "-p", "-e", "--ignore-errors"])?
+    let p = Place.open(c)?
+    let w = p.files()?
+    let (dry, update, later) = (o.has("-n"), o.has("-u"), o.has("-N"))
+    let everything = last_of(o, "-A", "--no-all")
+    if everything && update { fail bgit.fault("options '-A' and '-u' cannot be used together") }
+    if o.has("--ignore-missing") && !dry { fail bgit.fault("the option '--ignore-missing' requires '--dry-run'") }
+    let mode = o.get("--chmod")
+    if mode is .Some(m) { if !m.eq(b"+x") && !m.eq(b"-x") { fail bgit.fault("--chmod param '${t(m)}' must be either -x or +x") } }
+    let words = c.pathspecs(o)?
+    if words.len() == 0 && !everything && !update && !o.has("--renormalize") {
+        c.err.push_str("Nothing specified, nothing added.\n")
+        if p.cfg.bool(b"advice.addemptypathspec")? ?? true { c.err.push_str("hint: Maybe you wanted to say 'git add .'?\nhint: Turn this message off by running\nhint: \"git config advice.addEmptyPathspec false\"\n") }
+        return 0
+    }
+    if o.has("--ignore-missing") {
+        let kept: Vec<Vec<u8>> = []
+        for x in words { if x.len() > 0 && x[0] != ':' { if bgit.lstat(bgit.join(w.top, p.lexical(x)?)).is_none() { continue } }; kept.push(x.clone()) }
+        if kept.len() == 0 { return 0 }
+        words = kept
+    }
+    let specs = p.specs(words, false)?
+    if specs.wants_attributes() { fail bgit.fault("pathspec magic not supported by this command: 'attr'") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let e = bgit.write.Edit.open(p.repo.git_dir, w.set.index_version)?
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try add_steps(mut c, p, o, words.len(), mut w, mut e.ix, mut s, f, mut v, mut specs)
+    bgit.attr.Converter.close(move v)
+    c.tell(mut w.notes)
+    match r {
+        .Ok(code) => { if dry { bgit.write.Edit.abort(move e) } else { c.save_index(p, move e, .Some(w.clone()), w.set.skip_hash, mut s, f)? }; code },
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x },
+    }
+}
+priv fn add_steps(mut c: Cx, p: Place, o: Opts, many: u64, mut w: bgit.write.Worktree, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut specs: bgit.attr.Specs) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let veil = Veil { paths: Set.new() }
+    let all = o.has("--sparse")
+    let sparse = thinned(p, w, mut ix, mut veil, all)?
+    let renormal = o.has("--renormalize")
+    let r = bgit.write.look_specs(mut w, ix, mut s, f, mut specs, o.has("-u") || renormal || o.has("--refresh"), o.has("-f"))?
+    if all && r.hidden.len() > 0 { fail bgit.fault("pathspec '${t(r.hidden[0])}' did not match any files") }
+    if o.has("--refresh") {
+        veil.show(mut ix)
+        ix.refresh_with(mut w, mut s, f, mut v)?
+        c.outside(p, r.hidden)?
+        return if r.hidden.len() > 0 { 1 } else { 0 }
+    }
+    let outside = r.hidden.clone()
+    let new: Vec<Vec<u8>> = []
+    for x in r.new { if !all { if sparse is .Some(m) { if !m.wants(x[0..if x[x.len() - 1] == '/' { x.len() - 1 } else { x.len() }]) { outside.push(x.clone()); continue } } }; new.push(x.clone()) }
+    let later = o.has("-N")
+    let removals = !(many > 0 && !o.has("-u") && !last_of(o, "-A", "--no-all") && o.has("--no-all"))
+    if o.has("-n") || o.has("-v") || o.has("--chmod") {
+        let list = doings(mut w, ix, mut s, f, mut v, mut specs, new, later, removals)?
+        if o.has("-n") || o.has("-v") { for x in list { c.out.push_str(if x.gone { "remove '" } else { "add '" }); c.out.push_bytes(x.path); c.out.push_str("'\n") } }
+    }
+    let code: u8 = 0
+    if !o.has("-n") {
+        // What must stay as it is.
+        if later || !removals {
+            for i in 0..ix.entries.len() {
+                if ix.entries[i].skip { continue }
+                let q = ix.path(ix.entries[i]).to_vec()
+                let there = bgit.worktree.real_folder(w, q) && bgit.lstat(bgit.join(w.top, q)).is_some()
+                if if there { later } else { !removals } { veil.hide(mut ix, i) }
+            }
+        }
+        if renormal {
+            w.renormal = true
+            for i in 0..ix.entries.len() {
+                let e = ix.entries[i]
+                if e.skip || e.valid || e.stage != 0 || e.mode & bgit.FMT != bgit.REG { continue }
+                let q = ix.path(e).to_vec()
+                if !specs.is_empty() && !specs.matches(q, false, .None) { continue }
+                if bgit.lstat(bgit.join(w.top, q)).is_none() { fail bgit.fault("unable to stat '${t(q)}': No such file or directory") }
+                ix.entries[i].st = bgit.write.NO_STAT
+            }
+        }
+        if later {
+            bgit.write.add_wanted(mut w, mut ix, mut s, f, mut v, mut specs, [])?
+            for x in new {
+                if x[x.len() - 1] == '/' { bgit.write.add_wanted(mut w, mut ix, mut s, f, mut v, mut specs, [x.clone()])?; continue }
+                let .Some(m) = bgit.write.look(bgit.join(w.top, x))? else { continue }
+                let e = bgit.write.Entry.new(bgit.write.tidy_mode(m.mode), bgit.write.EMPTY_BLOB, bgit.write.NO_STAT)
+                e.ita = true
+                if !(ix.put(x, e, true, true) is .Done) { fail bgit.fault("invalid path '${t(x)}'") }
+            }
+        } else { bgit.write.add_wanted(mut w, mut ix, mut s, f, mut v, mut specs, new)? }
+        if o.get("--chmod") is .Some(m) {
+            let fresh: Set<Vec<u8>> = Set.new()
+            for x in new { let _ = fresh.insert(x.clone()) }
+            for i in 0..ix.entries.len() {
+                let e = ix.entries[i]
+                if e.skip || e.stage != 0 { continue }
+                let q = ix.path(e).to_vec()
+                if !specs.is_empty() && !specs.matches(q, e.mode == bgit.write.GITLINK, .None) { continue }
+                if e.mode & bgit.FMT != bgit.REG { c.err.push_str("error: cannot chmod ${t(m)} '${t(q)}'\n"); code = 255; continue }
+                let to: u32 = if m[0] == '+' { 0o100755 } else { 0o100644 }
+                if e.mode != to { ix.entries[i].mode = to; ix.forget_tree(q); ix.changed = true }
+            }
+        }
+        veil.show(mut ix)
+    }
+    if r.ignored.len() > 0 {
+        c.err.push_str("The following paths are ignored by one of your .gitignore files:\n")
+        for x in r.ignored { c.err.push_bytes(x); c.err.push_byte('\n') }
+        if p.cfg.bool(b"advice.addignoredfile")? ?? true { c.err.push_str("hint: Use -f if you really want to add them.\nhint: Turn this message off by running\nhint: \"git config advice.addIgnoredFile false\"\n") }
+        code = 1
+    }
+    c.outside(p, outside)?
+    if outside.len() > 0 && code == 0 { code = 1 }
+    code
+}
+
+/// rm [-n] [--cached] [-f] [-r] [-q] [--ignore-unmatch] [--sparse] [--pathspec-from-file=FILE [--pathspec-file-nul]] [--] PATHSPEC...
+fn rm(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-n|--dry-run --cached -f|--force -r -q|--quiet --ignore-unmatch --sparse$FROM_FILE")?
+    let p = Place.open(c)?
+    let w = p.files()?
+    let words = c.pathspecs(o)?
+    if words.len() == 0 { fail bgit.fault("No pathspec was given. Which files should I remove?") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let specs = p.specs(words, true)?
+    let names = p.refs()?
+    let head: Option<[u8; 20]> = match names.id(b"HEAD")? { .Some(h) => .Some(bgit.write.Commit.parse(s.read(f, h, bgit.COMMIT)?)?.tree()?), .None => .None }
+    let e = bgit.write.Edit.open(p.repo.git_dir, w.set.index_version)?
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try rm_steps(mut c, p, o, mut w, mut e.ix, mut s, f, mut v, mut specs, head)
+    bgit.attr.Converter.close(move v)
+    c.tell(mut w.notes)
+    match r {
+        .Ok(code) => { if o.has("-n") { bgit.write.Edit.abort(move e) } else { c.save_index(p, move e, .Some(w.clone()), w.set.skip_hash, mut s, f)? }; code },
+        .Err(x) => {
+            bgit.write.Edit.abort(move e)
+            // Refusing to lose something is 1, everything else 128.
+            if !x.msg.contains("to force removal)") { fail x }
+            c.out.clear()
+            c.err.push_str("error: ${x.msg}\n")
+            1
+        },
+    }
+}
+priv fn rm_steps(mut c: Cx, p: Place, o: Opts, mut w: bgit.write.Worktree, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut specs: bgit.attr.Specs, head: Option<[u8; 20]>) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let keep = o.has("--cached")
+    let all = o.has("--sparse")
+    let veil = Veil { paths: Set.new() }
+    let _ = thinned(p, w, mut ix, mut veil, all)?
+    let hidden: Vec<Vec<u8>> = []
+    let paths = bgit.write.rm_list(mut w, ix, mut s, f, mut specs, o.has("-r"), o.has("--ignore-unmatch"), all, mut hidden)?
+    veil.show(mut ix)
+    c.outside(p, hidden)?
+    let code: u8 = if hidden.len() > 0 { 1 } else { 0 }
+    let links: Vec<Link> = []
+    for x in paths { if ix.any_stage(x) is .Some(e) { if e.mode == bgit.write.GITLINK { links.push(Link { path: x.clone(), id: e.id, split: e.stage != 0 }) } } }
+    if links.len() > 0 {
+        let why = modules_busy(mut w, ix, mut s, f)?
+        if why != "" { fail bgit.fault(why) }
+        if !o.has("-f") { for l in links { sub_loss(p, l, mut s, f, head, keep)? } }
+        w.links = true
+    }
+    let gone = bgit.write.rm(mut w, mut ix, mut s, f, mut v, head, paths, keep, o.has("-f"), o.has("-r"))?
+    if !o.has("-q") { for x in gone { c.out.push_str("rm '"); c.out.push_bytes(x); c.out.push_str("'\n") } }
+    if o.has("-n") || keep { return code }
+    // Submodules whose git dir lies in their folder keep it, in `modules/`.
+    let top = p.top()?
+    if links.len() > 0 {
+        let h = Host.open(mut c, top, [])?
+        for l in links {
+            bgit.submodule.check_place(top, l.path)?
+            let at = bgit.join(top, l.path)
+            if bgit.lstat(bgit.join(at, ".git")) is .Some(m) { if m.mode & bgit.FMT == bgit.DIR { if !sub_absorb(mut c, h, l, false)? { return 128 } } }
+        }
+        let file = bgit.join(top, bgit.submodule.FILE)
+        let changed = false
+        for l in links {
+            let at = bgit.join(top, l.path)
+            if bgit.lstat(at) is .Some(m) { if m.mode & bgit.FMT == bgit.DIR { empty_folder(at)?; std.os.rmdir_bytes(at) catch { x => fail bgit.fault_io("cannot remove", at, x) } } }
+        }
+        if bgit.lstat(file).is_some() && !gone.any({ x => x.eq(std.bytes.of_str(bgit.submodule.FILE)) }) {
+            for l in links {
+                let .Some(m) = h.mods.at(l.path) else { c.err.push_str("warning: Could not find section in .gitmodules where path=${t(l.path)}\n"); continue }
+                let name = b"submodule.".to_vec()
+                name.push_bytes(m.name)
+                if bgit.config.remove_section(file, name)? { changed = true }
+            }
+            if changed { bgit.write.update_path(mut w, mut ix, mut s, f, mut v, std.bytes.of_str(bgit.submodule.FILE), true, true, true)? }
+        }
+    }
+    bgit.write.delete_files(mut w, gone)?
+    code
+}
+/// Fails, in the words of `rm`, if removing a submodule would lose something: commits that the index does not have, changes, untracked files.
+priv fn sub_loss(p: Place, l: Link, mut s: bgit.write.Store, f: bgit.Files, head: Option<[u8; 20]>, keep: bool) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    if l.split { return }
+    let top = p.top()?
+    let at = bgit.join(top, l.path)
+    if bgit.lstat(at).is_none() { return }
+    let local = false
+    if bgit.submodule.open(top, l.path) is .Some(sub) { local = bgit.submodule.head_of(sub) != .Some(l.id) || !bgit.status.status_of(at, 1, .Some(bgit.status.NORMAL), 0)?.text.is_empty() }
+    let staged = true
+    if head is .Some(x) { if bgit.write.tree_lookup(mut s, f, x, l.path)? is .Some(y) { staged = y.0 != bgit.write.GITLINK || y.1 != l.id } }
+    let shown = t(l.path)
+    if local && staged { fail bgit.fault("the following file has staged content different from both the file and the HEAD:\n    $shown\n(use -f to force removal)") }
+    if keep { return }
+    if staged { fail bgit.fault("the following file has changes staged in the index:\n    $shown\n(use --cached to keep the file, or -f to force removal)") }
+    if local { fail bgit.fault("the following file has local modifications:\n    $shown\n(use --cached to keep the file, or -f to force removal)") }
+}

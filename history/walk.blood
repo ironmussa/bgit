@@ -1,0 +1,387 @@
+/// Which commits `log` shows, in which order, and how they hang together when only some paths count.
+///
+/// The way through history is `bgit.rev.Walk`. Here each commit on it is judged once: `judge` compares it with its parents where
+/// there are paths and tells the walk which parents to go to. That needs nothing but the commit and what is excluded, so the
+/// parents of a commit can be judged before the walk gets to them; `line_to` uses that to find the next shown commit behind one.
+namespace bgit.history
+
+pub struct Options {
+    pub order: bgit.rev.Order = .Default, pub reverse: bool = false
+    pub skip: u64 = 0, pub max: Option<u64> = .None
+    /// Nothing is walked behind commits older than `since`; `from` and `until` only hide commits.
+    pub since: Option<i64> = .None, pub from: Option<i64> = .None, pub until: Option<i64> = .None
+    pub first_parent: bool = false, pub least_parents: u64 = 0, pub most_parents: Option<u64> = .None
+    pub words: Option<Match> = .None
+    pub paths: Option<bgit.attr.Specs> = .None
+    /// Follow all parents of merges also where one has the same paths.
+    pub full: bool = false
+    /// Show also commits that change nothing in the paths.
+    pub sparse: bool = false
+    /// Shown commits get shown ones as parents.
+    pub join: bool = false
+    /// Differences are to the parents that a commit has, not to those that are left.
+    pub keep: bool = false
+    /// Only the ends.
+    pub still: bool = false
+    /// A shown commit no longer knows its parents.
+    pub forget: bool = false
+}
+
+/// For `History.has`: excluded; and without a change in the paths.
+pub const HIDDEN: u16 = 1
+pub const SAME: u16 = 2
+
+priv const JUDGED: u8 = 1
+priv const EQUAL: u8 = 2
+priv const LEFT: u8 = 4
+priv const NAMED: u8 = 8
+priv const OLD: u8 = 16
+priv const GIVEN: u8 = 32
+priv const WALKED: u8 = 64
+
+/// Where the commits come from: the walk by date, the walk in the other orders, or `list`.
+@derive(Copy, Eq)
+priv enum From { Stream, Sorted, List }
+
+pub struct History {
+    o: Options, walk: bgit.rev.Walk, from: From, facts: Vec<u8>, left: Option<u64>, skip: u64, limited: bool
+    /// All commits of the walk that are not excluded, where some are, and behind them those that seemed to be left at first; those of `just`; or, `picked`, all that are to be shown.
+    pub list: Vec<u32>, at: u64, picked: bool
+    /// The shown parents of commits, and the next commit to stand for a commit that is not shown: 0 if not known, 1 for none, else its number and 2.
+    kin: Map<u32, Vec<u32>>, goals: Vec<u32>
+    /// How many parents of a merge were of interest when it was judged.
+    interest: Map<u32, u64>
+}
+
+fn load(mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } { if !s.commits.all[n.to_u64()].loaded { s.commits.load(mut s.odb, f, n)? } }
+
+@inline
+priv fn History.fact(h: History, n: u32, k: u8) -> bool { n.to_u64() < h.facts.len() && h.facts[n.to_u64()] & k != 0 }
+@inline
+priv fn History.note(mut h: History, n: u32, k: u8) {
+    let i = n.to_u64()
+    if i >= h.facts.len() { h.facts.resize_u8(i + i / 2 + 64, 0) }
+    h.facts[i] |= k
+}
+/// Whether commit `n` is excluded.
+pub fn History.hidden(h: History, n: u32) -> bool { h.walk.has(n, bgit.rev.HIDDEN) }
+/// Whether commit `n` of the walk changes nothing in the paths.
+pub fn History.same(h: History, n: u32) -> bool { h.fact(n, EQUAL) }
+pub fn History.has(h: History, n: u32, f: u16) -> bool { (f & HIDDEN != 0 && h.hidden(n)) || (f & SAME != 0 && h.same(n)) }
+
+/// The parents that the walk leaves to a commit.
+priv fn History.lines(h: History, s: bgit.rev.Store, n: u32) -> Vec<u32> {
+    let all = s.parents(n)
+    let i = n.to_u64()
+    let k = if i < h.walk.picks.len() { h.walk.picks[i] } else { bgit.rev.ALL }
+    if k == bgit.rev.ALL { return all.to_vec() }
+    [all[(k - 1).to_u64()]]
+}
+/// The parents to show with commit `n`.
+pub fn History.parents(h: History, s: bgit.rev.Store, n: u32) -> Vec<u32> { if h.kin.get_view(n) is .Some(v) { return v.to_owned() }; h.lines(s, n) }
+/// The parents to compare commit `n` with.
+pub fn History.real_parents(h: History, s: bgit.rev.Store, n: u32) -> Vec<u32> { if h.o.keep { s.parents(n).to_vec() } else { h.parents(s, n) } }
+
+/// Begins a walk from `tips`. `lefts` are the ends on the left side of `A...B`.
+pub fn History.start(mut s: bgit.rev.Store, f: bgit.Files, tips: [bgit.rev.Tip], lefts: [[u8; 20]], move o: Options) -> History needs { std.os.Libc } fails { bgit.Fault } {
+    let limited = tips.any({ t => t.exclude })
+    let how = bgit.rev.WalkOptions { order: o.order, first_parent: o.first_parent }
+    let chosen = o.paths.is_some() || o.since.is_some()
+    let dated = o.until.is_some() || o.from.is_some()
+    let given: Vec<bgit.rev.Tip> = [t.clone() for t in tips]
+    let ordered = o.order != .Default
+    // Without paths and dates `rev` knows all about the order, and needs not read all to give the first commit.
+    let simple = !chosen && !(dated && ordered) && !o.still && lefts.len() == 0 && !(limited && !ordered)
+    if !simple { how.order = .Default }
+    let set = !simple && !o.still && (limited || ordered)
+    let walk = if simple { s.walk(f, given, move how)? } else if chosen && set || o.still { s.mark_ends(f, given, move how)? } else { s.prepare(f, given, move how)? }
+    let h = History { walk, from: if ordered { .Sorted } else { .Stream }, facts: [], left: o.max, skip: o.skip, limited, list: [], at: 0, picked: false, kin: Map.new(), goals: [], interest: Map.new(), o }
+    for t in tips { if t.exclude { h.note(s.commit(f, t.id)?, NAMED) } }
+    if h.o.still { h.list = h.walk.ends.clone(); h.from = .List }
+    if set {
+        let all: Vec<u32> = []
+        if chosen {
+            // Whether a merge goes on along one parent depends on what is known when the search meets it.
+            h.walk.search(s, f, false)?
+            while h.walk.found(mut s, f)? is .Some(n) {
+                h.note(n, WALKED)
+                // An old commit is an end like the excluded ones, with all its parents.
+                if h.o.since is .Some(t) { if s.commits.all[n.to_u64()].time < t { h.note(n, OLD); h.walk.hide(s, n) } }
+                if !h.fact(n, OLD) { h.judge(mut s, f, n)? }
+                h.walk.spread(mut s, f, n)?
+                all.push(n)
+            }
+            all.retain { n => !h.hidden(n) }
+            for n in all {
+                h.walk.set(n, bgit.rev.SEEN)
+                // Now that all marks are known, a merge may turn out to change nothing after all.
+                if h.o.paths.is_some() && !h.o.first_parent && s.parents(n).len() > 1 { h.judge_again(mut s, f, n)? }
+            }
+        } else { while h.walk.any(mut s, f)? is .Some(n) { all.push(n) } }
+        // Commits that are too new or too old take no part in the order.
+        if dated { all.retain { n => h.in_time(s, n) } }
+        if ordered { h.walk.o.order = h.o.order; h.walk.sort(s, all) } else { h.from = .List }
+        // `bisect` tells by them, as git does, that dates are wrong or equal.
+        for n in h.walk.mistaken { all.push(n) }
+        h.list = all
+    }
+    if lefts.len() > 0 { h.sides(mut s, f, lefts)? }
+    if h.o.reverse {
+        let all: Vec<u32> = []
+        while h.next(mut s, f)? is .Some(n) { all.push(n) }
+        all.reverse()
+        h.list = all
+        h.at = 0
+        h.from = .List
+        h.picked = true
+    }
+    h
+}
+/// A history of given commits, in the order given.
+pub fn History.just(s: bgit.rev.Store, all: [u32], move o: Options) -> History fails { bgit.Fault } {
+    let _ = s
+    History { walk: bgit.rev.Walk.none(), from: .List, facts: [], left: o.max, skip: o.skip, limited: false, list: all.to_vec(), at: 0, picked: false, kin: Map.new(), goals: [], interest: Map.new(), o }
+}
+/// Marks what the ends on the left reach.
+priv fn History.sides(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, lefts: [[u8; 20]]) needs { std.os.Libc } fails { bgit.Fault } {
+    let todo: Vec<u32> = []
+    for id in lefts { todo.push(s.commit(f, id)?) }
+    while todo.len() > 0 {
+        let n = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if h.fact(n, LEFT) || h.hidden(n) { continue }
+        h.note(n, LEFT)
+        load(mut s, f, n)?
+        for p in s.parents(n) { todo.push(p) }
+    }
+}
+/// `<` for commits of the left side, else `>`.
+pub fn History.mark(h: History, n: u32) -> u8 { if h.fact(n, LEFT) { '<' } else { '>' } }
+
+/// Compares commit `n`, which is not excluded, with its parents, and tells the walk where to go on.
+priv fn History.judge(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    if h.fact(n, JUDGED) { return }
+    h.note(n, JUDGED)
+    if h.o.since is .Some(t) { if s.commits.all[n.to_u64()].time < t { h.note(n, OLD) } }
+    if h.o.paths.is_none() { return }
+    let all = s.parents(n).to_vec()
+    if all.len() == 0 { if !h.changed(mut s, f, .None, n)? { h.note(n, EQUAL) }; return }
+    let count = if h.o.first_parent { 1 } else { all.len() }
+    // Parents that count, and if there are none all.
+    let good = [h.counts(p) for p in all]
+    // Also one that `first_parent` does not look at.
+    let some = good.any({ x => x })
+    if all.len() > 1 { h.interest.insert(n, good.filter({ x => x }).len()) }
+    let equal = true
+    for i in 0..count {
+        if some && !good[i] { continue }
+        if h.changed(mut s, f, .Some(all[i]), n)? { equal = false } else if good[i] && !h.o.full { h.note(n, EQUAL); h.walk.pick(n, i.to_u32() + 1); return }
+    }
+    if equal { h.note(n, EQUAL) }
+}
+/// Judges a merge once more if some of its parents have turned out to be excluded. With `first_parent` the first word stands.
+priv fn History.judge_again(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let all = s.parents(n).to_vec()
+    if h.lines(s, n).len() != all.len() { return }
+    let good = [h.counts(p) for p in all]
+    let now = good.filter({ x => x }).len()
+    // If none is left, the first word stands too.
+    if now == 0 || h.interest.get_cloned(n) == .Some(now) { return }
+    let equal = true
+    for i in 0..all.len() { if equal && good[i] { if h.changed(mut s, f, .Some(all[i]), n)? { equal = false } } }
+    h.facts[n.to_u64()] &= 0xff ^ EQUAL
+    if equal { h.note(n, EQUAL) }
+}
+/// Whether a parent is of interest: not excluded, or an excluded end that was given by name.
+priv fn History.counts(h: History, p: u32) -> bool { !h.hidden(p) || h.fact(p, NAMED) }
+priv fn History.changed(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, p: Option<u32>, n: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let old: Option<[u8; 20]> = .None
+    if p is .Some(q) { load(mut s, f, q)?; old = .Some(s.commits.all[q.to_u64()].tree) }
+    let new = s.commits.all[n.to_u64()].tree
+    if old == .Some(new) { return false }
+    let q = std.mem.replace(mut h.o.paths, .None) ?? return true
+    let r = differs(mut s, f, old, .Some(new), mut q, [], 0)?
+    h.o.paths = .Some(move q)
+    r
+}
+
+/// Judges a commit of a walk that is under way, and goes to its parents.
+priv fn History.go_on(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    h.judge(mut s, f, n)?
+    if h.from != .Stream || h.fact(n, WALKED) { return }
+    h.note(n, WALKED)
+    h.walk.follow(mut s, f, n)?
+}
+
+/// How many parents of commit `n` lead to something of interest.
+priv fn History.branches(h: History, s: bgit.rev.Store, n: u32) -> u64 { let k: u64 = 0; for p in h.lines(s, n) { if h.counts(p) { k += 1 } }; k }
+/// Finds the shown parents of commit `n`; lines that meet in one commit become one.
+priv fn History.relate(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    if h.kin.contains(n) { return }
+    let v: Vec<u32> = []
+    let from = h.lines(s, n)
+    for i in 0..from.len() {
+        // What `first_parent` has not met stays as it is. Git takes such a commit for done from then on: if the walk comes to it after all
+        // it is shown, without a look at what it changes, and ends there.
+        let q: Option<u32> = .None
+        if h.o.first_parent && !h.walk.has(from[i], bgit.rev.SEEN) && !h.hidden(from[i]) { q = .Some(from[i]); h.note(from[i], JUDGED | WALKED) } else { q = h.line_to(mut s, f, from[i])? }
+        if q is .Some(x) { if !v.contains(x) { v.push(x) } }
+    }
+    h.kin.insert(n, v)
+}
+/// Whether a commit that changes nothing has been shown, for its lines, and has forgotten them: then nothing leads on from it. With `reverse` all
+/// is known before the first commit is shown.
+priv fn History.forgotten(h: History, p: u32) -> bool { h.o.forget && !h.o.reverse && h.fact(p, GIVEN) && h.fact(p, EQUAL) }
+/// The first commit from `p` on that is shown or excluded, if there is one.
+priv fn History.line_to(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, from: u32) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let way: Vec<u32> = []
+    let p = from
+    let end: u32 = 0
+    while end == 0 {
+        if p.to_u64() < h.goals.len() && h.goals[p.to_u64()] != 0 {
+            end = h.goals[p.to_u64()]
+            if end == 1 { break }
+            // That commit may have been shown since, which changes its parents.
+            p = end - 2
+            end = 0
+        }
+        load(mut s, f, p)?
+        if h.hidden(p) { end = p + 2; break }
+        // As the way is gone here already, the walk meets these commits now.
+        h.go_on(mut s, f, p)?
+        if !h.fact(p, EQUAL) { end = p + 2; break }
+        if h.forgotten(p) { end = 1; break }
+        // With `reverse` a shown commit keeps the parents that it was shown with.
+        let v = h.parents(s, p)
+        // With `first_parent` a merge is no place to stop, though it may be shown itself.
+        if v.len() > 1 && !h.o.first_parent {
+            let good = [q for q in v if h.counts(q)]
+            if good.len() != 1 { end = p + 2; break }
+            v = good
+        }
+        // A merge on the way can still be shown and forget its parents, so what comes before it has to be looked for again.
+        if v.len() > 1 { way.clear() } else { way.push(p) }
+        if v.len() == 0 { end = 1; break }
+        p = v[0]
+    }
+    for x in way { let i = x.to_u64(); while h.goals.len() <= i { h.goals.push(0) }; h.goals[i] = end }
+    if end == 1 { .None } else { .Some(end - 2) }
+}
+
+/// Whether the date of commit `n` lets it be shown.
+priv fn History.in_time(h: History, s: bgit.rev.Store, n: u32) -> bool {
+    let time = s.commits.all[n.to_u64()].time
+    if h.o.since is .Some(t) { if time < t { return false } }
+    if h.o.from is .Some(t) { if time < t { return false } }
+    if h.o.until is .Some(t) { if time > t { return false } }
+    true
+}
+/// Whether commit `n` of the walk is to be shown.
+priv fn History.shows(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if h.limited && h.hidden(n) { return false }
+    load(mut s, f, n)?
+    if !h.in_time(s, n) { return false }
+    h.judge(mut s, f, n)?
+    let lines = h.lines(s, n).len()
+    let hides = h.o.paths.is_some() && !h.o.sparse
+    if hides && h.fact(n, EQUAL) && (!h.o.join || lines < 2 || h.branches(s, n) < 2) { return false }
+    if lines < h.o.least_parents { return false }
+    if h.o.most_parents is .Some(m) { if lines > m { return false } }
+    if h.o.words is .Some(m) { if !m.fits(mut s, f, s.id_of(n))? { return false } }
+    // Only now, as this goes ahead of the walk.
+    if hides && h.o.join { h.relate(mut s, f, n)? }
+    true
+}
+/// The next commit to show, which is loaded.
+pub fn History.next(mut h: History, mut s: bgit.rev.Store, f: bgit.Files) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    while h.left != .Some(0) || h.picked {
+        let n: u32 = 0
+        if h.from == .List {
+            if h.at == h.list.len() { return .None }
+            n = h.list[h.at]
+            h.at += 1
+            if h.picked { return .Some(n) }
+        } else if h.from == .Stream && h.o.paths.is_some() || h.from == .Stream && h.o.since.is_some() {
+            let .Some(x) = h.walk.take(mut s, f)? else { return .None }
+            // The walk ends at an old commit, but `line_to` may have gone on from it.
+            h.judge(mut s, f, x)?
+            if h.fact(x, OLD) { continue }
+            h.go_on(mut s, f, x)?
+            n = x
+        } else {
+            let .Some(x) = h.walk.any(mut s, f)? else { return .None }
+            n = x
+        }
+        if !h.shows(mut s, f, n)? { continue }
+        if h.skip > 0 { h.skip -= 1; continue }
+        if h.left is .Some(k) { h.left = .Some(k - 1) }
+        if h.o.forget && h.o.join { h.note(n, GIVEN) }
+        return .Some(n)
+    }
+    .None
+}
+/// Where in the list of `just` the last commit stood.
+pub fn History.place(h: History) -> u64 { h.at - 1 }
+/// The last commit was not shown after all, so it does not count for `max`.
+pub fn History.give_back(mut h: History) { if !h.picked { if h.left is .Some(k) { h.left = .Some(k + 1) } } }
+/// Those parents of commit `n` that are shown, for a graph.
+pub fn History.shown_parents(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u32> = []
+    for p in h.parents(s, n) {
+        if !h.hidden(p) { if h.shows(mut s, f, p)? { v.push(p) } }
+        if h.o.first_parent { break }
+    }
+    v
+}
+
+/// Whether two trees differ in one of the paths `specs`. `base` is the folder that they are, `depth` levels down.
+fn differs(mut s: bgit.rev.Store, f: bgit.Files, old: Option<[u8; 20]>, new: Option<[u8; 20]>, mut specs: bgit.attr.Specs, base: [u8], depth: u64) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 2048 { fail bgit.fault("tree too deep") }
+    if old == new { return false }
+    let none: [u8] = b""
+    let hold = bgit.NOPIN
+    let (i, j) = (bgit.NOPIN, bgit.NOPIN)
+    if old is .Some(x) { let h = s.odb.need(f, tree_of(mut s, f, x, depth)?, 0)?; i = s.odb.load(f, mut s.cache, h, bgit.TREE, bgit.NOPIN)?; hold = i }
+    if new is .Some(x) { let h = s.odb.need(f, tree_of(mut s, f, x, depth)?, 0)?; j = s.odb.load(f, mut s.cache, h, bgit.TREE, hold)? }
+    let a = if i == bgit.NOPIN { none } else { s.cache.bytes(i) }
+    let b = if j == bgit.NOPIN { none } else { s.cache.bytes(j) }
+    // Folders that differ wait until these trees are done with, as others may take their place in the cache.
+    let below: Vec<(Vec<u8>, Option<[u8; 20]>, Option<[u8; 20]>)> = []
+    let (p, q) = (0u64, 0u64)
+    while p < a.len() || q < b.len() {
+        if p < a.len() && q < b.len() {
+            let end = std.bytes.find_byte(a, p, a.len(), 0) + 21
+            if end <= a.len() && q + end - p <= b.len() { if a[p..end].eq(b[q..q + end - p]) { q += end - p; p = end; continue } }
+        }
+        let x = if p < a.len() { bgit.rev.entry(a, p)? } else { bgit.rev.Entry { mode: 0, name: 0, end: 0 } }
+        let y = if q < b.len() { bgit.rev.entry(b, q)? } else { bgit.rev.Entry { mode: 0, name: 0, end: 0 } }
+        let which: std.Ordering = if x.mode == 0 { .Greater } else if y.mode == 0 { .Less } else { by_name(a[x.name..x.end], x.mode == bgit.DIR, b[y.name..y.end], y.mode == bgit.DIR) }
+        let (l, r) = (which != .Greater, which != .Less)
+        if l { p = x.end + 21 }
+        if r { q = y.end + 21 }
+        if l && r && x.mode == y.mode && bgit.same_id(a, x.end + 1, b, y.end + 1) { continue }
+        let path = base.to_vec()
+        path.push_bytes(if l { a[x.name..x.end] } else { b[y.name..y.end] })
+        if (if l { x.mode } else { y.mode }) == bgit.DIR {
+            if !specs.may_enter(path) { continue }
+            path.push('/')
+            below.push((path, if l { .Some(bgit.to_id(a, x.end + 1)) } else { .None }, if r { .Some(bgit.to_id(b, y.end + 1)) } else { .None }))
+        } else if specs.matches(path, false, .None) { return true }
+    }
+    for x in below { if differs(mut s, f, x.1, x.2, mut specs, x.0, depth + 1)? { return true } }
+    false
+}
+/// At the top a commit or tag may stand for its tree.
+priv fn tree_of(mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20], depth: u64) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 0 { return id }
+    s.peel(f, id, bgit.TREE)? ?? fail bgit.fault("${bgit.hex(id)} is not a tree")
+}
+/// The order in trees, where the name of a folder counts as if a slash ended it.
+priv fn by_name(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> std.Ordering {
+    let k = std.num.min<u64>(a.len(), b.len())
+    let c = std.bytes.cmp(a[0..k], b[0..k])
+    if c != .Equal { return c }
+    let x: u8 = if a.len() > k { a[k] } else if a_dir { '/' } else { 0 }
+    let y: u8 = if b.len() > k { b[k] } else if b_dir { '/' } else { 0 }
+    if x != y { x.cmp(y) } else { a.len().cmp(b.len()) }
+}

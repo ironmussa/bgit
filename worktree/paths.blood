@@ -1,0 +1,105 @@
+/// Bringing back single paths: `git restore` and `git checkout [<tree>] -- <paths>`.
+namespace bgit.worktree
+
+pub struct RestoreOptions {
+    /// Take the content from this tree; `None` takes it from the index.
+    pub tree: Option<[u8; 20]> = .None
+    /// The commit of that tree, for filters.
+    pub named: Option<[u8; 20]> = .None
+    /// How the user called it.
+    pub word: Vec<u8> = []
+    pub to_index: bool = false
+    pub to_files: bool = true
+    /// Leave paths that the tree does not have (`checkout`); without it they are deleted (`restore`).
+    pub overlay: bool = true
+    /// 2 or 3: for paths with a conflict, write "ours" or "theirs" and leave the index.
+    pub stage: u8 = 0
+    /// Pass over paths with a conflict.
+    pub skip_unmerged: bool = false
+}
+/// Errors of the paths, one line each, if nothing was done; or how many files were written.
+pub enum Restored { Files { n: u64 }, Bad { lines: Vec<str> } }
+
+/// `paths` are index paths; the empty one is everything.
+pub fn Site.restore(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, paths: [Vec<u8>], o: RestoreOptions) -> Restored needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let y: Option<bgit.write.Index> = if o.tree is .Some(x) { .Some(bgit.write.read_tree(mut s, f, x, t.w.set.index_version)?) } else { .None }
+    t.from = bgit.attr.Origin { ref_: t.branch_name(o.word)?, treeish: if o.named.is_some() { o.named } else { o.tree }, blob: .None }
+    let e = bgit.write.Edit.open(t.repo.git_dir, t.w.set.index_version)?
+    let v = t.filters()
+    let r = try t.bring_back(mut e.ix, mut s, f, mut v, y, paths, o)
+    t.close(move v)
+    match r {
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
+        .Ok(x) => {
+            // With a tree but without `to_index` the index has nothing new to know.
+            if x is .Bad(_) || (y.is_some() && !o.to_index) { bgit.write.Edit.abort(move e) } else { bgit.write.Edit.save(move e, .Some(t.w.clone()), t.w.set.skip_hash, mut s, f)? }
+            if !(x is .Bad(_)) { t.index_changed(false, false)? }
+            x.clone()
+        },
+    }
+}
+/// Whether the index has the path without a file; such paths are not meant.
+priv fn hidden(ix: bgit.write.Index, p: [u8]) -> bool { let (i, hit) = ix.find(p, 0); hit && ix.entries[i].skip }
+priv fn Site.bring_back(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, y: Option<bgit.write.Index>, paths: [Vec<u8>], o: RestoreOptions) -> Restored needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if t.sparse.is_some() { show_present(t.w, mut ix) }
+    let lines: Vec<str> = []
+    for p in paths {
+        let one = [p.clone()]
+        // With a tree and `overlay`, what only the index has is not meant.
+        let hit = !(y.is_some() && o.overlay) && ix.entries.any({ e => !e.skip && covers(one, ix.path(e)) })
+        if !hit { if y is .Some(z) { hit = z.entries.any({ e => covers(one, z.path(e)) && !hidden(ix, z.path(e)) }) } }
+        if !hit { lines.push("error: pathspec '${bgit.text(if p.len() == 0 { b".".to_vec() } else { p.clone() })}' did not match any file(s) known to git") }
+    }
+    if lines.len() > 0 { return .Bad { lines } }
+    ix.refresh_with(mut t.w, mut s, f, mut v)?
+    // The state to reach for the covered paths, what to write, and what has to go.
+    let next = ix.clone()
+    let files = bgit.write.Index.new(ix.version)
+    let gone: Vec<Vec<u8>> = []
+    if y is .Some(z) {
+        if !o.overlay {
+            for e in ix.entries {
+                let p = ix.path(e)
+                if covers(paths, p) && !z.find(p, 0).1 { gone.push(p.to_vec()) }
+            }
+            for p in gone { let _ = next.remove(p) }
+        }
+        for e in z.entries {
+            let p = z.path(e).to_vec()
+            if covers(paths, p) && !hidden(ix, p) { take_entry(mut next, p, e)? }
+        }
+        // What the tree does not have stays as it is, changes included.
+        for e in next.entries { let p = next.path(e).to_vec(); if covers(paths, p) && z.find(p, 0).1 && e.stage == 0 && !e.fresh && !e.ita && !e.skip { put(mut files, p, e)? } }
+    } else {
+        let i: u64 = 0
+        while i < ix.entries.len() {
+            let p = ix.path(ix.entries[i]).to_vec()
+            let mine: Vec<bgit.write.Entry> = []
+            while ix.at_path(i, p) { mine.push(ix.entries[i]); i += 1 }
+            if !covers(paths, p) || mine[0].skip { continue }
+            if mine[0].stage == 0 { if !mine[0].fresh && !mine[0].ita { put(mut files, p, mine[0])? }; continue }
+            if o.stage != 0 {
+                let found = false
+                for e in mine { if e.stage == o.stage { found = true; put(mut files, p, bgit.write.Entry.new(e.mode, e.id, bgit.write.NO_STAT))? } }
+                if !found { lines.push("error: path '${bgit.text(p)}' does not have ${if o.stage == 2 { "our" } else { "their" }} version") }
+            } else if !o.skip_unmerged { lines.push("error: path '${bgit.text(p)}' is unmerged") }
+        }
+    }
+    if lines.len() > 0 { return .Bad { lines } }
+    let which: Vec<u64> = []
+    for j in 0..files.entries.len() { if files.entries[j].mode != bgit.write.GITLINK { which.push(j) } }
+    if o.to_files {
+        let rules = Rules.open(t.opt, t.w.common, t.w.top)
+        // Attributes come from the index as it will be.
+        let ends = prepare_from(files, next, which, mut rules, mut s.odb, f, mut s.cache)?
+        bgit.write.delete_files(mut t.w, gone)?
+        t.failed = write_entries(t.w.top, mut files, which, ends, true, mut s.odb, f, mut s.cache, mut v, t.from)?
+        t.look_again()
+        for j in which {
+            let (at, hit) = next.find(files.path(files.entries[j]), 0)
+            if hit { if next.entries[at].id == files.entries[j].id && next.entries[at].mode == files.entries[j].mode { next.entries[at].st = files.entries[j].st; next.entries[at].fresh = true } }
+        }
+    }
+    ix = next
+    .Files { n: which.len() }
+}

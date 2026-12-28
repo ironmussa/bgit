@@ -1,0 +1,163 @@
+/// How `diff` treats a file, by its attribute `diff`: the languages that git knows, and the drivers of the configuration.
+namespace bgit.diff
+
+/// Finds the line that names what a hunk is in.
+pub struct Heading { rules: Vec<(bool, bgit.rev.Regex)> }
+pub fn Heading.new(text: [u8], o: bgit.rev.RegexOptions) -> Heading fails { bgit.Fault } {
+    let rules: Vec<(bool, bgit.rev.Regex)> = []
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let not = at < end && text[at] == '!'
+        if not && end == text.len() { fail bgit.fault("Last expression must not be negated: ${bgit.text(text[at..end])}") }
+        let one = text[if not { at + 1 } else { at }..end]
+        let .Some(r) = bgit.rev.Regex.with(one, o)? else { fail bgit.fault("Invalid regexp to look for hunk header: ${bgit.text(one)}") }
+        rules.push((not, move r))
+        if end == text.len() { return Heading { rules } }
+        at = end + 1
+    }
+}
+/// What of line `l` is shown, if it is such a line; at most 80 bytes.
+pub fn Heading.of(h: Heading, l: [u8]) -> Option<[u8]> from { l } {
+    let n = l.len()
+    if n > 0 && l[n - 1] == '\n' { n -= if n > 1 && l[n - 2] == '\r' { 2 } else { 1 } }
+    for x in h.rules {
+        let .Some((a, b)) = x.1.first_group(l[0..n]) else { continue }
+        if x.0 { return .None }
+        let end = std.num.min<u64>(b, a + 80)
+        while end > a && is_space(l[end - 1]) { end -= 1 }
+        return .Some(l[a..end])
+    }
+    .None
+}
+
+/// A driver: `diff.<name>.*` on top of what git knows of the language. `binary` is `None` for deciding by the content.
+pub struct Driver { pub name: Vec<u8>, pub binary: Option<bool>, pub algorithm: Vec<u8>, pub textconv: Vec<u8>, pub command: Vec<u8>, pub words: Vec<u8>, heading: Vec<u8>, how: bgit.rev.RegexOptions, compiled: Option<Heading> }
+priv fn Driver.new(name: [u8]) -> Driver { Driver { name: name.to_vec(), binary: .None, algorithm: [], textconv: [], command: [], words: [], heading: [], how: bgit.rev.RegexOptions {}, compiled: .None } }
+
+/// The drivers and the attributes that choose among them. The files of attributes in the repository are those of `tree` if it is
+/// given, or else those of the worktree `top`, or where one is missing there the blob that `staged` gives for it.
+pub struct Drivers { pub attributes: bgit.attr.Attributes, pub top: Option<Vec<u8>>, pub tree: Option<[u8; 20]>, pub staged: Map<Vec<u8>, [u8; 20]>, list: Vec<Driver>, known: Map<Vec<u8>, u64>, spaces: Spaces, pub word_regex: Vec<u8> }
+/// The empty tree.
+const NO_FILES: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const PLAIN: u64 = 0
+const TEXT: u64 = 1
+const BINARY: u64 = 2
+const NO_DRIVER: u64 = 0xffffffff
+pub fn Drivers.new(cfg: bgit.config.Config, move attributes: bgit.attr.Attributes, move top: Option<Vec<u8>>) -> Drivers fails { bgit.Fault } {
+    let d = Drivers { attributes, top, tree: .None, staged: Map.new(), list: [Driver.new(b"default"), Driver.new(b"diff=true"), Driver.new(b"!diff")], known: Map.new(), spaces: Spaces.parse([]), word_regex: cfg.string(b"diff.wordregex")? ?? [] }
+    d.list[TEXT].binary = .Some(false)
+    d.list[BINARY].binary = .Some(true)
+    if cfg.string(b"core.whitespace")? is .Some(v) { d.spaces = Spaces.parse(v) }
+    for v in cfg.vars {
+        if !bgit.starts(v.name, 0, b"diff.") { continue }
+        let .Some(dot) = std.bytes.rfind_byte(v.name, '.') else { continue }
+        if dot < 5 { continue }
+        let what = v.name[dot + 1..v.name.len()]
+        if ![b"funcname".to_vec(), b"xfuncname".to_vec(), b"binary".to_vec(), b"command".to_vec(), b"textconv".to_vec(), b"wordregex".to_vec(), b"algorithm".to_vec(), b"cachetextconv".to_vec()].any({ k => std.bytes.eq(k, what) }) { continue }
+        let i = d.named(v.name[5..dot]) ?? { d.list.push(Driver.new(v.name[5..dot])); d.list.len() - 1 }
+        if what.eq(b"cachetextconv") { let _ = v.bool()?; continue }
+        if what.eq(b"binary") {
+            d.list[i].binary = if v.value is .Some(x) { if bgit.config.lower(x).eq(b"auto") { .None } else { .Some(v.bool()?) } } else { .Some(true) }
+            continue
+        }
+        let .Some(x) = v.value else { fail bgit.fault("missing value for '${bgit.text(v.name)}'") }
+        if what.eq(b"funcname") || what.eq(b"xfuncname") {
+            d.list[i].heading = x.clone()
+            d.list[i].how = bgit.rev.RegexOptions { basic: what.eq(b"funcname") }
+        } else if what.eq(b"command") { d.list[i].command = x.clone() } else if what.eq(b"textconv") { d.list[i].textconv = x.clone() } else if what.eq(b"wordregex") { d.list[i].words = x.clone() } else { d.list[i].algorithm = x.clone() }
+    }
+    d
+}
+/// The drivers for repository `r`: with the attribute files that git reads, those of a tree where the environment, `attr.tree` or
+/// a bare repository says so.
+pub fn Drivers.of_repo(r: bgit.Repo, cfg: bgit.config.Config, mut s: bgit.rev.Store, f: bgit.Files) -> Drivers needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let user: Option<Vec<u8>> = match cfg.path(b"core.attributesfile")? { .Some(x) => .Some(x), .None => cfg.user_file("attributes") }
+    let system: Option<Vec<u8>> = .Some(b"/etc/gitattributes".to_vec())
+    if std.sys.Env.var("GIT_ATTR_NOSYSTEM") is .Some(v) { if bgit.config.parse_bool(v) == .Some(true) { system = .None } }
+    let d = Drivers.new(cfg, bgit.attr.Attributes.new(r.common, system, user, cfg.bool(b"core.ignorecase")? ?? false), r.workdir.clone())?
+    if std.sys.Env.var("GIT_ATTR_SOURCE") is .Some(v) {
+        let id = s.resolve(f, v) catch { _ => fail bgit.fault("bad --attr-source or GIT_ATTR_SOURCE") }
+        d.tree = if bgit.hex(id) == NO_FILES { .Some(id) } else { s.peel(f, id, bgit.TREE)? }
+        if d.tree.is_none() { fail bgit.fault("bad --attr-source or GIT_ATTR_SOURCE") }
+        return d
+    }
+    let name = cfg.string(b"attr.tree")? ?? (if r.workdir.is_none() { b"HEAD".to_vec() } else { return d })
+    let id = s.resolve(f, name) catch { _ => return d }
+    d.tree = s.peel(f, id, bgit.TREE)?
+    d
+}
+/// The driver of that name; a language is made one when it is first asked for.
+priv fn Drivers.named(mut d: Drivers, name: [u8]) -> Option<u64> {
+    for i in 0..d.list.len() { if i != TEXT && i != BINARY && std.bytes.eq(d.list[i].name, name) { return .Some(i) } }
+    let .Some(l) = language(name) else { return .None }
+    let x = Driver.new(name)
+    x.heading = l.heading.clone()
+    x.how = bgit.rev.RegexOptions { fold: l.fold }
+    x.words = l.words.clone()
+    x.words.push_bytes(b"|[^[:space:]]|[\xc0-\xff][\x80-\xbf]+")
+    d.list.push(move x)
+    .Some(d.list.len() - 1)
+}
+priv fn blob_text(mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let h = s.odb.need(f, id, 0)?
+    let i = s.odb.load(f, mut s.cache, h, bgit.BLOB, bgit.NOPIN)?
+    s.cache.bytes(i).to_vec()
+}
+/// Reads the files of attributes that `path` needs.
+fn Drivers.read(mut d: Drivers, mut s: bgit.rev.Store, f: bgit.Files, path: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    while d.attributes.missing(path) is .Some(file) {
+        let text: Option<Vec<u8>> = .None
+        if d.tree is .Some(root) {
+            // The empty tree need not be stored.
+            if bgit.hex(root) != NO_FILES { if s.at_path(f, root, file)? is .Some(e) { if e.0 & bgit.FMT == bgit.REG { text = .Some(blob_text(mut s, f, e.1)?) } } }
+            d.attributes.put(file, text)
+            continue
+        }
+        // As git, not through links.
+        if d.top is .Some(t) { let p = bgit.join(t, file); if bgit.lstat(p) is .Some(m) { if m.mode & bgit.FMT == bgit.REG { text = bgit.read_optional(p)? } } }
+        if text.is_none() && d.top.is_some() { if d.staged.get_view(file) is .Some(id) { text = .Some(blob_text(mut s, f, id.to_owned())?) } }
+        d.attributes.put(file, text)
+    }
+}
+/// The number of the driver that the attributes give `path`, `NO_DRIVER` for none.
+fn Drivers.choose(mut d: Drivers, mut s: bgit.rev.Store, f: bgit.Files, path: [u8]) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    if d.known.get_view(path.to_vec()) is .Some(i) { return i.to_owned() }
+    d.read(mut s, f, path)?
+    let i = match d.attributes.get(path, b"diff") {
+        .Set => TEXT,
+        .Unset => BINARY,
+        .Value(v) => d.named(v) ?? NO_DRIVER,
+        .Unspecified => NO_DRIVER,
+    }
+    d.known.insert(path.to_vec(), i)
+    i
+}
+/// The driver for `path`, a file with `mode`: what is no regular file has the default one.
+pub fn Drivers.of(mut d: Drivers, mut s: bgit.rev.Store, f: bgit.Files, path: [u8], mode: u32) -> Driver needs { std.os.Libc } fails { bgit.Fault } {
+    let i = if mode & bgit.FMT == bgit.REG { d.choose(mut s, f, path)? } else { PLAIN }
+    if i == NO_DRIVER { i = PLAIN }
+    d.list[i].clone()
+}
+fn Drivers.index_of(mut d: Drivers, mut s: bgit.rev.Store, f: bgit.Files, x: Side) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let i = if x.mode & bgit.FMT == bgit.REG { d.choose(mut s, f, x.path)? } else { PLAIN }
+    if i == NO_DRIVER { PLAIN } else { i }
+}
+/// The number of the driver that a file at `path` has; `None` for none.
+pub fn Drivers.number_of(mut d: Drivers, mut s: bgit.rev.Store, f: bgit.Files, path: [u8]) -> Option<u64> needs { std.os.Libc } fails { bgit.Fault } { let i = d.choose(mut s, f, path)?; if i == NO_DRIVER { .None } else { .Some(i) } }
+/// Makes the expression of driver `i` ready; whether it has one.
+fn Drivers.compile(mut d: Drivers, i: u64) -> bool fails { bgit.Fault } {
+    if d.list[i].heading.len() == 0 { return false }
+    if d.list[i].compiled.is_none() { d.list[i].compiled = .Some(Heading.new(d.list[i].heading, d.list[i].how)?) }
+    true
+}
+/// The rules about white space for `path`.
+fn Drivers.space_rule(mut d: Drivers, mut s: bgit.rev.Store, f: bgit.Files, path: [u8]) -> Spaces needs { std.os.Libc } fails { bgit.Fault } {
+    d.read(mut s, f, path)?
+    match d.attributes.get(path, b"whitespace") {
+        .Set => Spaces { at_eol: true, at_eof: true, before_tab: true, indent: true, tab_indent: false, cr: false, tab: d.spaces.tab },
+        .Unset => Spaces { at_eol: false, at_eof: false, before_tab: false, indent: false, tab_indent: false, cr: false, tab: d.spaces.tab },
+        .Value(v) => Spaces.parse(v),
+        .Unspecified => d.spaces,
+    }
+}

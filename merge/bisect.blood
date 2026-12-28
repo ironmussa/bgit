@@ -1,0 +1,543 @@
+/// `git bisect`: finds the commit that brought a change. The state is git's: `BISECT_*` files and `refs/bisect/*`.
+namespace bgit.merge
+
+/// How a step ended, with git's meaning of the exit status: 0 for the ones that are no failure.
+@derive(Copy, Eq, Show)
+pub enum Verdict { Going, Failed, OnlySkipped, BadBase, Nothing, Found, TestBase }
+pub fn Verdict.status(s: Verdict) -> i32 { match s { .Going | .Found | .TestBase => 0, .Failed => 1, .OnlySkipped => 2, .BadBase => 3, .Nothing => 4 } }
+
+/// The words for the two states.
+pub struct Terms { pub bad: Vec<u8>, pub good: Vec<u8> }
+/// What `bisect start` was asked for.
+pub struct BisectStart { args: Vec<Vec<u8>>, terms: Terms, write_terms: bool, revs: Vec<[u8; 20]>, rest: u64, first_parent: bool, pub no_checkout: bool }
+
+/// Quotes each word for a shell, with a blank before it.
+pub fn shell_quoted(words: [Vec<u8>]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for w in words {
+        v.push_bytes(b" '")
+        for c in w { if c == '\'' || c == '!' { v.push_bytes(b"'\\"); v.push(c); v.push('\'') } else { v.push(c) } }
+        v.push('\'')
+    }
+    v
+}
+/// The words of such a line; `None` if it is not one.
+pub fn shell_words(d: [u8]) -> Option<Vec<Vec<u8>>> {
+    let v: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < d.len() && bgit.write.is_space(d[i]) { i += 1 }
+    while i < d.len() {
+        if d[i] != '\'' { return .None }
+        i += 1
+        let w: Vec<u8> = []
+        loop {
+            if i >= d.len() { return .None }
+            if d[i] != '\'' { w.push(d[i]); i += 1; continue }
+            if i + 3 < d.len() && d[i + 1] == '\\' && (d[i + 2] == '\'' || d[i + 2] == '!') && d[i + 3] == '\'' { w.push(d[i + 2]); i += 4; continue }
+            i += 1
+            break
+        }
+        v.push(w)
+        if i < d.len() && !bgit.write.is_space(d[i]) { return .None }
+        while i < d.len() && bgit.write.is_space(d[i]) { i += 1 }
+    }
+    .Some(v)
+}
+
+/// Whether a file is there and has something in it.
+priv fn Work.filled(k: Work, name: str) -> bool needs { std.os.Libc } { match bgit.stat(k.path(name)) { .Some(m) => m.size > 0, .None => false } }
+fn Work.refuse(mut k: Work, s: str) -> Verdict { k.err("error: $s\n"); .Failed }
+
+/// The words in use; `None` if none were noted.
+priv fn Work.noted_terms(k: Work) -> Option<Terms> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = k.read("BISECT_TERMS")? else { return .None }
+    let e = std.bytes.find_byte(d, 0, d.len(), '\n')
+    let from = std.num.min<u64>(e + 1, d.len())
+    .Some(Terms { bad: d[0..e].to_vec(), good: d[from..std.bytes.find_byte(d, from, d.len(), '\n')].to_vec() })
+}
+pub fn Work.terms(k: Work) -> Terms needs { std.os.Libc } fails { bgit.Fault } { k.noted_terms()? ?? Terms { bad: b"bad".to_vec(), good: b"good".to_vec() } }
+priv fn Work.good_term(mut k: Work, w: [u8], bad: bool) -> bool {
+    let full = b"refs/bisect/".to_vec()
+    full.push_bytes(w)
+    let name = bgit.text(w)
+    if !bgit.refs.valid_name(full, false, false) { let _ = k.refuse("'$name' is not a valid term"); return false }
+    if ["help", "start", "skip", "next", "reset", "visualize", "view", "replay", "log", "run", "terms"].any({ x => x == name }) { let _ = k.refuse("can't use the builtin command '$name' as a term"); return false }
+    if (!bad && (name == "bad" || name == "new")) || (bad && (name == "good" || name == "old")) { let _ = k.refuse("can't change the meaning of the term '$name'"); return false }
+    true
+}
+priv fn Work.write_terms(mut k: Work, t: Terms) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if std.bytes.eq(t.bad, t.good) { let _ = k.refuse("please use two different terms"); return false }
+    if !k.good_term(t.bad, true) || !k.good_term(t.good, false) { return false }
+    k.write("BISECT_TERMS", say("").b(t.bad).t("\n").b(t.good).t("\n").v)?
+    true
+}
+/// Prints the words: both, or the one that `option` asks for.
+pub fn Work.bisect_terms(mut k: Work, option: Option<[u8]>) -> Verdict needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(t) = k.noted_terms()? else { return k.refuse("no terms defined") }
+    let .Some(o) = option else { k.put(false, say("Your current terms are ").b(t.good).t(" for the old state\nand ").b(t.bad).t(" for the new state.\n").v.clone()); return .Going }
+    if o.eq(b"--term-good") || o.eq(b"--term-old") { k.put(false, say("").b(t.good).t("\n").v.clone()) } else if o.eq(b"--term-bad") || o.eq(b"--term-new") { k.put(false, say("").b(t.bad).t("\n").v.clone()) } else { return k.refuse("invalid argument ${bgit.text(o)} for 'git bisect terms'.\nSupported options are: --term-good|--term-old and --term-bad|--term-new.") }
+    .Going
+}
+
+/// The commits that were judged.
+struct Judged { bad: Option<[u8; 20]>, good: Vec<[u8; 20]>, skip: Vec<[u8; 20]> }
+priv fn Work.judged(mut k: Work, t: Terms) -> Judged needs { std.os.Libc } fails { bgit.Fault } {
+    let j = Judged { bad: .None, good: [], skip: [] }
+    let lead = t.good.clone()
+    lead.push('-')
+    for r in k.t.refs.list(b"refs/bisect/")? {
+        let n = r.name[12..r.name.len()]
+        if n.eq(t.bad) { j.bad = .Some(r.id) } else if bgit.starts(n, 0, lead) { j.good.push(r.id) } else if bgit.starts(n, 0, b"skip-") { j.skip.push(r.id) }
+    }
+    j
+}
+priv fn Work.commit_line(mut k: Work, id: [u8; 20]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = std.bytes.of_str("[${bgit.hex(id)}] ")
+    let _ = bgit.pretty.subject(mut v, k.load(id)?.message, " ")
+    v.push('\n')
+    v
+}
+
+/// Reads what stands behind `bisect start`: options, commits (the bad one first), and paths. `None`, with the reason told, if it makes no sense.
+pub fn Work.bisect_args(mut k: Work, args: Vec<Vec<u8>>) -> Option<BisectStart> needs { std.os.Libc } fails { bgit.Fault } {
+    let s = BisectStart { args: args.clone(), terms: Terms { bad: b"bad".to_vec(), good: b"good".to_vec() }, write_terms: false, revs: [], rest: args.len(), first_parent: false, no_checkout: false }
+    let dashes = args.any({ a => a.eq(b"--") })
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.eq(b"--") { s.rest = i; break }
+        i += 1
+        if a.eq(b"--no-checkout") { s.no_checkout = true; continue }
+        if a.eq(b"--first-parent") { s.first_parent = true; continue }
+        let known = false
+        for x in [("--term-good", false), ("--term-old", false), ("--term-bad", true), ("--term-new", true)] {
+            let n = std.bytes.of_str(x.0)
+            if !bgit.starts(a, 0, n) || (a.len() > n.len() && a[n.len()] != '=') { continue }
+            let w: Vec<u8> = []
+            if a.len() > n.len() { w = a[n.len() + 1..a.len()].to_vec() } else if i < args.len() { w = args[i].clone(); i += 1 } else { let _ = k.refuse("'' is not a valid term"); return .None }
+            if x.1 { s.terms.bad = w } else { s.terms.good = w }
+            s.write_terms = true
+            known = true
+        }
+        if known { continue }
+        if bgit.starts(a, 0, b"--") { let _ = k.refuse("unrecognized option: '${bgit.text(a)}'"); return .None }
+        let id: Option<[u8; 20]> = (try { k.g.peel(k.f, k.g.resolve(k.f, a)?, bgit.COMMIT)? }).ok() ?? .None
+        if id is .Some(x) { s.revs.push(x); continue }
+        if dashes { fail bgit.fault("'${bgit.text(a)}' does not appear to be a valid revision") }
+        s.rest = i - 1
+        break
+    }
+    if s.revs.len() > 0 { s.write_terms = true }
+    .Some(s)
+}
+/// Where a bisection began: the branch, or the commit. `None` without one.
+pub fn Work.bisect_home(k: Work) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } { let w = k.word("BISECT_START")? ?? []; if w.len() > 0 { .Some(w) } else { .None } }
+/// Whether bisecting leaves the files alone (`--no-checkout`).
+pub fn Work.bisect_apart(k: Work) -> bool needs { std.os.Libc } { k.has("BISECT_HEAD") }
+
+/// Begins. If another bisection was going on, the caller has gone back to `bisect_home` before, unless `no_checkout`.
+pub fn Work.bisect_start(mut k: Work, s: BisectStart) -> Verdict needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let home = k.bisect_home()?
+    if home.is_none() {
+        let h = k.t.head()?
+        if h.id is .Some(id) { home = .Some(if h.branch is .Some(b) { if bgit.starts(b, 0, b"refs/heads/") { b[11..b.len()].to_vec() } else { b.clone() } } else { std.bytes.of_str(bgit.hex(id)) }) } else { return k.refuse("bad HEAD - strange symbolic ref") }
+    }
+    let start = home ?? []
+    k.bisect_clean()?
+    k.write("BISECT_START", say("").b(start).t("\n").v)?
+    if s.first_parent { k.write("BISECT_FIRST_PARENT", b"\n")? }
+    if s.no_checkout {
+        let id = k.g.resolve(k.f, start) catch { _ => return k.refuse("invalid ref: '${bgit.text(start)}'") }
+        k.mark("BISECT_HEAD", id)?
+    }
+    // As in git, a single path without `--` before it is lost here.
+    let names = if s.rest + 1 < s.args.len() { shell_quoted(s.args[s.rest..s.args.len()]) } else { [] }
+    names.push('\n')
+    k.write("BISECT_NAMES", names)?
+    for i in 0..s.revs.len() { if !k.judge(if i == 0 { s.terms.bad } else { s.terms.good }, std.bytes.of_str(bgit.hex(s.revs[i])), s.terms, true)? { return .Failed } }
+    if s.write_terms { if !k.write_terms(s.terms)? { return .Failed } }
+    k.append("BISECT_LOG", say("git bisect start").b(shell_quoted(s.args)).t("\n").v)?
+    let r = k.go_on(s.terms)?
+    if r.status() != 0 { k.bisect_clean()? }
+    r
+}
+/// Forgets the bisection.
+pub fn Work.bisect_clean(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let gone: Vec<bgit.refs.Edit> = []
+    for r in k.t.refs.list(b"refs/bisect/")? { gone.push(bgit.refs.Edit { name: r.name.clone(), change: .Delete, expect: .Any, deref: false }) }
+    if k.has("BISECT_HEAD") { gone.push(bgit.refs.Edit { name: b"BISECT_HEAD".to_vec(), change: .Delete, expect: .Any, deref: false }) }
+    if gone.len() > 0 { k.apply(gone, b"bisect: remove")? }
+    for n in ["BISECT_EXPECTED_REV", "BISECT_ANCESTORS_OK", "BISECT_LOG", "BISECT_NAMES", "BISECT_RUN", "BISECT_TERMS", "BISECT_FIRST_PARENT", "BISECT_START"] { k.drop(n) }
+}
+priv fn Work.started(mut k: Work) -> bool needs { std.os.Libc } {
+    if k.filled("BISECT_START") { return true }
+    k.err("You need to start by \"git bisect start\"\n\n")
+    false
+}
+
+/// `bisect good|bad|skip [REV...]`, or with other words for the states.
+pub fn Work.bisect_state(mut k: Work, state: [u8], revs: Vec<Vec<u8>>) -> Verdict needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(first) = k.fitting(k.terms()?, state)? else { fail bgit.fault("unknown command: '${bgit.text(state)}'") }
+    if !k.started() { return .Failed }
+    let .Some(t) = k.fitting(first, state)? else { return .Failed }
+    if !state.eq(t.good) && !state.eq(t.bad) && !state.eq(b"skip") { return .Failed }
+    if revs.len() > 1 && state.eq(t.bad) { return k.refuse("'git bisect ${bgit.text(t.bad)}' can take only one argument.") }
+    let ids: Vec<[u8; 20]> = []
+    if revs.len() == 0 {
+        let h = if k.has("BISECT_HEAD") { k.id(b"BISECT_HEAD")? } else { k.id(b"HEAD")? }
+        let .Some(id) = h else { return k.refuse("Bad rev input: HEAD") }
+        ids.push(id)
+    }
+    for x in revs {
+        let id = k.g.resolve(k.f, x) catch { _ => return k.refuse("Bad rev input: ${bgit.text(x)}") }
+        let .Some(c) = k.g.peel(k.f, id, bgit.COMMIT)? else { fail bgit.fault("Bad rev input (not a commit): ${bgit.text(x)}") }
+        ids.push(c)
+    }
+    let told = k.word("BISECT_EXPECTED_REV")? ?? []
+    let asked: Option<[u8; 20]> = if told.len() >= 40 { (try bgit.parse_id(told, 0)).ok() } else { .None }
+    for id in ids {
+        if !k.judge(state, std.bytes.of_str(bgit.hex(id)), t, false)? { return .Failed }
+        if asked is .Some(a) { if a != id { k.drop("BISECT_ANCESTORS_OK"); k.drop("BISECT_EXPECTED_REV"); asked = .None } }
+    }
+    k.go_on(t)?
+}
+/// `bisect skip`: also ranges.
+pub fn Work.bisect_skip(mut k: Work, revs: Vec<Vec<u8>>) -> Verdict needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    for x in revs {
+        if std.bytes.find(x, 0, x.len(), b"..") == x.len() { v.push(x.clone()); continue }
+        let w = k.g.walk_specs(k.f, [x.clone()], bgit.rev.WalkOptions {})?
+        while w.next(mut k.g, k.f)? is .Some(n) { v.push(std.bytes.of_str(bgit.hex(k.g.id_of(n)))) }
+    }
+    k.bisect_state(b"skip", v)?
+}
+/// Does again what a log says.
+pub fn Work.bisect_replay(mut k: Work, log: [u8]) -> Verdict needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    for l in lines_of(log) {
+        let at: u64 = 0
+        while at < l.len() && bgit.write.is_space(l[at]) { at += 1 }
+        if !bgit.starts(l, at, b"git bisect") && !bgit.starts(l, at, b"git-bisect") { continue }
+        at += 10
+        while at < l.len() && bgit.write.is_space(l[at]) { at += 1 }
+        let e = std.bytes.find_byte(l, at, l.len(), ' ')
+        let word = l[at..e].to_vec()
+        let rest = without_edges(l[e..l.len()])
+        if word.eq(b"start") {
+            let .Some(args) = shell_words(rest) else { fail bgit.fault("Badly quoted content in file: ${bgit.text(l)}") }
+            let .Some(s) = k.bisect_args(args)? else { return .Failed }
+            let r = k.bisect_start(s)?
+            if r == .Failed || r == .BadBase || r == .Nothing { return r }
+            continue
+        }
+        if word.eq(b"terms") { let r = k.bisect_terms(if rest.len() > 0 { .Some(rest) } else { .None })?; if r == .Failed { return r }; continue }
+        let .Some(t) = k.fitting(k.terms()?, word)? else { return .Failed }
+        if !word.eq(t.good) && !word.eq(t.bad) && !word.eq(b"skip") { k.put(true, say("error: '").b(word).t("'?? what are you talking about?\n").v.clone()); return .Failed }
+        if !k.judge(word, rest, t, false)? { return .Failed }
+    }
+    k.go_on(k.terms()?)?
+}
+priv fn without_edges(d: [u8]) -> Vec<u8> {
+    let (a, b) = (0u64, d.len())
+    while a < b && bgit.write.is_space(d[a]) { a += 1 }
+    while b > a && bgit.write.is_space(d[b - 1]) { b -= 1 }
+    d[a..b].to_vec()
+}
+
+/// The words in use once `state` has been said: the first one decides between bad/good and new/old. `None`, with the reason told, if it is of
+/// neither kind.
+priv fn Work.fitting(mut k: Work, t: Terms, state: [u8]) -> Option<Terms> needs { std.os.Libc } fails { bgit.Fault } {
+    if state.eq(b"skip") { return .Some(t.clone()) }
+    if k.noted_terms()? is .Some(now) {
+        if state.eq(now.bad) || state.eq(now.good) { return .Some(now) }
+        let _ = k.refuse("Invalid command: you're currently in a ${bgit.text(now.bad)}/${bgit.text(now.good)} bisect")
+        return .None
+    }
+    for w in [Terms { bad: b"bad".to_vec(), good: b"good".to_vec() }, Terms { bad: b"new".to_vec(), good: b"old".to_vec() }] {
+        if state.eq(w.bad) || state.eq(w.good) { return if k.write_terms(w)? { .Some(w.clone()) } else { .None } }
+    }
+    .None
+}
+/// Notes what is known of a commit, as a ref and in the log. With `first` it belongs to `bisect start`, which has its own line there.
+priv fn Work.judge(mut k: Work, state: [u8], rev: [u8], t: Terms, first: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let id: Option<[u8; 20]> = if rev.len() == 0 { .None } else { (try { k.g.peel(k.f, k.g.resolve(k.f, rev)?, bgit.COMMIT)? }).ok() ?? .None }
+    let .Some(x) = id else { let _ = k.refuse("couldn't get the oid of the rev '${bgit.text(rev)}'"); return false }
+    let name = "refs/bisect/${bgit.text(state)}"
+    if !state.eq(t.bad) { name.push("-${bgit.hex(x)}") }
+    k.mark(name, x)?
+    k.append("BISECT_LOG", say("# ").b(state).t(": ").b(k.commit_line(x)?).v)?
+    if !first { k.append("BISECT_LOG", say("git bisect ").b(state).t(" ").b(rev).t("\n").v)? }
+    true
+}
+
+/// Goes on if there is enough to go on with, and else says what is missing.
+priv fn Work.go_on(mut k: Work, t: Terms) -> Verdict needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let j = k.judged(t)?
+    if j.bad.is_some() && j.good.len() > 0 { return k.bisect_next(t)? }
+    let n = j.good.len()
+    let s = if n > 0 { "status: waiting for bad commit, $n good commit${if n == 1 { "" } else { "s" }} known\n" } else if j.bad.is_some() { "status: waiting for good commit(s), bad commit known\n" } else { "status: waiting for both good and bad commits\n" }
+    k.out(s)
+    k.append("BISECT_LOG", std.bytes.of_str("# $s"))?
+    .Going
+}
+/// Finds the next commit to test, or the one that was looked for. A bad commit alone is enough.
+pub fn Work.bisect_next(mut k: Work, t: Terms) -> Verdict needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.started() { return .Failed }
+    let j = k.judged(t)?
+    let .Some(bad) = j.bad else { return k.refuse("You need to give me at least one bad|new and good|old revision.\nYou can use \"git bisect bad|new\" and \"git bisect good|old\" for that.") }
+    if j.good.len() == 0 { k.err("warning: bisecting only with a ${bgit.text(t.bad)} commit\n") }
+    let r = k.next_step(t, j, bad)?
+    if r == .Found { k.append("BISECT_LOG", say("# first ").b(t.bad).t(" commit: ").b(k.commit_line(bad)?).v)? }
+    if r == .OnlySkipped {
+        let v = b"# only skipped commits left to test\n".to_vec()
+        // git takes every ref here whose name starts with the word for bad.
+        let tips: Vec<bgit.rev.Tip> = []
+        for x in k.t.refs.list(b"refs/bisect/")? { if bgit.starts(x.name, 12, t.bad) { tips.push(bgit.rev.Tip { id: x.id, exclude: false, path: .None }) } }
+        for x in j.good { tips.push(bgit.rev.Tip { id: x, exclude: true, path: .None }) }
+        let w = k.g.walk(k.f, tips, bgit.rev.WalkOptions {})?
+        while w.next(mut k.g, k.f)? is .Some(n) { let id = k.g.id_of(n); v.push_bytes(say("# possible first ").b(t.bad).t(" commit: ").b(k.commit_line(id)?).v) }
+        k.append("BISECT_LOG", v)?
+    }
+    r
+}
+/// Goes to the commit to test.
+fn Work.bisect_checkout(mut k: Work, id: [u8; 20]) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.mark("BISECT_EXPECTED_REV", id)?
+    if k.has("BISECT_HEAD") { k.mark("BISECT_HEAD", id)? } else {
+        k.look_again()
+        k.t.who = bgit.refs.committer(k.t.cfg)?
+        let r = k.t.switch(mut k.w.s, k.w.f, bgit.worktree.Goal { name: std.bytes.of_str(bgit.hex(id)), commit: .Some(id), branch: .None }, bgit.worktree.SwitchOptions {})?
+        for n in std.mem.take(mut k.t.w.notes) { k.err("$n\n") }
+        k.look_again()
+        if r is .Some(x) { k.stopped(x, "checkout"); return false }
+    }
+    let l = k.commit_line(id)?
+    k.put(false, l)
+    true
+}
+priv fn hexes(ids: Vec<[u8; 20]>) -> str { let s = ""; for i in 0..ids.len() { if i > 0 { s.push(" ") }; s.push(bgit.hex(ids[i])) }; s }
+
+
+/// A commit in question: its number in the store, whether it leaves the paths alone, and how many commits it has behind it.
+@derive(Copy)
+struct Suspect { n: u32, same: bool, weight: i64 }
+
+priv fn Work.tell_skipped(mut k: Work, tried: Vec<[u8; 20]>, bad: Option<[u8; 20]>, word: str) -> bool {
+    if tried.len() == 0 { return false }
+    k.out("There are only 'skip'ped commits left to test.\nThe first $word commit could be any of:\n")
+    for x in tried { k.out("${bgit.hex(x)}\n") }
+    if bad is .Some(x) { k.out("${bgit.hex(x)}\n") }
+    k.out("We cannot bisect more!\n")
+    true
+}
+
+priv fn far(s: Suspect, all: i64) -> i64 { std.num.min<i64>(s.weight, all - s.weight) }
+
+/// Fills in the weights: how many of the list each commit has behind it, itself included, without those that leave the paths alone. `up` has the
+/// parents that are in the list. A commit is looked at after all its parents and gets the union of what they have behind them, one bit for each
+/// commit; a parent's bits are handed on to the last child that asks, so along one line nothing is copied.
+fn weigh(mut v: Vec<Suspect>, up: Vec<Vec<u64>>) {
+    let n = v.len()
+    let words = n / 64 + 1
+    let waits: Vec<u64> = [ps.len() for ps in up]
+    let down: Vec<Vec<u64>> = [[] for _ in up]
+    for i in 0..n { for p in up[i] { down[p].push(i) } }
+    let left: Vec<u64> = [c.len() for c in down]
+    let sets: Vec<Vec<u64>> = [[] for _ in up]
+    // Oldest first, so nearly all are ready when the loop comes to them; clocks that went wrong are why it does not count on that.
+    let ready: Vec<u64> = []
+    for k in 0..n { if waits[n - 1 - k] == 0 { ready.push(n - 1 - k) } }
+    while ready.len() > 0 {
+        let i = ready[ready.len() - 1]
+        ready.truncate(ready.len() - 1)
+        let mine: Vec<u64> = []
+        for k in 0..up[i].len() {
+            let p = up[i][k]
+            left[p] -= 1
+            if k == 0 { mine = if left[p] == 0 { std.mem.take(mut sets[p]) } else { sets[p].clone() } } else {
+                for j in 0..words { mine[j] |= sets[p][j] }
+                if left[p] == 0 { sets[p] = [] }
+            }
+        }
+        if up[i].len() == 0 { mine = Vec.filled<u64>(words, 0) }
+        if !v[i].same { mine[i / 64] |= 1u64 << (i % 64) }
+        if up[i].len() == 1 { v[i].weight = v[up[i][0]].weight + (if v[i].same { 0 } else { 1 }) } else {
+            let sum: u64 = 0
+            for w in mine { sum += w.popcount() }
+            v[i].weight = sum.to_i64()
+        }
+        if left[i] > 0 { sets[i] = move mine }
+        for c in down[i] { waits[c] -= 1; if waits[c] == 0 { ready.push(c) } }
+    }
+}
+/// The commit whose test tells most, whatever it says: the one that is farthest from both ends. If one is in the middle, git prefers merges, then
+/// commits with a parent in the list, of these first those that come after their parents; else, and among equals, it takes the oldest.
+fn choose(v: Vec<Suspect>, up: Vec<Vec<u64>>, all: i64) -> u64 {
+    let most: i64 = -1
+    for s in v { if !s.same { most = std.num.max<i64>(most, far(s, all)) } }
+    let middle = 2 * most + 1 >= all
+    let best: Option<(u64, u64)> = .None
+    for i in 0..v.len() {
+        if v[i].same || far(v[i], all) != most { continue }
+        let rank = if !middle || up[i].len() > 1 { 0u64 } else if up[i].len() == 0 { std.u64.MAX } else { 1 + turns_back(up, i) }
+        if best is .Some(b) { if b.0 <= rank { continue } }
+        best = .Some((rank, i))
+    }
+    match best { .Some(b) => b.1, .None => 0 }
+}
+/// How often a parent stands behind its child in the list, on the line that leads down from `i`.
+priv fn turns_back(up: Vec<Vec<u64>>, i: u64) -> u64 {
+    let at = i
+    let sum: u64 = 0
+    while up[at].len() == 1 {
+        let p = up[at][0]
+        if up[p].len() == 1 && p > at { sum += 1 }
+        at = p
+    }
+    sum
+}
+/// How many more steps are to be expected with `all` commits in question.
+fn steps_left(all: u64) -> u64 {
+    if all < 3 { return 0 }
+    let e: u64 = 1
+    while all >> (e + 1) > 0 { e += 1 }
+    let whole = 1u64 << e
+    // With few commits beyond the power of two most ways to the end are one step shorter.
+    if whole < 3 * (all - whole) { e } else { e - 1 }
+}
+/// Which of `n` commits to take, best first, if the best one was skipped: some way behind it, as its neighbours often fail for the same reason.
+priv fn detour(n: u64) -> u64 { n / 3 }
+
+/// Looks for the next commit to test, goes there, or tells what was found.
+priv fn Work.next_step(mut k: Work, t: Terms, j: Judged, bad: [u8; 20]) -> Verdict needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let first_parent = k.has("BISECT_FIRST_PARENT")
+    if j.good.len() > 0 && !k.has("BISECT_ANCESTORS_OK") { if k.test_bases(t, j, bad)? is .Some(v) { return v } }
+    let tips: Vec<bgit.rev.Tip> = [bgit.rev.Tip { id: bad, exclude: false, path: .None }]
+    for x in j.good { tips.push(bgit.rev.Tip { id: x, exclude: true, path: .None }) }
+    let names = k.read("BISECT_NAMES")? ?? []
+    let words = shell_words(names[0..std.bytes.find_byte(names, 0, names.len(), '\n')]) ?? []
+    if words.len() > 0 && words[0].eq(b"--") { words = words[1..words.len()].to_vec() }
+    let o = bgit.history.Options { first_parent }
+    if words.len() > 0 { o.paths = .Some(bgit.attr.Specs.parse(words, b"", bgit.config.real_path(k.t.w.top)?, false)?) }
+    let h = bgit.history.History.start(mut k.g, k.f, tips, [], o)?
+    let list: Vec<u32> = []
+    for n in h.list { if !h.has(n, bgit.history.HIDDEN) { list.push(n) } }
+    list.reverse()
+    let place: Map<u32, u64> = Map.new()
+    for i in 0..list.len() { place.insert(list[i], i) }
+    let v: Vec<Suspect> = []
+    let up: Vec<Vec<u64>> = []
+    let all: i64 = 0
+    for n in list {
+        let same = h.has(n, bgit.history.SAME)
+        if !same { all += 1 }
+        v.push(Suspect { n, same, weight: 0 })
+        let ps: Vec<u64> = []
+        let mine = h.parents(k.g, n)
+        for i in 0..mine.len() { if first_parent && i > 0 { break }; if place.lookup(mine[i]) is .Some(x) { ps.push(x) } }
+        up.push(ps)
+    }
+    if all == 0 {
+        let end = k.g.commit(k.f, bad)?
+        let both = false
+        for x in j.good { let n = k.g.commit(k.f, x)?; if n == end || k.g.is_ancestor(k.f, end, n)? { both = true } }
+        // With paths there may be nothing but commits that leave these alone; the skipped ones among them are still told.
+        let passed: Vec<[u8; 20]> = []
+        for x in v { let id = k.g.id_of(x.n); if j.skip.contains(id) { passed.push(id) } }
+        if k.tell_skipped(passed, .None, bgit.text(t.bad)) { return .OnlySkipped }
+        if words.len() > 0 && !both { k.err("No testable commit found.\nMaybe you started with bad path arguments?\n"); return .Nothing }
+        k.out("${bgit.hex(bad)} was both ${bgit.text(t.good)} and ${bgit.text(t.bad)}\n")
+        return .Failed
+    }
+    weigh(mut v, up)
+    let best: u64 = 0
+    // The commit that the number of those left is told for: as in git the best one, even if another is tested as that was skipped.
+    let told: Option<u64> = .None
+    let tried: Vec<[u8; 20]> = []
+    if j.skip.len() == 0 {
+        best = choose(v, up, all)
+    } else {
+        let order: Vec<(i64, [u8; 20], u64)> = []
+        for i in 0..v.len() { if !v[i].same { order.push((far(v[i], all), k.g.id_of(v[i].n), i)) } }
+        order.sort_by { (a: (i64, [u8; 20], u64), b: (i64, [u8; 20], u64)) -> Ordering => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else { std.bytes.cmp(a.1, b.1) } }
+        let free: Vec<u64> = []
+        for x in order { if j.skip.contains(x.1) { if x.1 != bad { tried.push(x.1) } } else if x.1 != bad { free.push(x.2) } }
+        told = .Some(order[0].2)
+        if free.len() == 0 {
+            let counts = order.any({ x => x.1 == bad })
+            if counts && (tried.len() > 0 || j.skip.contains(bad)) { tried.push(bad) }
+            if k.tell_skipped(tried, .None, bgit.text(t.bad)) { return .OnlySkipped }
+            best = order[order.len() - 1].2
+            for x in order { if x.1 == bad { best = x.2 } }
+        } else { best = if j.skip.contains(order[0].1) { free[detour(free.len())] } else { free[0] } }
+    }
+    let id = k.g.id_of(v[best].n)
+    if id == bad {
+        k.out("${bgit.hex(id)} is the first ${bgit.text(t.bad)} commit\n")
+        k.log.push(Line.Show { id })
+        return .Found
+    }
+    // Below zero where the bad commit itself does not count, as it leaves the paths alone.
+    let left = all - v[told ?? best].weight - 1
+    let steps = steps_left(all.to_u64())
+    k.out("Bisecting: $left revision${if left == 1 { "" } else { "s" }} left to test after this (roughly $steps step${if steps == 1 { "" } else { "s" }})\n")
+    if k.bisect_checkout(id)? { .Going } else { .Failed }
+}
+/// Before anything else: where a good commit is not behind the bad one, the place where their histories part has to be good as well. `None` if all
+/// is well, else what is to be done.
+priv fn Work.test_bases(mut k: Work, t: Terms, j: Judged, bad: [u8; 20]) -> Option<Verdict> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let one = k.g.commit(k.f, bad)?
+    let others: Vec<u32> = []
+    let apart = false
+    for x in j.good { let n = k.g.commit(k.f, x)?; others.push(n); if !k.g.is_ancestor(k.f, n, one)? { apart = true } }
+    if !apart { k.write("BISECT_ANCESTORS_OK", b"")?; return .None }
+    let goods = hexes(j.good)
+    for n in k.g.merge_bases(k.f, one, others)? {
+        let id = k.g.id_of(n)
+        let name = bgit.hex(id)
+        if id == bad {
+            let told = k.word("BISECT_EXPECTED_REV")? ?? []
+            if !told.eq(std.bytes.of_str(name)) { k.err("Some ${bgit.text(t.good)} revs are not ancestors of the ${bgit.text(t.bad)} rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook ${bgit.text(t.good)} and ${bgit.text(t.bad)} revs?\n"); return .Some(.Failed) }
+            if t.bad.eq(b"bad") && t.good.eq(b"good") { k.err("The merge base $name is bad.\nThis means the bug has been fixed between $name and [$goods].\n") } else if t.bad.eq(b"new") && t.good.eq(b"old") { k.err("The merge base $name is new.\nThe property has changed between $name and [$goods].\n") } else {
+                k.err("The merge base $name is ${bgit.text(t.bad)}.\nThis means the first '${bgit.text(t.good)}' commit is between $name and [$goods].\n")
+            }
+            return .Some(.BadBase)
+        }
+        if j.good.contains(id) { continue }
+        if j.skip.contains(id) {
+            k.err("warning: the merge base between ${bgit.hex(bad)} and [$goods] must be skipped.\nSo we cannot be sure the first ${bgit.text(t.bad)} commit is between $name and ${bgit.hex(bad)}.\nWe continue anyway.\n")
+            continue
+        }
+        k.out("Bisecting: a merge base must be tested\n")
+        return .Some(if k.bisect_checkout(id)? { .TestBase } else { .Failed })
+    }
+    k.write("BISECT_ANCESTORS_OK", b"")?
+    .None
+}
+
+/// What a test said about a commit, by the exit status of the program: the state to note, or `None` if it means to stop.
+pub fn state_of(code: i32, t: Terms) -> Option<Vec<u8>> { if code < 0 || code >= 128 { .None } else if code == 125 { .Some(b"skip".to_vec()) } else if code == 0 { .Some(t.good.clone()) } else { .Some(t.bad.clone()) } }
+/// Goes to a commit that is known to be good, to try the program there; returns the way back.
+pub fn Work.bisect_to_good(mut k: Work) -> Option<[u8; 20]> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let j = k.judged(k.terms()?)?
+    let .Some(now) = (if k.has("BISECT_HEAD") { k.id(b"BISECT_HEAD")? } else { k.id(b"HEAD")? }) else { return .None }
+    if j.good.len() == 0 { return .None }
+    if k.bisect_checkout(j.good[0])? { .Some(now) } else { .None }
+}
+pub fn Work.bisect_back(mut k: Work, id: [u8; 20]) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } { k.bisect_checkout(id)? }
+/// Whether there is enough to run a program.
+pub fn Work.bisect_ready(mut k: Work) -> bool needs { std.os.Libc } fails { bgit.Fault } { let j = k.judged(k.terms()?)?; j.bad.is_some() && j.good.len() > 0 }
+/// Keeps what a step of `bisect run` printed, as git does.
+pub fn Work.bisect_note_run(k: Work, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } { k.write("BISECT_RUN", d)? }
+/// The refs of the bad and the good commits, and the paths; for `bisect visualize`.
+pub fn Work.bisect_range(mut k: Work) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.os.Libc } fails { bgit.Fault } {
+    let t = k.terms()?
+    let v: Vec<Vec<u8>> = []
+    let lead = t.good.clone()
+    lead.push('-')
+    for r in k.t.refs.list(b"refs/bisect/")? {
+        let n = r.name[12..r.name.len()]
+        if n.eq(t.bad) { v.push(r.name.clone()) } else if bgit.starts(n, 0, lead) { let w = b"^".to_vec(); w.push_bytes(r.name); v.push(w) }
+    }
+    let names = k.read("BISECT_NAMES")? ?? []
+    (v, shell_words(names[0..std.bytes.find_byte(names, 0, names.len(), '\n')]) ?? [])
+}

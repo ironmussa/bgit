@@ -1,0 +1,305 @@
+/// `git repack`: puts objects together into fewer packs and removes the old ones.
+namespace bgit.gc
+
+/// What happens to objects in the old packs that nothing leads to.
+@derive(Copy, Eq)
+pub enum Rest {
+    /// They go away with their packs.
+    Drop,
+    /// They become loose objects as old as their pack, but only those younger than `limit` and what they lead to.
+    Loosen { limit: i64 },
+    /// They go into the new pack, if there are old packs to remove.
+    Keep,
+    /// They go into a pack of their own with a time for each, if they are younger than `limit` or one that is leads to them.
+    Cruft { limit: i64 },
+}
+pub struct RepackOptions {
+    /// Everything into one pack; else only what is in no pack yet.
+    pub all: bool = false,
+    pub rest: Rest = .Drop,
+    /// Remove packs and loose objects that are not needed any more.
+    pub delete: bool = false,
+    /// Leave alone what the alternates have.
+    pub local: bool = false,
+    /// Names of packs (`pack-....pack`) to leave alone, like those with a `.keep` file.
+    pub keep: Vec<Vec<u8>> = [],
+    /// Put the objects of those packs into the new one, too.
+    pub pack_kept: bool = false,
+    /// Join only as many of the smallest packs as needed for each to have so many times the objects of the one before it.
+    pub geometric: Option<u64> = .None,
+    pub server_info: bool = true,
+    pub rev: bool = true,
+    pub pack: bgit.pack.Options = bgit.pack.Options {},
+}
+/// The new packs, without the ending of their paths, and how many old ones were removed.
+pub struct Repacked { pub packs: Vec<Vec<u8>>, pub removed: u64, pub loosened: u64 }
+
+/// Which packs stay as they are.
+priv fn kept(q: Packs, names: [Vec<u8>], honor: bool) -> Vec<bool> {
+    let v: Vec<bool> = []
+    for p in q.list {
+        let n = with_end(last_name(p.base), ".pack")
+        let yes = honor && p.keep
+        for k in names { if n.eq(k) || with_end(k, ".pack").eq(n) { yes = true } }
+        v.push(yes)
+    }
+    v
+}
+priv fn in_any(q: Packs, which: [bool], id: [u8; 20]) -> bool { for k in 0..q.list.len() { if which[k] && q.find(k, id).is_some() { return true } }; false }
+
+/// The other object folders.
+priv fn borrowed(o: bgit.Odb) -> [Vec<u8>] from { o } { o.dirs[1..o.dirs.len()] }
+priv fn in_alternate(q: [Packs], dirs: [Vec<u8>], id: [u8; 20]) -> bool needs { std.os.Libc } {
+    for x in q { for k in 0..x.list.len() { if x.find(k, id).is_some() { return true } } }
+    for d in dirs { if bgit.exists(bgit.loose_path(d, id)) { return true } }
+    false
+}
+
+/// What the wide options of `pack-objects` choose.
+pub fn pack_objects(repo: bgit.Repo, cfg: bgit.config.Config, words: [Vec<u8>], input: [u8], level: u8, rev: bool, mut out: Vec<u8>, mut err: str) needs { std.os.Libc, std.sys.Threads, std.sys.Env } fails { bgit.Fault } {
+    let a = bgit.pack.Asked.parse(words, level)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(repo.clone(), mut f, true)?
+    let (items, tips) = a.read(input, mut s, f)?
+    let sel = bgit.pack.Selection { items, outer: [], commits: 0 }
+    if a.revs {
+        let list: Vec<Root> = if a.all || a.reflog || a.index { roots(repo, cfg)? } else { [] }
+        for t in tips_of(list, a.all, a.reflog, a.index, mut s, f) { tips.push(t.clone()) }
+        sel = bgit.pack.walked(mut s, f, tips, a.thin)?
+    }
+    let q = Packs.open(bgit.join(repo.common, "objects"))?
+    let r = try {
+        if a.all { refuse(bgit.join(repo.common, "objects"), cfg, q)? }
+        let not = if a.unpacked || a.incremental { [true for _ in q.list] } else { kept(q, a.keep, a.honor) }
+        narrow(mut sel.items, q, not, a.local, a.unpacked || a.incremental, s.odb)?
+    }
+    Packs.close(move q)
+    if r is .Err(e) { fail e.clone() }
+    a.run(sel, mut s, f, rev, mut out, mut err)?
+}
+/// Takes out what is in the packs marked in `not`, and what alternates have: all of it with `local`, their packs with `packed`.
+priv fn narrow(mut items: Vec<bgit.pack.Item>, q: Packs, not: [bool], local: bool, packed: bool, o: bgit.Odb) needs { std.os.Libc } fails { bgit.Fault } {
+    let v = std.mem.take(mut items)
+    let skip: bgit.pack.Ids = bgit.pack.Ids.new()
+    if (local || packed) && o.dirs.len() > 1 { for d in borrowed(o) {
+        let x = Packs.open(d)?
+        for i in v { for k in 0..x.list.len() { if x.find(k, i.id).is_some() { let _ = skip.insert(i.id, 0); break } } }
+        Packs.close(move x)
+        if local { for i in v { if bgit.exists(bgit.loose_path(d, i.id)) { let _ = skip.insert(i.id, 0) } } }
+    } }
+    for i in move v { if !in_any(q, not, i.id) && !skip.has(i.id) { items.push(i) } }
+}
+priv fn tips_of(list: [Root], all: bool, reflog: bool, index: bool, mut s: bgit.rev.Store, f: bgit.Files) -> Vec<bgit.rev.Tip> needs { std.os.Libc } {
+    let v: Vec<bgit.rev.Tip> = []
+    let seen: bgit.pack.Ids = bgit.pack.Ids.new()
+    for x in list {
+        let want = match x.from { .Ref => all, .Reflog => reflog && s.odb.find(f, x.id, 0).is_some(), .Index => index }
+        if want && seen.insert(x.id, 0) { v.push(bgit.rev.Tip { id: x.id, exclude: false, path: .Some(x.path.clone()) }) }
+    }
+    v
+}
+
+/// How many of the smallest packs to join, given the numbers of objects in all packs, smallest first: the fewest for which the sum of what is
+/// joined, and each pack above it, is at most the `factor`th part of the next pack.
+fn split_at(sizes: [u64], factor: u64) -> u64 {
+    let by = std.num.max<u64>(factor, 1)
+    // From here on every pack is large enough for the one before it.
+    let order = sizes.len()
+    while order > 1 && sizes[order - 1] / by >= sizes[order - 2] { order -= 1 }
+    let sum: u64 = 0
+    for k in 0..sizes.len() {
+        if order <= k + 1 && sizes[k] / by >= sum { return k }
+        sum += sizes[k]
+    }
+    sizes.len()
+}
+
+/// Repacks. Old packs go only after the new one is on the disk and after another look at the roots shows that nothing they lead to
+/// would be lost; else the call fails and all old packs stay.
+pub fn repack(repo: bgit.Repo, cfg: bgit.config.Config, o: RepackOptions) -> Repacked needs { std.os.Libc, std.sys.Threads, std.sys.Env } fails { bgit.Fault } {
+    let objects = bgit.join(repo.common, "objects")
+    let del = o.delete
+    if del && precious(cfg)? { fail bgit.fault("cannot delete packs in a precious-objects repo") }
+    // Only packs that are there now can go: a new one may have what a ref is about to name.
+    let q = Packs.open(objects)?
+    let r = try { refuse(objects, cfg, q)?; work(repo, cfg, objects, o, q, del)? }
+    Packs.close(move q)
+    let out = match move r { .Ok(v) => v, .Err(e) => fail e }
+    if del { let _ = prune_packed(objects, false)? }
+    if o.server_info {
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let db = bgit.Odb.open(objects, mut f)?
+        let c = bgit.Cache.new(6, 16777216)
+        server_info(repo, cfg, mut db, f, mut c)?
+    }
+    out
+}
+
+
+priv fn work(repo: bgit.Repo, cfg: bgit.config.Config, objects: [u8], o: RepackOptions, q: Packs, del: bool) -> Repacked needs { std.os.Libc, std.sys.Threads, std.sys.Env } fails { bgit.Fault } {
+    let out = Repacked { packs: [], removed: 0, loosened: 0 }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(repo.clone(), mut f, true)?
+    let base = bgit.join(objects, "pack/pack")
+    let stay = kept(q, o.keep, true)
+    // What the new pack leaves out.
+    let not: Vec<bool> = if o.pack_kept { kept(q, o.keep, false) } else { stay.clone() }
+    let old: Vec<bool> = [!x for x in stay]
+    let items: Vec<bgit.pack.Item> = []
+    if o.geometric is .Some(factor) {
+        let order: Vec<(u64, u64)> = []
+        for k in 0..q.list.len() { if !stay[k] && q.list[k].times.is_none() { order.push((q.list[k].n, k)) } }
+        order.sort()
+        let split = split_at([x.0 for x in order], factor)
+        old = [false for _ in q.list]
+        for i in 0..split { old[order[i].1] = true }
+        // With one pack to join and nothing loose, the new pack is the old one.
+        not = [!x for x in old]
+        let seen: bgit.pack.Ids = bgit.pack.Ids.new()
+        for i in 0..split { let k = order[i].1; for j in 0..q.list[k].n { let id = q.id(k, j); if seen.insert(id, 0) { items.push(bgit.pack.Item { id, path: [] }) } } }
+        for x in loose_objects(objects).0 { if seen.insert(x.id, 0) { items.push(bgit.pack.Item { id: x.id, path: [] }) } }
+    } else {
+        let tips = tips_of(roots(repo, cfg)?, true, true, true, mut s, f)
+        items = bgit.pack.select_tips(mut s, f, tips, false)?.items
+        if !o.all { not = [true for _ in q.list] }
+    }
+    let main: bgit.pack.Ids = bgit.pack.Ids.new()
+    for x in items { let _ = main.insert(x.id, 0) }
+    narrow(mut items, q, not, o.local, !o.all && o.geometric.is_none(), s.odb)?
+    let whole = o.all && o.geometric.is_none()
+    if whole && del && o.rest == .Keep && old.contains(true) {
+        for k in 0..q.list.len() { if old[k] { for j in 0..q.list[k].n { let id = q.id(k, j); if main.insert(id, 0) && !in_any(q, not, id) { items.push(bgit.pack.Item { id, path: [] }) } } } }
+        for x in loose_objects(objects).0 { if main.insert(x.id, 0) && !in_any(q, not, x.id) { items.push(bgit.pack.Item { id: x.id, path: [] }) } }
+    }
+    if items.len() > 0 {
+        let p = bgit.pack.Packer.new(objects, items, [], o.pack, mut s.odb, f, mut s.cache)?
+        p.rev = o.rev
+        out.packs.push(p.save(base, mut s.odb, f, mut s.cache)?)
+    }
+    // Everything that is safe without the old packs.
+    let safe = main
+    if whole {
+        if o.rest is .Cruft { limit } {
+            let times = cruft(repo, limit, objects, q, stay, safe, mut s.odb, f, mut s.cache)?
+            if times.len() > 0 {
+                let list: Vec<bgit.pack.Item> = [bgit.pack.Item { id, path: [] } for id in times.list]
+                list.sort_unstable_by { (a: bgit.pack.Item, b: bgit.pack.Item) -> Ordering => std.bytes.cmp(a.id, b.id) }
+                let p = bgit.pack.Packer.new(objects, list, [], o.pack, mut s.odb, f, mut s.cache)?
+                p.rev = o.rev
+                for x in list { let _ = safe.insert(x.id, 0) }
+                p.times = .Some(times)
+                out.packs.push(p.save(base, mut s.odb, f, mut s.cache)?)
+            }
+        }
+        if o.rest is .Loosen { limit } { if del { out.loosened = loosen(repo, limit, objects, q, old, mut safe, mut s.odb, f, mut s.cache, bgit.write.loose_level(cfg.int(b"core.compression")?, cfg.int(b"core.loosecompression")?)?)? } }
+    }
+    if !del || !(whole || o.geometric.is_some()) { return out }
+    // The refs may have moved to objects that were garbage a moment ago.
+    if whole { look_again(repo, cfg, objects, q, old, safe)? }
+    let gone: Vec<Vec<u8>> = []
+    for k in 0..q.list.len() { if old[k] && !out.packs.any({ x => x.eq(q.list[k].base) }) { gone.push(q.list[k].base.clone()) } }
+    // A list of packs with one that is gone would be wrong.
+    if gone.len() > 0 { drop_midx(objects) }
+    for b in gone { if !bgit.exists(with_end(b, ".keep")) { remove_pack(b); out.removed += 1 } }
+    out
+}
+/// Removes the multi-pack-index with what belongs to it.
+fn drop_midx(objects: [u8]) needs { std.os.Libc } {
+    let d = bgit.join(objects, "pack")
+    std.os.unlink_bytes_quiet(bgit.join(d, "multi-pack-index"))
+    for n in (bgit.list_names(d) catch { _ => [] }) { if bgit.starts(n, 0, b"multi-pack-index-") { std.os.unlink_bytes_quiet(bgit.join(d, n)) } }
+}
+
+/// The objects of this repository that `safe` and the packs that stay do not have, with the time each was last wanted.
+priv fn cruft(repo: bgit.Repo, limit: i64, objects: [u8], q: Packs, stay: [bool], safe: bgit.pack.Ids, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> bgit.pack.Ids needs { std.os.Libc } fails { bgit.Fault } {
+    let all: bgit.pack.Ids = bgit.pack.Ids.new()
+    for k in 0..q.list.len() { if !stay[k] { for i in 0..q.list[k].n {
+        let id = q.id(k, i)
+        if !safe.has(id) && !in_any(q, stay, id) { all.raise(id, q.time(k, i)) }
+    } } }
+    for x in loose_objects(objects).0 { if !safe.has(x.id) && !in_any(q, stay, x.id) { all.raise(x.id, x.mtime) } }
+    if limit == NEVER { return all }
+    let r = Reach.new(repo.common, false)?
+    r.add_recent(limit, mut o, f, mut c)?
+    // As in git, an old one that is only kept for a younger one becomes just old enough to go next time.
+    let v: bgit.pack.Ids = bgit.pack.Ids.new()
+    for k in 0..all.len() { if o.find(f, all.list[k], 0) is .Some(h) { if r.has(h) { let _ = v.insert(all.list[k], std.num.max<i64>(all.nums[k], limit)) } } }
+    v
+}
+
+/// Writes what only the old packs have as loose objects, so that it can grow old there.
+priv fn loosen(repo: bgit.Repo, limit: i64, objects: [u8], q: Packs, old: [bool], mut safe: bgit.pack.Ids, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, level: u8) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let r = Reach.new(repo.common, false)?
+    if limit != NEVER { r.add_recent(limit, mut o, f, mut c)? }
+    let stay: Vec<bool> = [!x for x in old]
+    let n: u64 = 0
+    let z = std.compress.deflate.CompressScratch.new()
+    for k in 0..q.list.len() { if old[k] { for i in 0..q.list[k].n {
+        let id = q.id(k, i)
+        if safe.has(id) || in_any(q, stay, id) { continue }
+        let h = o.need(f, id, 0)?
+        if limit != NEVER && !r.has(h) { continue }
+        let _ = safe.insert(id, 0)
+        let to = bgit.loose_path(objects, id)
+        if bgit.exists(to) { continue }
+        let at = o.load_any(f, mut c, h, bgit.NOPIN)?
+        let head: Vec<u8> = Vec.filled<u8>(32, 0)
+        let from = bgit.header(mut head.view_of_mut(), c.kinds[at], c.bytes(at).len())
+        let d = head[from..32].to_vec()
+        d.push_bytes(c.bytes(at))
+        let v: Vec<u8> = []
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(d, level, mut z, mut v)
+        put_loose(to, v, q.time(k, i))?
+        n += 1
+    } } }
+    n
+}
+/// Writes the file of a loose object with this time.
+priv fn put_loose(to: [u8], d: [u8], time: i64) needs { std.os.Libc } fails { bgit.Fault } {
+    let dir = bgit.parent(to)
+    bgit.make_dirs(dir)?
+    let tmp = bgit.join(dir, "tmp_obj_${std.perf.now_ns()}")
+    let fd = std.os.open_bytes(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o444) catch { e => fail bgit.fault_io("cannot create", tmp, e) }
+    let t = std.os.Timespec { sec: time, nsec: 0 }
+    let w = try { bgit.write_fd(fd, d)?; std.os.sync(fd)?; std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: t, modified: t })? }
+    std.os.close_quiet(move fd)
+    if w is .Err(e) { std.os.unlink_bytes_quiet(tmp); fail bgit.fault_io("cannot write", tmp, e) }
+    bgit.rename(tmp, to) catch { e => { std.os.unlink_bytes_quiet(tmp); fail bgit.fault_io("cannot rename to", to, e) } }
+}
+
+/// Fails if something that the roots lead to now would be gone with the old packs.
+priv fn look_again(repo: bgit.Repo, cfg: bgit.config.Config, objects: [u8], q: Packs, old: [bool], safe: bgit.pack.Ids) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let c = bgit.Cache.new(8, 67108864)
+    let had = bgit.pack.Ids.new()
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let now = bgit.Odb.open(objects, mut g)?
+    for x in roots(repo, cfg)? {
+        if safe.has(x.id) || had.has(x.id) { continue }
+        if x.from == .Reflog && now.find(g, x.id, 0).is_none() { continue }
+        let _ = had.insert(x.id, 0)
+    }
+    if had.len() == 0 { return }
+    // What `safe` has is known to be whole; what is new is followed until it meets that, and must be somewhere else than in the old packs.
+    let n = Reach.new(repo.common, false)?
+    for id in safe.list { if now.find(g, id, 0) is .Some(h) { let _ = n.mark(h) } }
+    for id in had.list { n.add(id, false, mut now, g, mut c)? }
+    for k in 0..q.list.len() { if old[k] { for i in 0..q.list[k].n {
+        let id = q.id(k, i)
+        if safe.has(id) { continue }
+        let .Some(h) = now.find(g, id, 0) else { continue }
+        if !n.has(h) || bgit.exists(bgit.loose_path(objects, id)) { continue }
+        let other = false
+        for d in 0..now.packs.len() {
+            let p = g.idx_of(d)
+            if bgit.find_sorted(p, 8, 1032, id, 0) == bgit.MISSING { continue }
+            let of_old = false
+            for j in 0..q.list.len() { if old[j] { let y = q.idx(j); if p[p.len() - 40..p.len()].eq(y[y.len() - 40..y.len()]) { of_old = true } } }
+            if !of_old { other = true }
+        }
+        if !other { fail bgit.fault("a ref now needs object ${bgit.hex(id)}, which only an old pack has; nothing was removed, repack again") }
+    } } }
+}

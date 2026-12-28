@@ -1,0 +1,503 @@
+/// Applying patches to the files and the index of a worktree.
+namespace bgit.apply
+
+/// What to do about errors in white space that patches add.
+@derive(Copy, Eq)
+pub enum Blanks { Ignore, Warn, Refuse, Mend }
+
+pub struct Options {
+    pub fit: Fit = Fit {}
+    /// Patch the index too, or only the index.
+    pub index: bool = false, pub cached: bool = false
+    /// Write what fits and leave the other hunks in `NAME.rej`.
+    pub reject: bool = false
+    /// Merge where the repository has the content the patch was made from.
+    pub three_way: bool = false
+    /// Names may lead anywhere.
+    pub unsafe_paths: bool = false
+    pub blanks: Blanks = .Warn, pub all_blanks: bool = false
+    /// Tell more.
+    pub chatty: bool = false
+}
+
+/// What a path has after the patches so far, or that it is gone. Paths not in a map are as they are on the disk or in the index.
+enum After { File { mode: u32, d: Vec<u8> }, Gone }
+/// A file with conflicts: its mode, and the content of the base, ours and theirs.
+struct Stuck { path: Vec<u8>, mode: u32, base: Option<[u8; 20]>, ours: [u8; 20], theirs: [u8; 20] }
+/// Which hunks of a patch were left out.
+struct Left { name: Vec<u8>, title: str, deletes: bool, all: u64, lost: Vec<u64>, texts: Vec<Vec<u8>> }
+
+/// A place where patches are applied. `now` is what the next patch finds, `out` what is written in the end. `ix` is the index as it becomes; the
+/// caller reads and saves it. `outside`: there is no repository. `said` is what there is to tell, for the error output.
+pub struct Desk {
+    g: Option<bgit.rev.Store>
+    pub w: bgit.write.Worktree, pub s: bgit.write.Store, pub ix: bgit.write.Index, pub o: Options, cfg: bgit.config.Config, repo: bgit.Repo
+    source: str, outside: bool, now: Map<Vec<u8>, After>, out: Map<Vec<u8>, After>, doomed: Set<Vec<u8>>, stuck: Vec<Stuck>, left: Vec<Left>, rule: bgit.diff.Spaces
+    pub said: std.bytes.Bytes, errors: u64, mended: u64, pub quiet: bool, pub conflicts: bool
+}
+/// How it went: `Failed` is what makes `git apply` end with 1, `Broken` with 128. After `Stuck` the index has to be saved, after the others not.
+@derive(Copy, Eq)
+pub enum Outcome { Done, Stuck, Failed, Broken }
+
+pub fn Desk.new(mut f: bgit.Files, w: bgit.write.Worktree, move s: bgit.write.Store, ix: bgit.write.Index, cfg: bgit.config.Config, repo: bgit.Repo, outside: bool, o: Options) -> Desk needs { std.os.Libc } fails { bgit.Fault } {
+    let k = Desk {
+        g: if outside { .None } else { .Some(bgit.rev.Store.of(repo.clone(), mut f, false)?) }
+        w: w.clone(), s: move s, ix: ix.clone(), o: o.clone(), cfg: cfg.clone(), repo: repo.clone(), source: "", outside, now: Map.new(), out: Map.new(), doomed: Set.new(), stuck: [], left: []
+        rule: bgit.diff.Spaces.parse(cfg.string(b"core.whitespace")? ?? []), said: std.bytes.Bytes.new(), errors: 0, mended: 0, quiet: false, conflicts: false
+    }
+    if k.o.three_way { k.o.index = true }
+    if k.o.cached { k.o.index = true }
+    if k.o.reject { k.o.chatty = true }
+    if k.o.index { k.o.unsafe_paths = false }
+    k.o.fit.chatty = k.o.chatty
+    k.o.fit.mend = k.o.blanks == .Mend
+    k
+}
+
+priv fn Desk.tell(mut k: Desk, s: str) { k.said.push_str(s); k.said.push_byte('\n') }
+priv fn Desk.wrong(mut k: Desk, s: str) { for x in s.split("\n") { k.tell("error: $x") } }
+priv fn name_of(q: Patch) -> Vec<u8> { (if q.new_name.is_some() { q.new_name.clone() } else { q.old_name.clone() }) ?? [] }
+priv fn quoted(n: [u8]) -> str { let v = std.bytes.Bytes.new(); bgit.report.put_name(mut v, n, true); bgit.text(v.view_of()) }
+/// The name of a patch as git tells it.
+pub fn Patch.title(q: Patch) -> str {
+    if q.old_name is .Some(a) { if q.new_name is .Some(b) { if !a.eq(b) { return "${quoted(a)} => ${quoted(b)}" } } }
+    quoted(name_of(q))
+}
+
+/// Finds what the attributes say about white space in the files of `ps`, and tells of the errors that the patches add. `name` is that of the patch.
+/// Whether `whitespace=error` stands in the way is only known after all patches; see `refused`.
+pub fn Desk.look_at_blanks(mut k: Desk, d: [u8], mut ps: Vec<Patch>, name: str, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let back = k.o.fit.reverse
+    k.source = name.clone()
+    for i in 0..ps.len() {
+        let n = name_of(ps[i])
+        let r = k.rule
+        if !k.outside {
+            let a = bgit.write.attributes_of(mut k.w, k.ix, mut k.s, f, n)
+            match a.get(n, b"whitespace") {
+                .Set => { r = bgit.diff.Spaces { at_eol: true, at_eof: true, before_tab: true, indent: true, tab_indent: false, cr: false, tab: k.rule.tab } }
+                .Unset => { r = bgit.diff.Spaces { at_eol: false, at_eof: false, before_tab: false, indent: false, tab_indent: false, cr: false, tab: k.rule.tab } }
+                .Value(v) => { r = bgit.diff.Spaces.parse(v) }
+                .Unspecified => {}
+            }
+
+        }
+        for h in ps[i].hunks { for l in h.lines {
+            // The kinds are turned around already where the patch is.
+            if l.kind != '+' && l.to > l.from && d[l.to - 1] == '\n' { if l.to - l.from > 1 && d[l.to - 2] == '\r' { r.cr = true; ps[i].crlf = true } }
+            if l.kind == '+' && k.o.blanks != .Ignore || l.kind == ' ' && k.o.blanks == .Mend && !back { k.count_error(space_errors(d[l.from..l.to], r), name, l.row, d[l.from..l.to]) }
+        } }
+        ps[i].spaces = r
+    }
+}
+priv fn Desk.count_error(mut k: Desk, what: str, name: str, row: u64, given: [u8]) {
+    if what == "" { return }
+    k.errors += 1
+    if k.errors > 5 && !k.o.all_blanks { return }
+    k.tell("$name:$row: $what.")
+    let n = given.len()
+    if n > 0 && given[n - 1] == '\n' { n -= 1 }
+    k.said.push_bytes(given[0..n])
+    k.said.push_byte('\n')
+}
+/// Whether errors in white space forbid to write anything.
+pub fn Desk.refused(k: Desk) -> bool { k.errors > 0 && k.o.blanks == .Refuse }
+/// The last words about white space. Gives whether it is a failure. `wrote`: whether files were to be written.
+pub fn Desk.sum_up(mut k: Desk, wrote: bool) -> bool {
+    if k.errors == 0 { return false }
+    let n = k.errors
+    if n > 5 && !k.o.all_blanks { k.tell("warning: squelched ${n - 5} whitespace error${if n == 6 { "" } else { "s" }}") }
+    if k.o.blanks == .Refuse { k.tell("error: $n line${if n == 1 { " adds" } else { "s add" }} whitespace errors."); return true }
+    if k.mended > 0 && wrote { k.tell("warning: ${k.mended} line${if k.mended == 1 { "" } else { "s" }} applied after fixing whitespace errors."); return false }
+    k.tell("warning: $n line${if n == 1 { " adds" } else { "s add" }} whitespace errors.")
+    false
+}
+
+/// Works out every result of the patches `ps` in the text `d` first; only when all fit, or with `reject`, anything is written. `act`: write.
+pub fn Desk.run(mut k: Desk, ps: [Patch], d: [u8], f: bgit.Files, mut v: bgit.attr.Converter, act: bool) -> Outcome needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    k.now = Map.new()
+    k.out = Map.new()
+    k.doomed = Set.new()
+    k.stuck = []
+    k.left = []
+    let ok = true
+    let done: Vec<Patch> = []
+    for q in ps { if !(q.deletes is .No) && q.new_name.is_none() || q.renames { if q.old_name is .Some(x) { let _ = k.doomed.insert(x.clone()) } } }
+    for q in ps {
+        if k.o.chatty { k.tell("Checking patch ${q.title()}...") }
+        let notes: Vec<str> = []
+        let r = try k.check(q, d, f, mut v, mut notes)
+        for x in notes { k.tell(x) }
+        if r is .Err(e) {
+            if e.msg.starts_with("unsupported:") { fail e.clone() }
+            k.wrong(e.msg)
+            ok = false
+            if e.msg.starts_with("invalid path") { return .Broken }
+            continue
+        }
+        done.push(q.clone())
+    }
+    if !ok && !k.o.reject { return .Failed }
+    if !act || k.refused() { return .Done }
+    let paths: Vec<Vec<u8>> = []
+    for q in done {
+        if q.old_name is .Some(x) { paths.push(x.clone()) }
+        if q.new_name is .Some(x) { paths.push(x.clone()) }
+    }
+    paths.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) }
+    let gone: Vec<Vec<u8>> = []
+    let files: Vec<Vec<u8>> = []
+    for i in 0..paths.len() {
+        if i > 0 { if paths[i].eq(paths[i - 1]) { continue } }
+        match k.out.get_view(paths[i]) { .Some(a) => match a { .Gone => gone.push(paths[i].clone()), .File { .. } => files.push(paths[i].clone()) }, .None => {} }
+    }
+    if !k.o.cached { k.write_files(gone, files, f, mut v)? }
+    // What was learned about folders and attributes may be wrong now.
+    let fresh = bgit.write.Worktree.new(k.w.top, k.repo, k.w.set.clone())
+    fresh.stay = k.w.stay.clone()
+    fresh.notes = k.w.notes.clone()
+    k.w = fresh
+    if !k.write_rejects()? { ok = false }
+    if k.o.index {
+        for x in gone { let _ = k.ix.remove(x) }
+        for x in files {
+            if k.stuck.any({ y => y.path.eq(x) }) { continue }
+            if !k.o.cached { bgit.write.update_path(mut k.w, mut k.ix, mut k.s, f, mut v, x, true, false, false)?; continue }
+            if k.out.get_view(x) is .Some(a) { if a is .File { mode, d } { let id = k.s.write(f, bgit.BLOB, d)?; bgit.write.update_entry(mut k.ix, x, mode, id, true, false)? } }
+        }
+        for y in k.stuck.clone() {
+            let _ = k.ix.remove(y.path)
+            let ids: Vec<Option<[u8; 20]>> = [y.base, .Some(y.ours), .Some(y.theirs)]
+            for n in 0..3 { if ids[n] is .Some(id) { let e = bgit.write.Entry.new(y.mode, id, bgit.write.NO_STAT); e.stage = (n + 1).to_u8(); let _ = k.ix.put(y.path, e, true, true) } }
+        }
+    }
+    if k.stuck.len() > 0 {
+        k.conflicts = true
+        k.stuck.sort_by { (a: Stuck, b: Stuck) -> std.Ordering => std.bytes.cmp(a.path, b.path) }
+        for y in k.stuck.clone() { k.tell("U ${bgit.text(y.path)}") }
+        return .Stuck
+    }
+    if ok { .Done } else { .Failed }
+}
+
+/// The file as it is before the patches: mode and content as git stores it. `None` if there is none.
+priv fn Desk.first(mut k: Desk, n: [u8], f: bgit.Files, mut v: bgit.attr.Converter, crlf: bool) -> Option<(u32, Vec<u8>)> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let there: Option<(u32, Vec<u8>)> = .None
+    let full = bgit.join(k.w.top, n)
+    let (at, hit): (u64, bool) = if k.o.index { k.ix.find(n, 0) } else { (0, false) }
+    if !k.o.cached {
+        // A file that is only in the index is checked out first.
+        if hit && bgit.lstat(full).is_none() { let e = k.ix.entries[at]; if e.mode & bgit.FMT != 0o160000 { let d = k.s.read(f, e.id, bgit.BLOB)?; k.put_file(n, e.mode, d, f, mut v)? } }
+        if bgit.lstat(full) is .Some(m) {
+            let kind = m.mode & bgit.FMT
+            if kind == bgit.LNK { there = .Some((bgit.LNK, bgit.read_link_at(full) catch { e => fail bgit.fault_io("cannot read", n, e) })) }
+            else if kind == bgit.REG {
+                let raw = bgit.read_file(full) catch { e => fail bgit.fault_io("cannot read", n, e) }
+                let d = if k.outside { raw.clone() } else { bgit.write.converted(mut k.w, k.ix, mut k.s, f, mut v, n, raw, false)? }
+                // Where the patch itself speaks of CR LF, they stay.
+                if crlf && !d.eq(raw) { if without_cr(raw).eq(d) { d = raw } }
+                there = .Some((if m.mode & 0o100 != 0 { 0o100755 } else { 0o100644 }, d))
+            } else { there = .Some((m.mode, [])) }
+        }
+    }
+    if !k.o.index { return there }
+    if !hit { return .None }
+    let e = k.ix.entries[at]
+    if e.mode & bgit.FMT == 0o160000 { fail bgit.fault("unsupported: a patch to the submodule ${bgit.text(n)}") }
+    if k.o.cached || there.is_none() { return .Some((e.mode, k.s.read(f, e.id, bgit.BLOB)?)) }
+    if there is .Some(x) { if !k.w.set.file_mode && x.0 & bgit.FMT == bgit.REG { there = .Some((e.mode, x.1.clone())) } }
+    if there is .Some(x) { if e.ita || !bgit.object_id(bgit.BLOB, x.1)?.eq(e.id) || x.0 != e.mode { fail bgit.fault("${bgit.text(n)}: does not match index") } }
+    there
+}
+priv fn without_cr(d: [u8]) -> Vec<u8> { let v: Vec<u8> = []; for i in 0..d.len() { if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { continue }; v.push(d[i]) }; v }
+
+/// Whether a folder of `n` is a link, now or after an earlier patch: writing there would leave the worktree.
+priv fn Desk.beyond_link(k: Desk, n: [u8]) -> bool needs { std.os.Libc } {
+    for i in 0..n.len() {
+        if n[i] != '/' { continue }
+        let dir = n[0..i]
+        match k.now.get_view(dir.to_vec()) {
+            .Some(a) => { if a is .File { mode, .. } { if mode & bgit.FMT == bgit.LNK { return true } } },
+            .None => {
+                if k.o.index { let (j, hit) = k.ix.find(dir, 0); if hit { if k.ix.entries[j].mode & bgit.FMT == bgit.LNK { return true } } }
+                if !k.o.cached { if bgit.lstat(bgit.join(k.w.top, dir)) is .Some(m) { if m.mode & bgit.FMT == bgit.LNK { return true } } }
+            },
+        }
+    }
+    false
+}
+
+/// What there is under the old name of a patch: nothing, nothing any more because of an earlier patch, or a file, link or folder.
+priv enum Found { Nothing, Taken, There { mode: u32, d: Vec<u8> } }
+/// What there is under the name that a patch wants to use. `Announced` is in the index with `add -N` only.
+@derive(Copy, Eq)
+priv enum Room { Free, Listed, Announced, OnDisk }
+/// All that has to be known to judge a patch. The first two of the links say that a folder of the name is one; `odd` is a name that no file may have.
+priv struct Facts { old: Found, room: Room, old_by_link: bool, new_by_link: bool, odd: Option<Vec<u8>> }
+/// What a patch turns out to be: whether it makes a file, from which file it starts, and the modes before and after.
+priv struct Shape { makes: bool, from: Option<Vec<u8>>, before: u32, after: u32 }
+
+priv fn Desk.found(mut k: Desk, q: Patch, n: Vec<u8>, f: bgit.Files, mut v: bgit.attr.Converter) -> Found needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    // What moves or is copied is the file as it was before all patches, so that two files can change places.
+    if !q.renames && !q.copies { if k.now.get_view(n) is .Some(a) { return match a { .Gone => .Taken, .File { mode, d } => .There { mode, d: d.clone() } } } }
+    match k.first(n, f, mut v, q.crlf)? { .Some(x) => Found.There { mode: x.0, d: x.1.clone() }, .None => .Nothing }
+}
+priv fn Desk.room(k: Desk, n: Vec<u8>, by_link: bool) -> Room needs { std.os.Libc } {
+    // What a patch of the same input takes away makes room, even if it comes later.
+    if k.doomed.contains(n) { return .Free }
+    if k.o.index { let (i, hit) = k.ix.find(n, 0); if hit { if !k.ix.entries[i].ita { return .Listed }; if !k.o.cached { return .Announced } } }
+    if k.o.cached || by_link { return .Free }
+    match bgit.lstat(bgit.join(k.w.top, n)) { .Some(m) => if m.mode & bgit.FMT == bgit.DIR { .Free } else { .OnDisk }, .None => .Free }
+}
+/// Learns what there is, without a verdict. Only a file that is not as the index has it ends this at once.
+priv fn Desk.facts(mut k: Desk, q: Patch, f: bgit.Files, mut v: bgit.attr.Converter) -> Facts needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let x = Facts { old: .Nothing, room: .Free, old_by_link: false, new_by_link: false, odd: .None }
+    if q.old_name is .Some(n) {
+        x.old = k.found(q, n.clone(), f, mut v)?
+        x.old_by_link = (q.renames || q.copies || !k.now.contains(n.clone())) && k.beyond_link(n)
+    }
+    if q.new_name is .Some(n) {
+        x.new_by_link = k.beyond_link(n)
+        if q.old_name != q.new_name { x.room = k.room(n.clone(), x.new_by_link) }
+    }
+    if !k.o.unsafe_paths { for n in [q.old_name.clone(), q.new_name.clone()] { if n is .Some(y) { if x.odd.is_none() && !bgit.write.path_ok(y, bgit.REG) { x.odd = .Some(y.clone()) } } } }
+    x
+}
+priv fn Shape.of(q: Patch, x: Facts) -> Shape {
+    // A patch that does not say so makes a file where there is none.
+    let makes = q.old_name.is_none() || (q.creates is .Unknown && x.old is .Nothing)
+    if makes { return Shape { makes, from: .None, before: 0, after: if q.new_mode != 0 { q.new_mode } else { 0o100644 } } }
+    let has = match x.old { .There { mode, .. } => mode, _ => 0u32 }
+    Shape { makes, from: q.old_name.clone(), before: if q.old_mode != 0 { q.old_mode } else { has }, after: if q.new_mode != 0 { q.new_mode } else { has } }
+}
+priv fn other_type(a: u32, b: u32) -> bool { a & bgit.FMT != b & bgit.FMT }
+/// The first thing that speaks against the patch: what the old name has, whether the new one is free, the modes, and then the places.
+priv fn Desk.objection(k: Desk, q: Patch, x: Facts, s: Shape) -> Option<str> {
+    if s.from is .Some(n) {
+        let shown = bgit.text(n)
+        match x.old {
+            .Taken => return .Some("path $shown has been renamed/deleted"),
+            .Nothing => return .Some(if k.o.index { "$shown: does not exist in index" } else { "$shown: No such file or directory" }),
+            .There { mode, .. } => { if other_type(s.before, mode) { return .Some("$shown: wrong type") } },
+        }
+    }
+    if q.new_name is .Some(n) {
+        let shown = bgit.text(n)
+        if !k.o.three_way {
+            match x.room {
+                .Listed => return .Some("$shown: already exists in index"),
+                .Announced => return .Some("$shown: does not match index"),
+                .OnDisk => return .Some("$shown: already exists in working directory"),
+                .Free => {},
+            }
+        }
+        if s.from is .Some(old) { if other_type(s.before, s.after) { return .Some("new mode (${octal(s.after)}) of $shown does not match old mode (${octal(s.before)})${if old.eq(n) { "" } else { " of ${bgit.text(old)}" }}") } }
+    }
+    if x.odd is .Some(n) { return .Some("invalid path '${bgit.text(n)}'") }
+    if x.new_by_link { return .Some("affected file '${bgit.text(name_of(q))}' is beyond a symbolic link") }
+    if s.from is .Some(n) { if x.old_by_link { return .Some("reading from '${bgit.text(n)}' beyond a symbolic link\n${bgit.text(n)}: patch does not apply") } }
+    .None
+}
+
+/// Whether the patch fits what the ones before it have left, and what comes out: puts that into `now` and `out`.
+priv fn Desk.check(mut k: Desk, q: Patch, d: [u8], f: bgit.Files, mut v: bgit.attr.Converter, mut notes: Vec<str>) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let name = bgit.text((if q.old_name.is_some() { q.old_name.clone() } else { q.new_name.clone() }) ?? [])
+    let x = k.facts(q, f, mut v)?
+    let s = Shape.of(q, x)
+    if x.old is .There { mode, .. } { if mode != s.before && mode & bgit.FMT == s.before & bgit.FMT { notes.push("warning: $name has type ${octal(mode)}, expected ${octal(s.before)}") } }
+    if k.objection(q, x, s) is .Some(why) { fail bgit.fault(why) }
+    let clash = x.room != .Free
+    let text: Vec<u8> = match x.old { .There { d, .. } => d.clone(), _ => [] }
+    let merged: Option<Vec<u8>> = .None
+    if k.o.three_way {
+        merged = k.merge(q, s, text, d, f, mut v, name, clash, mut notes)?
+        if merged.is_none() && !clash { notes.push("Falling back to direct application...") }
+        if merged.is_none() && clash { fail bgit.fault("$name: patch does not apply") }
+    }
+    let lost: Vec<u64> = []
+    let out: Vec<u8> = match merged { .Some(x) => x.clone(), .None => k.fitted(q, text, d, f, name, k.o.reject, mut lost, mut notes)? }
+    if q.deletes is .Yes && out.len() > 0 { fail bgit.fault("removal patch leaves file contents\n$name: patch does not apply") }
+    let title = q.title()
+    k.left.push(Left { name: name_of(q), title, deletes: q.new_name.is_none(), all: q.hunks.len(), lost: lost.clone(), texts: [d[q.hunks[i].from..q.hunks[i].to].to_vec() for i in lost] })
+    if q.new_name is .Some(n) {
+        let mode: u32 = if s.after & bgit.FMT == bgit.REG { if s.after & 0o100 != 0 { 0o100755 } else { 0o100644 } } else { s.after }
+        k.now.insert(n.clone(), After.File { mode, d: out.clone() })
+        k.out.insert(n.clone(), After.File { mode, d: out })
+    }
+    if !q.copies { if s.from is .Some(n) {
+        // All removals happen before anything is written: a file that another patch puts there stays.
+        if k.out.get_view(n.clone()).is_none() { k.out.insert(n.clone(), After.Gone) }
+        if q.new_name != .Some(n.clone()) { k.now.insert(n.clone(), After.Gone) }
+    } }
+}
+/// The content `text` with the patch in it. `some`: hunks may be left out, which `lost` then has.
+priv fn Desk.fitted(mut k: Desk, q: Patch, text: [u8], d: [u8], f: bgit.Files, name: str, some: bool, mut lost: Vec<u64>, mut notes: Vec<str>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if q.binary {
+        let known: Option<Vec<u8>> = .None
+        if q.new_id.len() == 40 && !k.outside { let id = bgit.parse_id(q.new_id, 0) catch { _ => bgit.refs.ZERO }; if k.s.has(f, id) { known = .Some(k.s.read(f, id, bgit.BLOB)?) } }
+        return fit_binary(text, q, name, known) catch { e => fail bgit.fault("${e.msg}\n$name: patch does not apply") }
+    }
+    let r = fit(text, d, q, k.o.fit, name, some, mut notes)
+    k.mended += r.mended
+    if r.lost.len() > 0 && !some { fail bgit.fault("$name: patch does not apply") }
+    if k.o.blanks != .Ignore { for row in r.ends { for x in k.blank_end(row) { notes.push(x.clone()) } } }
+    lost = r.lost.clone()
+    r.text
+}
+priv fn Desk.blank_end(mut k: Desk, row: u64) -> Vec<str> {
+    k.errors += 1
+    if k.errors > 5 && !k.o.all_blanks { [] } else { ["${k.source}:$row: new blank line at EOF.", "+"] }
+}
+
+/// Whether the patch has two sides that can be merged. A file that goes has none, nor has a commit of another repository, nor a file that only
+/// moves, nor a new one with nothing in its way.
+priv fn Shape.mergeable(s: Shape, q: Patch, clash: bool) -> bool {
+    if q.deletes is .Yes || s.before & bgit.FMT == 0o160000 || s.after & bgit.FMT == 0o160000 { return false }
+    if s.makes { clash } else { !q.renames || q.added + q.removed > 0 }
+}
+/// The content after a merge of the patch with what is there. `None` if that is not possible; then the patch may still fit as it is.
+priv fn Desk.merge(mut k: Desk, q: Patch, s: Shape, text: [u8], d: [u8], f: bgit.Files, mut v: bgit.attr.Converter, name: str, clash: bool, mut notes: Vec<str>) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    if !s.mergeable(q, clash) { return .None }
+    let creates = s.makes
+    let base: Vec<u8> = []
+    if !creates {
+        let blob: Option<Vec<u8>> = match k.blob_named(f, q.old_id) { .Some(id) => (try k.s.read(f, id, bgit.BLOB)).ok(), .None => .None }
+        let .Some(b) = blob else { notes.push("error: repository lacks the necessary blob to perform 3-way merge."); return .None }
+        base = b.clone()
+    }
+    if clash { notes.push("Performing three-way merge...") }
+    let lost: Vec<u64> = []
+    let theirs = k.fitted(q, base, d, f, name, false, mut lost, mut notes) catch { e => { for l in e.msg.split("\n") { if !l.ends_with(": patch does not apply") { notes.push("error: $l") } }; return .None } }
+    let ours = text.to_vec()
+    let to = name_of(q)
+    if clash && creates {
+        let .Some(x) = k.first(to, f, mut v, q.crlf) catch { e => { for l in e.msg.split("\n") { notes.push("error: $l") }; .None } } else { if !k.ix.find(to, 0).1 { notes.push("error: ${bgit.text(to)}: does not exist in index") }; notes.push("error: cannot read the current contents of '${bgit.text(to)}'"); return .None }
+        ours = x.1.clone()
+    }
+    let a = k.s.write(f, bgit.BLOB, base)?
+    let b = k.s.write(f, bgit.BLOB, ours)?
+    let c = k.s.write(f, bgit.BLOB, theirs)?
+    if a == b { notes.push("Applied patch to '${bgit.text(to)}' cleanly."); return .Some(theirs) }
+    if a == c || b == c { notes.push("Applied patch to '${bgit.text(to)}' cleanly."); return .Some(ours) }
+    let (out, whole) = k.join(f, to, base, ours, theirs, mut notes)?
+    if whole { notes.push("Applied patch to '${bgit.text(to)}' cleanly.") } else {
+        k.stuck.push(Stuck { path: to.clone(), mode: if s.after & 0o100 != 0 { 0o100755 } else { 0o100644 }, base: if creates { .None } else { .Some(a) }, ours: b, theirs: c })
+        notes.push("Applied patch to '${bgit.text(to)}' with conflicts.")
+    }
+    .Some(out)
+}
+
+/// The blob whose name starts with `name`.
+priv fn Desk.blob_named(mut k: Desk, f: bgit.Files, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } {
+    if name.len() == 0 { return .None }
+    let .Some(g) = std.mem.take(mut k.g) else { return .None }
+    let r = try { let id = g.resolve(f, name)?; if g.kind(f, id)? != bgit.BLOB { fail bgit.fault("no blob") }; id }
+    k.g = .Some(move g)
+    r.ok()
+}
+/// Merges the content of one file by the rules of its attributes; whether that left no conflicts.
+priv fn Desk.join(mut k: Desk, f: bgit.Files, path: [u8], base: Vec<u8>, ours: Vec<u8>, theirs: Vec<u8>, mut notes: Vec<str>) -> (Vec<u8>, bool) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let m = bgit.merge.Merger.new(bgit.merge.TreeOptions.of_repo(k.repo, k.cfg, .None)?, k.repo)
+    let .Some(g) = std.mem.take(mut k.g) else { return (ours.clone(), false) }
+    let got = try m.o.rules.of(mut g, f, path, false)
+    k.g = .Some(move g)
+    let (how, size) = got?
+    if how is .Own(i) {
+        let line = m.o.rules.line(i)?
+        let r = m.run_driver(line, path, [base.clone(), ours.clone(), theirs.clone()], size)?
+        for x in std.mem.take(mut m.said) { if x.1.len() > 0 { notes.push(bgit.text(if x.1[x.1.len() - 1] == '\n' { x.1[0..x.1.len() - 1] } else { x.1[0..x.1.len()] })) } }
+        return r
+    }
+    if how == .Binary || bgit.diff.is_binary(base) || bgit.diff.is_binary(ours) || bgit.diff.is_binary(theirs) {
+        notes.push("warning: Cannot merge binary files: ${bgit.text(path)} (ours vs. theirs)")
+        return (ours.clone(), false)
+    }
+    let out: Vec<u8> = []
+    let o = bgit.merge.FileOptions { style: m.o.style, favor: if how == .Union { .Union } else { .None }, level: 2, marker: size, names: [b"ours".to_vec(), b"base".to_vec(), b"theirs".to_vec()] }
+    let by = bgit.merge.FileMerger.new(.Myers)
+    let n = by.merge(base, ours, theirs, o, mut out)?
+    (out, n == 0)
+}
+
+/// The index of only the files that `ps` were made from, as far as the repository has them: a base for merging the whole. Fails where it lacks one.
+pub fn Desk.ancestor(mut k: Desk, ps: [Patch], f: bgit.Files) -> bgit.write.Index needs { std.os.Libc } fails { bgit.Fault } {
+    let out = bgit.write.Index.new(2)
+    for q in ps {
+        if q.creates is .Yes { continue }
+        let n = (if q.old_name.is_some() { q.old_name.clone() } else { q.new_name.clone() }) ?? []
+        if q.old_mode & bgit.FMT == 0o160000 { fail bgit.fault("unsupported: a patch to the submodule ${bgit.text(n)}") }
+        let id = k.blob_named(f, q.old_id)
+        if id.is_none() {
+            if q.added > 0 || q.removed > 0 || q.binary { fail bgit.fault("sha1 information is lacking or useless (${bgit.text(n)}).") }
+            // Only the mode or the name changes: the current content will do.
+            let (i, hit) = k.ix.find(n, 0)
+            if !hit { fail bgit.fault("mode change for ${bgit.text(n)}, which is not in current HEAD") }
+            id = .Some(k.ix.entries[i].id)
+        }
+        let mode = if q.old_mode != 0 { q.old_mode } else { 0o100644 }
+        if id is .Some(x) { let _ = out.put(n, bgit.write.Entry.new(mode, x, bgit.write.NO_STAT), true, true) }
+    }
+    out
+}
+
+priv fn Desk.gone_by_patch(k: Desk, n: Vec<u8>) -> bool { match k.now.get_view(n) { .Some(a) => a is .Gone, .None => false } }
+pub fn octal(m: u32) -> str { let s = ""; let x = m; loop { s = "${x & 7}$s"; x >>= 3; if x == 0 { return s } } }
+
+/// Leaves the hunks that didn't fit beside their files. Whether there were none.
+priv fn Desk.write_rejects(mut k: Desk) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let ok = true
+    for l in std.mem.take(mut k.left) {
+        if l.lost.len() == 0 { if k.o.chatty { k.tell("Applied patch ${l.title} cleanly.") }; continue }
+        ok = false
+        let n = l.lost.len()
+        k.tell("Applying patch ${l.title} with $n reject${if n == 1 { "" } else { "s" }}...")
+        let v = b"diff a/".to_vec()
+        v.push_bytes(l.name)
+        v.push_bytes(b" b/")
+        v.push_bytes(l.name)
+        v.push_bytes(b"\t(rejected hunks)\n")
+        for i in 0..l.all { if l.lost.any({ x => x == i }) { k.tell("Rejected hunk #${i + 1}.") } else { k.tell("Hunk #${i + 1} applied cleanly.") } }
+        for x in l.texts { v.push_bytes(x); if x.len() > 0 && x[x.len() - 1] != '\n' { v.push('\n') } }
+        let p = bgit.join(k.w.top, l.name)
+        p.push_bytes(b".rej")
+        std.os.unlink_bytes_quiet(p)
+        new_file(p, 0o666, v)?
+    }
+    ok
+}
+priv fn new_file(p: [u8], mode: u32, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, mode)?) } catch { e => .Err(e.code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("unable to write file '${bgit.text(p)}': errno $code") }
+    let done = try bgit.write_fd(fd, d)
+    std.os.close_quiet(move fd)
+    if done is .Err(e) { fail bgit.fault_io("unable to write file", p, e) }
+}
+
+/// Removes first, so that a folder can take the place of a file and the other way round.
+priv fn Desk.write_files(mut k: Desk, gone: [Vec<u8>], files: [Vec<u8>], f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    bgit.write.delete_files(mut k.w, gone)?
+    for n in files {
+        let x: Option<(u32, Vec<u8>)> = match k.out.get_view(n) { .Some(a) => match a { .File { mode, d } => .Some((mode, d.clone())), .Gone => .None }, .None => .None }
+        if x is .Some(y) { k.put_file(n, y.0, y.1, f, mut v)? }
+    }
+}
+priv fn Desk.put_file(mut k: Desk, n: [u8], mode: u32, d: [u8], f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let full = bgit.join(k.w.top, n)
+    bgit.make_dirs(bgit.parent(full))?
+    std.os.unlink_bytes_quiet(full)
+    if mode & bgit.FMT == bgit.LNK {
+        let to = std.bytes.to_str(d) catch { _ => fail bgit.fault("unsupported: a link whose target is not UTF-8") }
+        let base = std.bytes.to_str(n[bgit.attr.base_at(n)..n.len()]) catch { _ => fail bgit.fault("unsupported: a link whose name is not UTF-8") }
+        let dir = std.os.DirFd.open_dir_bytes(bgit.parent(full)) catch { e => fail bgit.fault_io("cannot open", n, e) }
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.borrow_dir().symlinkat(to, base) catch { e => fail bgit.fault_io("cannot create link", n, e) }
+        return
+    }
+    let raw = d.to_vec()
+    if !k.outside {
+        let at = bgit.write.attributes_of(mut k.w, k.ix, mut k.s, f, n)
+        let conv = at.conv(n, k.w.set.convert.ends)
+        raw = v.to_worktree(conv, n, raw, bgit.attr.Origin {})?
+    }
+    new_file(full, if mode & 0o100 != 0 { 0o777 } else { 0o666 }, raw)?
+}

@@ -1,0 +1,298 @@
+/// Files of the worktree next to the index: what changed, and how content gets into the object store.
+namespace bgit.write
+
+/// The configuration that matters here; the caller reads it. `convert` is what it says about line ends and filters, `fold` is
+/// `core.ignoreCase`. `attributes` and `excludes` are the files of `core.attributesFile` and `core.excludesFile`; `system_attributes`
+/// is the one of the installation.
+pub struct Settings {
+    pub file_mode: bool = true, pub symlinks: bool = true, pub trust_ctime: bool = true, pub check_stat: bool = true
+    pub convert: bgit.attr.Options = bgit.attr.Options {}, pub fold: bool = false, pub attributes: Option<Vec<u8>> = .None, pub excludes: Option<Vec<u8>> = .None
+    pub system_attributes: Option<Vec<u8>> = .None
+    pub index_version: u32 = 2, pub skip_hash: bool = false
+}
+
+/// What the filter made of the file at `path`; `strict` if it was to be written.
+priv struct AfterFilter { path: Vec<u8>, d: Vec<u8>, strict: bool }
+
+/// A worktree. `stay` is the folder the user is in, which is not removed when it gets empty; `real` remembers which folders are folders
+/// and not links. `notes` collects warnings and errors about conversions that did not stop the work, for the caller to show.
+///
+/// Reading a file never runs a program: where a filter has to, `asks` gets the path, and who has a `Converter` fills `cleaned`.
+pub struct Worktree {
+    pub top: Vec<u8>, pub git_dir: Vec<u8>, pub common: Vec<u8>, pub set: Settings, real: Map<Vec<u8>, bool>, attrs: Option<bgit.attr.Attributes>
+    asks: Option<Vec<u8>>, cleaned: Option<AfterFilter>, names: Option<Names>, pub notes: Vec<str>, pub stay: Vec<u8>
+    /// Whether the caller of `rm` looks after submodules itself.
+    pub links: bool = false
+    /// Whether line ends are converted without regard to what the index has, as `add --renormalize` does it.
+    pub renormal: bool = false
+}
+
+pub fn Worktree.new(top: [u8], r: bgit.Repo, move set: Settings) -> Worktree {
+    set.convert.top = top.to_vec()
+    Worktree { top: top.to_vec(), git_dir: r.git_dir.clone(), common: r.common.clone(), set, real: Map.new(), attrs: .None, asks: .None, cleaned: .None, names: .None, notes: [], stay: [] }
+}
+
+priv fn full(w: Worktree, path: [u8]) -> Vec<u8> { if path.len() == 0 { w.top.clone() } else { bgit.join(w.top, path) } }
+
+priv fn folder_of(p: [u8]) -> [u8] from { p } { match std.bytes.rfind_byte(p, '/') { .Some(i) => p[0..i], .None => p[0..0] } }
+
+/// Whether `dir` and all folders above it, up to the top, are folders and not links.
+priv fn is_real(mut w: Worktree, dir: [u8]) -> bool needs { std.os.Libc } {
+    if dir.len() == 0 { return true }
+    let k = dir.to_vec()
+    if w.real.lookup(k) is .Some(b) { return b }
+    let ok = is_real(mut w, folder_of(dir))
+    if ok { ok = match bgit.lstat(full(w, dir)) { .Some(m) => m.mode & bgit.FMT == bgit.DIR, .None => false } }
+    w.real.insert(k, ok)
+    ok
+}
+
+/// The file at `path` as `lstat` sees it, `None` also when a folder above it is a link.
+priv fn see(mut w: Worktree, path: [u8]) -> Option<Seen> needs { std.os.Libc } fails { bgit.Fault } {
+    if !is_real(mut w, folder_of(path)) { return .None }
+    look(full(w, path))?
+}
+
+// ---- comparing with the index ----
+
+/// What the stat data say about an entry and its file. `Stale`: they are not those of the index, so the content decides, and an equal
+/// one deserves new stat data. `Young`: they are, but the file was written in the second of the index or later, so that a further change
+/// need not show in them; the content decides, too.
+@derive(Copy, Eq)
+priv enum Verdict { Same, Changed, Stale, Young }
+
+/// Whether a file of this mode can be what the entry stands for. Where links can't be made, a plain file takes their place.
+priv fn fits_kind(set: Settings, e: Entry, mode: u32) -> bool {
+    let kind = mode & bgit.FMT
+    if e.mode == GITLINK { return kind == bgit.DIR }
+    if e.mode & bgit.FMT == bgit.LNK { return kind == bgit.LNK || (kind == bgit.REG && !set.symlinks) }
+    kind == bgit.REG && e.mode & bgit.FMT == bgit.REG && (!set.file_mode || (mode ^ e.mode) & 0o100 == 0)
+}
+
+/// Whether nobody has touched the file since, going by times, owner and inode. Like the program git, this takes whole seconds only, and
+/// none of the change time under `core.checkStat=minimal`.
+priv fn untouched(set: Settings, was: Stat, now: Stat) -> bool {
+    if was.mtime != now.mtime { return false }
+    if !set.check_stat { return true }
+    was.ino == now.ino && was.uid == now.uid && was.gid == now.gid && (was.ctime == now.ctime || !set.trust_ctime)
+}
+
+/// Compares without reading the file, and without regard to the flags of the entry.
+priv fn by_stat(w: Worktree, ix: Index, e: Entry, path: [u8], m: Seen) -> Verdict needs { std.os.Libc } {
+    if !fits_kind(w.set, e, m.mode) { return .Changed }
+    // The stat data of a folder say nothing about the submodule in it.
+    if e.mode == GITLINK { return if (sub_head(w, path) ?? e.id) == e.id { .Same } else { .Changed } }
+    // Size 0 also marks an entry that was too young when the index was written (see `mark_young`); only for the empty blob it is a size.
+    if e.st.size == 0 && e.id != EMPTY_BLOB { return .Stale }
+    if e.st.size != m.st.size { return .Changed }
+    if !untouched(w.set, e.st, m.st) { return .Stale }
+    if ix.time != 0 && m.st.mtime >= ix.time { .Young } else { .Same }
+}
+/// The same with the flags: an entry that is assumed to be unchanged, or whose file is not wanted, is; one that only announces a file is not.
+priv fn verdict(w: Worktree, ix: Index, e: Entry, path: [u8], m: Seen) -> Verdict needs { std.os.Libc } {
+    if e.valid || e.skip { .Same } else if e.ita { .Changed } else { by_stat(w, ix, e, path, m) }
+}
+
+/// The commit that the repository in folder `path` has checked out.
+priv fn sub_head(w: Worktree, path: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } {
+    let .Some(g) = bgit.git_dir_of(full(w, path)) else { return .None }
+    let r = bgit.Repo { common: bgit.common_dir(g), git_dir: g, workdir: .None }
+    r.resolve(b"HEAD") catch { _ => .None }
+}
+
+
+/// Whether the content differs from the entry; what cannot be read, or not without a filter, does. `asks` then has the path for the filter.
+priv fn other_content(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, e: Entry, path: [u8], m: Seen) -> bool needs { std.os.Libc } {
+    let d = content_of(mut w, ix, mut s, f, path, m, false) catch { _ => return true }
+    let id = bgit.object_id(bgit.BLOB, d) catch { _ => return true }
+    id != e.id
+}
+/// Whether the file is not what the index has.
+priv fn is_modified(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, e: Entry, path: [u8], m: Seen) -> bool needs { std.os.Libc } {
+    match verdict(w, ix, e, path, m) { .Same => false, .Changed => true, .Stale | .Young => other_content(mut w, ix, mut s, f, e, path, m) }
+}
+/// Whether the entry can stay as it is, with its stat data.
+priv fn is_current(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, e: Entry, path: [u8], m: Seen) -> bool needs { std.os.Libc } {
+    match verdict(w, ix, e, path, m) { .Same => true, .Changed | .Stale => false, .Young => !other_content(mut w, ix, mut s, f, e, path, m) }
+}
+
+/// Before the index gets a new time: an entry whose file changed so soon after it was read that only the old time of the index gives it away
+/// gets size 0, so that the content is looked at from now on. The flags don't matter, as they can be taken away later.
+priv fn mark_young(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files) needs { std.os.Libc } {
+    if ix.time == 0 { return }
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        // `fresh`: this run has just compared the content, which git does not do twice either.
+        if e.fresh || e.st.mtime < ix.time || e.mode == GITLINK || e.st.size == 0 { continue }
+        let path = ix.path(e).to_vec()
+        let .Some(m) = (see(mut w, path) catch { _ => continue }) else { continue }
+        if by_stat(w, ix, e, path, m) == .Young && other_content(mut w, ix, mut s, f, e, path, m) { ix.entries[i].st.size = 0 }
+    }
+}
+
+/// Brings the stat data of unchanged files up to date, as `git update-index -q --refresh`.
+pub fn Index.refresh_with(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for i in 0..ix.entries.len() { ix.refresh_one(mut w, mut s, f, i)?; if answer(mut w, ix, mut s, f, mut c, .None, false)? { ix.refresh_one(mut w, mut s, f, i)? } }
+}
+/// The same without filters: a file that needs one counts as changed if the time stamps don't say otherwise.
+pub fn Index.refresh(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    for i in 0..ix.entries.len() { ix.refresh_one(mut w, mut s, f, i)? }
+    w.asks = .None
+}
+priv fn Index.refresh_one(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files, i: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    let e = ix.entries[i]
+    if e.stage != 0 || e.valid || e.skip || e.fresh { return }
+    let path = ix.path(e).to_vec()
+    let .Some(m) = see(mut w, path)? else { return }
+    let v = verdict(w, ix, e, path, m)
+    if v == .Changed || (v != .Same && other_content(mut w, ix, mut s, f, e, path, m)) { return }
+    ix.entries[i].fresh = true
+    if v == .Stale { ix.entries[i].st = m.st; ix.changed = true }
+}
+
+/// Whether entry `i` differs from its file, as `git ls-files -m` finds it; `None` if there is no file.
+pub fn Index.differs_now(ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, i: u64) -> Option<bool> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let e = ix.entries[i]
+    let path = ix.path(e).to_vec()
+    let .Some(m) = look(full(w, path))? else { return .None }
+    let r = is_modified(mut w, ix, mut s, f, e, path, m)
+    if answer(mut w, ix, mut s, f, mut c, .None, false)? { r = is_modified(mut w, ix, mut s, f, e, path, m) }
+    .Some(r)
+}
+
+// ---- content ----
+
+/// The attributes of `path`: of the worktree first, and like git from the index where the worktree has no such file.
+pub fn attributes_of(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8]) -> bgit.attr.Attributes needs { std.os.Libc } {
+    let a = std.mem.take(mut w.attrs) ?? bgit.attr.Attributes.new(w.common, w.set.system_attributes, w.set.attributes, w.set.fold)
+    while a.missing(path) is .Some(p) {
+        let text: Option<Vec<u8>> = .None
+        if is_real(mut w, folder_of(p)) { text = try { Option.Some(plain_file(full(w, p))?) } catch { _ => Option.None } }
+        if text is .None {
+            let (i, hit) = ix.find(p, 0)
+            if hit && ix.entries[i].mode & bgit.FMT == bgit.REG { text = try { Option.Some(s.read(f, ix.entries[i].id, bgit.BLOB)?) } catch { _ => Option.None } }
+        }
+        a.put(p, text)
+    }
+    a
+}
+/// Gives back what `attributes_of` lent, so that no file is read twice.
+pub fn keep_attributes(mut w: Worktree, move a: bgit.attr.Attributes) { w.attrs = .Some(a) }
+priv fn conv_of(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8]) -> bgit.attr.Conv needs { std.os.Libc } {
+    let a = attributes_of(mut w, ix, mut s, f, path)
+    let c = a.conv(path, w.set.convert.ends)
+    w.attrs = .Some(a)
+    c
+}
+
+/// Whether the blob that the index has for `path` speaks against taking out CRs.
+priv fn keeps_crlf(ix: Index, mut s: Store, f: bgit.Files, path: [u8]) -> bool needs { std.os.Libc } {
+    let (i, hit) = ix.find(path, 0)
+    if !hit { let (k, ours) = ix.find(path, 2); if !ours { return false }; i = k }
+    let d = s.read(f, ix.entries[i].id, bgit.BLOB) catch { _ => return false }
+    bgit.attr.has_crlf(d)
+}
+
+/// The bytes that git stores for `d`, the content of the file at `path`. `write` is whether an object gets written: then problems of
+/// the encoding are Faults, and `core.safecrlf` counts. Fails with "unsupported:" and sets `asks` where a filter has to run first.
+priv fn to_git(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8], move d: Vec<u8>, write: bool) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let c = conv_of(mut w, ix, mut s, f, path)
+    if c.none() { return d }
+    if c.bad_encoding { fail oops("true/false are no valid working-tree-encodings") }
+    let x = d
+    if w.set.convert.runs(c) {
+        let done = false
+        if w.cleaned is .Some(y) { if std.bytes.eq(y.path, path) && (y.strict || !write) { x = y.d.clone(); done = true } }
+        if !done { w.asks = .Some(path.to_vec()); fail oops("unsupported: filter of ${bgit.text(path)}") }
+    } else {
+        let notes: Vec<str> = []
+        x = bgit.attr.encoding_to_git(c.encoding, path, move x, write, mut notes)?
+        for m in notes { w.notes.push("error: $m") }
+    }
+    let keep = !w.renormal && bgit.attr.wants_old(c.ends, x) && keeps_crlf(ix, mut s, f, path)
+    let notes: Vec<str> = []
+    let y = bgit.attr.ends_to_git(c.ends, path, move x, keep, if write { w.set.convert.safe } else { .No }, mut notes)?
+    for m in notes { w.notes.push("warning: $m") }
+    if c.ident { bgit.attr.ident_to_git(move y) } else { y }
+}
+
+/// After something failed: whether it was for a filter that has run now, so that it is worth another try.
+priv fn answer(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, given: Option<Vec<u8>>, write: bool) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let .Some(path) = std.mem.take(mut w.asks) else { return false }
+    let v = conv_of(mut w, ix, mut s, f, path)
+    let d = match given { .Some(x) => x.clone(), .None => plain_file(full(w, path))? }
+    let x = c.clean(v, path, move d, write)?
+    w.notes.append_move(std.mem.take(mut c.notes))
+    w.cleaned = .Some(AfterFilter { path, d: x, strict: write })
+    true
+}
+
+/// The blob for a file or link.
+priv fn content_of(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8], m: Seen, write: bool) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = full(w, path)
+    if m.mode & bgit.FMT == bgit.LNK { return link_target(p)? }
+    if m.size > MOST { fail oops("unsupported: file above 512 MiB: ${bgit.text(path)}") }
+    to_git(mut w, ix, mut s, f, path, plain_file(p)?, write)?
+}
+
+/// `d` as `git add` would store it for `path`.
+pub fn converted(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, path: [u8], d: [u8], write: bool) -> Vec<u8> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = try to_git(mut w, ix, mut s, f, path, d.to_vec(), write)
+    if r is .Err(e) { if !answer(mut w, ix, mut s, f, mut c, .Some(d.to_vec()), write)? { fail e.clone() } } else { return r? }
+    to_git(mut w, ix, mut s, f, path, d.to_vec(), write)?
+}
+
+/// Fails with "unsupported:" if git would store something other than `d` for the file at `path`. For callers that can't convert yet.
+pub fn check_conversion(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let x = to_git(mut w, ix, mut s, f, path, d.to_vec(), false)?
+    if !std.bytes.eq(x, d) { fail oops("unsupported: conversion of ${bgit.text(path)}") }
+}
+
+// ---- the index file ----
+
+/// The index file while it is locked. Must end in `save` or `abort`.
+pub linear struct Edit { lock: bgit.Lock, pub ix: Index }
+
+/// Reads `<git dir>/index`; a missing one is empty.
+pub fn read_index(git_dir: [u8], version: u32) -> Index needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(git_dir, "index")
+    let .Some(m) = look(p)? else { return Index.new(version) }
+    let .Some(d) = bgit.read_optional(p)? else { return Index.new(version) }
+    if d.len() == 0 { return Index.new(version) }
+    let ix = Index.parse(d)?
+    ix.time = m.st.mtime
+    ix
+}
+
+pub fn Edit.open(git_dir: [u8], version: u32) -> Edit needs { std.os.Libc } fails { bgit.Fault } {
+    let lock = bgit.Lock.take(bgit.join(git_dir, "index"))?
+    let r = try read_index(git_dir, version)
+    match move r { .Ok(ix) => Edit { lock: move lock, ix }, .Err(e) => { bgit.Lock.rollback(move lock); fail e } }
+}
+
+pub fn Edit.abort(move e: Edit) needs { std.os.Libc } {
+    let Edit { lock, .. } = move e
+    bgit.Lock.rollback(move lock)
+}
+
+/// Writes the index if it changed, and lets go of the lock. With a worktree, entries whose file changed so soon after it was added
+/// that time stamps cannot tell are marked with size 0, as git does.
+pub fn Edit.save(move e: Edit, w: Option<Worktree>, skip_hash: bool, mut s: Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let Edit { lock, ix } = move e
+    if !ix.changed { bgit.Lock.rollback(move lock); return }
+    let r = try prepare(mut ix, w, skip_hash, mut s, f)
+    match move r {
+        .Ok(d) => {
+            let x = try lock.write(d)
+            match move x { .Ok(_) => bgit.Lock.commit(move lock)?, .Err(y) => { bgit.Lock.rollback(move lock); fail y } }
+        },
+        .Err(x) => { bgit.Lock.rollback(move lock); fail x },
+    }
+}
+priv fn prepare(mut ix: Index, w: Option<Worktree>, skip_hash: bool, mut s: Store, f: bgit.Files) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if w is .Some(x) { let y = x.clone(); mark_young(mut ix, mut y, mut s, f) }
+    ix.write(skip_hash)?
+}
+
+/// After `refresh`: whether entry `e` was found to differ from its file.
+pub fn Index.is_stale(ix: Index, e: Entry) -> bool { let _ = ix; !e.fresh && !e.valid && !e.skip && e.stage == 0 }

@@ -1,0 +1,71 @@
+/// archive [--format=tar|tgz|tar.gz|zip] [--prefix=P] [-o FILE] [-0..-9] [--mtime=SECONDS] TREE
+namespace bgit.cli
+
+fn archive(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--format: --prefix: -o|--output: -l|--list -v|--verbose --worktree-attributes --remote: --exec: --add-file: --add-virtual-file: --mtime: -0 -1 -2 -3 -4 -5 -6 -7 -8 -9")?
+    if o.has("-l") { c.out.push_str("tar\ntgz\ntar.gz\nzip\n"); return 0 }
+    for x in ["-v", "--worktree-attributes", "--remote", "--exec", "--add-file", "--add-virtual-file"] { if o.has(x) { fail unsupported("archive $x") } }
+    if o.words.len() == 0 { fail bad_usage("archive [<options>] <tree-ish>") }
+    if o.words.len() > 1 { fail unsupported("archive with paths") }
+    let to = o.get("-o")
+    let form = match o.get("--format") { .Some(x) => t(x), .None => {
+        let n = to ?? []
+        if std.bytes.ends_with(n, ".zip") { "zip" } else if std.bytes.ends_with(n, ".tgz") || std.bytes.ends_with(n, ".tar.gz") { "tgz" } else { "tar" }
+    } }
+    if form == "tar.gz" { form = "tgz" }
+    if form != "tar" && form != "tgz" && form != "zip" { fail bgit.fault("Unknown archive format '$form'") }
+    let level: Option<u8> = .None
+    for g in o.got { if g.0.len() == 2 && g.0.byte(1) >= '0' && g.0.byte(1) <= '9' { level = .Some(g.0.byte(1) - '0') } }
+    if form == "tar" && level.is_some() { fail bgit.fault("Argument not supported for format 'tar': -${level ?? 0}") }
+    let p = Place.open(c)?
+    if p.cfg.subsections(b"tar").len() > 0 { fail unsupported("tar.<format>.command") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let id = s.resolve(f, o.words[0]) catch { _ => fail bgit.fault("not a valid object name: ${t(o.words[0])}") }
+    let time = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let at = s.peel(f, id, bgit.COMMIT) catch { _ => .None }
+    if at is .Some(x) { let n = s.commits.find(mut s.odb, f, x, 0)?; s.commits.load(mut s.odb, f, n)?; time = std.num.max<i64>(s.commits.all[n.to_u64()].time, 0).to_u64() }
+    if o.get("--mtime") is .Some(x) { let now = bgit.pretty.now(); time = std.num.max<i64>(bgit.pretty.approxidate(x, now) ?? now, 0).to_u64() }
+    let .Some(tree) = s.peel(f, id, bgit.TREE)? else { fail bgit.fault("not a tree object: ${bgit.hex(id)}") }
+    if p.prefix.len() > 0 { fail unsupported("archive of the current folder only: run it at the top") }
+    let mask: u32 = 0o002
+    if p.cfg.string(b"tar.umask")? is .Some(x) { if x.eq(b"user") { fail unsupported("tar.umask=user") }; let v: u32 = 0; for d in x { if d < '0' || d > '7' { fail bgit.fault("bad tar.umask") }; v = (v << 3) | (d - '0').to_u32() }; mask = v & 0o777 }
+    let east = std.sys.Clock.zone_offset(std.time.Timestamp { ns: time.to_i64() * 1000000000 }) catch { _ => 0 }
+    let a = if form == "zip" { bgit.archive.Form.zip(time, east, level ?? 6) } else { bgit.archive.Form.tar(time, mask) }
+    if at is .Some(x) { a.comment(x) }
+    let user = match p.cfg.path(b"core.attributesfile")? { .Some(x) => Option.Some(x), .None => p.cfg.user_file("attributes") }
+    let rules = bgit.attr.Attributes.new(p.repo.common, .Some(b"/etc/gitattributes".to_vec()), user, false)
+    let conv = bgit.attr.Options.of(p.cfg, b"")?
+    let opt = bgit.archive.Options { prefix: o.get("--prefix") ?? [], ends: conv.ends, drivers: [d.name.clone() for d in conv.drivers], commit: at }
+    let look = bgit.pretty.Look { describes: 1, now: bgit.pretty.now(), map: bgit.pretty.Mailmap.load(p.repo, p.cfg, mut s, f)? }
+    let w = bgit.archive.begin(mut a, mut s, f, move rules, move look, tree, move opt)?
+    let zipped: Option<u8> = if form == "tgz" { .Some(level ?? 6) } else { .None }
+    let .Some(x) = to else {
+        while w.next(mut a, mut s, f)? { if a.take(if zipped.is_some() { MEMBER } else { PIECE }) is .Some(d) { put_piece(mut c, .None, zipped, d)?; flush(mut c)? } }
+        put_piece(mut c, .None, zipped, bgit.archive.Form.finish(move a))?
+        return 0
+    }
+    let q = c.path(x)
+    let new = !bgit.exists(q)
+    let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(q, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666)?) } catch { e => .Err(e.code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("could not create archive file '${t(x)}': errno $code") }
+    let done: Result<u8, bgit.Fault> = try {
+        while w.next(mut a, mut s, f)? { if a.take(if zipped.is_some() { MEMBER } else { PIECE }) is .Some(d) { put_piece(mut c, .Some(fd), zipped, d)? } }
+        put_piece(mut c, .Some(fd), zipped, bgit.archive.Form.finish(move a))?
+        0
+    }
+    std.os.close_quiet(move fd)
+    if done is .Err(e) { if new { std.os.unlink_bytes_quiet(q) }; fail e.clone() }
+    0
+}
+/// So much is gathered before it is written. For tgz it is more, as each piece is packed by itself: a gzip file may consist of several members.
+priv const PIECE: u64 = 1048576
+priv const MEMBER: u64 = 33554432
+/// Writes a piece to the file or, without one, puts it into the output.
+priv fn put_piece(mut c: Cx, to: Option<view std.os.Fd>, zipped: Option<u8>, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let z: Vec<u8> = []
+    if zipped is .Some(level) { let k = std.compress.deflate.CompressScratch.new(); let _ = std.compress.gzip.compress_level_with_scratch_into(d, level, mut k, mut z) }
+    let b: [u8] = if zipped.is_some() { z } else { d }
+    if to is .Some(fd) { bgit.write_fd(fd, b) catch { e => fail bgit.fault("cannot write the archive: errno ${e.code}") } } else { c.out.push_bytes(b) }
+}

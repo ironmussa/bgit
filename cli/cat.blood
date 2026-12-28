@@ -1,0 +1,288 @@
+/// Looking into objects: ls-tree, cat-file.
+namespace bgit.cli
+
+/// A format such as `%(objectname) %x09`, cut into text and names. `what` is the command, for messages; `plain` keeps a `%` that starts nothing.
+priv enum Piece { Text { d: Vec<u8> }, Name { n: str } }
+priv fn pieces(d: [u8], what: str, plain: bool) -> Vec<Piece> fails { bgit.Fault } {
+    let v: Vec<Piece> = []
+    let w: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' { w.push(d[i]); i += 1; continue }
+        i += 1
+        if i < d.len() && d[i] == '%' { w.push('%'); i += 1; continue }
+        if !plain && i < d.len() && d[i] == 'n' { w.push('\n'); i += 1; continue }
+        if !plain && i + 2 < d.len() && d[i] == 'x' { if byte_of(d, i + 1) is .Some(b) { w.push(b); i += 3; continue } }
+        if i >= d.len() || d[i] != '(' {
+            if plain { w.push('%'); continue }
+            fail bgit.fault("bad $what format: element '${t(d[i..d.len()])}' does not start with '('")
+        }
+        let z = std.bytes.find_byte(d, i, d.len(), ')')
+        if z == d.len() { fail bgit.fault(if plain { "format element '${t(d[i..d.len()])}' does not end in ')'" } else { "bad $what format: element '${t(d[i..d.len()])}' does not end in ')'" }) }
+        if w.len() > 0 { v.push(Piece.Text { d: std.mem.take(mut w) }) }
+        v.push(Piece.Name { n: t(d[i + 1..z]) })
+        i = z + 1
+    }
+    if w.len() > 0 { v.push(Piece.Text { d: w }) }
+    v
+}
+
+// ---- ls-tree ----
+
+priv struct Listing { deep: bool, folders: bool, only_folders: bool, zero: bool, numbers: bool, from: Vec<u8>, paths: Vec<Vec<u8>>, form: Vec<Piece>, abbrev: bool, least: Option<u64>, quoted: bool }
+
+/// ls-tree [-d] [-r] [-t] [-l] [-z] [--name-only | --object-only | --format=FORMAT] [--full-name] [--full-tree] [--abbrev[=N]] TREE [PATH...]
+fn ls_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-d -r -t -z -l|--long --name-only|--name-status --object-only --full-name --full-tree --format: --abbrev? --no-abbrev")?
+    o.count(1, std.u64.MAX)?
+    let modes: u64 = 0
+    for x in ["-l", "--name-only", "--object-only"] { if o.has(x) { modes += 1 } }
+    if modes > 1 { fail bad_usage("options cannot be used together") }
+    if o.has("--format") && modes > 0 { fail bad_usage("--format can't be combined with other format-altering options") }
+    let p = Place.open(c)?
+    if o.has("--full-tree") { p.prefix = [] }
+    let words = [x.clone() for x in o.words[1..o.words.len()]]
+    if words.len() == 0 && p.prefix.len() > 0 { words.push(b".".to_vec()) }
+    let specs = p.specs(words, true)?
+    for x in specs.list { if x.exclude || x.glob || x.icase || specs.wants_attributes() { fail bgit.fault("${t(x.given)}: pathspec magic not supported by this command") } }
+    let form = o.get("--format") ?? (if o.has("-l") { b"%(objectmode) %(objecttype) %(objectname) %(objectsize:padded)%x09%(path)".to_vec() } else if o.has("--name-only") { b"%(path)".to_vec() } else if o.has("--object-only") { b"%(objectname)".to_vec() } else { b"%(objectmode) %(objecttype) %(objectname)%x09%(path)".to_vec() })
+    let known = [b"%(objectmode) %(objecttype) %(objectname)%x09%(path)".to_vec(), b"%(objectmode) %(objecttype) %(objectname) %(objectsize:padded)%x09%(path)".to_vec(), b"%(path)".to_vec(), b"%(objectname)".to_vec()]
+    let l = Listing {
+        deep: o.has("-r"), folders: o.has("-t") || (o.has("-d") && o.has("-r")), only_folders: o.has("-d"), zero: o.has("-z"), numbers: p.numbers()?, from: if o.has("--full-name") { [] } else { p.prefix.clone() },
+        paths: [x.text.clone() for x in specs.list], form: pieces(form, "ls-tree", false)?, abbrev: false, least: .None, quoted: !o.has("-z") || !known.any({ x => x.eq(form) }),
+    }
+    for g in o.got { if g.0 == "--abbrev" { l.abbrev = true; l.least = if g.1.len() == 0 { .None } else { .Some(std.num.max<u64>(natural(g.1)?, 4)) } } else if g.0 == "--no-abbrev" { l.abbrev = false } }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let r = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let id = r.resolve(f, p.spec(o.words[0])?) catch { _ => fail bgit.fault("Not a valid object name ${t(o.words[0])}") }
+    let tree: Option<[u8; 20]> = r.peel(f, id, bgit.TREE) catch { _ => .None }
+    let .Some(root) = tree else { fail bgit.fault("not a tree object") }
+    show_tree(mut c.out, l, mut r, f, root, [], 0)?
+    0
+}
+priv fn show_tree(mut out: std.bytes.Bytes, l: Listing, mut r: bgit.rev.Store, f: bgit.Files, id: [u8; 20], base: [u8], depth: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 2048 { fail bgit.fault("folders nest too deeply") }
+    let k = r.load(f, id)?
+    let entries = bgit.write.parse_tree(r.cache.bytes(k).to_vec())?
+    for e in entries {
+        let path = base.to_vec()
+        path.push_bytes(e.name)
+        let kind = bgit.write.kind_for(e.mode)
+        // 0 beside the paths asked for, 1 one of them or below one, 2 above one.
+        let place: u8 = if l.paths.len() == 0 { 1 } else { 0 }
+        for w in l.paths {
+            let n = w.len()
+            if n == 0 { place |= 1; continue }
+            if std.bytes.eq(w, path) || (path.len() > n && std.bytes.starts_with(path, w) && (w[n - 1] == '/' || path[n] == '/')) { place |= 1 }
+            else if n > path.len() && w[path.len()] == '/' && std.bytes.starts_with(w, path) { if kind == bgit.TREE { place |= 2 } else if kind == bgit.COMMIT && n == path.len() + 1 { place |= 1 } }
+        }
+        if place == 0 { continue }
+        let enter = kind == bgit.TREE && (l.deep || place & 2 != 0)
+        let show = if kind == bgit.TREE { !enter || l.folders } else if kind == bgit.BLOB { !l.only_folders } else { true }
+        if show { tree_line(mut out, l, mut r, f, e, kind, path)? }
+        if enter { path.push('/'); show_tree(mut out, l, mut r, f, e.id, path, depth + 1)? }
+    }
+}
+priv fn tree_line(mut out: std.bytes.Bytes, l: Listing, mut r: bgit.rev.Store, f: bgit.Files, e: bgit.write.TreeEntry, kind: u8, path: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    for x in l.form {
+        let n = match x { .Text(d) => { out.push_bytes(d); continue }, .Name(n) => n.clone() }
+        if n == "objectmode" { out.push_str(six(e.mode)) } else if n == "objecttype" { out.push_bytes(bgit.kind_name(kind)) }
+        else if n == "objectname" { out.push_str(if l.abbrev { r.short(f, e.id, l.least)? } else { bgit.hex(e.id) }) }
+        else if n == "objectsize" || n == "objectsize:padded" {
+            let s = if kind == bgit.BLOB { "${size_of(mut r, f, e.id)?}" } else { "-" }
+            if n.len() > 10 { while s.len() < 7 { s = " $s" } }
+            out.push_str(s)
+        } else if n == "path" { let q = relative(l.from, path); if l.quoted { put_name(mut out, q, l.numbers) } else { out.push_bytes(q) } }
+        else { fail bgit.fault("bad ls-tree format: %($n)") }
+    }
+    out.push_byte(if l.zero { 0 } else { '\n' })
+}
+priv fn size_of(mut r: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> u64 needs { std.os.Libc } fails { bgit.Fault } { let h = r.odb.need(f, id, 0)?; r.odb.size(f, mut r.cache, h)? }
+
+// ---- cat-file ----
+
+/// cat-file (-t | -s | -e | -p | TYPE) OBJECT | cat-file --filters [--path=PATH] OBJECT
+/// cat-file (--batch | --batch-check | --batch-command)[=FORMAT] [--batch-all-objects [--unordered]] [--buffer] [-z | -Z] [--filters]
+fn cat_file(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-t -s -e -p --filters --textconv --path: --batch? --batch-check? --batch-command? --batch-all-objects --unordered --buffer -z -Z --follow-symlinks --use-mailmap --mailmap --no-use-mailmap --no-mailmap --allow-unknown-type")?
+    for x in ["--textconv", "--follow-symlinks", "--allow-unknown-type"] { if o.has(x) { fail unsupported("cat-file $x") } }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let r = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let map: Option<bgit.pretty.Mailmap> = .None
+    for g in o.got { if g.0 == "--use-mailmap" || g.0 == "--mailmap" { map = .Some(bgit.pretty.Mailmap.load(p.repo, p.cfg, mut r, f)?) } else if g.0 == "--no-use-mailmap" || g.0 == "--no-mailmap" { map = .None } }
+    let batch = 0u64
+    for x in ["--batch", "--batch-check", "--batch-command"] { if o.has(x) { batch += 1 } }
+    let single: u64 = 0
+    for x in ["-t", "-s", "-e", "-p"] { if o.has(x) { single += 1 } }
+    if batch > 1 { fail bgit.fault("only one batch option may be specified") }
+    if batch == 1 {
+        if single > 0 { fail bad_usage("batch modes are incompatible with -t, -s, -e and -p") }
+        if o.words.len() > 0 { fail bad_usage("batch modes take no arguments") }
+        return many(mut c, p, o, mut r, f, map)?
+    }
+    for x in ["--batch-all-objects", "--buffer", "-z", "-Z", "--unordered"] { if o.has(x) { fail bad_usage("'$x' requires a batch mode") } }
+    if single > 1 || (single == 1 && o.has("--filters")) { fail bad_usage("options cannot be used together") }
+    let want: Option<Vec<u8>> = .None
+    let name: Vec<u8> = []
+    if single == 1 || o.has("--filters") { o.count(1, 1)?; name = o.words[0].clone() } else { o.count(2, 2)?; want = .Some(o.words[0].clone()); name = o.words[1].clone() }
+    let id = r.resolve(f, p.spec(name)?) catch { _ => fail bgit.fault("Not a valid object name ${t(name)}") }
+    if o.has("-e") { return if (try r.kind(f, id)).is_ok() { 0 } else { 1 } }
+    if o.has("-t") { c.out.push_bytes(bgit.kind_name(r.kind(f, id) catch { _ => fail bgit.fault("git cat-file: could not get object info") })); c.out.push_byte('\n'); return 0 }
+    if o.has("-s") { c.line("${if map.is_some() { content(mut r, f, id, map)?.len() } else { size_of(mut r, f, id) catch { _ => fail bgit.fault("git cat-file: could not get object info") } }}"); return 0 }
+    if want is .Some(w) {
+        let .Some(kind) = bgit.kind_of(w) else { fail bgit.fault("invalid object type \"${t(w)}\"") }
+        let at: Option<[u8; 20]> = r.peel(f, id, kind) catch { _ => .None }
+        let .Some(x) = at else { fail bgit.fault("git cat-file ${t(name)}: bad file") }
+        c.out.push_bytes(content(mut r, f, x, map)?)
+        return 0
+    }
+    let kind = r.kind(f, id) catch { _ => fail bgit.fault("Not a valid object name ${t(name)}") }
+    if o.has("--filters") {
+        let path = o.get("--path") ?? tree_path(name)
+        if path.len() == 0 { fail bgit.fault("<object>:<path> required, only <object> '${t(name)}' given") }
+        let d = content(mut r, f, id, .None)?
+        if kind == bgit.BLOB { d = as_checked_out(mut c, p, path, id, d)? }
+        c.out.push_bytes(d)
+        return 0
+    }
+    if kind == bgit.TREE { c.args = [b"--full-tree".to_vec(), name]; return ls_tree(mut c)? }
+    c.out.push_bytes(content(mut r, f, id, map)?)
+    0
+}
+/// The path in `REV:PATH` or `:N:PATH`.
+priv fn tree_path(name: [u8]) -> Vec<u8> {
+    let i = std.bytes.find_byte(name, 0, name.len(), ':')
+    if i == name.len() { return [] }
+    if i == 0 && name.len() > 2 && name[2] == ':' && name[1] >= '0' && name[1] <= '3' { i = 2 }
+    name[i + 1..name.len()].to_vec()
+}
+priv fn content(mut r: bgit.rev.Store, f: bgit.Files, id: [u8; 20], map: Option<bgit.pretty.Mailmap>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let k = r.load(f, id)?
+    let kind = r.cache.kinds[k]
+    let d = r.cache.bytes(k).to_vec()
+    if map is .Some(m) { if kind == bgit.COMMIT || kind == bgit.TAG { return m.rewrite(d) } }
+    d
+}
+/// The blob `d` as a checkout would write it to `path`.
+priv fn as_checked_out(mut c: Cx, p: Place, path: [u8], id: [u8; 20], d: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let s = p.store(mut g)?
+    let w = bgit.write.Worktree.new(p.repo.workdir ?? p.repo.git_dir, p.repo, p.settings()?)
+    let a = bgit.write.attributes_of(mut w, bgit.write.Index.new(2), mut s, g, path)
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try v.to_worktree(a.conv(path, w.set.convert.ends), path, d.to_vec(), bgit.attr.Origin { blob: .Some(id) })
+    let notes = std.mem.take(mut v.notes)
+    bgit.attr.Converter.close(move v)
+    c.tell(mut notes)
+    r?
+}
+
+/// What a batch does with its objects.
+priv struct Batch { form: Vec<Piece>, contents: bool, command: bool, rest: bool, wants: bool, stop: u8, filters: bool }
+
+priv fn many(mut c: Cx, p: Place, o: Opts, mut r: bgit.rev.Store, f: bgit.Files, map: Option<bgit.pretty.Mailmap>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let command = o.has("--batch-command")
+    let given = o.get("--batch") ?? (o.get("--batch-check") ?? (o.get("--batch-command") ?? []))
+    let form = if given.len() == 0 { b"%(objectname) %(objecttype) %(objectsize)".to_vec() } else { given }
+    let b = Batch { form: pieces(form, "", true)?, contents: o.has("--batch"), command, rest: false, wants: false, stop: if o.has("-Z") { 0 } else { '\n' }, filters: o.has("--filters") }
+    for x in b.form { if x is .Name(n) {
+        if n == "rest" { b.rest = true } else if n == "objecttype" || n == "objectsize" { b.wants = true } else if n == "objectsize:disk" || n == "deltabase" { fail unsupported("%($n)") }
+        else if n != "objectname" { fail bgit.fault("unknown format element: $n") }
+    } }
+    if b.filters { b.rest = true }
+    if o.has("--batch-all-objects") {
+        if command { fail bad_usage("'--batch-all-objects' cannot be used with --batch-command") }
+        if b.rest { fail bgit.fault("--batch-all-objects cannot be used with %(rest) or --filters") }
+        for id in bgit.write.all_objects(r.odb, f) { one(mut c, p, b, mut r, f, map, id, [], [], b.contents)?; drain(mut c)? }
+        return 0
+    }
+    let stop: u8 = if o.has("-z") || o.has("-Z") { 0 } else { '\n' }
+    let buffered = o.has("--buffer")
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let queue: Vec<Vec<u8>> = []
+    let end = false
+    while true {
+        let z = std.bytes.find_byte(buf.view_of(), at, buf.len(), stop)
+        if z == buf.len() {
+            if at > 0 { buf.consume(at); at = 0 }
+            if !end { let got = std.sys.Stdio.read_in(mut buf) catch { _ => fail bgit.fault("cannot read standard input") }; if got == 0 { end = true }; continue }
+            if buf.len() == 0 { break }
+            z = buf.len()
+        }
+        let l = buf.view_range(at, z).to_vec()
+        at = std.num.min<u64>(z + 1, buf.len())
+        if at == buf.len() && z == buf.len() { at = buf.len() }
+        if command {
+            let sp = std.bytes.find_byte(l, 0, l.len(), ' ')
+            let word = l[0..sp].to_vec()
+            if l.len() == 0 { fail bgit.fault("empty command in input") }
+            if l[0] == ' ' { fail bgit.fault("whitespace before command: '${t(l)}'") }
+            if word.eq(b"flush") {
+                if sp < l.len() { fail bgit.fault("flush takes no arguments") }
+                if !buffered { fail bgit.fault("flush is only for --buffer mode") }
+                for q in queue { by_name(mut c, p, b, mut r, f, map, q)? }
+                queue = []
+                drain(mut c)?
+                continue
+            }
+            if !word.eq(b"contents") && !word.eq(b"info") { fail bgit.fault("unknown command: '${t(l)}'") }
+            if sp == l.len() { fail bgit.fault("${t(word)} requires arguments") }
+            if buffered { queue.push(l); continue }
+        }
+        by_name(mut c, p, b, mut r, f, map, l)?
+        if !buffered || c.out.len() > 65536 { drain(mut c)? }
+    }
+    // What was not flushed is still answered, as in git unless a test forbids it.
+    for q in queue { by_name(mut c, p, b, mut r, f, map, q)? }
+    0
+}
+priv fn drain(mut c: Cx) needs { std.sys.Stdio } fails { bgit.Fault } { std.sys.Stdio.write_out(c.out) catch { _ => fail bgit.fault("unable to write to stdout") }; c.out.clear() }
+
+/// One line of the input: `contents NAME`, `info NAME` or just the name.
+priv fn by_name(mut c: Cx, p: Place, b: Batch, mut r: bgit.rev.Store, f: bgit.Files, map: Option<bgit.pretty.Mailmap>, l: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let contents = b.contents
+    let name = l.to_vec()
+    if b.command { let sp = std.bytes.find_byte(l, 0, l.len(), ' '); contents = l[0..sp].eq(b"contents"); name = l[sp + 1..l.len()].to_vec() }
+    let rest: Vec<u8> = []
+    if b.rest {
+        let k: u64 = 0
+        while k < name.len() && name[k] != ' ' && name[k] != '\t' { k += 1 }
+        let q = k
+        while q < name.len() && (name[q] == ' ' || name[q] == '\t') { q += 1 }
+        rest = name[q..name.len()].to_vec()
+        name.truncate(k)
+    }
+    match (try r.resolve(f, p.spec(name)?)) {
+        .Ok(id) => one(mut c, p, b, mut r, f, map, id, name, rest, contents)?,
+        .Err(e) => { c.out.push_bytes(name); c.out.push_str(if e.msg.contains("is ambiguous") { " ambiguous" } else { " missing" }); c.out.push_byte(b.stop) },
+    }
+}
+priv fn one(mut c: Cx, p: Place, b: Batch, mut r: bgit.rev.Store, f: bgit.Files, map: Option<bgit.pretty.Mailmap>, id: [u8; 20], name: [u8], rest: [u8], contents: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let kind: u8 = 0
+    let size: u64 = 0
+    {
+        let ok = try { kind = r.kind(f, id)?; size = size_of(mut r, f, id)? }
+        if ok is .Err(_) { c.out.push_bytes(if name.len() > 0 { name.to_vec() } else { std.bytes.of_str(bgit.hex(id)) }); c.out.push_str(" missing"); c.out.push_byte(b.stop); return }
+        if map.is_some() && (kind == bgit.COMMIT || kind == bgit.TAG) { size = content(mut r, f, id, map)?.len() }
+    }
+    for x in b.form {
+        match x {
+            .Text(d) => c.out.push_bytes(d),
+            .Name(n) => if n == "objectname" { c.out.push_str(bgit.hex(id)) } else if n == "objecttype" { c.out.push_bytes(bgit.kind_name(kind)) } else if n == "objectsize" { c.out.push_str("$size") } else { c.out.push_bytes(rest) },
+        }
+    }
+    c.out.push_byte(b.stop)
+    if !contents { return }
+    let d = content(mut r, f, id, map)?
+    if b.filters && kind == bgit.BLOB {
+        if rest.len() == 0 { fail bgit.fault("missing path for '${bgit.hex(id)}'") }
+        d = as_checked_out(mut c, p, rest, id, d)?
+    }
+    c.out.push_bytes(d)
+    c.out.push_byte(b.stop)
+}

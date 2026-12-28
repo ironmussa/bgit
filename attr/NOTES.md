@@ -1,0 +1,35 @@
+# bgit.attr
+
+Ignore rules, attributes, pathspecs, and the conversion of content between repository and worktree. The judge is git 2.43.
+
+## Files
+`pat` (one pattern line; the matcher itself is `core/wild.blood`), `ignore` (`Rules`: all ignore files of a worktree), `attr` (`AttrFile`, `Attributes`), `spec` (`Specs`: pathspecs),
+`convert` (line ends, ident, encodings: pure functions), `filter` (`Options` from the configuration, `Converter` with the filter programs), `main` (for tests).
+
+## Origin
+`pat`, `core/wild`, `spec` and the line ends and `ident` in `convert` are written from gitignore(5), gitattributes(5), gitglossary(7) and tests with git. The matcher remembers the last `*` and the last `**` only, so
+no pattern takes longer than the product of the two lengths.
+
+## Use
+- Attributes: `Attributes.new(common dir, system file, user file, fold)`. It does not know where the files of folders come from, as that depends on the
+  direction (add: worktree, then index; checkout: index, then worktree; archive: tree). So: `while a.missing(path) is .Some(file) { a.put(file, text) }`, then
+  `a.get(path, name)`, `a.all(path)`, `a.conv(path, ends)`. A path with a slash at its end is a folder.
+- Into the repository: `v = a.conv(path, o.ends)`; `x = c.clean(v, path, d, write)`; `keep = wants_old(v.ends, x) && has_crlf(blob in the index)`;
+  `c.finish(v, path, x, keep, write)`. `write` is whether an object gets written: only then do `core.safecrlf` and wrong encodings count.
+- Into the worktree: `c.to_worktree(v, path, blob, Origin { ref_, treeish, blob })`. Files without `v.none()` keep their size, others not.
+- `Converter` is linear, as it owns the running `process` filters: `close` it. `c.notes` has warnings and errors for the user, ready to print.
+- `Options.runs(v)` says whether a program would run, for code that must not (threads of status).
+- Pathspecs: `Specs.parse(words, folder of the user, real top, near)`; `matches(path, is_dir, attributes if wants_attributes())` marks `seen`.
+
+## Safety
+Commands of filters come from the configuration only; attributes name a driver, and a name without a driver does nothing. They run in the top folder.
+A path gets into a command only through `%f`, quoted for the shell.
+
+## Known differences from git
+- `:/./a` and `:/../a`: counted from the top, a path is taken as it is, and no file has one with such parts. git now and then lists `./a` for it; bgit never does, and never leaves the worktree.
+- Encodings: UTF-8, UTF-16 and UTF-32 with their LE, BE and BOM forms, ISO-8859-1. Others are "unsupported:". git takes what iconv knows.
+- The `delay` capability of the filter protocol is not announced, which filters have to accept.
+- A mark (BOM) at the start of an attribute file is skipped also if the file comes from the index or a tree.
+- The variables GIT_*_PATHSPECS and `:(prefix:N)`, which git uses between its own programs, are refused.
+- Warnings about negative patterns and bad attribute names in `.gitattributes` are not shown.
+- A filter in a worktree whose path is not UTF-8 is "unsupported:" (std starts programs only in folders named in UTF-8).

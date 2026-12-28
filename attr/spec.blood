@@ -1,0 +1,283 @@
+/// Pathspecs with git's magic: `:/`, `:!`, `:(top,literal,icase,glob,exclude,attr:...)`.
+namespace bgit.attr
+
+priv struct Want { name: Vec<u8>, state: State }
+/// One pathspec. `text` starts at the top of the worktree; its first `plain` bytes have no wildcard, its first `fixed` come from the
+/// folder the user is in.
+pub struct Spec { pub given: Vec<u8>, pub text: Vec<u8>, plain: u64, fixed: u64, pub glob: bool, pub icase: bool, pub exclude: bool, star: bool, slash: bool, wants: Vec<Want> }
+
+/// `seen` has the best match of each pathspec so far: 0 for none, `BELOW` if it only named a folder above, more for others.
+pub struct Specs { pub list: Vec<Spec>, pub seen: Vec<u8> }
+
+priv fn bad(w: [u8], why: str) -> bgit.Fault { bgit.fault("$why in '${bgit.text(w)}'") }
+
+/// Joins the folder `prefix` and `p` and resolves `.` and `..`. Keeps a slash at the end. Fails when it leaves the worktree.
+priv fn joined(prefix: [u8], p: [u8], given: [u8], top: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let full = prefix.to_vec()
+    if full.len() > 0 { full.push('/') }
+    if p.len() > 0 && p[0] == '/' {
+        if top.len() == 0 || !std.bytes.starts_with(p, top) || (p.len() > top.len() && p[top.len()] != '/' && !std.bytes.eq(top, "/")) { fail bgit.fault("${bgit.text(given)}: '${bgit.text(given)}' is outside repository at '${bgit.text(top)}'") }
+        full = p[std.num.min<u64>(top.len() + 1, p.len())..p.len()].to_vec()
+    } else { full.push_bytes(p) }
+    let parts: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < full.len() {
+        let e = std.bytes.find_byte(full, from, full.len(), '/')
+        let x = full[from..e]
+        if std.bytes.eq(x, "..") {
+            if parts.len() == 0 { fail bgit.fault("${bgit.text(given)}: '${bgit.text(given)}' is outside repository at '${bgit.text(top)}'") }
+            parts.truncate(parts.len() - 1)
+        } else if x.len() > 0 && !std.bytes.eq(x, ".") { parts.push((from, e)) }
+        from = e + 1
+    }
+    let v: Vec<u8> = []
+    for x in parts { if v.len() > 0 { v.push('/') }; v.push_bytes(full[x.0..x.1]) }
+    // `a/.` and `a/b/..` name a folder as much as `a/` does.
+    let tail = full[base_at(full)..full.len()]
+    if v.len() > 0 && full.len() > 0 && (tail.len() == 0 || std.bytes.eq(tail, ".") || std.bytes.eq(tail, "..")) { v.push('/') }
+    v
+}
+
+/// `foo -bar !baz qux=value`, in which a backslash protects the next character.
+priv fn wants_of(d: [u8], w: [u8]) -> Vec<Want> fails { bgit.Fault } {
+    let v: Vec<Want> = []
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] == ' ' { at += 1; continue }
+        let word: Vec<u8> = []
+        while at < d.len() && d[at] != ' ' { if d[at] == '\\' && at + 1 < d.len() { at += 1 }; word.push(d[at]); at += 1 }
+        let first = word[0]
+        let e = std.bytes.find_byte(word, 0, word.len(), '=')
+        let x = if first == '-' { Want { name: word[1..word.len()].to_vec(), state: .Unset } } else if first == '!' { Want { name: word[1..word.len()].to_vec(), state: .Unspecified } }
+            else if e < word.len() { Want { name: word[0..e].to_vec(), state: State.Value { v: word[e + 1..word.len()].to_vec() } } } else { Want { name: word, state: .Set } }
+        if !name_ok(x.name) { fail bad(w, "invalid attribute name ${bgit.text(x.name)}") }
+        v.push(move x)
+    }
+    if v.len() == 0 { fail bad(w, "attr spec must not be empty") }
+    v
+}
+
+priv fn Spec.parse(w: [u8], prefix: [u8], top: [u8]) -> Spec fails { bgit.Fault } {
+    let s = Spec { given: w.to_vec(), text: [], plain: 0, fixed: 0, glob: false, icase: false, exclude: false, star: false, slash: false, wants: [] }
+    let at: u64 = 0
+    let from_top = false
+    let literal = false
+    if w.len() > 1 && w[0] == ':' && w[1] == '(' {
+        at = 2
+        while true {
+            // A comma that a backslash protects does not end the word.
+            let e = at
+            while e < w.len() && w[e] != ',' && w[e] != ')' { if w[e] == '\\' && e + 1 < w.len() { e += 1 }; e += 1 }
+            if e >= w.len() { fail bad(w, "Missing ')' at the end of pathspec magic") }
+            let m = w[at..e]
+            if std.bytes.eq(m, "top") { from_top = true } else if std.bytes.eq(m, "literal") { literal = true } else if std.bytes.eq(m, "glob") { s.glob = true } else if std.bytes.eq(m, "icase") { s.icase = true }
+            else if std.bytes.eq(m, "exclude") { s.exclude = true } else if std.bytes.starts_with(m, "attr:") {
+                if s.wants.len() > 0 { fail bad(w, "Only one 'attr:' specification is allowed.") }
+                s.wants = wants_of(m[5..m.len()], w)?
+            } else if std.bytes.starts_with(m, "prefix:") { fail bad(w, "unsupported: pathspec magic 'prefix'") } else if m.len() > 0 { fail bad(w, "Invalid pathspec magic '${bgit.text(m)}'") }
+            at = e + 1
+            if w[e] == ')' { break }
+        }
+    } else if w.len() > 0 && w[0] == ':' {
+        at = 1
+        while at < w.len() {
+            let c = w[at]
+            if c == ':' { at += 1; break }
+            if c == '/' { from_top = true } else if c == '!' || c == '^' { s.exclude = true } else {
+                // Only these signs are kept for magic.
+                let kept = c > 32 && c < 127 && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) && c != '.' && c != '*' && c != '?' && c != '[' && c != '\\' && c != '_' && c != '$' && c != '(' && c != ')' && c != '+' && c != '{' && c != '|' && c != '^'
+                if kept { fail bad(w, "Unimplemented pathspec magic '${bgit.text([c])}'") }
+                break
+            }
+            at += 1
+        }
+    }
+    if literal && s.glob { fail bad(w, "'literal' and 'glob' are incompatible") }
+    let rest = w[at..w.len()]
+    // Counted from the top, a path is taken as it is, even with dots in it.
+    s.text = if from_top { rest.to_vec() } else { joined(prefix, rest, w, top)? }
+    // The folder of the user is taken literally, whatever its name.
+    if !from_top && prefix.len() > 0 && (rest.len() == 0 || rest[0] != '/') {
+        let k: u64 = 0
+        let end: u64 = 0
+        while k < s.text.len() && k < prefix.len() && s.text[k] == prefix[k] { k += 1; if s.text[k - 1] == '/' { end = k } }
+        if k == prefix.len() && (k == s.text.len() || s.text[k] == '/') { end = std.num.min<u64>(k + 1, s.text.len()) }
+        s.fixed = end
+    }
+    s.slash = s.text.len() > 0 && s.text[s.text.len() - 1] == '/'
+    s.plain = s.text.len()
+    if !literal {
+        s.plain = 0
+        while s.plain < s.text.len() && !special(s.text[s.plain]) { s.plain += 1 }
+        s.plain = std.num.max<u64>(s.plain, s.fixed)
+        if !s.glob && s.plain < s.text.len() && s.text[s.plain] == '*' {
+            let k = s.plain + 1
+            while k < s.text.len() && !special(s.text[k]) { k += 1 }
+            s.star = k == s.text.len()
+        }
+    }
+    s
+}
+
+/// Reads pathspecs for a user in the folder `prefix` (from the top, no slash at the end). `top` is the real path of the worktree, for
+/// absolute ones. Without any, everything matches; if all exclude, they do so from everything, or with `near` from the folder.
+pub fn Specs.parse(words: [Vec<u8>], prefix: [u8], top: [u8], near: bool) -> Specs fails { bgit.Fault } {
+    let v: Vec<Spec> = []
+    let all_exclude = words.len() > 0
+    for w in words {
+        if w.len() == 0 { fail bgit.fault("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
+        let s = Spec.parse(w, prefix, top)?
+        if !s.exclude { all_exclude = false }
+        v.push(move s)
+    }
+    if all_exclude { v.push(Spec.parse(b".", if near { prefix } else { prefix[0..0] }, top)?) }
+    Specs { seen: Vec.filled<u8>(v.len(), 0), list: v }
+}
+
+pub fn Specs.is_empty(s: Specs) -> bool { s.list.len() == 0 }
+/// Whether attributes have to be known: `matches` then needs an `Attributes` that has the files for the path.
+pub fn Specs.wants_attributes(s: Specs) -> bool { s.list.any { x => x.wants.len() > 0 } }
+
+/// How a path matches, from the weakest to the strongest: it is below a folder that was named, a pattern fits, or it was named itself.
+pub const BELOW: u8 = 1
+priv const BY_PATTERN: u8 = 2
+priv const EXACTLY: u8 = 3
+/// How `path` matches one pathspec, 0 if it does not.
+priv fn Spec.hit(s: Spec, path: [u8], is_dir: bool) -> u8 {
+    let n = s.text.len()
+    if n == 0 { return BELOW }
+    // Letter by letter first, even if there are wildcards.
+    let m = path.len()
+    let k = std.num.min<u64>(m, n)
+    if s.starts_like(path, k) {
+        if m == n { return EXACTLY }
+        if s.slash { if m > n { return BELOW }; if m + 1 == n && is_dir { return EXACTLY } } else if m > n && path[n] == '/' { return BELOW }
+    }
+    if s.plain == n || m < s.plain || !s.starts_like(path, s.plain) { return 0 }
+    if s.star { let k = n - s.plain - 1; return if m - s.plain >= k && same(path[m - k..m], s.text[n - k..n], s.icase) { BY_PATTERN } else { 0 } }
+    if bgit.fits(s.text, s.plain, path, s.plain, (if s.glob { bgit.PATHNAME } else { 0 }) | (if s.icase { bgit.FOLD } else { 0 })) { BY_PATTERN } else { 0 }
+}
+/// Whether the first `n` bytes of `path` are those of the pathspec. The folder of the user counts letter by letter in any case.
+priv fn Spec.starts_like(s: Spec, path: [u8], n: u64) -> bool {
+    let k = std.num.min<u64>(n, s.fixed)
+    std.bytes.eq(path[0..k], s.text[0..k]) && same(path[k..n], s.text[k..n], s.icase)
+}
+/// Whether something below the folder `dir` can match.
+priv fn Spec.below(s: Spec, dir: [u8]) -> bool {
+    let k = std.num.min<u64>(dir.len(), s.plain)
+    if !s.starts_like(dir, k) { return false }
+    // The part without wildcards has to go on below the folder; with wildcards it may also end before.
+    if s.plain > k { s.text[k] == '/' } else { s.plain < s.text.len() }
+}
+priv fn Spec.attributes_fit(s: Spec, path: [u8], a: Option<Attributes>) -> bool {
+    if s.wants.len() == 0 { return true }
+    let .Some(x) = a else { return false }
+    for w in s.wants { if x.get(path, w.name) != w.state { return false } }
+    true
+}
+
+/// Whether `path` is meant, and marks in `seen` which pathspecs met something. `is_dir` lets `a/` match the folder `a`.
+pub fn Specs.matches(mut s: Specs, path: [u8], is_dir: bool, a: Option<Attributes>) -> bool {
+    if s.list.len() == 0 { return true }
+    let yes = false
+    for i in 0..s.list.len() {
+        if s.list[i].exclude { continue }
+        let k = s.list[i].hit(path, is_dir)
+        if k == 0 || !s.list[i].attributes_fit(path, a) { continue }
+        s.seen[i] = std.num.max<u8>(s.seen[i], k)
+        yes = true
+    }
+    if !yes { return false }
+    // An exclusion that was asked has done its part.
+    for i in 0..s.list.len() { if s.list[i].exclude { s.seen[i] = BY_PATTERN } }
+    for i in 0..s.list.len() { if s.list[i].exclude && s.list[i].hit(path, is_dir) != 0 && s.list[i].attributes_fit(path, a) { return false } }
+    true
+}
+
+/// How a folder relates to the pathspecs, for a walk through the worktree.
+@derive(Copy, Eq)
+pub enum Reach { No, Below, Yes }
+/// `Yes`: the folder itself is meant; `Below`: something in it may be.
+pub fn Specs.reach(s: Specs, dir: [u8], a: Option<Attributes>) -> Reach {
+    if s.list.len() == 0 { return .Yes }
+    let best = Reach.No
+    let within = false
+    // A folder is matched with its slash: `*` with `glob` then is not for it, and `dir/*` is.
+    let full = dir.to_vec()
+    full.push('/')
+    for x in s.list {
+        if x.exclude { continue }
+        let k = x.hit(full, true)
+        if k != 0 && x.attributes_fit(dir, a) { best = .Yes; if k > BELOW { within = false; break }; continue }
+        // Attributes are those of the files, which are not known yet.
+        // Below a folder that is meant git still looks for what else is asked for.
+        if k != 0 || x.below(dir) { within = true }
+    }
+    if within { best = .Below }
+    if best == .No { return .No }
+    for x in s.list { if x.exclude && x.hit(full, true) != 0 && x.attributes_fit(dir, a) { return .No } }
+    best
+}
+/// Whether a pathspec names `path` or something below it letter by letter, as git asks before it complains about an ignored path.
+pub fn Specs.name(s: Specs, path: [u8]) -> bool {
+    for x in s.list { if (x.plain == path.len() || (x.plain > path.len() && x.text[path.len()] == '/')) && same(x.text[0..path.len()], path, x.icase) { return true } }
+    false
+}
+/// Whether `path` can have to do with a pathspec, by the parts without wildcards alone: one is the beginning of the other. As for git, exclusions count
+/// like the others, so that ignored folders are told that nobody named; and `icase` holds for the folder of the user too.
+pub fn Specs.near(s: Specs, path: [u8]) -> bool { s.list.len() == 0 || s.list.any({ x => x.leads(path, false) }) }
+/// The same for a folder that the index does not know, on the way to the folder that all pathspecs share. Here an exclusion only counts as the first.
+pub fn Specs.on_way(s: Specs, path: [u8]) -> bool {
+    for i in 0..s.list.len() { if (i == 0 || !s.list[i].exclude) && s.list[i].leads(path, true) { return true } }
+    false
+}
+/// Whether the folder `dir` itself is meant, but only by patterns.
+pub fn Specs.by_pattern(s: Specs, dir: [u8]) -> bool {
+    let full = dir.to_vec()
+    full.push('/')
+    let yes = false
+    for x in s.list { if !x.exclude { match x.hit(full, true) { 0 => {}, BY_PATTERN => yes = true, _ => return false } } }
+    yes
+}
+/// As in git, `icase` does not get through folders above that of the user, and on the shared way only through the first folder.
+priv fn Spec.leads(x: Spec, path: [u8], way: bool) -> bool {
+    if x.icase { if if way { base_at(path) > 0 } else { path.len() + 1 < x.fixed } { return false } }
+    let k = std.num.min<u64>(path.len(), x.plain)
+    same(path[0..k], x.text[0..k], x.icase)
+}
+
+/// The folder in which everything lies that is meant, without a slash at its end; empty for the top.
+pub fn Specs.common(s: Specs) -> Vec<u8> {
+    let v: Option<Vec<u8>> = .None
+    for x in s.list {
+        // Git leaves out exclusions, but for the first pathspec.
+        if x.exclude && v.is_some() { continue }
+        // Only what must be there letter by letter.
+        let part = x.text[0..if x.icase { std.num.min<u64>(x.fixed, x.plain) } else { x.plain }]
+        if v is .Some(w) {
+            let k: u64 = 0
+            while k < w.len() && k < part.len() && w[k] == part[k] { k += 1 }
+            v = .Some(part[0..k].to_vec())
+        } else { v = .Some(part.to_vec()) }
+    }
+    let w = v ?? []
+    w.truncate(std.num.max<u64>(base_at(w), 1) - 1)
+    w
+}
+
+/// Whether something below the folder `dir` could match, so that it is worth to look into it.
+pub fn Specs.may_enter(s: Specs, dir: [u8]) -> bool {
+    if s.list.len() == 0 { return true }
+    for x in s.list {
+        if x.exclude { continue }
+        let k = std.num.min<u64>(x.plain, dir.len())
+        if !same(x.text[0..k], dir[0..k], x.icase) { continue }
+        // The fixed part ends inside of the folder's name, or goes on below it.
+        if x.plain <= dir.len() { if x.plain == x.text.len() && x.plain < dir.len() && x.plain > 0 && !x.slash && dir[x.plain] != '/' { continue }; return true }
+        if x.text[dir.len()] == '/' { return true }
+    }
+    false
+}
+/// All pathspecs that matched nothing so far.
+pub fn Specs.all_unmet(s: Specs) -> Vec<Vec<u8>> { let v: Vec<Vec<u8>> = []; for i in 0..s.list.len() { if s.seen[i] == 0 { v.push(s.list[i].given.clone()) } }; v }
+pub fn Specs.unmet(s: Specs) -> Option<Vec<u8>> { for i in 0..s.list.len() { if s.seen[i] == 0 { return .Some(s.list[i].given.clone()) } }; .None }

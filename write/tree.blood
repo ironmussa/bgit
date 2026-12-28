@@ -1,0 +1,180 @@
+/// Between the index and trees: `write-tree` with the cache tree, and `read-tree` of one tree.
+namespace bgit.write
+
+/// Whether every folder of the cache tree is known and its tree exists, so that nothing needs to be written.
+pub fn tree_known(ix: Index, mut s: Store, f: bgit.Files) -> bool needs { std.os.Libc } { ix.tree.len() > 0 && known_below(ix.tree, 0, mut s, f) }
+
+priv fn there(mut s: Store, f: bgit.Files, id: [u8; 20]) -> bool needs { std.os.Libc } { id == EMPTY_TREE || s.has(f, id) }
+
+priv fn known_below(t: [Node], i: u64, mut s: Store, f: bgit.Files) -> bool needs { std.os.Libc } {
+    if t[i].count < 0 || !there(mut s, f, t[i].id) { return false }
+    for k in t[i].kids { if !known_below(t, k.to_u64(), mut s, f) { return false } }
+    true
+}
+
+/// Writes the trees of the index and returns the id of the top one. Trees that the cache tree knows are not written again.
+/// Fails on unmerged entries and on blobs that do not exist. Afterwards the cache tree is up to date (`ix.changed` if it was not).
+pub fn write_tree(mut ix: Index, mut s: Store, f: bgit.Files) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let list = std.bytes.Bytes.new()
+    for e in ix.entries { if e.stage != 0 { list.push_str("${bgit.text(ix.path(e))}: unmerged (${bgit.hex(e.id)})\n") } }
+    if !list.is_empty() { fail oops("${bgit.text(list.view_of())}error building trees") }
+    if tree_known(ix, mut s, f) && ix.tree[0].count == ix.entries.len().to_i64() { return ix.tree[0].id }
+    for i in 1..ix.entries.len() {
+        // A name can be a file or a folder, not both; `a`, `a.b`, `a/c` shows that they need not be neighbours.
+        let p = ix.path(ix.entries[i])
+        for k in 0..p.len() { if p[k] == '/' && ix.find(p[0..k], 0).1 && !ix.same_folder(i, k) { fail oops("You have both ${bgit.text(p[0..k])} and ${bgit.text(p)}") } }
+    }
+    if ix.tree.len() == 0 { ix.tree.push(Node { name: [], count: -1, id: [0; 20], kids: [], used: false }) }
+    let t = std.mem.take(mut ix.tree)
+    let r = try write_folder(ix, mut t, 0, 0, ix.entries.len(), 0, mut s, f)
+    ix.tree = move t
+    ix.changed = true
+    match move r { .Ok(_) => {}, .Err(e) => fail e }
+    ix.tree[0].id
+}
+
+/// Whether the entry before `i` has the same first `k + 1` bytes; its folders were looked at already.
+priv fn Index.same_folder(ix: Index, i: u64, k: u64) -> bool {
+    let p = ix.path(ix.entries[i])
+    let q = ix.path(ix.entries[i - 1])
+    q.len() > k && std.bytes.eq(q[0..k + 1], p[0..k + 1])
+}
+
+/// Entry `i` lies in the folder that is the first `base` bytes of entry `from`'s path.
+priv fn inside(ix: Index, from: u64, i: u64, base: u64) -> bool {
+    if base == 0 { return true }
+    let p = ix.path(ix.entries[i])
+    p.len() > base && std.bytes.eq(p[0..base], ix.path(ix.entries[from])[0..base])
+}
+
+/// Brings node `at`, the folder of the entries from `from` on whose path starts with `base` bytes, up to date; `to` ends the folder
+/// above. Returns the end of the folder.
+priv fn write_folder(ix: Index, mut t: Vec<Node>, at: u64, from: u64, to: u64, base: u64, mut s: Store, f: bgit.Files) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let end = from
+    if t[at].count >= 0 {
+        // Trust the count only if it ends the folder exactly.
+        let n = t[at].count.to_u64()
+        if n <= to - from && (n > 0 || base == 0) && inside(ix, from, from + (if n > 0 { n - 1 } else { 0 }), base) && (from + n == to || !inside(ix, from, from + n, base)) && there(mut s, f, t[at].id) { return from + n }
+        t[at].count = -1
+    }
+    for k in 0..t[at].kids.len() { let kid = t[at].kids[k].to_u64(); t[kid].used = false }
+    let out: Vec<u8> = []
+    let part = false
+    let i = from
+    while i < to && inside(ix, from, i, base) {
+        let e = ix.entries[i]
+        let p = ix.path(e)
+        let sl = std.bytes.find_byte(p, base, p.len(), '/')
+        let name = p[base..sl]
+        if sl < p.len() {
+            let kid: u64 = t.len()
+            match kid_of(t, at, name) {
+                .Some(k) => { kid = t[at].kids[k].to_u64() },
+                .None => {
+                    t.push(Node { name: name.to_vec(), count: -1, id: [0; 20], kids: [], used: false })
+                    let k: u64 = 0
+                    while k < t[at].kids.len() && node_order(t[t[at].kids[k].to_u64()].name, name) == .Less { k += 1 }
+                    t[at].kids.insert_copy(k, kid.to_u32()) catch { _ => {} }
+                },
+            }
+            i = write_folder(ix, mut t, kid, i, to, sl + 1, mut s, f)?
+            t[kid].used = true
+            if t[kid].count < 0 { part = true; if t[kid].id == EMPTY_TREE { continue } }
+            push_entry(mut out, bgit.DIR, name, t[kid].id)
+            continue
+        }
+        i += 1
+        // An entry that is only announced (`add -N`) is not in the tree, and the tree is then not a cached one.
+        if e.ita { part = true; continue }
+        if e.mode & bgit.FMT != GITLINK && !s.has(f, e.id) { fail oops("invalid object ${show_mode(e.mode)} ${bgit.hex(e.id)} for '${bgit.text(p)}'\nerror building trees") }
+        push_entry(mut out, e.mode, name, e.id)
+    }
+    end = i
+    let kids: Vec<u32> = []
+    for k in t[at].kids { if t[k.to_u64()].used { kids.push(k) } }
+    t[at].kids = kids
+    t[at].id = s.write(f, bgit.TREE, out)?
+    t[at].count = if part { -1 } else { (end - from).to_i64() }
+    end
+}
+
+pub fn show_mode(m: u32) -> str {
+    let v: Vec<u8> = []
+    push_octal(mut v, m)
+    while v.len() < 6 { v.insert_copy(0, '0') catch { _ => {} } }
+    bgit.text(v)
+}
+
+/// git's idea of the modes an index can have.
+pub fn tidy_mode(m: u32) -> u32 {
+    let k = m & bgit.FMT
+    if k == bgit.LNK { bgit.LNK } else if k == bgit.DIR || k == GITLINK { GITLINK } else if m & 0o100 != 0 { bgit.REG | 0o755 } else { bgit.REG | 0o644 }
+}
+
+/// A new index with the content of `tree` and a full cache tree; no stat data, so everything in the worktree looks touched.
+pub fn read_tree(mut s: Store, f: bgit.Files, tree: [u8; 20], version: u32) -> Index needs { std.os.Libc } fails { bgit.Fault } {
+    let ix = Index.new(version)
+    ix.changed = true
+    ix.tree.push(Node { name: [], count: 0, id: tree, kids: [], used: false })
+    read_folder_into(mut s, f, mut ix, 0, [], 0)?
+    // Folders come sorted by the tree order, which is not the order of the index for names such as `a.b` next to `a/`.
+    for i in 1..ix.entries.len() {
+        match std.bytes.cmp(ix.path(ix.entries[i - 1]), ix.path(ix.entries[i])) { .Less => {}, _ => fail oops("bad tree: names out of order or twice, near ${bgit.text(ix.path(ix.entries[i]))}") }
+    }
+    ix
+}
+
+priv fn read_folder_into(mut s: Store, f: bgit.Files, mut ix: Index, at: u64, prefix: [u8], depth: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 2048 { fail oops("tree too deep") }
+    let first = ix.entries.len()
+    for e in parse_tree(s.read(f, ix.tree[at].id, bgit.TREE)?)? {
+        let p = prefix.to_vec()
+        p.push_bytes(e.name)
+        if e.mode & bgit.FMT == bgit.DIR {
+            let k = ix.tree.len()
+            ix.tree.push(Node { name: e.name.clone(), count: 0, id: e.id, kids: [], used: false })
+            let j: u64 = 0
+            while j < ix.tree[at].kids.len() && node_order(ix.tree[ix.tree[at].kids[j].to_u64()].name, e.name) == .Less { j += 1 }
+            ix.tree[at].kids.insert_copy(j, k.to_u32()) catch { _ => {} }
+            p.push('/')
+            read_folder_into(mut s, f, mut ix, k, p, depth + 1)?
+            continue
+        }
+        if !path_ok(p, e.mode) { fail oops("invalid path '${bgit.text(p)}'") }
+        let n = Entry.new(tidy_mode(e.mode), e.id, NO_STAT)
+        n.at = ix.names.len().to_u32()
+        n.len = p.len().to_u32()
+        ix.names.push_bytes(p)
+        if ix.names.len() > 0xfffffff0 { fail oops("unsupported: index paths above 4 GiB") }
+        ix.entries.push(n)
+    }
+    ix.tree[at].count = (ix.entries.len() - first).to_i64()
+}
+
+/// The mode and id at `path` below a tree.
+pub fn tree_lookup(mut s: Store, f: bgit.Files, tree: [u8; 20], path: [u8]) -> Option<(u32, [u8; 20])> needs { std.os.Libc } fails { bgit.Fault } {
+    let id = tree
+    let from: u64 = 0
+    loop {
+        let sl = std.bytes.find_byte(path, from, path.len(), '/')
+        let d = s.read(f, id, bgit.TREE)?
+        let hit: Option<(u32, [u8; 20])> = .None
+        let at: u64 = 0
+        while at < d.len() {
+            let sp = std.bytes.find_byte(d, at, d.len(), ' ')
+            let nul = std.bytes.find_byte(d, sp, d.len(), 0)
+            if nul + 21 > d.len() || sp == nul { fail oops("bad tree: too short") }
+            if std.bytes.eq(d[sp + 1..nul], path[from..sl]) {
+                let .Some(m) = octal(d[at..sp]) else { fail oops("bad tree: bad mode") }
+                hit = .Some((m, bgit.to_id(d, nul + 1)))
+                break
+            }
+            at = nul + 21
+        }
+        let .Some(h) = hit else { return .None }
+        if sl == path.len() { return .Some(h) }
+        if h.0 & bgit.FMT != bgit.DIR { return .None }
+        id = h.1
+        from = sl + 1
+    }
+}

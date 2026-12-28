@@ -1,0 +1,512 @@
+/// am: patches from mails, one commit for each.
+namespace bgit.cli
+
+const AM: str = "-i|--interactive -n|--no-verify --verify -b|--binary -3|--3way --no-3way -q|--quiet --no-quiet -s|--signoff --no-signoff -u|--utf8 --no-utf8 -k|--keep --no-keep --keep-non-patch -m|--message-id --no-message-id --keep-cr --no-keep-cr -c|--scissors --no-scissors --quoted-cr: --whitespace: --ignore-space-change --ignore-whitespace --directory: --exclude: --include: -C: -p: --patch-format: --reject --resolvemsg: --continue|-r|--resolved --skip --abort --quit --show-current-patch? --allow-empty --committer-date-is-author-date --ignore-date --rerere-autoupdate --no-rerere-autoupdate -S|--gpg-sign? --no-gpg-sign --empty: --rebasing"
+
+/// What `am` keeps in `rebase-apply` between its steps.
+struct Mails {
+    dir: Vec<u8>, cur: u64, last: u64, name: Vec<u8>, mail: Vec<u8>, date: Vec<u8>, message: Option<Vec<u8>>
+    three_way: bool, quiet: bool, sign: bool, utf8: bool, keep: u8, id: bool, scissors: u8, cr: Vec<u8>, words: Vec<Vec<u8>>
+    // Only of this run.
+    no_verify: bool, resolve: Option<Vec<u8>>, author_dates: bool, no_dates: bool, empty: u8, auto: Option<bool>, key: Option<Vec<u8>>
+}
+priv fn Mails.at(m: Mails, name: str) -> Vec<u8> { bgit.join(m.dir, name) }
+priv fn Mails.read(m: Mails, name: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } { bgit.read_optional(m.at(name))? ?? [] }
+priv fn Mails.write(m: Mails, name: str, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } { let v = d.to_vec(); if v.len() > 0 && v[v.len() - 1] != '\n' { v.push('\n') }; over_file(m.at(name), v)? }
+priv fn Mails.flag(m: Mails, name: str, on: bool) needs { std.os.Libc } fails { bgit.Fault } { m.write(name, if on { b"t" } else { b"f" })? }
+priv fn Mails.number(m: Mails) -> str { mail_number(m.cur, 4) }
+priv fn trimmed_word(d: [u8]) -> Vec<u8> { let a: u64 = 0; let b = d.len(); while a < b && std.bytes.is_space(d[a]) { a += 1 }; while b > a && std.bytes.is_space(d[b - 1]) { b -= 1 }; d[a..b].to_vec() }
+/// The line at `at`, which moves behind it, without its line feed.
+priv fn line_from(d: [u8], mut at: u64) -> Vec<u8> { let e = std.bytes.find_byte(d, at, d.len(), '\n'); let l = d[at..e].to_vec(); at = std.num.min<u64>(e + 1, d.len()); l }
+priv fn first_line(d: [u8]) -> str { t(d[0..std.bytes.find_byte(d, 0, d.len(), '\n')]) }
+priv fn Mails.title(m: Mails) -> str { first_line(m.message ?? []) }
+priv fn Mails.patch_is_empty(m: Mails) -> bool needs { std.os.Libc } fails { bgit.Fault } { m.read("patch")?.len() == 0 }
+
+/// Reads the state back.
+priv fn Mails.load(mut m: Mails) needs { std.os.Libc } fails { bgit.Fault } {
+    m.cur = natural(trimmed_word(m.read("next")?))?
+    m.last = natural(trimmed_word(m.read("last")?))?
+    m.name = []
+    m.mail = []
+    m.date = []
+    if bgit.read_optional(m.at("author-script"))? is .Some(d) {
+        let at: u64 = 0
+        while at < d.len() {
+            let l = line_from(d, mut at)
+            let e = std.bytes.find_byte(l, 0, l.len(), '=')
+            if e >= l.len() { fail bgit.fault("could not parse author script") }
+            let .Some(w) = bgit.merge.shell_words(l[e + 1..l.len()]) else { fail bgit.fault("could not parse author script") }
+            if w.len() != 1 { fail bgit.fault("could not parse author script") }
+            let k = l[0..e]
+            if k.eq(b"GIT_AUTHOR_NAME") { m.name = w[0].clone() } else if k.eq(b"GIT_AUTHOR_EMAIL") { m.mail = w[0].clone() } else if k.eq(b"GIT_AUTHOR_DATE") { m.date = w[0].clone() } else { fail bgit.fault("could not parse author script") }
+        }
+    }
+    m.message = bgit.read_optional(m.at("final-commit"))?
+    m.three_way = trimmed_word(m.read("threeway")?).eq(b"t")
+    m.quiet = trimmed_word(m.read("quiet")?).eq(b"t")
+    m.sign = trimmed_word(m.read("sign")?).eq(b"t")
+    m.utf8 = trimmed_word(m.read("utf8")?).eq(b"t")
+    let k = trimmed_word(m.read("keep")?)
+    m.keep = if k.len() > 0 && (k[0] == 't' || k[0] == 'b') { k[0] } else { 'f' }
+    m.id = trimmed_word(m.read("messageid")?).eq(b"t")
+    let s = trimmed_word(m.read("scissors")?)
+    m.scissors = if s.len() > 0 { s[0] } else { 0 }
+    m.cr = trimmed_word(m.read("quoted-cr")?)
+    let a = trimmed_word(m.read("rerere-autoupdate")?)
+    m.auto = if a.len() == 0 { .None } else { .Some(a.eq(b"t")) }
+    let .Some(w) = bgit.merge.shell_words(trimmed_word(m.read("apply-opt")?)) else { fail bgit.fault("could not parse ${t(m.at("apply-opt"))}") }
+    m.words = w.clone()
+}
+/// The next line without its end, be it `\n` or `\r\n`.
+priv fn bare_line(d: [u8], mut at: u64) -> Vec<u8> { let l = line_from(d, mut at); if l.len() > 0 && l[l.len() - 1] == '\r' { l.truncate(l.len() - 1) }; l }
+/// Whether a line is a field of a mail's header, or goes on with the one before.
+priv fn is_header(l: [u8]) -> bool {
+    if l[0] == ' ' || l[0] == '\t' { return true }
+    let k = std.bytes.find_byte(l, 0, l.len(), ':')
+    if k == 0 || k == l.len() { return false }
+    for x in l[0..k] { if x <= ' ' || x > '~' { return false } }
+    true
+}
+/// The format of a file with patches as `--patch-format` calls it, by its first paragraph and the line after that; empty if it is none.
+priv fn format_of(d: [u8]) -> str {
+    let at: u64 = 0
+    let first: Vec<Vec<u8>> = []
+    while at < d.len() {
+        let l = bare_line(d, mut at)
+        if l.len() > 0 { first.push(l) } else if first.len() > 0 { break }
+    }
+    if first.len() == 0 { return "" }
+    let after = bare_line(d, mut at)
+    let top = first[0].clone()
+    if bgit.starts(top, 0, b"From ") || bgit.starts(top, 0, b"From: ") { return "mbox" }
+    if top.eq(b"# HG changeset patch") { return "hg" }
+    if bgit.starts(top, 0, b"# This series applies on GIT commit") { return "stgit-series" }
+    if first.len() == 1 && (bgit.starts(after, 0, b"From:") || bgit.starts(after, 0, b"Author:") || bgit.starts(after, 0, b"Date:")) { return "stgit" }
+    if first.all({ l => is_header(l) }) { "mbox" } else { "" }
+}
+
+/// Takes the mails apart and writes the state.
+priv fn Mails.start(mut m: Mails, mut c: Cx, p: Place, o: Opts) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let form = if o.get("--patch-format") is .Some(x) { t(x) } else { "" }
+    let is_dir = false
+    if o.words.len() > 0 { if bgit.lstat(bgit.config.real_path(c.path(o.words[0])) catch { _ => c.path(o.words[0]) }) is .Some(s) { is_dir = s.mode & bgit.FMT == bgit.DIR } }
+    if form == "" { form = if o.words.len() == 0 || o.words[0].eq(b"-") || is_dir { "mbox" } else { format_of(bgit.read_file(c.path(o.words[0])) catch { _ => fail bgit.fault("could not open '${t(o.words[0])}' for reading: No such file or directory") }) } }
+    if form == "" { c.err.push_str("Patch format detection failed.\n"); fail bgit.fault("") }
+    if form == "stgit" || form == "stgit-series" || form == "hg" { fail unsupported("am --patch-format=$form") }
+    if form != "mbox" && form != "mboxrd" { c.err.push_str("error: invalid value for '--patch-format': '$form'\n"); fail bgit.fault("usage") }
+    let cr = p.cfg.bool(b"am.keepcr")? ?? false
+    for x in o.got { if x.0 == "--keep-cr" { cr = true } else if x.0 == "--no-keep-cr" { cr = false } }
+    bgit.make_dirs(m.dir)?
+    let s = Cx { git_dir: c.git_dir.clone(), work_tree: c.work_tree.clone(), dir: c.dir.clone(), args: [b"-d4".to_vec(), b"-b".to_vec()], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), held: true }
+    let to = b"-o".to_vec()
+    to.push_bytes(bgit.config.absolute(m.dir)?)
+    s.args.push(to)
+    if cr { s.args.push(b"--keep-cr".to_vec()) }
+    if form == "mboxrd" { s.args.push(b"--mboxrd".to_vec()) }
+    s.args.push(b"--".to_vec())
+    for w in o.words { s.args.push(w.clone()) }
+    let code: u8 = mailsplit(mut s) catch { e => { s.err.push_str("fatal: ${e.msg}\n"); 128 } }
+    c.err.push_bytes(s.err.view_of())
+    if code != 0 { m.destroy()?; fail bgit.fault("Failed to split patches.") }
+    m.cur = 1
+    m.last = natural(trimmed_word(s.out.view_of()))?
+    m.flag("threeway", m.three_way)?
+    m.flag("quiet", m.quiet)?
+    m.flag("sign", m.sign)?
+    m.flag("utf8", m.utf8)?
+    if m.auto is .Some(x) { m.flag("rerere-autoupdate", x)? }
+    m.write("keep", [m.keep])?
+    m.flag("messageid", m.id)?
+    m.write("scissors", std.bytes.of_str(if m.scissors == 0 { "" } else if m.scissors == 't' { "t" } else { "f" }))?
+    m.write("quoted-cr", m.cr)?
+    m.write("apply-opt", bgit.merge.shell_quoted(m.words))?
+    m.write("applying", b"")?
+    m.note_head(p)?
+    let r = p.refs()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let q = p.store(mut f)?
+    if r.id(b"HEAD")? is .Some(h) { c.change(p, mut r, [bgit.refs.Edit { name: b"ORIG_HEAD".to_vec(), change: .Set { id: h }, expect: .Any, deref: false }], bgit.refs.Note { who: bgit.refs.committer(p.cfg)? }, mut q.odb, f, mut q.cache)? } else { std.os.unlink_bytes_quiet(bgit.join(p.repo.git_dir, "ORIG_HEAD")) }
+    m.write("next", std.bytes.of_str("${m.cur}"))?
+    m.write("last", std.bytes.of_str("${m.last}"))?
+}
+priv fn Mails.destroy(m: Mails) needs { std.os.Libc } fails { bgit.Fault } {
+    for n in (bgit.list_names(m.dir) catch { _ => [] }) { std.os.unlink_bytes_quiet(bgit.join(m.dir, n)) }
+    std.os.rmdir_bytes(m.dir) catch { _ => {} }
+}
+priv fn Mails.note_head(m: Mails, p: Place) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { m.write("abort-safety", std.bytes.of_str(match p.repo.resolve(b"HEAD")? { .Some(h) => bgit.hex(h), .None => "" }))? }
+priv fn Mails.go_on(mut m: Mails, p: Place) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    m.name = []
+    m.mail = []
+    m.date = []
+    m.message = .None
+    for n in ["author-script", "final-commit", "original-commit"] { std.os.unlink_bytes_quiet(m.at(n)) }
+    m.note_head(p)?
+    m.cur += 1
+    m.write("next", std.bytes.of_str("${m.cur}"))?
+}
+
+/// The paths where the index and HEAD differ.
+priv fn staged_paths(p: Place, mut s: bgit.write.Store, f: bgit.Files) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    let old = bgit.write.Index.new(2)
+    if p.repo.resolve(b"HEAD")? is .Some(h) { let tree = bgit.write.Commit.parse(s.read(f, h, bgit.COMMIT)?)?.tree()?; if tree != bgit.write.EMPTY_TREE { old = bgit.write.read_tree(mut s, f, tree, 2)? } }
+    let v: Vec<Vec<u8>> = []
+    for e in ix.entries {
+        let q = ix.path(e).to_vec()
+        if e.ita || (v.len() > 0 && v[v.len() - 1].eq(q)) { continue }
+        let (i, hit) = old.find(q, 0)
+        if e.stage != 0 || !hit { v.push(q); continue }
+        if old.entries[i].id != e.id || old.entries[i].mode != e.mode { v.push(q) }
+    }
+    for e in old.entries { let q = old.path(e).to_vec(); if ix.any_stage(q).is_none() { v.push(q) } }
+    v.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) }
+    v
+}
+
+/// Says how to go on, and ends the command.
+priv fn Mails.stop(m: Mails, mut c: Cx, p: Place, mut s: bgit.write.Store, f: bgit.Files) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if m.resolve is .Some(x) { c.line(t(x)); return 128 }
+    c.line("When you have resolved this problem, run \"git am --continue\".")
+    c.line("If you prefer to skip this patch, run \"git am --skip\" instead.")
+    if (p.cfg.bool(b"advice.amworkdir")? ?? true) && m.patch_is_empty()? && staged_paths(p, mut s, f)?.len() == 0 { c.line("To record the empty patch as an empty commit, run \"git am --allow-empty\".") }
+    c.line("To restore the original branch and stop patching, run \"git am --abort\".")
+    128
+}
+
+/// Reads the mail that is next. `false` if it is none.
+priv fn Mails.parse(mut m: Mails, mut c: Cx, p: Place, d: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let how = mail_options(p.cfg)?
+    how.charset = m.utf8
+    if m.keep == 't' { how.keep_subject = true } else if m.keep == 'b' { how.keep_brackets = true }
+    if m.id { how.message_id = true }
+    if m.scissors != 0 { how.scissors = m.scissors == 't' }
+    if m.cr.len() > 0 { how.cr = quoted_cr(m.cr, "--quoted-cr")? }
+    let r = bgit.mail.read(d, how)
+    let .Some(x) = r else { over_file(m.at("msg"), b"")?; over_file(m.at("patch"), b"")?; over_file(m.at("info"), b"")?; c.err.push_str("error: empty patch: '${t(m.at("patch"))}'\n"); fail bgit.fault("could not parse patch") }
+    over_file(m.at("msg"), x.message)?
+    over_file(m.at("patch"), x.patch)?
+    over_file(m.at("info"), x.info)?
+    for e in x.errors { c.err.push_str("error: $e\n") }
+    for e in x.warnings { c.err.push_str("warning: $e\n") }
+    if x.bad { fail bgit.fault("could not parse patch") }
+    if x.flowed { c.err.push_str("warning: Patch sent with format=flowed; space at the end of lines might be lost.\n") }
+    let text: Vec<u8> = []
+    let at: u64 = 0
+    while at < x.info.len() {
+        let l = line_from(x.info, mut at)
+        if bgit.starts(l, 0, b"Subject: ") { if text.len() > 0 { text.push('\n') }; text.push_bytes(l[9..l.len()]) }
+        else if bgit.starts(l, 0, b"Author: ") { m.name.push_bytes(l[8..l.len()]) }
+        else if bgit.starts(l, 0, b"Email: ") { m.mail.push_bytes(l[7..l.len()]) }
+        else if bgit.starts(l, 0, b"Date: ") { m.date.push_bytes(l[6..l.len()]) }
+    }
+    if m.name.eq(b"Mail System Internal Data") { m.name = []; m.mail = []; m.date = []; return false }
+    text.push_bytes(b"\n\n")
+    text.push_bytes(x.message)
+    m.message = .Some(bgit.write.strip_space(text, .None))
+    true
+}
+priv fn quoted_line(name: str, v: [u8]) -> Vec<u8> { let l = std.bytes.of_str("$name="); let q = bgit.merge.shell_quoted([v.to_vec()]); l.push_bytes(q[1..q.len()]); l.push('\n'); l }
+priv fn Mails.sign_off(mut m: Mails, p: Place) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let who = p.person(false)?
+    let w = who.name.clone()
+    w.push_bytes(b" <")
+    w.push_bytes(who.mail)
+    w.push('>')
+    let d: Vec<u8> = match m.message { .Some(x) => x.clone(), .None => [] }
+    bgit.editor.sign_off_end(mut d, w, false)
+    m.message = .Some(d)
+}
+
+/// Applies the patch to `own` or, without it, to the index and the files. What it says goes to `c` unless `silent`.
+priv fn Mails.apply(m: Mails, mut c: Cx, p: Place, own: Option<bgit.write.Index>, silent: bool) -> Applied needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let words = m.words.clone()
+    if own.is_none() { words.push(b"--index".to_vec()) }
+    let o = Opts.parse(words, APPLY)?
+    let place = Place { repo: p.repo.clone(), cfg: p.cfg.clone(), prefix: [] }
+    let q = Cx { git_dir: c.git_dir.clone(), work_tree: c.work_tree.clone(), dir: c.dir.clone(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), held: true }
+    let r = apply_texts(mut q, place, false, o, [(t(m.at("patch")), .Some(m.read("patch")?))], own)?
+    if !silent { c.err.push_bytes(q.err.view_of()); c.out.push_bytes(q.out.view_of()) }
+    r
+}
+/// Rebuilds what the patch was made from as far as it goes, applies it there, and merges the result with HEAD. Whether that left no conflicts.
+priv fn Mails.merge(m: Mails, mut c: Cx, p: Place) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let ours = bgit.write.EMPTY_TREE
+    if p.repo.resolve(b"HEAD")? is .Some(h) { ours = bgit.write.Commit.parse(s.read(f, h, bgit.COMMIT)?)?.tree()? }
+    let d = m.read("patch")?
+    let o = Opts.parse(m.words, APPLY)?
+    let how = bgit.apply.Reading { root: o.get("--directory") ?? [], strip: o.number("-p")? }
+    if how.root.len() > 0 && how.root[how.root.len() - 1] != '/' { how.root.push('/') }
+    let desk = bgit.apply.Desk.new(mut f, p.files()?, p.store(mut f)?, bgit.write.read_index(p.repo.git_dir, 2)?, p.cfg, p.repo, false, bgit.apply.Options {})?
+    let place = Place { repo: p.repo.clone(), cfg: p.cfg.clone(), prefix: [] }
+    let ps: Vec<bgit.apply.Patch> = []
+    for q in move bgit.apply.read(d, how)? { if chosen(place, o, mut q) { ps.push(move q) } }
+    let base = desk.ancestor(ps, f) catch { e => { if e.msg.starts_with("unsupported:") { fail e }; c.err.push_str("error: ${e.msg}\nerror: could not build fake ancestor\n"); return false } }
+    let from = bgit.write.write_tree(mut base, mut s, f)?
+    if !m.quiet {
+        c.line("Using index info to reconstruct a base tree...")
+        let old = if ours == bgit.write.EMPTY_TREE { bgit.write.Index.new(2) } else { bgit.write.read_tree(mut s, f, ours, 2)? }
+        for e in base.entries {
+            let n = base.path(e).to_vec()
+            let (i, hit) = old.find(n, 0)
+            if hit { if old.entries[i].id == e.id && old.entries[i].mode == e.mode { continue } }
+            c.out.push_str(if hit { "M\t" } else { "A\t" })
+            put_name(mut c.out, n, p.cfg.bool(b"core.quotepath")? ?? true)
+            c.out.push_byte('\n')
+        }
+    }
+    let r = m.apply(mut c, p, .Some(base), false)?
+    if r.code != 0 { c.err.push_str("error: Did you hand edit your patch?\nIt does not apply to blobs recorded in its index.\n"); return false }
+    let next = r.ix.clone()
+    let theirs = bgit.write.write_tree(mut next, mut s, f)?
+    if !m.quiet { c.line("Falling back to patching base and 3-way merge...") }
+    let k = begin(p)?
+    let clean = false
+    let x: Result<i32, bgit.Fault> = try {
+        k.m.o.dir_renames = .Off
+        let g = k.m.merge_trees(mut k.g, k.f, mut k.w, from, ours, theirs, [b"HEAD".to_vec(), b"constructed merge base".to_vec(), std.bytes.of_str(m.title())])?
+        let landed = k.land(g, ours, !m.quiet)?
+        clean = landed && g.clean
+        if !clean { k.rerere(m.auto)? }
+        0
+    }
+    let _ = finish(mut c, p, move k, false, x)?
+    std.os.unlink_bytes_quiet(bgit.join(p.repo.git_dir, "AUTO_MERGE"))
+    if !clean { c.err.push_str("error: Failed to merge in the changes.\n") }
+    clean
+}
+
+/// Makes the commit from the index.
+priv fn Mails.commit(m: Mails, mut c: Cx, p: Place) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let h = p.hooked()?
+    if !m.no_verify { if c.hook(mut h, "pre-applypatch", [], [])? != 0 { return false } }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    if ix.unmerged().is_some() { fail bgit.fault("git write-tree failed to write a tree") }
+    let tree = bgit.write.write_tree(mut ix, mut s, f)?
+    let r = p.refs()?
+    let head = r.id(b"HEAD")?
+    if head.is_none() && !m.quiet { c.err.push_str("applying to an empty history\n") }
+    let who = p.person(false)?
+    let author = bgit.write.Signature { name: m.name.clone(), mail: m.mail.clone(), time: .None, zone: 0 }
+    let l = b"x <x> ".to_vec()
+    let when: Vec<u8> = m.date.clone()
+    if m.no_dates { when = [] }
+    l.push_bytes(date_of(when)?)
+    if bgit.write.Signature.parse(l) is .Some(x) { author.time = x.time; author.zone = x.zone }
+    if m.author_dates { who.time = author.time; who.zone = author.zone }
+    let text: Vec<u8> = match m.message { .Some(x) => x.clone(), .None => [] }
+    let raw = bgit.write.NewCommit { tree, parents: match head { .Some(x) => [x], .None => [] }, author, committer: who, encoding: [], message: text.clone() }.write()?
+    let .Some(d) = c.sign_commit(p, raw, m.key)? else { fail bgit.fault("failed to write commit object") }
+    let id = s.write(f, bgit.COMMIT, d)?
+    let word = env("GIT_REFLOG_ACTION")
+    if word.len() == 0 { word = b"am".to_vec() }
+    word.push_bytes(b": ")
+    word.push_bytes(text[0..std.bytes.find_byte(text, 0, text.len(), '\n')])
+    c.change(p, mut r, [bgit.refs.Edit.set(b"HEAD", id, match head { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing })], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: .Some(word) }, mut s.odb, f, mut s.cache)?
+    let _ = c.hook(mut h, "post-applypatch", [], [])?
+    true
+}
+
+/// What became of a mail. `Refused` by a hook, which has said why.
+priv enum Fate { Done, Skipped { say: str }, Stuck { say: str }, Refused }
+
+/// Takes the mails that are left, one after the other. With `again` the first one is not read from its file but as the last run left it.
+priv fn Mails.run(mut m: Mails, mut c: Cx, p: Place, again: bool) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let dirty = m.staged(p)?
+    if dirty.len() > 0 {
+        m.flag("dirtyindex", true)?
+        fail bgit.fault("Dirty index: cannot apply patches (dirty: ${std.text.join([t(x) for x in dirty], " ")})")
+    }
+    std.os.unlink_bytes_quiet(m.at("dirtyindex"))
+    let from_state = again
+    while m.cur <= m.last {
+        match m.one(mut c, p, from_state)? {
+            .Done => {},
+            .Skipped { say } => if say.len() > 0 && !m.quiet { c.line(say) },
+            .Stuck { say } => {
+                c.line(say)
+                let f = bgit.Files.new()
+                defer bgit.Files.close(move f)
+                let s = p.store(mut f)?
+                return m.stop(mut c, p, mut s, f)?
+            },
+            .Refused => return 1,
+        }
+        from_state = false
+        m.go_on(p)?
+    }
+    m.destroy()?
+    0
+}
+priv fn Mails.staged(m: Mails, p: Place) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    staged_paths(p, mut s, f)?
+}
+/// Gets the text of the mail and who wrote it, and keeps both for the hooks and for `--continue`. False if there is no such mail.
+priv fn Mails.next(mut m: Mails, mut c: Cx, p: Place) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let .Some(d) = bgit.read_optional(m.at(m.number()))? else { return false }
+    if !m.parse(mut c, p, d)? { return false }
+    if m.sign { m.sign_off(p)? }
+    let who = quoted_line("GIT_AUTHOR_NAME", m.name)
+    who.push_bytes(quoted_line("GIT_AUTHOR_EMAIL", m.mail))
+    who.push_bytes(quoted_line("GIT_AUTHOR_DATE", m.date))
+    m.write("author-script", who)?
+    over_file(m.at("final-commit"), m.message ?? [])?
+    true
+}
+/// Makes a commit from one mail.
+priv fn Mails.one(mut m: Mails, mut c: Cx, p: Place, from_state: bool) -> Fate needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if from_state { m.can_resume()? } else if !m.next(mut c, p)? { return Fate.Skipped { say: "" } }
+    let nothing = m.patch_is_empty()?
+    if nothing {
+        if m.empty == 'd' { return Fate.Skipped { say: "Skipping: ${m.title()}" } }
+        if m.empty != 'k' { return Fate.Stuck { say: "Patch is empty." } }
+        if !m.quiet { c.line("Creating an empty commit: ${m.title()}") }
+    }
+    if !m.no_verify {
+        let h = p.hooked()?
+        let file = m.at("final-commit")
+        if c.hook(mut h, "applypatch-msg", [file.clone()], [])? != 0 { return .Refused }
+        // The hook may have changed the message.
+        m.message = bgit.read_optional(file)?
+        if m.message.is_none() { fail bgit.fault("'${t(file)}' was deleted by the applypatch-msg hook") }
+    }
+    if !nothing {
+        if !m.quiet { c.line("Applying: ${m.title()}") }
+        let fits = m.apply(mut c, p, .None, m.three_way)?.code == 0
+        if !fits && m.three_way {
+            fits = m.merge(mut c, p)?
+            if fits && m.staged(p)?.len() == 0 { return Fate.Skipped { say: "No changes -- Patch already applied." } }
+        }
+        if !fits {
+            if p.cfg.bool(b"advice.amworkdir")? ?? true { c.err.push_str("hint: Use 'git am --show-current-patch=diff' to see the failed patch\n") }
+            return Fate.Stuck { say: "Patch failed at ${m.number()} ${m.title()}" }
+        }
+    }
+    if m.commit(mut c, p)? { .Done } else { .Refused }
+}
+priv fn Mails.can_resume(m: Mails) needs { std.os.Libc } fails { bgit.Fault } {
+    if m.message.is_none() { fail bgit.fault("cannot resume: ${t(m.at("final-commit"))} does not exist.") }
+    if !bgit.exists(m.at("author-script")) { fail bgit.fault("cannot resume: ${t(m.at("author-script"))} does not exist.") }
+}
+/// Puts index and files back to the commit `to`, whatever the failed patch left.
+priv fn put_back_to(mut c: Cx, p: Place, to: [u8; 20]) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try {
+        let tree = bgit.write.Commit.parse(k.w.s.read(k.w.f, to, bgit.COMMIT)?)?.tree()?
+        k.t.strict = true
+        if k.t.update(mut k.w.s, k.w.f, .None, .Some(tree), .One)? is .Some(x) { if x is .Loss { why } { fail bgit.fault("${why.first()}") }; fail bgit.fault("failed to clean index") }
+        k.t.clear_state()
+        k.rerere_clear()?
+        0
+    }
+    let _ = finish(mut c, p, move k, false, r)?
+}
+
+/// am [-3] [-s] [-k | --keep-non-patch] [-m] [-c] [-q] [--keep-cr] [--empty=(stop | drop | keep)] [--whitespace=ACTION] [-pN] [-CN] [--directory=D]
+/// [--include=P] [--exclude=P] [--reject] [--committer-date-is-author-date] [--ignore-date] [MBOX | MAILDIR]...
+/// am (--continue | --skip | --abort | --quit | --allow-empty | --show-current-patch[=(raw | diff)])
+fn am(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, AM)?
+    let p = Place.open(c)?
+    for x in ["-i", "--rebasing"] { if o.has(x) { fail unsupported("am $x") } }
+    p.writable()?
+    let m = Mails { dir: bgit.join(p.repo.git_dir, "rebase-apply"), cur: 0, last: 0, name: [], mail: [], date: [], message: .None, three_way: p.cfg.bool(b"am.threeway")? ?? false, quiet: false, sign: false, utf8: true, keep: 'f', id: p.cfg.bool(b"am.messageid")? ?? false, scissors: 0, cr: [], words: [], no_verify: false, resolve: .None, author_dates: false, no_dates: false, empty: 's', auto: .None, key: signing(p, o)? }
+    if bgit.starts(m.dir, 0, b"./") { m.dir = m.dir[2..m.dir.len()].to_vec() }
+    let running = bgit.exists(m.at("last")) && bgit.exists(m.at("next"))
+    if running { if bgit.exists(m.at("rebasing")) { fail unsupported("am in the middle of a rebase") }; m.load()? }
+    let mode = ""
+    let signed = false
+    for x in o.got {
+        let n = x.0.clone()
+        if n == "-3" { m.three_way = true } else if n == "--no-3way" { m.three_way = false } else if n == "-q" { m.quiet = true } else if n == "--no-quiet" { m.quiet = false }
+        else if n == "-s" { m.sign = true; signed = true } else if n == "--no-signoff" { m.sign = false; signed = false } else if n == "-u" { m.utf8 = true } else if n == "--no-utf8" { m.utf8 = false }
+        else if n == "-k" { m.keep = 't' } else if n == "--no-keep" { m.keep = 'f' } else if n == "--keep-non-patch" { m.keep = 'b' } else if n == "-m" { m.id = true } else if n == "--no-message-id" { m.id = false }
+        else if n == "-c" { m.scissors = 't' } else if n == "--no-scissors" { m.scissors = 'f' }
+        else if n == "--quoted-cr" { let _ = quoted_cr(x.1, n) catch { e => { c.err.push_str("error: ${e.msg}\n"); return 129 } }; m.cr = x.1.clone() }
+        else if n == "--whitespace" || n == "--directory" || n == "--exclude" || n == "--include" { m.words.push(std.bytes.of_str("$n=")); m.words[m.words.len() - 1].push_bytes(x.1) }
+        else if n == "-C" || n == "-p" { m.words.push(std.bytes.of_str(n)); m.words[m.words.len() - 1].push_bytes(x.1) }
+        else if n == "--reject" || n == "--ignore-space-change" || n == "--ignore-whitespace" { m.words.push(std.bytes.of_str(n)) }
+        else if n == "--resolvemsg" { m.resolve = .Some(x.1.clone()) } else if n == "-n" { m.no_verify = true } else if n == "--verify" { m.no_verify = false }
+        else if n == "--committer-date-is-author-date" { m.author_dates = true } else if n == "--ignore-date" { m.no_dates = true }
+        else if n == "--rerere-autoupdate" { m.auto = .Some(true) } else if n == "--no-rerere-autoupdate" { m.auto = .Some(false) }
+        else if n == "--empty" { if x.1.eq(b"stop") || x.1.eq(b"drop") || x.1.eq(b"keep") { m.empty = x.1[0] } else { c.err.push_str("error: invalid value for '--empty': '${t(x.1)}'\n"); return 129 } }
+        else if n == "--continue" || n == "--skip" || n == "--abort" || n == "--quit" || n == "--allow-empty" || n == "--show-current-patch" {
+            if mode != "" && mode != n { fail bad_usage("options '$n' and '$mode' cannot be used together") }
+            mode = n.clone()
+            if n == "--show-current-patch" && x.1.len() > 0 && !x.1.eq(b"raw") && !x.1.eq(b"diff") { c.err.push_str("error: invalid value for '--show-current-patch': '${t(x.1)}'\n"); return 129 }
+        }
+    }
+    if o.has("-b") { c.err.push_str("The -b/--binary option has been a no-op for long time, and\nit will be removed. Please do not use it anymore.\n") }
+    let _ = p.person(false)?
+    if !running {
+        if bgit.exists(m.dir) {
+            if mode == "--abort" || mode == "--quit" { m.destroy()?; return 0 }
+            fail bgit.fault("Stray ${t(m.dir)} directory found.\nUse \"git am --abort\" to remove it.")
+        }
+        if mode != "" { fail bgit.fault("Resolve operation not in progress, we are not resuming.") }
+        let r = try m.start(mut c, p, o)
+        if r is .Err(e) { if e.msg == "" { return 128 }; if e.msg == "usage" { return 129 }; fail e.clone() }
+        return m.run(mut c, p, false)?
+    }
+    if o.words.len() > 0 || (mode == "" && !std.sys.Stdio.is_tty(0)) { fail bgit.fault("previous rebase directory ${t(m.dir)} still exists but mbox given.") }
+    if signed { m.sign_off(p)? }
+    let head = p.repo.resolve(b"HEAD")?
+    if mode == "" { return m.run(mut c, p, true)? }
+    if mode == "--show-current-patch" { let n = if (o.get(mode) ?? []).eq(b"diff") { "patch" } else { m.number() }; let .Some(d) = bgit.read_optional(m.at(n))? else { fail bgit.fault("failed to read '${t(m.at(n))}': No such file or directory") }; c.out.push_bytes(d); return 0 }
+    if mode == "--quit" { let k = begin(p)?; let r: Result<i32, bgit.Fault> = try { k.rerere_clear()?; 0 }; let _ = finish(mut c, p, move k, false, r)?; m.destroy()?; return 0 }
+    if mode == "--skip" {
+        let .Some(h) = head else { fail unsupported("am --skip before the first commit") }
+        put_back_to(mut c, p, h)?
+        m.go_on(p)?
+        m.load()?
+        return m.run(mut c, p, false)?
+    }
+    if mode == "--abort" {
+        let was = trimmed_word(m.read("abort-safety")?)
+        let same = if head is .Some(h) { std.bytes.eq(was, std.bytes.of_str(bgit.hex(h))) } else { was.len() == 0 }
+        if bgit.exists(m.at("dirtyindex")) || !same {
+            if !same && !bgit.exists(m.at("dirtyindex")) { c.err.push_str("warning: You seem to have moved HEAD since the last 'am' failure.\nNot rewinding to ORIG_HEAD\n") }
+            m.destroy()?
+            return 0
+        }
+        let .Some(to) = p.repo.resolve(b"ORIG_HEAD")? else { fail unsupported("am --abort before the first commit") }
+        put_back_to(mut c, p, to)?
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let s = p.store(mut f)?
+        let r = p.refs()?
+        c.change(p, mut r, [bgit.refs.Edit.set(b"HEAD", to, match head { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing })], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: .Some(b"am --abort".to_vec()) }, mut s.odb, f, mut s.cache)?
+        m.destroy()?
+        return 0
+    }
+    // The user has done what the patch should do.
+    m.can_resume()?
+    if !m.quiet { c.line("Applying: ${m.title()}") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    if staged_paths(p, mut s, f)?.len() == 0 {
+        if mode == "--allow-empty" && m.patch_is_empty()? { c.line("No changes - recorded it as an empty commit.") } else {
+            c.line("No changes - did you forget to use 'git add'?\nIf there is nothing left to stage, chances are that something else\nalready introduced the same changes; you might want to skip this patch.")
+            return m.stop(mut c, p, mut s, f)?
+        }
+    }
+    if bgit.write.read_index(p.repo.git_dir, 2)?.unmerged().is_some() {
+        c.line("You still have unmerged paths in your index.\nYou should 'git add' each file with resolved conflicts to mark them as such.\nYou might run `git rm` on a file to accept \"deleted by them\" for it.")
+        return m.stop(mut c, p, mut s, f)?
+    }
+    rerere_after(mut c, p)?
+    if !m.commit(mut c, p)? { return 1 }
+    m.go_on(p)?
+    m.load()?
+    m.run(mut c, p, false)?
+}

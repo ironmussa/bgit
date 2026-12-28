@@ -1,0 +1,154 @@
+/// Bitmaps of packs (`.bitmap`, gitformat-bitmap): for some commits, all objects of the pack that they lead to. With them a server knows without a walk
+/// through history that a client wants a whole pack.
+namespace bgit.pack
+
+/// `map` has a bit for each object of pack `pack`, in the order in which they stand in it: `bit_of[i]` is the bit of the object at place `i` of the index.
+/// `starts[e]` is where the bits of entry `e` begin in the file, and `minus[e]` how many entries before it the one stands that is mixed into it.
+struct Bitmap { d: Vec<u8>, pack: u64, n: u64, bit_of: Vec<u32>, entry_of: Map<u32, u32>, starts: Vec<u64>, minus: Vec<u8> }
+
+/// So many objects are read one by one, where no bitmap has them, before the usual walk is taken instead.
+const PATIENCE: u64 = 20000
+
+/// All the objects of pack `pack`, `count` in number, and what the wanted ids lead to besides.
+pub struct Whole { pub pack: u64, pub count: u64, pub rest: Vec<Item> }
+pub fn Whole.has(w: Whole, id: [u8; 20], o: bgit.Odb, f: bgit.Files) -> bool { bgit.find_sorted(f.idx_of(w.pack), 8, 1032, id, 0) < o.packs[w.pack].n }
+
+/// Finds out by a bitmap whether `want` leads to everything in a pack. `None` if not, or if there is no bitmap that can tell.
+pub fn whole_pack(mut s: bgit.rev.Store, f: bgit.Files, want: [[u8; 20]]) -> Option<Whole> needs { std.os.Libc } fails { bgit.Fault } {
+    let b = open_bitmap(s.odb, f)? ?? return .None
+    let bits: Vec<u64> = Vec.filled<u64>((b.n + 63) / 64, 0)
+    let rest: Vec<Item> = []
+    let far: Ids = Ids.new()
+    let read: u64 = 0
+    let todo: Vec<Item> = []
+    for id in want { todo.push(Item { id, path: [] }) }
+    todo.reverse()
+    while todo.len() > 0 {
+        let x = todo[todo.len() - 1].clone()
+        todo.truncate(todo.len() - 1)
+        let h = s.odb.need(f, x.id, 0)?
+        let first = s.odb.packs[b.pack].start
+        let place: Option<u64> = if h.to_u64() >= first && h.to_u64() < first + b.n { .Some(h.to_u64() - first) } else { place_in(f, b, x.id) }
+        if place is .Some(i) {
+            let k = b.bit_of[i].to_u64()
+            if bits[k / 64] >> (k % 64) & 1 != 0 { continue }
+            if b.entry_of.lookup(i.to_u32()) is .Some(e) { b.add(e.to_u64(), mut bits)?; if bits[k / 64] >> (k % 64) & 1 == 0 { return .None }; continue }
+            bits[k / 64] |= 1u64 << (k % 64)
+        } else {
+            if !far.insert(x.id, 0) { continue }
+            rest.push(x.clone())
+        }
+        read += 1
+        if read > PATIENCE { return .None }
+        let kind = s.odb.kind(f, mut s.cache, h)?
+        if kind == bgit.BLOB { continue }
+        let slot = s.load(f, x.id)?
+        let d = s.cache.bytes(slot)
+        if kind == bgit.TAG { todo.push(Item { id: bgit.rev.parse_tag(d)?.target, path: [] }); continue }
+        if kind == bgit.COMMIT {
+            if !bgit.starts(d, 0, b"tree ") { fail bgit.fault("bad commit ${bgit.hex(x.id)}") }
+            let at: u64 = 46
+            while bgit.starts(d, at, b"parent ") { todo.push(Item { id: bgit.parse_id(d, at + 7)?, path: [] }); at += 48 }
+            todo.push(Item { id: bgit.parse_id(d, 5)?, path: [] })
+            continue
+        }
+        let at: u64 = 0
+        while at < d.len() {
+            let e = bgit.rev.entry(d, at)?
+            at = e.end + 21
+            if e.mode == bgit.rev.GITLINK { continue }
+            let p = x.path.clone()
+            if p.len() > 0 { p.push('/') }
+            p.push_bytes(d[e.name..e.end])
+            todo.push(Item { id: bgit.to_id(d, e.end + 1), path: p })
+        }
+    }
+    for k in 0..bits.len() { if bits[k] != (if (k + 1) * 64 <= b.n { std.u64.MAX } else { (1u64 << (b.n % 64)) - 1 }) { return .None } }
+    .Some(Whole { pack: b.pack, count: b.n, rest })
+}
+/// Where the index of the pack has `id`: another pack may have the object, too, and be found first.
+priv fn place_in(f: bgit.Files, b: Bitmap, id: [u8; 20]) -> Option<u64> { let i = bgit.find_sorted(f.idx_of(b.pack), 8, 1032, id, 0); if i < b.n { .Some(i) } else { .None } }
+
+/// Opens the bitmap of the store, if there is one that belongs to a pack. One that is damaged or of another kind counts for nothing.
+priv fn open_bitmap(o: bgit.Odb, f: bgit.Files) -> Option<Bitmap> needs { std.os.Libc } fails { bgit.Fault } {
+    for dir in o.dirs {
+        let p = bgit.join(dir, "pack")
+        for name in (bgit.list_names(p) catch { _ => continue }) {
+            if !bgit.starts(name, 0, b"pack-") || !std.bytes.ends_with(name, ".bitmap") { continue }
+            let d = bgit.read_optional(bgit.join(p, name))? ?? continue
+            if d.len() < 52 || !bgit.starts(d, 0, b"BITM\x00\x01") { continue }
+            for k in 0..o.packs.len() {
+                let pack = f.pack_of(k)
+                if !bgit.same_id(d, 12, pack, pack.len() - 20) { continue }
+                if read_bitmap(d, k, o, f)? is .Some(b) { return .Some(b) }
+            }
+        }
+    }
+    .None
+}
+/// Flags: the bitmaps are complete; there are hashes of names; there is a table of commits. The last two stand behind the bitmaps and are not used.
+priv const COMPLETE: u64 = 1
+priv const KNOWN: u64 = 0x15
+
+priv fn read_bitmap(d: Vec<u8>, k: u64, o: bgit.Odb, f: bgit.Files) -> Option<Bitmap> fails { bgit.Fault } {
+    let end = d.len() - 20
+    let flags = (d[6].to_u64() << 8) | d[7].to_u64()
+    if flags & COMPLETE == 0 || flags & ~KNOWN != 0 { return .None }
+    if bgit.sha1(d[0..end])? != bgit.to_id(d, end) { return .None }
+    let n = o.packs[k].n
+    let b = Bitmap { d: d.clone(), pack: k, n, bit_of: Vec.filled<u32>(n, 0), entry_of: Map.new(), starts: [], minus: [] }
+    let at: u64 = 32
+    // Which objects are commits, trees, blobs and tags.
+    for _ in 0..4 { at = after_bits(d, at, end) ?? return .None }
+    for e in 0..bgit.be32(d, 8) {
+        if at + 6 > end { return .None }
+        let place = bgit.be32(d, at)
+        let minus = d[at + 4]
+        if place >= n || minus.to_u64() > e { return .None }
+        b.entry_of.insert(place.to_u32(), e.to_u32())
+        b.starts.push(at + 6)
+        b.minus.push(minus)
+        at = after_bits(d, at + 6, end) ?? return .None
+    }
+    let idx = f.idx_of(k)
+    let order: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(n)
+    for i in 0..n { order.push((bgit.pack_offset(idx, n, i), i.to_u32())) }
+    order.sort_by { x, y => x.0.cmp(y.0) }
+    for i in 0..n { b.bit_of[order[i].1.to_u64()] = i.to_u32() }
+    .Some(b)
+}
+/// The end of the compressed bits at `at`: the number of bits, that of words, the words, and the place of the last marker.
+priv fn after_bits(d: [u8], at: u64, end: u64) -> Option<u64> {
+    if at + 12 > end { return .None }
+    let z = at + 12 + bgit.be32(d, at + 4) * 8
+    if z > end { .None } else { .Some(z) }
+}
+/// Adds to `bits` what entry `e` has. It is stored as the difference to an earlier entry, which may be one, too.
+priv fn Bitmap.add(b: Bitmap, e: u64, mut bits: Vec<u64>) fails { bgit.Fault } {
+    let own: Vec<u64> = Vec.filled<u64>(bits.len(), 0)
+    let k = e
+    loop {
+        mix(mut own, b.d, b.starts[k])?
+        if b.minus[k] == 0 { break }
+        k -= b.minus[k].to_u64()
+    }
+    for i in 0..bits.len() { bits[i] |= own[i] }
+}
+/// Exclusive or of `out` and the compressed bits. A marker has a bit, how many words are full of it (32 bits), and how many plain words follow (31 bits).
+priv fn mix(mut out: Vec<u64>, d: [u8], from: u64) fails { bgit.Fault } {
+    let words = bgit.be32(d, from + 4)
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < words {
+        let m = bgit.be64(d, from + 8 + i * 8)
+        i += 1
+        let run = (m >> 1) & 0xffffffff
+        let plain = m >> 33
+        if run + plain > out.len() - at || plain > words - i { fail bgit.fault("damaged bitmap of a pack") }
+        if m & 1 != 0 { for k in at..at + run { out[k] = ~out[k] } }
+        at += run
+        for k in 0..plain { out[at + k] = out[at + k] ^ bgit.be64(d, from + 8 + (i + k) * 8) }
+        at += plain
+        i += plain
+    }
+}

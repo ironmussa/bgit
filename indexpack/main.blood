@@ -1,0 +1,372 @@
+/// `git index-pack` and `gix free pack index create`: the version 2 index of a pack that has none.
+namespace bgit.indexpack
+
+/// Entry numbers in the order of their ids; equal ids stay in pack order.
+priv fn order(ids: [Id]) -> Vec<u32> {
+    let n = ids.len()
+    let bits: u64 = 8
+    while bits < 24 && (1u64 << (bits + 1)) < n { bits += 1 }
+    let sh = 64 - bits
+    let start: Vec<u32> = Vec.filled<u32>((1u64 << bits) + 1, 0)
+    for x in ids { start[(x.a >> sh) + 1] += 1 }
+    for b in 0..1u64 << bits { start[b + 1] += start[b] }
+    let out: Vec<u32> = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        let b = ids[i].a >> sh
+        out[start[b].to_u64()] = i.to_u32()
+        start[b] += 1
+    }
+    let from: u64 = 0
+    for b in 0..1u64 << bits {
+        let to = start[b].to_u64()
+        if to - from > 24 {
+            std.slice.sort_unstable_by(mut out.items.slice_mut(from, to), { (x: u32, y: u32) -> std.Ordering => match ids[x.to_u64()].cmp(ids[y.to_u64()]) { .Equal => x.cmp(y), o => o } })
+        } else {
+            for i in from + 1..std.num.max<u64>(to, from + 1) {
+                let x = out[i]
+                let k = i
+                while k > from && ids[x.to_u64()] < ids[out[k - 1].to_u64()] { out[k] = out[k - 1]; k -= 1 }
+                out[k] = x
+            }
+        }
+        from = to
+    }
+    out
+}
+
+priv fn put32(mut v: Vec<u8>, at: u64, x: u32) { std.bytes.store_u32_le_slice(mut v, at, x.swap_bytes()) }
+priv fn put64(mut v: Vec<u8>, at: u64, x: u64) { std.bytes.store_u64_le_slice(mut v, at, x.swap_bytes()) }
+priv fn put_id(mut v: Vec<u8>, at: u64, x: Id) { put64(mut v, at, x.a); put64(mut v, at + 8, x.b); put32(mut v, at + 16, x.c) }
+
+/// The index file. Offsets above `limit` go to the 64-bit table.
+priv fn encode(es: [Entry], ids: [Id], trailer: Id, limit: u64) -> Vec<u8> fails { IndexError } {
+    let n = es.len()
+    let by = order(ids)
+    let far: u64 = 0
+    for e in es { if e.off > limit { far += 1 } }
+    let names: u64 = 1032
+    let crcs = names + n * 20
+    let offs = crcs + n * 4
+    let big = offs + n * 4
+    let size = big + far * 8 + 40
+    let v: Vec<u8> = Vec.filled<u8>(size, 0)
+    put32(mut v, 0, 0xff744f63)
+    put32(mut v, 4, 2)
+    let fan: [u32; 256] = [0; 256]
+    let next: u64 = 0
+    for k in 0..n {
+        let i = by[k].to_u64()
+        let e = es[i]
+        fan[ids[i].a >> 56] += 1
+        put_id(mut v, names + k * 20, ids[i])
+        put32(mut v, crcs + k * 4, e.crc)
+        if e.off > limit {
+            put32(mut v, offs + k * 4, 0x80000000 | next.to_u32())
+            put64(mut v, big + next * 8, e.off)
+            next += 1
+        } else { put32(mut v, offs + k * 4, e.off.to_u32()) }
+    }
+    let sum: u32 = 0
+    for b in 0..256 { sum += fan[b]; put32(mut v, 8 + b * 4, sum) }
+    put_id(mut v, size - 40, trailer)
+    let own = sha1(v[0..size - 20])?
+    put_id(mut v, size - 20, own)
+    v
+}
+
+/// An index. `closed` says that everything the objects of the pack refer to is in the pack too, with the right type; it is only looked at
+/// when asked for, and false also means "not sure".
+pub struct Indexed { pub idx: Vec<u8>, pub closed: bool }
+
+priv fn head_of(pack: [u8]) -> u64 fails { IndexError } {
+    if pack.len() < 32 || std.bytes.load_u32_be(pack, 0) != 0x5041434b { fail .NotAPack }
+    let version = std.bytes.load_u32_be(pack, 4)
+    if version != 2 && version != 3 { fail .Version }
+    let n = std.bytes.load_u32_be(pack, 8).to_u64()
+    if n >= 0xffffffff { fail .NotAPack }
+    n
+}
+
+/// Checks the whole pack and returns its index.
+pub fn index(pack: [u8], threads: u64, budget: u64, limit: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { IndexError } { index_closed(pack, threads, budget, limit, false)?.idx }
+
+/// The same, and with `links` a look at what the objects refer to.
+pub fn index_closed(pack: [u8], threads: u64, budget: u64, limit: u64, links: bool) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
+    let n = head_of(pack)?
+    let pend = Pending { ids: [], heads: [], taken: [] }
+    let a = Work.new(true, pack, budget / threads)
+    let b = Work.new(false, pack, budget / threads)
+    a.links = Links.new(links)
+    b.links = Links.new(links)
+    let turn = std.sync.Atomic.new(0u64)
+    let seg = std.num.clamp<u64>(pack.len() / 64, 0x20000, 0x400000)
+    if n > 0 {
+        if threads < 2 { scan(mut a, pack, seg, turn, pend)? } else {
+            let ma = std.sync.Mutex.new(move a)
+            let mb = std.sync.Mutex.new(move b)
+            let r = try { all { ma.with { mut w => scan(mut w, pack, seg, turn, pend)? }, mb.with { mut w => scan(mut w, pack, seg, turn, pend)? } } }
+            a = std.sync.Mutex.into_inner(move ma)
+            b = std.sync.Mutex.into_inner(move mb)
+            if r is .Err(e) { fail e }
+        }
+    }
+    complete(move a, move b, pack, n, threads, limit, pend)?
+}
+
+/// The index of a pack that is still arriving. `advance` parses and hashes what is there; `finish` does the rest.
+pub struct Growing { w: Work, need: u64, step: u64, bad: bool }
+/// How much must be new before another look is worth it.
+const STEP: u64 = 0x80000
+
+pub fn Growing.new(budget: u64, links: bool) -> Growing {
+    let w = Work.new(false, [], budget)
+    w.links = Links.new(links)
+    w.runs.push(Run { from: 12, to: 12, first: 0, count: 0 })
+    Growing { w, need: STEP, step: STEP, bad: false }
+}
+/// Whether a call of `advance` with this many bytes would do something.
+pub fn Growing.wants(g: Growing, len: u64) -> bool { len >= g.need && !g.bad }
+
+/// `pack` is the start of the file as far as it has come. Nothing here says that the pack is damaged: that is for `finish`, which sees all of it.
+pub fn Growing.advance(mut g: Growing, pack: [u8]) fails { IndexError } {
+    if !g.wants(pack.len()) { return }
+    let n = head_of(pack) catch { _ => { g.bad = true; return } }
+    let end = pack.len() - 20
+    let pend = Pending { ids: [], heads: [], taken: [] }
+    loop {
+        let pos = g.w.runs[0].to
+        if g.w.runs[0].count == n { g.need = std.u64.MAX; return }
+        let blocks = g.w.blocks.len()
+        let len = g.w.block.len()
+        let to = parse_one(mut g.w, pack, pos, end, pend) catch { IndexError.Collision => fail .Collision, _ => {
+            // Most likely the entry is not all there. Look again when there is twice as much of it.
+            if g.w.blocks.len() == blocks { g.w.block.truncate(len) }
+            g.need = pack.len() + std.num.max<u64>(g.step, pack.len() - pos)
+            return
+        } }
+        g.w.runs[0].to = to
+        g.w.runs[0].count += 1
+    }
+}
+/// The index of the whole pack.
+pub fn Growing.finish(move g: Growing, pack: [u8], threads: u64, budget: u64, limit: u64) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
+    if g.w.runs[0].count == 0 || g.bad { return index_closed(pack, threads, budget, limit, g.w.links.on)? }
+    let n = head_of(pack)?
+    let pend = Pending { ids: [], heads: [], taken: [] }
+    let Growing { w, .. } = move g
+    let b = Work.new(false, pack, 0)
+    b.links = Links.new(w.links.on)
+    while w.left[7] > 0 { step(mut w, pack, pend)? }
+    start_stream(mut w, pack)
+    // `submit` counts on a free lane.
+    loop {
+        let free = false
+        for j in 0..8 { if w.left[j] == 0 { free = true } }
+        if free { break }
+        step(mut w, pack, pend)?
+    }
+    complete(move w, move b, pack, n, threads, limit, pend)?
+}
+
+/// Everything behind the first pass.
+priv fn complete(move a: Work, move b: Work, pack: [u8], n: u64, threads: u64, limit: u64, move pend: Pending) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
+    let es = stitch(mut a, b, pack, n, pend)?
+    if a.refs.len() + b.refs.len() > 0 {
+        // Ref-deltas need the ids of all plain objects.
+        while busy_objects(a) { step(mut a, pack, pend)? }
+        while busy(b) { step(mut b, pack, pend)? }
+    }
+    drop_ring(mut a)
+    drop_ring(mut b)
+    let full = std.mem.take(mut a.block)
+    a.blocks.push(move full)
+    let full2 = std.mem.take(mut b.block)
+    b.blocks.push(move full2)
+    // Roots may have been kept after `stitch` copied the entries.
+    for i in 0..n { if es[i].kind < 6 { es[i].keep = if es[i].second { b.es[es[i].src.to_u64()].keep } else { a.es[es[i].src.to_u64()].keep } } }
+    let t = link(move es, a, b, mut pend)?
+    let kept = Kept { blocks: std.mem.take(mut a.blocks), blocks2: std.mem.take(mut b.blocks), roots: std.mem.take(mut a.kept), roots2: std.mem.take(mut b.kept) }
+    // Nothing may be kept from now on: `kept` is shared.
+    a.budget = 0
+    b.budget = 0
+    let turn2 = std.sync.Atomic.new(0u64)
+    if threads < 2 { resolve(mut a, pack, t, kept, turn2, pend)? } else {
+        let ma = std.sync.Mutex.new(move a)
+        let mb = std.sync.Mutex.new(move b)
+        let r = try { all { ma.with { mut w => resolve(mut w, pack, t, kept, turn2, pend)? }, mb.with { mut w => resolve(mut w, pack, t, kept, turn2, pend)? } } }
+        a = std.sync.Mutex.into_inner(move ma)
+        b = std.sync.Mutex.into_inner(move mb)
+        if r is .Err(e) { fail e }
+    }
+    let done = t.plain + a.recs.len() + b.recs.len()
+    if done != n { fail .Unresolved { objects: n - done } }
+    let ids: Vec<Id> = Vec.filled<Id>(n, Id { a: 0, b: 0, c: 0 })
+    for i in 0..n { let e = t.es[i]; if e.kind < 6 { ids[i] = if e.second { b.ids[e.src.to_u64()] } else { a.ids[e.src.to_u64()] } } }
+    for r in a.recs { ids[r.ix.to_u64()] = r.id }
+    for r in b.recs { ids[r.ix.to_u64()] = r.id }
+    let idx = encode(t.es, ids, id_at(pack, pack.len() - 20), limit)?
+    let closed = a.links.on && !a.links.bad && !b.links.bad
+    if closed {
+        let kinds: Vec<u8> = [e.kind for e in t.es]
+        for r in a.recs { kinds[r.ix.to_u64()] = r.kind }
+        for r in b.recs { kinds[r.ix.to_u64()] = r.kind }
+        let by = order(ids)
+        closed = all_there(a.links.out, ids, by, kinds) && all_there(b.links.out, ids, by, kinds)
+    }
+    Indexed { idx, closed }
+}
+/// Whether every needed object is among `ids`, whose order is `by`, with the right type.
+priv fn all_there(needs_: [Need], ids: [Id], by: [u32], kinds: [u8]) -> bool {
+    let n = by.len()
+    let bits: u64 = 8
+    while bits < 24 && (1u64 << bits) < n { bits += 1 }
+    let sh = 64 - bits
+    let first: Vec<u32> = Vec.filled<u32>((1u64 << bits) + 1, n.to_u32())
+    let b: u64 = 0
+    for k in 0..n { while b <= ids[by[k].to_u64()].a >> sh { first[b] = k.to_u32(); b += 1 } }
+    for x in needs_ {
+        let k = first[x.id.a >> sh].to_u64()
+        while k < n && ids[by[k].to_u64()] < x.id { k += 1 }
+        if k == n || ids[by[k].to_u64()] != x.id || kinds[by[k].to_u64()] != x.kind { return false }
+    }
+    true
+}
+
+/// Whether a lane other than the checksum stream is busy.
+priv fn busy_objects(l: Work) -> bool {
+    for i in 0..8 { if l.left[i] > 0 && !(i == 7 && l.stage < 2) { return true } }
+    false
+}
+
+priv fn make_dirs(p: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.is_empty() || std.sys.Fs.exists_os(p)? { return }
+    if p.parent() is .Some(up) { make_dirs(std.path.OsPath.from_bytes(up))? }
+    std.sys.Fs.create_dir_mode_os(p, 511)?
+}
+
+/// Creates `path` with mode 0444 and writes `d` to it.
+priv fn write_new(path: std.path.OsPath, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 292)?
+    errdefer { std.sys.Fs.remove_os(path) ?? () }
+    try { std.sys.Fs.write_all(fd, d)? } catch { e => { std.sys.Fs.close(move fd) ?? (); fail e } }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Moves a finished file into place; one that is already there stays, as in gix.
+priv fn install(tmp: std.path.OsPath, to: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists_os(to)? { std.sys.Fs.remove_os(tmp)? } else { std.sys.Fs.rename_os(tmp, to)? }
+}
+
+priv fn setting(name: str, or: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) { std.num.parse_u64(v) ?? or } else { or }
+}
+
+/// The idx-only mode: like `git index-pack -o OUT PACK`.
+pub fn only_index(from: std.path.OsPath, to: std.path.OsPath, threads: u64) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, IndexError } {
+    let m = std.sys.Fs.mmap_ro_os(from)?
+    defer { std.ReadMap.close(move m) ?? () }
+    let idx = index(m.view_of(), threads, setting("INDEXPACK_KEEP_MB", 64) << 20, setting("INDEXPACK_OFF32_LIMIT", 0x7fffffff))?
+    let (pid, nonce) = std.sys.Fs.temp_seed("idx")
+    let raw = to.view_of().to_vec()
+    for c in std.bytes.of_str(".tmp-$pid-$nonce") { raw.push(c) }
+    let tmp = std.path.OsPath.from_bytes(raw)
+    write_new(tmp, idx)?
+    errdefer { std.sys.Fs.remove_os(tmp) ?? () }
+    std.sys.Fs.rename_os(tmp, to)?
+}
+
+/// The full job of `gix free pack index create`: copies the pack into `dir`, indexes the copy, and installs both.
+priv fn bundle(from: std.path.OsPath, dir: std.path.OsPath, threads: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, IndexError } {
+    make_dirs(dir)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("pack")
+    let tmp = dir.join_str("tmp_pack_$pid-$nonce")
+    let tmp_idx = dir.join_str("tmp_idx_$pid-$nonce")
+    {
+        let src = std.sys.Fs.mmap_ro_os(from)?
+        defer { std.ReadMap.close(move src) ?? () }
+        write_new(tmp, src.view_of())?
+    }
+    errdefer { std.sys.Fs.remove_os(tmp) ?? () }
+    let m = std.sys.Fs.mmap_ro_os(tmp)?
+    defer { std.ReadMap.close(move m) ?? () }
+    let pack = m.view_of()
+    let idx = index(pack, threads, setting("INDEXPACK_KEEP_MB", 64) << 20, setting("INDEXPACK_OFF32_LIMIT", 0x7fffffff))?
+    let name = bgit.hex(pack[pack.len() - 20..pack.len()])
+    std.sys.Stdio.write_out("index: ${bgit.hex(idx[idx.len() - 20..idx.len()])}\npack: $name\n")?
+    // gix installs nothing for a pack without objects.
+    if std.bytes.load_u32_be(pack, 8) == 0 { std.sys.Fs.remove_os(tmp)?; return }
+    write_new(tmp_idx, idx)?
+    errdefer { std.sys.Fs.remove_os(tmp_idx) ?? () }
+    let keep = dir.join_str("pack-$name.keep")
+    let to = dir.join_str("pack-$name.pack")
+    if !std.sys.Fs.exists_os(to)? && !std.sys.Fs.exists_os(keep)? { std.sys.Fs.close(std.sys.Fs.open_mode_os(keep, .ReadWriteCreateNew, 384)?)? }
+    install(tmp, to)?
+    install(tmp_idx, dir.join_str("pack-$name.idx"))?
+}
+
+/// Indexes a pack as if it came in pieces of `step` bytes; for tests.
+priv fn grown(pack: [u8], step: u64) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
+    let g = Growing.new(1u64 << 20, true)
+    g.need = step
+    g.step = step
+    let n: u64 = 0
+    while n < pack.len() { n = std.num.min<u64>(n + step, pack.len()); g.advance(pack[0..n])? }
+    Growing.finish(move g, pack, 2, 1u64 << 20, 0x7fffffff)?
+}
+
+/// What went wrong, in words.
+pub fn reason(e: IndexError) -> str {
+    match e {
+        .BadEntry { at } => "the pack entry at offset $at is damaged",
+        .TooLarge { at } => "the object at offset $at is larger than 2 GiB",
+        .Unresolved { objects } => "$objects objects are missing or need a base that isn't in the pack",
+        .NotAPack => "not a pack",
+        .Version => "unsupported pack version",
+        .Collision => "SHA-1 collision attack detected",
+        .PackChecksum => "pack checksum mismatch",
+        .JunkAtEnd => "the pack has junk at the end",
+    }
+}
+
+/// usage: b4 X.pack OUTDIR [THREADS: 1 or 2]   or   b4 --idx OUT.idx X.pack [THREADS]
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args_bytes()
+    if a.len() == 2 && a[0].view_of() == b"--sha1" {
+        // Used by the tests to show that the collision detector is wired in.
+        return try {
+            let raw = std.bytes.Bytes.new()
+            std.sys.Fs.read_into_os(std.path.OsPath.from_bytes(a[1].view_of()), mut raw)?
+            let h = sha1(raw.view_of())?
+            let d: Vec<u8> = Vec.filled<u8>(20, 0)
+            put_id(mut d, 0, h)
+            std.sys.Stdio.write_out("${bgit.hex(d)}\n")?
+            0
+        } catch { IndexError.Collision => { std.sys.Stdio.eprintln("error: SHA-1 collision attack detected"); 1 }, _ => 1 }
+    }
+    if a.len() == 4 && a[0].view_of() == b"--grow" {
+        // --grow OUT.idx X.pack STEP: also says whether the pack is closed.
+        provide { std.tasks.PoolTasks } {
+            return try {
+                let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_bytes(a[2].view_of()))?
+                defer { std.ReadMap.close(move m) ?? () }
+                let at: u64 = 0
+                let x = grown(m.view_of(), std.bytes.parse_u64(a[3].view_of(), 10, mut at) ?? 1)?
+                write_new(std.path.OsPath.from_bytes(a[1].view_of()), x.idx)?
+                std.sys.Stdio.write_out(if x.closed { "closed\n" } else { "open\n" })?
+                0
+            } catch { std.sys.IoError { .. } => 1, e => { std.sys.Stdio.eprintln("error: ${reason(e)}"); 1 } }
+        }
+    }
+    let only = a.len() > 0 && a[0].view_of() == b"--idx"
+    let k: u64 = if only { 1 } else { 0 }
+    if a.len() < k + 2 { std.sys.Stdio.eprintln("usage: X.pack OUTDIR [THREADS]  or  --idx OUT.idx X.pack [THREADS]"); return 2 }
+    let threads: u64 = if a.len() > k + 2 && a[k + 2].view_of() != b"1" { 2 } else { 1 }
+    let x = std.path.OsPath.from_bytes(a[k].view_of())
+    let y = std.path.OsPath.from_bytes(a[k + 1].view_of())
+    provide { std.tasks.PoolTasks } {
+        try { if only { only_index(y, x, threads)? } else { bundle(x, y, threads)? }; 0 } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); 1 },
+            e => { std.sys.Stdio.eprintln("error: ${reason(e)}"); 1 },
+        }
+    }
+}

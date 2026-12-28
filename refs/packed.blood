@@ -1,0 +1,124 @@
+/// The `packed-refs` file: sorted lines `<id> <name>`, each with a line `^<id>` after it if the ref is a tag object.
+namespace bgit.refs
+
+/// Tells whether a file is still the one that was read.
+@derive(Copy, Eq)
+struct Stamp { size: u64, ino: u64, dev: u64, sec: i64, nsec: i64, csec: i64, cnsec: i64 }
+priv fn stamp(p: [u8]) -> Option<Stamp> needs { std.os.Libc } fails { bgit.Fault } {
+    let s = std.os.stat_bytes(p) catch { e => {
+        if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .None }
+        fail bgit.fault_io("cannot read", p, e)
+    } }
+    let m = std.sys.stat_mtime(s)
+    let c = std.sys.stat_ctime(s)
+    let a = bgit.meta(s)
+    .Some(Stamp { size: a.size, ino: a.ino, dev: a.dev, sec: m.sec, nsec: m.nsec, csec: c.sec, cnsec: c.nsec })
+}
+
+/// `data[body..]` is sorted. `full` says that a line without `^` is known not to be a tag object, `tags` that only of `refs/tags/`.
+struct Packed { stamp: Option<Stamp>, data: Vec<u8>, body: u64, full: bool, tags: bool }
+
+/// One line: the name is `data[from..to]`, the id starts at `at` and the peeled one at `peel`, if not 0.
+@derive(Copy)
+struct Row { at: u64, from: u64, to: u64, peel: u64, next: u64 }
+
+fn Packed.none() -> Packed { Packed { stamp: .None, data: [], body: 0, full: false, tags: false } }
+
+fn Packed.open(path: [u8]) -> Packed needs { std.os.Libc } fails { bgit.Fault } {
+    loop {
+        let before = stamp(path)?
+        if before.is_none() { return Packed.none() }
+        let d = bgit.read_optional(path)? ?? []
+        // Read again if the file changed meanwhile.
+        if stamp(path)? != before { continue }
+        let p = Packed.parse(move d)?
+        p.stamp = before
+        return p
+    }
+}
+fn Packed.parse(move d: Vec<u8>) -> Packed fails { bgit.Fault } {
+    let p = Packed { stamp: .None, data: move d, body: 0, full: false, tags: false }
+    let n = p.data.len()
+    if n == 0 { return p }
+    if p.data[n - 1] != '\n' { fail bgit.fault("unterminated line in packed-refs") }
+    let sorted = false
+    if p.data[0] == '#' {
+        let end = std.bytes.find_byte(p.data, 0, n, '\n')
+        if !bgit.starts(p.data, 0, b"# pack-refs with:") { fail bgit.fault("unexpected line in packed-refs: ${bgit.text(p.data[0..end])}") }
+        let from: u64 = 17
+        while from < end {
+            let e = std.bytes.find_byte(p.data, from, end, ' ')
+            let w = p.data[from..e]
+            if w.eq(b"fully-peeled") { p.full = true } else if w.eq(b"peeled") { p.tags = true } else if w.eq(b"sorted") { sorted = true }
+            from = e + 1
+        }
+        p.body = end + 1
+    }
+    if !sorted {
+        let rows: Vec<Row> = []
+        let at = p.body
+        while at < n { let w = p.row(at)?; rows.push(w); at = w.next }
+        let order: Vec<(Vec<u8>, u64)> = [(p.data[rows[i].from..rows[i].to].to_vec(), i) for i in 0..rows.len()]
+        order.sort_by({ (a: (Vec<u8>, u64), b: (Vec<u8>, u64)) -> std.Ordering => std.bytes.cmp(a.0, b.0) })
+        let v: Vec<u8> = Vec.with_capacity<u8>(n)
+        for x in order { let w = rows[x.1]; v.push_bytes(p.data[w.at..w.next]) }
+        p.data = move v
+        p.body = 0
+    }
+    p
+}
+/// The line at `at`, with its `^` line.
+fn Packed.row(p: Packed, at: u64) -> Row fails { bgit.Fault } {
+    let n = p.data.len()
+    let to = std.bytes.find_byte(p.data, at, n, '\n')
+    if to < at + 42 || to == n || !blank(p.data[at + 40]) || hex_id(p.data, at).is_none() { fail bgit.fault("unexpected line in packed-refs: ${bgit.text(p.data[at..to])}") }
+    let w = Row { at, from: at + 41, to, peel: 0, next: to + 1 }
+    if w.next < n && p.data[w.next] == '^' {
+        let e = std.bytes.find_byte(p.data, w.next, n, '\n')
+        if e != w.next + 41 || e == n || hex_id(p.data, w.next + 1).is_none() { fail bgit.fault("unexpected line in packed-refs: ${bgit.text(p.data[w.next..e])}") }
+        w.peel = w.next + 1
+        w.next = e + 1
+    }
+    w
+}
+@inline
+fn Packed.name(p: Packed, w: Row) -> [u8] from { p } { p.data[w.from..w.to] }
+fn Packed.id(p: Packed, w: Row) -> [u8; 20] { hex_id(p.data, w.at) ?? [0; 20] }
+/// The object behind the tag, or the object itself if it is known not to be a tag.
+fn Packed.peeled(p: Packed, w: Row) -> Option<[u8; 20]> {
+    if w.peel != 0 { return hex_id(p.data, w.peel) }
+    if p.full || (p.tags && bgit.starts(p.data, w.from, b"refs/tags/")) { .Some(p.id(w)) } else { .None }
+}
+/// Where the first line with a name not below `name` starts, or the end.
+fn Packed.seek(p: Packed, name: [u8]) -> u64 fails { bgit.Fault } {
+    let lo = p.body
+    let hi = p.data.len()
+    // Both are always starts of lines with a name, or the end.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        while mid > lo && p.data[mid - 1] != '\n' { mid -= 1 }
+        if p.data[mid] == '^' && mid > lo { mid -= 1; while mid > lo && p.data[mid - 1] != '\n' { mid -= 1 } }
+        let w = p.row(mid)?
+        if std.bytes.cmp(p.name(w), name) is .Less { lo = w.next } else { hi = mid }
+    }
+    lo
+}
+fn Packed.find(p: Packed, name: [u8]) -> Option<Row> fails { bgit.Fault } {
+    let at = p.seek(name)?
+    if at == p.data.len() { return .None }
+    let w = p.row(at)?
+    if p.name(w).eq(name) { .Some(w) } else { .None }
+}
+
+/// 40 digits at `d[at..]` in either case, as git reads them.
+pub fn hex_id(d: [u8], at: u64) -> Option<[u8; 20]> {
+    if at + 40 > d.len() { return .None }
+    let id: [u8; 20] = [0; 20]
+    for i in 0..40 {
+        let c = d[at + i]
+        let v = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { return .None }
+        id[i / 2] = (id[i / 2] << 4) | v
+    }
+    .Some(id)
+}
+pub const ZERO: [u8; 20] = [0; 20]

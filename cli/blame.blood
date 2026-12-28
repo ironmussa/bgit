@@ -1,0 +1,533 @@
+/// blame and annotate.
+namespace bgit.cli
+
+const BLAMES: str = "-b --root --no-root --show-stats --no-show-stats --progress --no-progress --score-debug -f|--show-name --no-show-name -n|--show-number --no-show-number -p|--porcelain --no-porcelain --line-porcelain --no-line-porcelain --incremental --no-incremental -c -t -l -s -e|--show-email --no-show-email -w --ignore-rev: --ignore-revs-file: --no-ignore-revs-file --no-ignore-rev --color-lines --no-color-lines --color-by-age --no-color-by-age --minimal --no-minimal -S: --contents: -C? -M? -L: --abbrev? --no-abbrev --first-parent --since|--after: --reverse --date: --encoding: --textconv --no-textconv --indent-heuristic --no-indent-heuristic --histogram --patience --diff-algorithm: --until|--before: --max-age: --min-age: --max-count: --not --all --branches? --tags? --remotes? --merges --no-merges --topo-order --date-order"
+
+/// What the default format shows, or one of the others.
+@derive(Copy)
+enum Blamed { Lines, Porcelain, Each, Steps }
+struct BlameLook {
+    how: Blamed, tabs: bool, date: bgit.pretty.DateMode, now: i64, clock: i64, high: bool, map: bgit.pretty.Mailmap
+    blank: bool, roots: bool, raw_time: bool, plain: bool, mail: bool, number: bool, name: bool
+    /// Digits of ids: `None` for as many as they need.
+    digits: Option<u64>, least: Option<u64>
+    repeated: str = "", ages: Vec<(str, Option<i64>)> = []
+    /// What is not committed: the name and address it has, and where it came from.
+    draft: Option<u32> = .None, who: str = "", address: str = "", origin: Vec<u8> = []
+}
+/// What is shown of a commit in front of a line.
+struct Label { id: Vec<u8>, name: Vec<u8>, wide: u64, date: Vec<u8>, time: i64, edge: bool }
+
+/// Whether an option or its opposite came last, or else the setting.
+priv fn turned(o: Opts, yes: str, no: str, set: Option<bool>) -> bool {
+    let r = set ?? false
+    for g in o.got { if g.0 == yes { r = true } else if g.0 == no { r = false } }
+    r
+}
+
+/// The path among the words, and the revisions.
+priv fn blame_words(c: Cx, p: Place, o: Opts) -> (Vec<u8>, Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let w = o.words.clone()
+    let n = w.len()
+    let usage = "blame [<options>] [<rev-opts>] [<rev>] [--] <file>"
+    if n == 0 { fail bad_usage(usage) }
+    let at = n - 1
+    if o.dash is .Some(d) {
+        // `-- FILE REV` is an old form.
+        if d == 0 { if n > 2 { fail bad_usage(usage) }; at = 0 } else if n != d + 1 { fail bad_usage(usage) }
+    } else if n == 2 && p.repo.workdir.is_some() {
+        if (w[1].len() == 0 || !bgit.exists(c.path(w[1]))) && w[0].len() > 0 && bgit.exists(c.path(w[0])) { at = 0 }
+    }
+    let revs: Vec<Vec<u8>> = []
+    for i in 0..n { if i != at { revs.push(w[i].clone()) } }
+    (p.lexical(w[at])?, revs)
+}
+
+/// blame [OPTIONS] [REV | A..B] [--] FILE; `tabs` is the form of annotate.
+fn blame(mut c: Cx, tabs: bool) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, BLAMES)?
+    // The algorithm of the options and of `diff.algorithm` does not count for git here, only `--minimal`.
+    for x in ["-S", "-M", "-C", "--score-debug", "--until", "--max-age", "--min-age", "--max-count", "--not", "--all", "--branches", "--tags", "--remotes", "--merges", "--no-merges", "--topo-order", "--date-order"] { if o.has(x) { fail unsupported("blame $x") } }
+    let p = Place.open(c)?
+    let (file, revs) = blame_words(c, p, o)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, p.cfg.bool(b"core.commitgraph")? ?? true)?
+    let now = bgit.pretty.now()
+
+    // Where to start and where to end.
+    let g = bgit.blame.Digger.new(file, bgit.blame.Dig {
+        first_parent: o.has("--first-parent"), white: o.has("-w"), minimal: turned(o, "--minimal", "--no-minimal", .None),
+        indent: turned(o, "--indent-heuristic", "--no-indent-heuristic", .Some(p.cfg.bool(b"diff.indentheuristic")? ?? true)),
+    })
+    if o.get("--since") is .Some(v) { g.o.since = .Some(bgit.pretty.approxidate(v, now) ?? now) }
+    let first: Option<u32> = .None
+    let tips: Vec<bgit.rev.Tip> = []
+    for r in revs { tips.append_move(s.expand(f, r) catch { e => fail if e.msg.starts_with("unsupported:") { e } else { bgit.fault("bad revision '${t(r)}'") } }) }
+    for x in tips { if x.exclude { let n = s.commit(f, x.id)?; g.o.hidden.push(n) } }
+    for x in tips {
+        if x.exclude { continue }
+        let .Some(id) = s.peel(f, x.id, bgit.COMMIT)? else { fail bgit.fault("Non commit ${bgit.hex(x.id)}?") }
+        let n = s.commit(f, id)?
+        if g.o.hidden.contains(n) { continue }
+        if first is .Some(m) { fail bgit.fault("More than one commit to dig from ${bgit.hex(s.id_of(m))} and ${bgit.hex(id)}?") }
+        first = .Some(n)
+    }
+
+    ignored(p, o, mut g, mut s, f)?
+    let turn = o.has("--reverse")
+    if turn && g.o.since.is_some() { fail unsupported("blame --reverse with --since") }
+    if turn { first = .Some(backwards(tips, mut g, mut s, f)?) }
+
+    // How it is shown.
+    let look = blame_look(p, o, tabs, now, mut s, f)?
+    let drivers = bgit.diff.Drivers.of_repo(p.repo, p.cfg, mut s, f)?
+    bgit.blame.staged_attributes(p.repo, mut drivers, file)?
+    // This also reads the attributes for the conversions of line ends.
+    let _ = drivers.of(mut s, f, file, bgit.REG)?
+    if turned(o, "--textconv", "--no-textconv", .Some(true)) && p.cfg.vars.any({ v => bgit.starts(v.name, 0, b"diff.") && v.name.len() > 9 && v.name[v.name.len() - 9..v.name.len()].eq(b".textconv") }) {
+        let tmp = env("TMPDIR")
+        if tmp.len() == 0 { tmp = b"/tmp".to_vec() }
+        let own = bgit.diff.Drivers.of_repo(p.repo, p.cfg, mut s, f)?
+        bgit.blame.staged_attributes(p.repo, mut own, file)?
+        let top: Vec<u8> = match p.repo.workdir { .Some(x) => x.clone(), .None => p.repo.git_dir.clone() }
+        g.convert.push(bgit.blame.Convert { drivers: move own, top, tmp })
+    }
+
+    let start = first ?? { let id = bgit.head_id(p.repo) catch { _ => fail bgit.fault("no such ref: HEAD") }; s.commit(f, id)? }
+    let given = o.get("--contents")
+    if first.is_none() || given.is_some() {
+        let top = p.repo.workdir ?? []
+        if given.is_none() && p.repo.workdir.is_none() { fail bgit.fault("this operation must be run in a work tree") }
+        let parents: Vec<u32> = [start]
+        if first.is_none() && given.is_none() { if bgit.read_optional(bgit.join(p.repo.git_dir, "MERGE_HEAD"))? is .Some(d) {
+            for l in lines_of(d, '\n') { if l.len() >= 40 { let n = s.commit(f, bgit.parse_id(l, 0)?)?; if !parents.contains(n) { parents.push(n) } } }
+        } }
+        let known = false
+        for n in parents { if s.at_path(f, s.commits.all[n.to_u64()].tree, file)? is .Some(e) { if e.0 & bgit.FMT == bgit.REG || e.0 & bgit.FMT == bgit.LNK { known = true } } }
+        let staged: Option<bgit.write.Index> = .None
+        if !known || parents.len() > 1 {
+            let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+            if !known && ix.any_stage(file).is_none() { fail bgit.fault("no such path '${t(file)}' in HEAD") }
+            staged = .Some(move ix)
+        }
+        let text: Vec<u8> = []
+        let mode: u32 = bgit.REG | 0o644
+        look.who = "Not Committed Yet"
+        look.address = "not.committed.yet"
+        look.origin = file.clone()
+        if given is .Some(x) {
+            let raw = c.file(x)?
+            text = bgit.blame.stored(p.repo, p.cfg, drivers, mut s, f, top, file, move raw)?
+            look.who = "External file (--contents)"
+            look.address = "external.file"
+            look.origin = if x.eq(b"-") { b"standard input".to_vec() } else { x.clone() }
+        } else {
+            let .Some(x) = bgit.blame.local(p.repo, p.cfg, drivers, mut s, f, top, file)? else { fail bgit.fault("Cannot lstat '${t(file)}': No such file or directory") }
+            mode = x.1
+            text = x.0.clone()
+        }
+        // Most often nothing has changed, and then there is no need for a commit.
+        let same = false
+        let late = if g.o.since is .Some(x) { look.clock < x } else { false }
+        if known && !late { if s.at_path(f, s.commits.all[start.to_u64()].tree, file)? is .Some(e) { if e.0 & bgit.FMT == mode & bgit.FMT { let i = s.load(f, e.1)?; same = s.cache.bytes(i).eq(text) } } }
+        if !same {
+            text = g.converted(mut s, f, text, mode)?
+            start = g.draft_of(mut s, text, mode, parents, look.clock, move staged)?
+            look.draft = .Some(start)
+        }
+    }
+    if !g.start(mut s, f, start)? { fail bgit.fault("no such path ${t(file)} in ${if revs.len() > 0 { t(revs[revs.len() - 1]) } else { "HEAD" }}") }
+
+    // Which lines.
+    let parts: Vec<(u64, u64)> = []
+    let wanted = o.all("-L")
+    if wanted.len() == 0 { parts.push((0, g.count())) } else {
+        let headings: Vec<u64> = []
+        if wanted.any({ w => bgit.starts(w, 0, b":") || bgit.starts(w, 0, b"^:") }) { let i = drivers.number_of(mut s, f, file)?; headings = drivers.headings(i, g.text)? }
+        let after: u64 = 0
+        for w in wanted { let r = g.range(w, after, headings)?; after = r.1; parts.push(r) }
+        parts = bgit.blame.joined_ranges(parts)
+    }
+    g.run(mut s, f, start, parts)?
+
+    match look.how {
+        .Lines => c.blame_lines(look, mut g, mut s, f)?,
+        .Steps => c.blame_steps(look, mut g, mut s, f)?,
+        .Porcelain | .Each => c.blame_porcelain(look, mut g, mut s, f)?,
+    }
+    // The words are git's, the numbers those of our own work.
+    if turned(o, "--show-stats", "--no-show-stats", .None) && !(look.how is .Steps) { c.line("num read blob: ${g.blobs}"); c.line("num get patch: ${g.patches}"); c.line("num commits: ${g.commits}") }
+    0
+}
+
+/// The commits of `--ignore-rev` and of the files that list some.
+priv fn ignored(p: Place, o: Opts, mut g: bgit.blame.Digger, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let files: Vec<Vec<u8>> = []
+    for v in p.cfg.all(b"blame.ignorerevsfile") { files.push(v.string()?) }
+    let revs: Vec<Vec<u8>> = []
+    for x in o.got {
+        if x.0 == "--ignore-revs-file" { files.push(x.1.clone()) } else if x.0 == "--no-ignore-revs-file" { files.clear() }
+        else if x.0 == "--ignore-rev" { revs.push(x.1.clone()) } else if x.0 == "--no-ignore-rev" { revs.clear() }
+    }
+    for x in files {
+        if x.len() == 0 { g.o.ignored.clear(); continue }
+        // They count from the top of the worktree.
+        let full = if x[0] == '/' { x.clone() } else { bgit.join(p.repo.workdir ?? p.repo.git_dir, x) }
+        let .Some(d) = bgit.read_optional(full)? else { fail bgit.fault("could not open object name list: ${t(x)}") }
+        for l in lines_of(d, '\n') {
+            let w = l[0..std.bytes.find_byte(l, 0, l.len(), '#')]
+            while w.len() > 0 && w[w.len() - 1] <= ' ' { w = w[0..w.len() - 1] }
+            while w.len() > 0 && w[0] <= ' ' { w = w[1..w.len()] }
+            if w.len() == 0 { continue }
+            if w.len() != 40 { fail bgit.fault("invalid object name: ${t(w)}") }
+            let id = bgit.parse_id(bgit.config.lower(w), 0) catch { _ => fail bgit.fault("invalid object name: ${t(w)}") }
+            // Others do no harm.
+            if s.odb.find(f, id, 0).is_some() { if s.kind(f, id)? == bgit.COMMIT { let n = s.commit(f, id)?; g.o.ignored.push(n) } }
+        }
+    }
+    for r in revs {
+        let n = s.resolve_commit(f, r) catch { _ => fail bgit.fault("cannot find revision ${t(r)} to ignore") }
+        g.o.ignored.push(n)
+    }
+}
+/// For `--reverse`: puts the children of all commits between the ends into `g`, and gives the end to start from.
+priv fn backwards(tips: Vec<bgit.rev.Tip>, mut g: bgit.blame.Digger, mut s: bgit.rev.Store, f: bgit.Files) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    let old: Vec<bgit.rev.Tip> = []
+    let new: Vec<bgit.rev.Tip> = []
+    for x in tips { if x.exclude { old.push(x.clone()) } else { new.push(x.clone()) } }
+    // A single commit stands for all since then.
+    if old.len() == 0 && new.len() == 1 && g.o.first_parent && new[0].id == bgit.head_id(s.repo)? { fail bgit.fault("--reverse and --first-parent together require specified latest commit") }
+    if old.len() == 1 && new.any({ x => x.id == old[0].id }) { fail bgit.fault("More than one commit to dig up from, ${bgit.hex(old[0].id)} and ${bgit.hex(old[0].id)}?") }
+    if old.len() == 0 && new.len() == 1 { old.push(new[0].clone()); old[0].exclude = true; new.clear() }
+    if new.len() == 0 { new.push(bgit.rev.Tip { id: bgit.head_id(s.repo)?, exclude: false, path: .None }) }
+    if old.len() == 0 { fail bgit.fault("No commit to dig up from?") }
+    if old.len() > 1 { fail bgit.fault("More than one commit to dig up from, ${bgit.hex(old[0].id)} and ${bgit.hex(old[1].id)}?") }
+    if new.len() > 1 { fail bgit.fault("cannot use --reverse with more than one end") }
+    let start = s.commit(f, old[0].id)?
+    let end = s.commit(f, new[0].id)?
+    let way: Vec<bgit.rev.Tip> = [new[0].clone(), old[0].clone()]
+    let w = s.walk(f, way, bgit.rev.WalkOptions { first_parent: g.o.first_parent })?
+    let list: Vec<u32> = []
+    while w.next(mut s, f)? is .Some(n) { list.push(n) }
+    let m: Map<u32, Vec<u32>> = Map.new()
+    let k = list.len()
+    let met = start == end
+    while k > 0 {
+        k -= 1
+        let all = s.parents(list[k]).to_vec()
+        for i in 0..all.len() {
+            if g.o.first_parent && i > 0 { break }
+            if all[i] == start { met = true }
+            let v = m.lookup(all[i]) ?? []
+            v.push(list[k])
+            m.insert(all[i], v)
+        }
+    }
+    if g.o.first_parent && !met { fail bgit.fault("--reverse --first-parent together require range along first-parent chain") }
+    g.o.children = .Some(move m)
+    g.o.hidden = [start]
+    start
+}
+
+/// The options and settings `blame.*` about the output.
+priv fn blame_look(p: Place, o: Opts, tabs: bool, now: i64, mut s: bgit.rev.Store, f: bgit.Files) -> BlameLook needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { bgit.Fault } {
+    let encoding = o.get("--encoding") ?? (p.cfg.string(b"i18n.logoutputencoding")? ?? (p.cfg.string(b"i18n.commitencoding")? ?? b"utf-8".to_vec()))
+    let e = bgit.config.lower(encoding)
+    if !e.eq(b"utf-8") && !e.eq(b"utf8") { fail unsupported("blame with the encoding ${t(encoding)}") }
+    let how = Blamed.Lines
+    if turned(o, "-p", "--no-porcelain", .None) { how = .Porcelain }
+    if turned(o, "--line-porcelain", "--no-line-porcelain", .None) { how = .Each }
+    if turned(o, "--incremental", "--no-incremental", .None) { how = .Steps }
+    let word = if tabs { b"iso".to_vec() } else { o.get("--date") ?? (p.cfg.string(b"blame.date")? ?? b"iso".to_vec()) }
+    let look = BlameLook {
+        how, tabs: tabs || o.has("-c"), date: bgit.pretty.DateMode.parse(word, std.sys.Stdio.is_tty(1))?, now, clock: std.sys.Clock.wall().ns / 1000000000, high: p.numbers()?, map: if o.has("-s") && how is .Lines && !tabs && !o.has("-c") { bgit.pretty.Mailmap.new() } else { bgit.pretty.Mailmap.load(p.repo, p.cfg, mut s, f)? },
+        blank: o.has("-b") || (p.cfg.bool(b"blame.blankboundary")? ?? false), roots: turned(o, "--root", "--no-root", p.cfg.bool(b"blame.showroot")?),
+        raw_time: o.has("-t"), plain: o.has("-s"), mail: turned(o, "-e", "--no-show-email", p.cfg.bool(b"blame.showemail")?),
+        number: turned(o, "-n", "--no-show-number", .None), name: turned(o, "-f", "--no-show-name", .None), digits: .None, least: digits(p)?,
+    }
+    for g in o.got {
+        if g.0 == "--no-abbrev" { look.digits = .Some(40) }
+        if g.0 == "--abbrev" { look.digits = if g.1.len() == 0 { .None } else { let n = natural(g.1)?; .Some(if n == 0 { 40 } else { std.num.min<u64>(std.num.max<u64>(n, 4) + 1, 40) }) } }
+    }
+    // Then a mark does not cost a digit.
+    if look.least == Option.Some(0) && look.digits.is_none() { look.digits = .Some(41) }
+    if o.has("-l") { look.digits = .Some(40) }
+    let style = p.cfg.string(b"blame.coloring")? ?? []
+    let lines = style.eq(b"repeatedLines")
+    let ages = style.eq(b"highlightRecent")
+    if o.has("--color-lines") || o.has("--color-by-age") { lines = o.has("--color-lines"); ages = o.has("--color-by-age") }
+    if (lines || ages) && look.how is .Lines && !look.tabs { blame_colors(p, now, lines, ages, mut look)? }
+    look
+}
+priv fn blame_colors(p: Place, now: i64, lines: bool, ages: bool, mut look: BlameLook) needs { std.sys.Clock } fails { bgit.Fault } {
+    if lines {
+        look.repeated = "\x1b[36m"
+        if p.cfg.string(b"color.blame.repeatedlines")? is .Some(v) { look.repeated = bgit.pretty.color(v) ?? "\x1b[36m" }
+    }
+    if ages {
+        let v = p.cfg.string(b"color.blame.highlightrecent")? ?? b"blue,12 month ago,white,1 month ago,red".to_vec()
+        let parts = lines_of(v, ',')
+        let i: u64 = 0
+        while i < parts.len() {
+            let .Some(x) = bgit.pretty.color(parts[i]) else { fail bgit.fault("expecting a color: ${t(parts[i])}") }
+            look.ages.push((x, if i + 1 < parts.len() { bgit.pretty.approxidate(parts[i + 1], now) } else { .None }))
+            i += 2
+        }
+    }
+}
+
+priv fn blame_commit(mut s: bgit.rev.Store, f: bgit.Files, n: u32) -> bgit.pretty.Commit needs { std.os.Libc } fails { bgit.Fault } { bgit.pretty.Commit.load(mut s, f, s.id_of(n), [])? }
+/// A person in a commit; `zone_text` is the zone as it stands there.
+struct Whose { name: Vec<u8>, mail: Vec<u8>, time: u64, zone: i64, zone_text: Vec<u8> }
+priv fn BlameLook.person(l: BlameLook, d: [u8]) -> Whose {
+    let .Some(p) = bgit.pretty.person_of(d) else { return Whose { name: b"(unknown)".to_vec(), mail: b"unknown".to_vec(), time: 0, zone: 0, zone_text: b"+0000".to_vec() } }
+    let name = d[p.name.0..p.name.1].to_vec()
+    let mail = d[p.mail.0..p.mail.1].to_vec()
+    if l.map.find(name, mail) is .Some(x) { name = x.0; mail = x.1 }
+    let time: u64 = 0
+    let zone = b"+0000".to_vec()
+    if p.when is .Some(w) {
+        for b in d[w.0..std.num.min<u64>(w.1, w.0 + 18)] { time = time * 10 + (b - '0').to_u64() }
+        let at = w.1
+        while at < d.len() && d[at] == ' ' { at += 1 }
+        zone = d[at..d.len()].to_vec()
+    }
+    Whose { name, mail, time, zone: p.zone, zone_text: zone }
+}
+/// Who made what is not committed: the time is that of the run, in the zone of the user.
+priv fn BlameLook.nobody(l: BlameLook) -> Whose needs { std.sys.Clock } {
+    let z = bgit.pretty.zone_of(bgit.pretty.east_at(l.clock) / 60)
+    let a = if z < 0 { 0 - z } else { z }
+    let v = if z < 0 { b"-".to_vec() } else { b"+".to_vec() }
+    for d in [a / 1000, a / 100 % 10, a / 10 % 10, a % 10] { v.push('0' + d.to_u8()) }
+    Whose { name: std.bytes.of_str(l.who), mail: std.bytes.of_str(l.address), time: l.clock.to_u64(), zone: z, zone_text: v }
+}
+/// The columns that dates take, or `None` for those of a pattern.
+priv fn date_width(m: bgit.pretty.DateMode) -> Option<u64> {
+    match m.kind { .Iso | .IsoStrict => .Some(25), .Rfc => .Some(31), .Raw => .Some(16), .Unix | .Short => .Some(10), .Relative => .Some(22), .Human => .Some(16), .Default => .Some(30), .Custom => .None }
+}
+priv fn blanks(mut v: Vec<u8>, n: u64) { for _ in 0..n { v.push(' ') } }
+priv fn BlameLook.label(l: BlameLook, mut s: bgit.rev.Store, f: bgit.Files, n: u32, edge: bool) -> Label needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let who = l.nobody()
+    if l.draft != Option.Some(n) && (!l.plain || l.tabs || l.ages.len() > 0) { let k = blame_commit(mut s, f, n)?; who = l.person(k.author_line()) }
+    let name = if l.mail { let v = b"<".to_vec(); v.push_bytes(who.mail); v.push('>'); v } else { who.name.clone() }
+    let date: Vec<u8> = []
+    if !l.plain || l.tabs {
+        bgit.pretty.show_date(mut date, who.time, who.zone, l.date, l.now)?
+        if l.raw_time { date = std.bytes.of_str("${who.time} "); date.push_bytes(who.zone_text) }
+        let wide = bgit.pretty.columns(date).to_u64()
+        let fixed: Option<u64> = if l.raw_time { .None } else { date_width(l.date) }
+        if fixed is .Some(w) { if w > wide { blanks(mut date, w - wide) } } else {
+            // At least ten bytes, set to the right, and a blank more for each byte that takes no column.
+            let extra = if date.len() > wide { date.len() - wide } else { 0 }
+            let v: Vec<u8> = []
+            if date.len() + extra < 10 { blanks(mut v, 10 - extra - date.len()) }
+            v.push_bytes(date)
+            blanks(mut v, extra)
+            date = v
+        }
+    }
+    Label { id: std.bytes.of_str(bgit.hex(s.id_of(n))), wide: bgit.pretty.columns(name).to_u64(), name, date, time: who.time.to_i64(), edge }
+}
+
+priv fn number_width(n: u64) -> u64 { let w: u64 = 1; let x = n / 10; while x > 0 { w += 1; x /= 10 }; w }
+@overflow(wrap)
+priv fn put_number(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let d: [u8; 20] = [' '; 20]
+    let x = n
+    let i: u64 = 20
+    while x > 0 { i -= 1; d[i] = '0' + (x % 10).to_u8(); x /= 10 }
+    out.push_bytes(d[std.num.min<u64>(i, 20 - width)..20])
+}
+priv fn BlameLook.is_edge(l: BlameLook, mut g: bgit.blame.Digger, mut s: bgit.rev.Store, f: bgit.Files, n: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if g.o.children.is_some() { return g.o.hidden.contains(n) }
+    let e = g.edge(mut s, f, n)?
+    e == bgit.blame.LIMIT || (e == bgit.blame.ROOT && !l.roots)
+}
+priv fn put_line(mut out: std.bytes.Bytes, l: [u8]) { out.push_bytes(l); if l.len() == 0 || l[l.len() - 1] != '\n' { out.push_byte('\n') } }
+
+/// The default format and that of annotate.
+priv fn Cx.blame_lines(mut c: Cx, l: BlameLook, mut g: bgit.blame.Digger, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let all = g.joined()
+    let n = all.at.len()
+    if n == 0 { return }
+    let place: Map<u32, u64> = Map.new()
+    let labels: Vec<Label> = []
+    let which: Vec<u64> = []
+    let names = l.name
+    let last: u64 = 0
+    let last_src: u64 = 0
+    let size: u64 = 0
+    for i in 0..n {
+        let h = all.h[i]
+        if h.name != 0 { names = true }
+        last = std.num.max<u64>(last, (h.blamed + h.len).to_u64())
+        last_src = std.num.max<u64>(last_src, (h.src + h.len).to_u64())
+        size += (g.starts[(h.blamed + h.len).to_u64()] - g.starts[h.blamed.to_u64()]).to_u64()
+        let at = all.at[i]
+        if place.get_view(at) is .Some(k) { which.push(k.to_owned()); continue }
+        let edge = l.is_edge(mut g, mut s, f, at)?
+        place.insert(at, labels.len())
+        which.push(labels.len())
+        labels.push(l.label(mut s, f, at, edge)?)
+    }
+    let digits = l.digits ?? {
+        let w: u64 = 0
+        for k in place.keys_view() { if l.draft != Option.Some(k) { w = std.num.max<u64>(w, s.abbrev(f, s.id_of(k), l.least)?) } }
+        if w == 0 { w = l.least ?? s.default_abbrev() }
+        std.num.min<u64>(w + 1, 41)
+    }
+    let wide: u64 = 0
+    for x in labels { wide = std.num.max<u64>(wide, x.wide) }
+    // Everything up to the name of the file is the same for all lines of a commit; so is the person.
+    let heads: Vec<Vec<u8>> = []
+    let people: Vec<Vec<u8>> = []
+    for x in labels {
+        let v: Vec<u8> = []
+        if x.edge && l.blank { blanks(mut v, digits) } else {
+            let k = digits
+            if x.edge && !l.tabs { v.push('^'); k -= 1 }
+            v.push_bytes(x.id[0..std.num.min<u64>(k, 40)])
+        }
+        heads.push(v)
+        let q: Vec<u8> = []
+        if l.tabs {
+            q.push_bytes(b"\t(")
+            if x.name.len() < 10 { blanks(mut q, 10 - x.name.len()) }
+            q.push_bytes(x.name)
+            q.push('\t')
+            q.push_bytes(x.date)
+            q.push('\t')
+        } else if !l.plain {
+            q.push_bytes(b" (")
+            q.push_bytes(x.name)
+            blanks(mut q, wide - x.wide + 1)
+            q.push_bytes(x.date)
+            q.push(' ')
+        } else { q.push(' ') }
+        people.push(q)
+    }
+    let files: Vec<Vec<u8>> = []
+    if names && !l.tabs {
+        let w: u64 = 0
+        for h in all.h { w = std.num.max<u64>(w, bgit.pretty.columns(g.trees.names[h.name.to_u64()]).to_u64()) }
+        for x in g.trees.names { let v = b" ".to_vec(); v.push_bytes(x); let k = bgit.pretty.columns(x).to_u64(); if k < w { blanks(mut v, w - k) }; files.push(v) }
+    }
+    let width = number_width(last)
+    let width_src = number_width(last_src)
+    let out = std.bytes.Bytes.with_capacity(size + (last + 1) * (heads[0].len() + people[0].len() + width + 24))
+    for i in 0..n {
+        let h = all.h[i]
+        let k = which[i]
+        let old = ""
+        if l.ages.len() > 0 { for a in l.ages { old = a.0.clone(); if a.1 is .Some(x) { if labels[k].time > x { continue } }; break } }
+        let more = if l.repeated.len() > 0 { l.repeated.clone() } else { old.clone() }
+        for j in 0u32..h.len {
+            let color: str = if j > 0 { more } else { old }
+            if color.len() > 0 { out.push_str(color) }
+            out.push_bytes(heads[k])
+            if l.tabs {
+                out.push_bytes(people[k])
+                put_number(mut out, (h.blamed + j + 1).to_u64(), 1)
+                out.push_byte(')')
+            } else {
+                if names { out.push_bytes(files[h.name.to_u64()]) }
+                if l.number { out.push_byte(' '); put_number(mut out, (h.src + j + 1).to_u64(), width_src) }
+                out.push_bytes(people[k])
+                put_number(mut out, (h.blamed + j + 1).to_u64(), width)
+                out.push_bytes(b") ")
+            }
+            if color.len() > 0 { out.push_str(bgit.pretty.RESET) }
+            put_line(mut out, g.line((h.blamed + j).to_u64()))
+        }
+    }
+    c.out = move out
+}
+
+/// The lines about a commit in the forms for programs, without the name of the file.
+priv fn BlameLook.about(l: BlameLook, mut out: std.bytes.Bytes, mut g: bgit.blame.Digger, mut s: bgit.rev.Store, f: bgit.Files, n: u32, before: Option<(u32, u32)>) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let draft = l.draft == Option.Some(n)
+    let who = [l.nobody(), l.nobody()]
+    let title: Vec<u8> = []
+    if draft {
+        title = b"Version of ".to_vec()
+        title.push_bytes(g.trees.names[0])
+        title.push_bytes(b" from ")
+        title.push_bytes(l.origin)
+    } else {
+        let k = blame_commit(mut s, f, n)?
+        who = [l.person(k.author_line()), l.person(k.committer_line())]
+        let m = k.message()
+        let at = bgit.pretty.skip_blank(m, 0)
+        let e = std.bytes.find_byte(m, at, m.len(), '\n')
+        title = m[at..e].to_vec()
+        if title.len() == 0 { title = std.bytes.of_str("(${bgit.hex(s.id_of(n))})") }
+    }
+    for i in 0u64..2 {
+        let name = if i == 0 { "author" } else { "committer" }
+        out.push_str(name)
+        out.push_byte(' ')
+        out.push_bytes(who[i].name)
+        out.push_str("\n$name-mail <")
+        out.push_bytes(who[i].mail)
+        out.push_str(">\n$name-time ${who[i].time}\n$name-tz ")
+        out.push_bytes(who[i].zone_text)
+        out.push_byte('\n')
+    }
+    out.push_str("summary ")
+    out.push_bytes(title)
+    out.push_byte('\n')
+    if l.is_edge(mut g, mut s, f, n)? { out.push_str("boundary\n") }
+    l.put_before(mut out, g, s, before)
+}
+priv fn BlameLook.put_before(l: BlameLook, mut out: std.bytes.Bytes, g: bgit.blame.Digger, s: bgit.rev.Store, before: Option<(u32, u32)>) {
+    let .Some(b) = before else { return }
+    out.push_str("previous ${bgit.hex(s.id_of(b.0))} ")
+    put_name(mut out, g.trees.names[b.1.to_u64()], l.high)
+    out.push_byte('\n')
+}
+priv fn BlameLook.put_origin(l: BlameLook, mut out: std.bytes.Bytes, g: bgit.blame.Digger, name: u32) { out.push_str("filename "); put_name(mut out, g.trees.names[name.to_u64()], l.high); out.push_byte('\n') }
+
+priv fn Cx.blame_steps(mut c: Cx, l: BlameLook, mut g: bgit.blame.Digger, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let seen: Set<u32> = Set.new()
+    for x in g.settled.clone() {
+        for h in g.told(x) {
+            c.line("${bgit.hex(s.id_of(x.commit))} ${h.src + 1} ${h.blamed + 1} ${h.len}")
+            if seen.insert(x.commit) { l.about(mut c.out, mut g, mut s, f, x.commit, x.before)? } else { l.put_before(mut c.out, g, s, x.before) }
+            l.put_origin(mut c.out, g, x.name)
+        }
+    }
+}
+priv fn Cx.blame_porcelain(mut c: Cx, l: BlameLook, mut g: bgit.blame.Digger, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let each = l.how is .Each
+    let all = g.joined()
+    let before: Map<u64, (u32, u32)> = Map.new()
+    // Commits with lines from several paths tell the path every time.
+    let path: Map<u32, u32> = Map.new()
+    let many: Set<u32> = Set.new()
+    for x in g.settled {
+        if x.before is .Some(b) { before.insert((x.commit.to_u64() << 32) | x.name.to_u64(), b) }
+        if path.get_view(x.commit) is .Some(k) { if k.to_owned() != x.name { let _ = many.insert(x.commit) } } else { path.insert(x.commit, x.name) }
+    }
+    let seen: Set<u32> = Set.new()
+    for i in 0..all.at.len() {
+        let n = all.at[i]
+        let h = all.h[i]
+        let id = bgit.hex(s.id_of(n))
+        for j in 0u32..h.len {
+            c.out.push_str(id)
+            c.out.push_str(" ${h.src + j + 1} ${h.blamed + j + 1}")
+            if j == 0 { c.out.push_str(" ${h.len}") }
+            c.out.push_byte('\n')
+            if j == 0 || each {
+                let new = seen.insert(n)
+                if new || each { l.about(mut c.out, mut g, mut s, f, n, before.lookup((n.to_u64() << 32) | h.name.to_u64()))? }
+                if !new && !each && many.contains(n) { l.put_before(mut c.out, g, s, before.lookup((n.to_u64() << 32) | h.name.to_u64())) }
+                if new || each || many.contains(n) { l.put_origin(mut c.out, g, h.name) }
+            }
+            c.out.push_byte('\t')
+            put_line(mut c.out, g.line((h.blamed + j).to_u64()))
+        }
+    }
+}

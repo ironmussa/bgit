@@ -1,0 +1,411 @@
+/// Moving index and files from one tree to another, by the rules that git-read-tree(1) gives for merges of one and two trees. Everything is decided
+/// and checked before the first file changes.
+namespace bgit.worktree
+
+/// Why git would not go on: paths in the order it lists them.
+pub struct Refused {
+    /// Staged or unstaged changes that would get lost.
+    pub staged: Vec<Vec<u8>>, pub local: Vec<Vec<u8>>, pub folders: Vec<Vec<u8>>, pub here: Vec<Vec<u8>>, pub untracked: Vec<Vec<u8>>, pub removed: Vec<Vec<u8>>
+}
+pub fn Refused.none(r: Refused) -> bool { r.staged.len() + r.local.len() + r.folders.len() + r.here.len() + r.untracked.len() + r.removed.len() == 0 }
+
+/// git's text for a command that explains itself: `checkout`, or `merge`.
+pub fn Refused.text(r: Refused, cmd: str) -> str {
+    let out = ""
+    let before = if cmd == "checkout" { "switch branches" } else { cmd.clone() }
+    let stash = "Please commit your changes or stash them before you $before.\n"
+    let away = "Please move or remove them before you $before.\n"
+    out.push(explained(r.staged, "Your local changes to the following files would be overwritten by $cmd:\n", stash))
+    out.push(explained(r.local, "Your local changes to the following files would be overwritten by $cmd:\n", stash))
+    out.push(explained(r.folders, "Updating the following directories would lose untracked files in them:\n", "\n"))
+    out.push(explained(r.here, "Refusing to remove the current working directory:\n", ""))
+    out.push(explained(r.untracked, "The following untracked working tree files would be overwritten by $cmd:\n", away))
+    out.push(explained(r.removed, "The following untracked working tree files would be removed by $cmd:\n", away))
+    out.push("Aborting\n")
+    out
+}
+priv fn explained(list: Vec<Vec<u8>>, head: str, tail: str) -> str {
+    if list.len() == 0 { return "" }
+    let s = "error: $head"
+    for p in list { s.push("\t${bgit.text(p)}\n") }
+    s.push(tail)
+    s
+}
+/// The first reason, as the plumbing says it (`reset --keep`, `reset --merge`).
+pub fn Refused.first(r: Refused) -> str {
+    if r.staged.len() > 0 { return "Entry '${bgit.text(r.staged[0])}' would be overwritten by merge. Cannot merge." }
+    if r.local.len() > 0 { return "Entry '${bgit.text(r.local[0])}' not uptodate. Cannot merge." }
+    if r.folders.len() > 0 { return "Updating '${bgit.text(r.folders[0])}' would lose untracked files in it" }
+    if r.here.len() > 0 { return "Refusing to remove '${bgit.text(r.here[0])}' since it is the current working directory." }
+    if r.untracked.len() > 0 { return "Untracked working tree file '${bgit.text(r.untracked[0])}' would be overwritten by merge." }
+    if r.removed.len() > 0 { "Untracked working tree file '${bgit.text(r.removed[0])}' would be removed by merge." } else { "" }
+}
+
+/// How to get from the index to the new one.
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// Two trees: changes of index and files between them stay, or the move is refused.
+    Two,
+    /// One tree: the index becomes that tree; files that differ are written again and nothing is refused (`reset --hard`, `checkout -f`).
+    Force,
+    /// One tree, but local changes and untracked files in the way are refused (`reset --merge`).
+    One,
+}
+
+/// The new index, and which files to write and to delete (with their modes).
+/// `left` are paths that go against the patterns of a sparse checkout, `empty` folders that may have nothing left.
+pub struct Plan { pub ix: bgit.write.Index, pub write: Vec<Vec<u8>>, pub remove: Vec<(Vec<u8>, u32)>, pub left: Left, priv empty: Vec<Vec<u8>> }
+
+/// The state before, and what was found so far. `gone` are the paths that the new index no longer has.
+priv struct Look { old: bgit.write.Index, refused: Refused, how: How, gone: Set<Vec<u8>> }
+
+priv fn same(a: Option<bgit.write.Entry>, b: Option<bgit.write.Entry>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x.mode == y.mode && x.id == y.id,
+        _ => false,
+    }
+}
+
+/// Whether nothing would be lost if the file of entry `e` went away: it is as the index says, or not there.
+priv fn up_to_date(mut l: Look, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, e: bgit.write.Entry, path: [u8]) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if e.fresh || l.how is .Force || e.mode == bgit.write.GITLINK { return true }
+    let .Some(m) = bgit.write.look(full(w, path))? else { if !behind_file(w, path) { return true }; l.refused.local.push(path.to_vec()); return false }
+    if has_content(mut w, l.old, mut s, f, mut v, e, path, m.mode) { return true }
+    l.refused.local.push(path.to_vec())
+    false
+}
+
+/// Whether the folder `dir` has files that neither the index nor the ignore rules know.
+priv fn has_untracked(l: Look, mut w: bgit.write.Worktree, dir: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let names = bgit.list_names(full(w, dir)) catch { e => fail bgit.fault_io("cannot list", dir, e) }
+    for n in names {
+        if dir.len() == 0 && n.eq(b".git") { continue }
+        let p = if dir.len() == 0 { n.clone() } else { bgit.join(dir, n) }
+        let .Some(m) = bgit.lstat(full(w, p)) else { continue }
+        let is_dir = m.mode & bgit.FMT == bgit.DIR
+        if l.old.any_stage(p).is_some() { continue }
+        if is_dir && l.old.below(l.old.first_below(p), p) { if has_untracked(l, mut w, p)? { return true }; continue }
+        if bgit.write.is_ignored(mut w, p, is_dir)? { continue }
+        if !is_dir || bgit.exists(bgit.join(full(w, p), ".git")) { return true }
+        if has_untracked(l, mut w, p)? { return true }
+    }
+    false
+}
+
+/// Whether a file may be made at `path`, or with `removing` be missing there: nothing untracked may stand at its place.
+priv fn is_free(mut l: Look, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, path: [u8], removing: bool) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if l.how is .Force { return true }
+    let at: Vec<u8> = path.to_vec()
+    let is_dir = false
+    // A file where a folder has to be is as much in the way.
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path[i] != '/' { continue }
+        let .Some(m) = bgit.lstat(full(w, path[0..i])) else { return true }
+        is_dir = m.mode & bgit.FMT == bgit.DIR
+        if i < path.len() && is_dir { continue }
+        at = path[0..i].to_vec()
+        break
+    }
+    if bgit.write.is_ignored(mut w, at, is_dir)? { return true }
+    if is_dir {
+        if w.stay.len() > 0 && w.stay.eq(at) { l.refused.here.push(at); return false }
+        let i = l.old.first_below(at)
+        while l.old.below(i, at) {
+            let e = l.old.entries[i]
+            let p = l.old.path(e).to_vec()
+            if !up_to_date(mut l, mut w, mut s, f, mut v, e, p)? { return false }
+            i += 1
+        }
+        if has_untracked(l, mut w, at)? { l.refused.folders.push(at); return false }
+        return true
+    }
+    if l.gone.contains(at) { return true }
+    // Already in the list for its own sake.
+    if l.refused.local.any({ x => std.bytes.eq(x, at) }) { return false }
+    if removing { l.refused.removed.push(at) } else { l.refused.untracked.push(at) }
+    false
+}
+
+/// A path that is not the same on both sides, with what each has there.
+priv struct Change { path: Vec<u8>, old: Option<bgit.write.Entry>, new: Option<bgit.write.Entry> }
+
+priv fn tree_rows(mut s: bgit.write.Store, f: bgit.Files, id: Option<[u8; 20]>) -> Vec<bgit.write.TreeEntry> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(x) = id else { return [] }
+    if x == bgit.write.EMPTY_TREE { return [] }
+    bgit.write.parse_tree(s.read(f, x, bgit.TREE)?)?
+}
+priv fn entry_of(r: bgit.write.TreeEntry) -> bgit.write.Entry { bgit.write.Entry.new(bgit.write.tidy_mode(r.mode), r.id, bgit.write.NO_STAT) }
+/// Collects what differs between the trees `a` and `b`, where a missing one is empty. Folders that are the same in both are not opened.
+priv fn tree_changes(mut s: bgit.write.Store, f: bgit.Files, a: Option<[u8; 20]>, b: Option<[u8; 20]>, at: [u8], depth: u64, mut out: Vec<Change>) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 2048 { fail bgit.fault("tree too deep") }
+    let olds = tree_rows(mut s, f, a)?
+    let news = tree_rows(mut s, f, b)?
+    let place: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..olds.len() { place.insert(olds[i].name.clone(), i) }
+    let met = Vec.filled<bool>(olds.len(), false)
+    // Each pair has one name: numbers in `olds` and `news`.
+    let pairs: Vec<(Option<u64>, Option<u64>)> = []
+    for j in 0..news.len() {
+        let i = place.get_cloned(news[j].name)
+        if i is .Some(k) { met[k] = true; if olds[k].id == news[j].id && olds[k].mode == news[j].mode { continue } }
+        pairs.push((i, .Some(j)))
+    }
+    for i in 0..olds.len() { if !met[i] { pairs.push((.Some(i), .None)) } }
+    for x in pairs {
+        let c = Change { path: at.to_vec(), old: .None, new: .None }
+        // One side can have a file and the other a folder, so both sorts are looked at.
+        let da: Option<[u8; 20]> = .None
+        let db: Option<[u8; 20]> = .None
+        if x.0 is .Some(i) { if olds[i].mode & bgit.FMT == bgit.DIR { da = .Some(olds[i].id) } else { c.old = .Some(entry_of(olds[i])) } }
+        if x.1 is .Some(j) { if news[j].mode & bgit.FMT == bgit.DIR { db = .Some(news[j].id) } else { c.new = .Some(entry_of(news[j])) } }
+        match x.1 { .Some(j) => c.path.push_bytes(news[j].name), .None => c.path.push_bytes(olds[x.0 ?? 0].name) }
+        if da.is_some() || db.is_some() {
+            let below = c.path.clone()
+            below.push('/')
+            tree_changes(mut s, f, da, db, below, depth + 1, mut out)?
+        }
+        if !same(c.old, c.new) { out.push(move c) }
+    }
+}
+
+/// What becomes of a path in the index.
+@derive(Copy, Eq)
+priv enum Turn { Keep, Take, Drop, Refuse }
+
+/// The table for two trees in git-read-tree(1), for a path that the trees do not agree on: `i` is what the index has, `h` the tree that it comes from
+/// and `m` the one to go to. Whether the file is clean is asked later, of everything that is not kept. Where the trees agree the index stays as it is.
+priv fn two_trees(i: Option<bgit.write.Entry>, h: Option<bgit.write.Entry>, m: Option<bgit.write.Entry>) -> Turn {
+    let (as_h, as_m) = (same(i, h), same(i, m))
+    match (i.is_some(), h.is_some(), m.is_some()) {
+        (false, false, true) => .Take, // 1
+        (false, true, false) => .Drop, // 2
+        (false, true, true) => .Refuse, // 3: the removal is staged, and the new tree has something else there
+        (_, false, false) => .Keep, // 0, 4, 5
+        (true, false, true) => if as_m { .Keep } else { .Refuse }, // 6 to 9
+        (true, true, false) => if as_h { .Drop } else { .Refuse }, // 10 to 13
+        (true, true, true) => if as_m { .Keep } else if as_h { .Take } else { .Refuse }, // 16 to 21
+    }
+}
+
+/// The index `old` with other entries: those of `rows` in place of what it had at their paths. `rows` are in order, each path once.
+priv fn rebuilt(old: bgit.write.Index, rows: [Change]) -> bgit.write.Index {
+    let ix = old.clone()
+    if rows.len() == 0 { return ix }
+    let all = Vec.with_capacity<bgit.write.Entry>(old.entries.len() + rows.len())
+    let k: u64 = 0
+    for r in rows {
+        while k < old.entries.len() && std.bytes.cmp(old.path(old.entries[k]), r.path) == .Less { all.push(old.entries[k]); k += 1 }
+        let was = k
+        while old.at_path(k, r.path) { k += 1 }
+        ix.forget_tree(r.path)
+        if (was == k) == r.new.is_some() { if ix.untracked is .Some(u) { let v = u.clone(); v.forget(r.path); ix.untracked = .Some(v) } }
+        let .Some(e) = r.new else { continue }
+        if was < k { e.at = old.entries[was].at; e.len = old.entries[was].len } else {
+            e.at = ix.names.len().to_u32()
+            e.len = r.path.len().to_u32()
+            ix.names.push_bytes(r.path)
+        }
+        all.push(e)
+    }
+    while k < old.entries.len() { all.push(old.entries[k]); k += 1 }
+    ix.entries = move all
+    ix.changed = true
+    ix
+}
+
+/// What has to change so that the index has exactly the content of `y`: paths of conflicts and all that differs.
+priv fn index_changes(old: bgit.write.Index, y: bgit.write.Index) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.entries.len() || j < y.entries.len() {
+        let o: Ordering = if i == old.entries.len() { .Greater } else if j == y.entries.len() { .Less } else { std.bytes.cmp(old.path(old.entries[i]), y.path(y.entries[j])) }
+        if o == .Greater { out.push(Change { path: y.path(y.entries[j]).to_vec(), old: .None, new: .Some(y.entries[j]) }); j += 1; continue }
+        let e = old.entries[i]
+        let first = i
+        i += 1
+        while old.at_path(i, old.path(e)) { i += 1 }
+        let new: Option<bgit.write.Entry> = .None
+        if o == .Equal { new = .Some(y.entries[j]); j += 1 }
+        if e.stage != 0 || e.ita || !same(.Some(e), new) { out.push(Change { path: old.path(old.entries[first]).to_vec(), old: .Some(e), new }) }
+    }
+    out
+}
+
+/// Whether the new index has a file where it needs a folder. A path that was kept is refused as a loss; two from a tree mean that the tree is damaged.
+priv fn no_clash(ix: bgit.write.Index, rows: [Change], mut l: Look) fails { bgit.Fault } {
+    let taken: Set<Vec<u8>> = Set.new()
+    for r in rows { if r.new.is_some() { let _ = taken.insert(r.path.clone()) } }
+    for r in rows {
+        if r.new.is_none() { continue }
+        let others: Vec<Vec<u8>> = []
+        for i in 0..r.path.len() { if r.path[i] == '/' && ix.any_stage(r.path[0..i]).is_some() { others.push(r.path[0..i].to_vec()) } }
+        let k = ix.first_below(r.path)
+        while ix.below(k, r.path) { others.push(ix.path(ix.entries[k]).to_vec()); k += 1 }
+        for o in others {
+            if taken.contains(o) { fail bgit.fault("'${bgit.text(o)}' would be both a file and a folder") }
+            if !l.refused.staged.contains(o) { l.refused.staged.push(o.clone()) }
+        }
+    }
+}
+
+/// Notes the folder of a path that goes: it may have nothing left, also if the file was missing already.
+priv fn may_be_empty(mut p: Plan, path: [u8]) {
+    let d = folder_of(path)
+    if d.len() > 0 && (p.empty.len() == 0 || !std.bytes.eq(p.empty[p.empty.len() - 1], d)) { p.empty.push(d.to_vec()) }
+}
+
+priv fn once_each(v: Vec<Vec<u8>>) -> Vec<Vec<u8>> { let seen: Set<Vec<u8>> = Set.new(); [x.clone() for x in v if seen.insert(x.clone())] }
+priv fn below_refused(r: Refused, path: [u8]) -> bool {
+    if r.untracked.len() + r.folders.len() == 0 { return false }
+    for i in 0..path.len() { if path[i] == '/' { if r.untracked.contains(path[0..i].to_vec()) || r.folders.contains(path[0..i].to_vec()) { return true } } }
+    false
+}
+
+/// How to get from the index `old`, which was refreshed, to the tree `b`; for `Two`, `a` is the tree that the index comes from. With `unborn` there was no
+/// index yet, and all of `b` is new. Nothing changes here: either there is a plan, or the reasons why it would lose something.
+pub fn plan_with(mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, old: bgit.write.Index, a: Option<[u8; 20]>, b: Option<[u8; 20]>, how: How, unborn: bool, sparse: Option<Sparse>) -> Result<Plan, Refused> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let l = Look { old: old.clone(), refused: Refused { staged: [], local: [], folders: [], here: [], untracked: [], removed: [] }, how, gone: Set.new() }
+    let p = Plan { ix: bgit.write.Index.new(old.version), write: [], remove: [], left: Left {}, empty: [] }
+    // First what becomes of the index.
+    let rows: Vec<Change> = []
+    if how is .Two {
+        let changes: Vec<Change> = []
+        tree_changes(mut s, f, if unborn { .None } else { a }, b, [], 0, mut changes)?
+        changes.sort_by { (x: Change, y: Change) -> Ordering => std.bytes.cmp(x.path, y.path) }
+        for i in 0..changes.len() {
+            let c = changes[i]
+            if i > 0 && std.bytes.eq(changes[i - 1].path, c.path) { fail bgit.fault("bad tree: '${bgit.text(c.path)}' is there twice") }
+            if c.new is .Some(e) { if !bgit.write.path_ok(c.path, e.mode) { fail bgit.fault("invalid path '${bgit.text(c.path)}'") } }
+            let now = old.any_stage(c.path)
+            match two_trees(now, c.old, c.new) {
+                .Keep => {},
+                .Refuse => { l.refused.staged.push(c.path.clone()) },
+                _ => { rows.push(Change { path: c.path.clone(), old: now, new: c.new }) },
+            }
+        }
+        p.ix = rebuilt(old, rows)
+    } else {
+        let y = if b is .Some(id) { bgit.write.read_tree(mut s, f, id, old.version)? } else { bgit.write.Index.new(old.version) }
+        rows = index_changes(old, y)
+        p.ix = rebuilt(old, rows)
+        // It has the content of the tree now, so it knows the ids of all folders, too.
+        p.ix.tree = std.mem.take(mut y.tree)
+    }
+    // How older conflicts were resolved says nothing about the new place.
+    if p.ix.undo.len() > 0 { p.ix.undo = []; p.ix.changed = true }
+    for r in rows { if r.old.is_some() && r.new.is_none() { let _ = l.gone.insert(r.path.clone()) } }
+    // Then what that means for the files, and whether something would get lost.
+    let new: Set<Vec<u8>> = Set.new()
+    for r in rows {
+        // Below something that is in the way already nothing more has to be said.
+        if below_refused(l.refused, r.path) && (r.old.is_some() || r.new.is_some()) { continue }
+        if r.old is .Some(e) {
+            let turns = match r.new { .Some(n) => (n.mode == bgit.write.GITLINK) != (e.mode == bgit.write.GITLINK), .None => false }
+            // Where the file made room for a folder, only what is in the folder can get lost.
+            let folder = r.new.is_none() && e.mode != bgit.write.GITLINK && real_folder(w, r.path) && (match bgit.lstat(full(w, r.path)) { .Some(m) => m.mode & bgit.FMT == bgit.DIR, .None => false })
+            if folder { if !is_free(mut l, mut w, mut s, f, mut v, r.path, true)? { continue } }
+            if e.stage == 0 { if !up_to_date(mut l, mut w, mut s, f, mut v, e, r.path)? { continue } }
+            if turns { if !is_free(mut l, mut w, mut s, f, mut v, r.path, false)? { continue } }
+            if r.new.is_none() || turns { if !e.skip { p.remove.push((r.path.clone(), e.mode)) }; may_be_empty(mut p, r.path) }
+        } else if !is_free(mut l, mut w, mut s, f, mut v, r.path, r.new.is_none())? { continue }
+        if r.new.is_some() { let _ = new.insert(r.path.clone()) }
+    }
+    if l.refused.none() { no_clash(p.ix, rows, mut l)? }
+    if !l.refused.none() {
+        // A file can be in the way of others and be told for its own sake as well.
+        l.refused.local = once_each(l.refused.local)
+        l.refused.untracked = once_each(l.refused.untracked)
+        l.refused.removed = once_each(l.refused.removed)
+        return .Err(l.refused.clone())
+    }
+    for i in 0..p.ix.entries.len() {
+        let e = p.ix.entries[i]
+        if e.stage != 0 { continue }
+        let path = p.ix.path(e).to_vec()
+        let taken = new.contains(path)
+        // With `Force` a file that is not known to be as it should be is written again.
+        let write = taken || (how is .Force && !e.fresh && !e.skip && e.mode != bgit.write.GITLINK)
+        let was = old.any_stage(path)
+        // What had a conflict has a file, and keeps one.
+        let split = match was { .Some(o) => o.stage != 0, .None => false }
+        let wanted = split || (match sparse { .Some(x) => x.wants(path), .None => !e.skip })
+        if wanted {
+            if e.skip {
+                p.ix.entries[i].skip = false
+                p.ix.changed = true
+                if blocked(w, path) { p.left.there.push(path); continue }
+                write = true
+            }
+            if write { p.write.push(path) }
+            continue
+        }
+        if e.skip { continue }
+        // It leaves the part of the tree that has files.
+        let clean = match was { .Some(o) => o.fresh, .None => false }
+        let there = was.is_some() && real_folder(w, path) && bgit.lstat(full(w, path)).is_some()
+        if there && !taken && !clean && !(how is .Force) { p.left.changed.push(path); continue }
+        p.ix.entries[i].skip = true
+        p.ix.changed = true
+        if there && (clean || how is .Force || e.mode == bgit.write.GITLINK) { p.remove.push((path, e.mode)) }
+    }
+    .Ok(p)
+}
+
+/// Adds an entry behind all others.
+priv fn put(mut ix: bgit.write.Index, path: [u8], e: bgit.write.Entry) fails { bgit.Fault } {
+    let r = ix.put(path, e, true, false)
+    if !(r is .Done) { fail bgit.fault("'${bgit.text(path)}' would be both a file and a folder") }
+    // `put` forgets that the file was compared.
+    let (i, hit) = ix.find(path, e.stage)
+    if hit { ix.entries[i].fresh = e.fresh; ix.entries[i].skip = e.skip }
+}
+
+/// Removes the folder `p` and those above it, as long as they are empty and the user is not in one.
+fn drop_folders(w: bgit.write.Worktree, p: [u8]) needs { std.os.Libc } {
+    let at = p.to_vec()
+    while at.len() > 0 && !at.eq(w.stay) {
+        std.os.rmdir_bytes(full(w, at)) catch { _ => return }
+        at = folder_of(at).to_vec()
+    }
+}
+/// Changes the files as planned and notes their stat data in `p.ix`. What can be refused was refused before; here only the system can fail.
+/// Gives the number of files that could not be written; `v.notes` has them.
+pub fn apply_with(mut p: Plan, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, opt: CheckoutOptions, from: bgit.attr.Origin) -> u64 needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let which: Vec<u64> = []
+    for q in p.write {
+        let (i, hit) = p.ix.find(q, 0)
+        if hit { which.push(i) }
+    }
+    let rules = Rules.open(opt, w.common, w.top)
+    let ends = prepare(p.ix, which, mut rules, mut s.odb, f, mut s.cache)?
+    let files: Vec<Vec<u8>> = []
+    for r in p.remove {
+        // Of a submodule only an empty folder goes; its files are not ours.
+        if r.1 == bgit.write.GITLINK { drop_folders(w, r.0) } else { files.push(r.0.clone()) }
+    }
+    bgit.write.delete_files(mut w, files)?
+    for d in p.empty { drop_folders(w, d) }
+    write_entries(w.top, mut p.ix, which, ends, true, mut s.odb, f, mut s.cache, mut v, from)?
+}
+
+/// `plan_with` and `apply_with` with filters that end at once.
+pub fn plan(mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, old: bgit.write.Index, a: Option<[u8; 20]>, b: Option<[u8; 20]>, how: How, unborn: bool) -> Result<Plan, Refused> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    defer bgit.attr.Converter.close(move v)
+    plan_with(mut w, mut s, f, mut v, old, a, b, how, unborn, .None)?
+}
+pub fn apply(mut p: Plan, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, opt: CheckoutOptions) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try apply_with(mut p, mut w, mut s, f, mut v, opt, bgit.attr.Origin {})
+    w.notes.append_move(std.mem.take(mut v.notes))
+    bgit.attr.Converter.close(move v)
+    if r is .Err(e) { fail e.clone() }
+}
+
+/// Whether the worktree has files that neither the index nor the ignore rules know.
+pub fn any_untracked(mut w: bgit.write.Worktree, ix: bgit.write.Index) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let l = Look { old: ix.clone(), refused: Refused { staged: [], local: [], folders: [], here: [], untracked: [], removed: [] }, how: .One, gone: Set.new() }
+    has_untracked(l, mut w, b"")?
+}

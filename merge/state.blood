@@ -1,0 +1,179 @@
+/// The data of a merge of trees. Numbers of sides: 0 is the base, 1 ours, 2 theirs.
+namespace bgit.merge
+
+/// A file or folder in a tree; `mode` 0 is for nothing.
+@derive(Copy, Eq)
+pub struct Ver { pub mode: u32, pub id: [u8; 20] }
+const NOTHING: Ver = Ver { mode: 0, id: [0; 20] }
+/// What git makes of a file that took the place of a folder and then follows another folder: an entry without mode and id. It is as broken here as
+/// there: git writes it into the tree, and no command goes on with it.
+const GHOST: u32 = 0xffffffff
+fn kind(m: u32) -> u32 { m & bgit.FMT }
+fn regular(m: u32) -> bool { kind(m) == bgit.REG }
+
+@inline
+fn is_dir(v: Ver) -> bool { v.mode == bgit.DIR }
+/// Whether there is something that is no folder.
+@inline
+fn is_file(v: Ver) -> bool { v.mode != 0 && v.mode != bgit.DIR }
+/// `v` if it is a file.
+@inline
+fn leaf(v: Ver) -> Ver { if is_file(v) { v } else { NOTHING } }
+
+/// A path in question. `was` is what the three trees have there. `now` are the files to be merged into one here, which renames move from
+/// path to path, and `from` where each of them was. `clash` says that they are a conflict whatever their contents, `lost` that the other
+/// side has something of another type in place of this renamed file. `turn` orders
+/// what was looked at later.
+@derive(Copy)
+struct Rec { path: u32, was: [Ver; 3], now: [Ver; 3], from: [u32; 3], clash: bool, lost: bool, held: bool, turn: u32, basis: u8, to: [u32; 3], origin: [u32; 3] }
+/// `to` and `origin` for a file that is not renamed.
+const NO_REC: u32 = 0xffffffff
+
+/// What a name in a folder becomes; `next` is the edit of the same folder before this one.
+@derive(Copy)
+struct Edit { path: u32, v: Ver, next: u32 }
+
+/// The kinds of messages, with git's names for programs.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    AutoMerging, Binary, Contents, DirRenameApplied, DirRenameCollision, DirRenameFileInWay, DirRenameSkipped, DirRenameSplit, DirRenameSuggested,
+    DistinctModes, FileDirectory, ModifyDelete, RenameCollides, RenameDelete, RenameRename, SubmoduleFailed, SubmoduleForward, SubmoduleNoBase,
+    SubmoduleNoHistory, SubmoduleNotInitialized, SubmoduleRewinds, SubmoduleSuggestion,
+}
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .AutoMerging => "Auto-merging",
+        .Binary => "CONFLICT (binary)",
+        .Contents => "CONFLICT (contents)",
+        .DirRenameApplied => "Path updated due to directory rename",
+        .DirRenameCollision => "CONFLICT(directory rename collision)",
+        .DirRenameFileInWay => "CONFLICT (file in way of directory rename)",
+        .DirRenameSkipped => "Directory rename skipped since directory was renamed on both sides",
+        .DirRenameSplit => "CONFLICT(directory rename unclear split)",
+        .DirRenameSuggested => "CONFLICT (directory rename suggested)",
+        .DistinctModes => "CONFLICT (distinct modes)",
+        .FileDirectory => "CONFLICT (file/directory)",
+        .ModifyDelete => "CONFLICT (modify/delete)",
+        .RenameCollides => "CONFLICT (rename involved in collision)",
+        .RenameDelete => "CONFLICT (rename/delete)",
+        .RenameRename => "CONFLICT (rename/rename)",
+        .SubmoduleFailed => "CONFLICT (submodule)",
+        .SubmoduleForward => "Fast forwarding submodule",
+        .SubmoduleNoBase => "CONFLICT (submodule lacks merge base)",
+        .SubmoduleNoHistory => "CONFLICT (submodule history not available)",
+        .SubmoduleNotInitialized => "CONFLICT (submodule not initialized)",
+        .SubmoduleRewinds => "CONFLICT (submodule may have rewinds)",
+        .SubmoduleSuggestion => "CONFLICT (submodule with possible resolution)",
+    }
+}
+/// `paths` has the path it is about first, then others that take part. `text` is one line or more, without the last line end.
+pub struct Message { pub kind: Kind, pub paths: Vec<Vec<u8>>, pub text: Vec<u8> }
+
+/// Whether files follow a folder that the other side renamed: never, always, or with a conflict to look at (git's default).
+@derive(Copy, Eq, Show)
+pub enum DirRenames { Off, Conflict, On }
+
+pub struct TreeOptions {
+    pub style: Style = .Merge,
+    pub favor: Favor = .None,
+    pub dir_renames: DirRenames = .Conflict,
+    /// The least similarity of a rename out of 60000, and the most files to compare (0 or less for 7000).
+    pub similarity: u32 = 0,
+    pub limit: i64 = -1,
+    /// Attributes for single paths.
+    pub rules: Rules = Rules {},
+    /// White space that makes no difference between lines.
+    pub ignore: bgit.diff.Ignore = .Nothing,
+    /// If set, the versions are first brought into the form in which they would be stored now. `conversions` is what the configuration has for that.
+    pub renormalize: Option<bgit.attr.Options> = .None, pub conversions: bgit.attr.Options = bgit.attr.Options {},
+}
+
+/// Merges trees. Keep one for several merges in the same repository: it keeps its room.
+pub struct Merger {
+    pub o: TreeOptions,
+    names: Names, recs: Vec<Rec>,
+    /// By path: which of the names in its folder it was, from 1; 1 + the number of its record; whether files and folders meet there; whether something in it is in the result.
+    rank: Vec<u32>, place: Vec<u32>, mixed: Vec<bool>, lively: Vec<bool>,
+    /// Folders that one side left alone, whose content nobody looked at yet.
+    held: Vec<u32>,
+    /// The sides whose renames had to be searched for.
+    sought: [bool; 3],
+    edits: Vec<Edit>, last_edit: Vec<u32>, reserved: Set<u32>,
+    conflicts: Vec<Unmerged>, messages: Vec<Message>, clean: bool,
+    /// The labels of base, ours and theirs, and how deep in merges of merge bases this one is.
+    branch: [Vec<u8>; 3], depth: u64,
+    needed: u64, roots: [Ver; 3],
+    /// What was known from the merge before; there is nothing of that kind now, but the callers say when it would have to be forgotten.
+    trees: Option<[[u8; 20]; 3]>,
+    file: FileMerger, measure: bgit.diff.Measure, subs: Vec<Stuck>,
+    pub said: Vec<(bool, Vec<u8>)>, programs: u64, workdir: Option<Vec<u8>>, common: Vec<u8>,
+}
+pub fn Merger.new(move o: TreeOptions, r: bgit.Repo) -> Merger {
+    Merger {
+        o, names: Names.new(), recs: [], rank: [], place: [], mixed: [], lively: [], held: [], sought: [false; 3], edits: [], last_edit: [], reserved: Set.new(), conflicts: [], messages: [], clean: true,
+        branch: [[], [], []], depth: 0, needed: 0, roots: [NOTHING; 3], trees: .None, file: FileMerger.new(.Histogram), measure: bgit.diff.Measure.new(false), subs: [], said: [], programs: 0,
+        workdir: r.workdir.clone(), common: r.common.clone(),
+    }
+}
+/// Forgets one merge of three trees, but not its messages.
+fn Merger.reset(mut m: Merger) {
+    m.names.clear()
+    m.recs.clear()
+    m.rank.clear()
+    m.place.clear()
+    m.mixed.clear()
+    m.lively.clear()
+    m.held.clear()
+    m.sought = [false; 3]
+    m.edits.clear()
+    m.last_edit.clear()
+    m.reserved = Set.new()
+    m.conflicts = []
+    m.clean = true
+}
+
+fn Merger.find(m: Merger, path: u32) -> Option<u64> { if path.to_u64() < m.place.len() && m.place[path.to_u64()] != 0 { .Some(m.place[path.to_u64()].to_u64() - 1) } else { .None } }
+/// The record of a path; a new one for a path with nothing in question has what the trees have there in `was` only.
+fn Merger.rec(mut m: Merger, path: u32, was: [Ver; 3], now: [Ver; 3]) -> u64 {
+    while m.place.len() < m.names.len() { m.place.push(0) }
+    m.recs.push(Rec { path, was, now, from: [path; 3], clash: false, lost: false, held: false, turn: 0, basis: 1, to: [NO_REC; 3], origin: [NO_REC; 3] })
+    m.place[path.to_u64()] = m.recs.len().to_u32()
+    m.recs.len() - 1
+}
+fn flag(v: Vec<bool>, path: u32) -> bool { path.to_u64() < v.len() && v[path.to_u64()] }
+fn set_flag(mut v: Vec<bool>, path: u32) { while v.len() <= path.to_u64() { v.push(false) }; v[path.to_u64()] = true }
+/// Notes that `path` is in the result, so its folders are too.
+fn Merger.enliven(mut m: Merger, path: u32) {
+    let p = path
+    while p != TOP {
+        p = m.names.folder(p)
+        if flag(m.lively, p) { return }
+        set_flag(mut m.lively, p)
+    }
+}
+fn Merger.full(m: Merger, path: u32) -> Vec<u8> { m.names.full(path) }
+fn Merger.text(m: Merger, path: u32) -> str { bgit.text(m.names.full(path)) }
+
+/// Builds the text of a message from parts, as paths need not be UTF-8.
+struct Say { v: Vec<u8> }
+fn say(t: str) -> Say { Say { v: std.bytes.of_str(t) } }
+fn Say.t(move s: Say, t: str) -> Say { s.v.push_bytes(std.bytes.of_str(t)); s }
+fn Say.b(move s: Say, d: [u8]) -> Say { s.v.push_bytes(d); s }
+
+/// Messages of merges of merge bases are not shown.
+fn Merger.tell(mut m: Merger, kind: Kind, path: u32, others: Vec<u32>, move s: Say) {
+    if m.depth > 0 { return }
+    let paths: Vec<Vec<u8>> = [m.full(path)]
+    for o in others { paths.push(m.full(o)) }
+    m.messages.push(Message { kind, paths, text: s.v.clone() })
+}
+
+/// Where new objects go. It has its own view of the object store, so that the maps of the reader do not move.
+pub linear struct Writer { f: bgit.Files, s: bgit.write.Store }
+pub fn Writer.open(r: bgit.Repo, level: u8) -> Writer needs { std.os.Libc } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    let s = bgit.write.Store.open(bgit.join(r.common, "objects"), mut f, level) catch { e => { bgit.Files.close(move f); fail e } }
+    Writer { f, s }
+}
+pub fn Writer.close(move w: Writer) { let Writer { f, s } = move w; let _ = s; bgit.Files.close(move f) }
+pub fn Writer.write(mut w: Writer, kind: u8, d: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } { w.s.write(w.f, kind, d)? }

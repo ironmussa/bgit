@@ -1,0 +1,117 @@
+/// Reflogs: what each ref was before and after every change, and who changed it.
+namespace bgit.refs
+
+/// One change. `who` is `Name <mail>`; `zone` is as written, so `-0730` is -730. `message` has no line end.
+pub struct Entry { pub old: [u8; 20], pub new: [u8; 20], pub who: Vec<u8>, pub time: i64, pub zone: i64, pub message: Vec<u8> }
+
+/// The lines of one reflog, oldest first.
+pub struct Reflog { pub data: Vec<u8> }
+
+/// The reflog of `name`, or `None` if it has none.
+pub fn Refs.reflog(r: Refs, name: [u8]) -> Option<Reflog> needs { std.os.Libc } fails { bgit.Fault } {
+    if !valid_name(name, true, false) { fail bgit.fault("invalid ref name '${bgit.text(name)}'") }
+    let p = r.log_path(name)
+    let d = bgit.read_file(p) catch { e => {
+        if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR || e.code == std.os.EISDIR { return .None }
+        fail bgit.fault_io("cannot read", p, e)
+    } }
+    .Some(Reflog { data: d })
+}
+/// The next entry from `at`, which starts at 0. Like git, passes over lines that are damaged.
+pub fn Reflog.next(l: Reflog, mut at: u64) -> Option<Entry> {
+    while at < l.data.len() {
+        let from = at
+        let end = std.bytes.find_byte(l.data, at, l.data.len(), '\n')
+        at = std.num.min<u64>(end + 1, l.data.len())
+        if end < l.data.len() { if entry(l.data[from..end]) is .Some(e) { return .Some(e.clone()) } }
+    }
+    .None
+}
+/// The entry before `at`, which starts at `data.len()`: from the newest to the oldest.
+pub fn Reflog.back(l: Reflog, mut at: u64) -> Option<Entry> {
+    // Something after the last line end is no entry.
+    if at == l.data.len() { while at > 0 && l.data[at - 1] != '\n' { at -= 1 } }
+    while at > 0 {
+        let end = at - 1
+        let from = match std.bytes.rfind_byte(l.data[0..end], '\n') { .Some(i) => i + 1, .None => 0 }
+        at = from
+        if entry(l.data[from..end]) is .Some(e) { return .Some(e.clone()) }
+    }
+    .None
+}
+/// `<old> <new> <name> <<mail>> <seconds> <zone>[\t<message>]`
+priv fn entry(d: [u8]) -> Option<Entry> {
+    if d.len() < 82 || d[40] != ' ' || d[81] != ' ' { return .None }
+    let .Some(old) = hex_id(d, 0) else { return .None }
+    let .Some(new) = hex_id(d, 41) else { return .None }
+    let gt = std.bytes.find_byte(d, 82, d.len(), '>')
+    if gt + 2 >= d.len() || d[gt + 1] != ' ' { return .None }
+    let i = gt + 2
+    let time: i64 = 0
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' { if time > 99999999999999999 { return .None }; time = time * 10 + (d[i] - '0').to_i64(); i += 1 }
+    if time == 0 || i + 6 > d.len() || d[i] != ' ' || (d[i + 1] != '+' && d[i + 1] != '-') { return .None }
+    let zone: i64 = 0
+    for k in i + 2..i + 6 { if d[k] < '0' || d[k] > '9' { return .None }; zone = zone * 10 + (d[k] - '0').to_i64() }
+    if d[i + 1] == '-' { zone = 0 - zone }
+    i += 6
+    if i < d.len() && d[i] == '\t' { i += 1 }
+    .Some(Entry { old, new, who: d[82..gt + 1].to_vec(), time, zone, message: d[i..d.len()].to_vec() })
+}
+
+/// Who makes a change and why. `who` is `Name <mail> <seconds> <zone>`, as `committer` gives it. `force` starts a reflog
+/// where the configuration would not.
+pub struct Note { pub who: Vec<u8>, pub message: Option<Vec<u8>> = .None, pub force: bool = false }
+
+/// Whether a new reflog is started for `name`.
+fn Refs.logs(r: Refs, name: [u8]) -> bool {
+    match r.logging {
+        .Always => true,
+        .Usual => name.eq(b"HEAD") || bgit.starts(name, 0, b"refs/heads/") || bgit.starts(name, 0, b"refs/remotes/") || bgit.starts(name, 0, b"refs/notes/"),
+        .Never => false,
+    }
+}
+/// Fails if the reflog that is about to be written can't be.
+fn Refs.log_ready(r: Refs, name: [u8], n: Note) needs { std.os.Libc } fails { bgit.Fault } {
+    let p = r.log_path(name)
+    if bgit.stat(p) is .Some(m) {
+        if m.mode & bgit.FMT == bgit.REG { return }
+        if (n.force || r.logs(name)) && !remove_empty(p) { fail bgit.fault("there are still logs under '${bgit.text(p)}'") }
+        return
+    }
+    if !n.force && !r.logs(name) { return }
+    let up = bgit.parent(p)
+    while up.len() > 1 {
+        if bgit.stat(up) is .Some(m) {
+            if m.mode & bgit.FMT != bgit.DIR { fail bgit.fault("cannot create the reflog of '${bgit.text(name)}': '${bgit.text(up)}' is not a folder") }
+            return
+        }
+        up = bgit.parent(up)
+    }
+}
+/// Adds a line to the reflog of `name` by git's rules: only if it has one, or if refs of its kind get one. The caller holds the ref's lock.
+pub fn Refs.log(r: Refs, name: [u8], old: [u8; 20], new: [u8; 20], n: Note) needs { std.os.Libc } fails { bgit.Fault } {
+    let p = r.log_path(name)
+    let make = n.force || r.logs(name)
+    let m = bgit.stat(p)
+    let there = if m is .Some(s) { s.mode & bgit.FMT == bgit.REG } else { false }
+    if !there && !make { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str(bgit.hex(old))
+    b.push_byte(' ')
+    b.push_str(bgit.hex(new))
+    b.push_byte(' ')
+    b.push_bytes(n.who)
+    let text = one_line(n.message ?? [])
+    if text.len() > 0 { b.push_byte('\t'); b.push_bytes(text) }
+    b.push_byte('\n')
+    if !there { bgit.make_dirs(bgit.parent(p))? }
+    write_new(p, b.view_of(), std.os.O_APPEND)?
+}
+/// Every run of white space turns into one space.
+priv fn one_line(m: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let space = true
+    for c in m { if blank(c) { if !space { v.push(' ') }; space = true } else { v.push(c); space = false } }
+    while v.len() > 0 && v[v.len() - 1] == ' ' { v.truncate(v.len() - 1) }
+    v
+}

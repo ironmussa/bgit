@@ -1,0 +1,249 @@
+/// The pack itself, piece by piece, and its index.
+namespace bgit.pack
+
+/// SHA-1 of a stream.
+priv struct Sum { h: [u32; 5], rest: Vec<u8>, total: u64, q: bgit.Queue }
+priv fn Sum.push(mut s: Sum, d: [u8]) {
+    s.total += d.len()
+    let at: u64 = 0
+    if s.rest.len() > 0 {
+        at = std.num.min<u64>(64 - s.rest.len(), d.len())
+        s.rest.push_bytes(d[0..at])
+        if s.rest.len() < 64 { return }
+        bgit.stream(mut s.h, s.rest, 0, mut s.q)
+        s.rest.clear()
+    }
+    let k = (d.len() - at) / 64 * 64
+    if k > 0 { bgit.stream(mut s.h, d[at..at + k], 0, mut s.q) }
+    s.rest.push_bytes(d[at + k..d.len()])
+}
+priv fn Sum.end(mut s: Sum) -> [u8; 20] {
+    let t = std.mem.take(mut s.rest)
+    let n = s.total
+    bgit.close_digest(mut s.h, mut t, n, mut s.q)
+    bgit.to_bytes(s.h)
+}
+
+/// Where an object is in the new pack.
+@derive(Copy)
+pub struct Entry { pub id: [u8; 20], pub crc: u32, pub off: u64 }
+
+/// A pack that is ready to be written: `next` gives its bytes.
+pub struct Packer {
+    recs: Vec<Rec>, made: Vec<Made>, opt: Options, at: u64, off: Vec<u64>, pos: u64, sum: Sum, done: bool, z: std.compress.deflate.CompressScratch,
+    /// The number of objects, and how many of them are deltas, old or new.
+    pub count: u64, pub deltas: u64, pub reused: u64,
+    /// What was written so far, in this order.
+    pub entries: Vec<Entry>,
+    /// The checksum at the end of the pack, which also names it; zero before the end.
+    pub id: [u8; 20],
+    /// With times, `save` makes a cruft pack: beside it goes a `.mtimes` file that tells when each object was last wanted.
+    pub times: Option<Ids>,
+    /// Whether `save` writes a `.rev` file.
+    pub rev: bool,
+    /// A pack that goes out first as it is, with all its objects; `check` is over its bytes. Such objects are not in `entries`, so `save` refuses them.
+    whole: Option<u64>, from: u64, check: Sum,
+}
+
+/// Prepares a pack of `items`, each written once. Deltas may also refer to `outer`, objects that the reader is known to have:
+/// the pack is thin then. `o` must be the store at `objects`.
+pub fn Packer.new(objects: [u8], items: [Item], outer: [Item], opt: Options, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Packer needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let (recs, by) = gather(mut o, f, items, outer)?
+    locate(mut recs, by, mut o, f, mut c, opt)?
+    let made = compare(objects, mut recs, opt)?
+    let p = Packer { made, opt: opt.clone(), at: 0, off: Vec.filled<u64>(recs.len(), 0), pos: 0, sum: Sum { h: bgit.IV, rest: [], total: 0, q: bgit.Queue.new() }, done: false, z: std.compress.deflate.CompressScratch.new(), count: 0, deltas: 0, reused: 0, entries: [], id: [0; 20], times: .None, rev: true, whole: .None, from: 0, check: Sum { h: bgit.IV, rest: [], total: 0, q: bgit.Queue.new() }, recs }
+    for r in p.recs {
+        if r.outer { continue }
+        p.count += 1
+        if r.base != NONE { p.deltas += 1; if r.reused { p.reused += 1 } }
+    }
+    if p.count > 0xffffffff { fail bgit.fault("too many objects for a pack") }
+    p
+}
+
+@overflow(wrap)
+priv fn push_head(mut out: Vec<u8>, kind: u8, size: u64) {
+    let c = (kind << 4) | (size & 15).to_u8()
+    let n = size >> 4
+    while n > 0 { out.push(c | 0x80); c = (n & 0x7f).to_u8(); n >>= 7 }
+    out.push(c)
+}
+/// The distance to a base, as `OFS_DELTA` has it.
+@overflow(wrap)
+priv fn push_distance(mut out: Vec<u8>, n: u64) {
+    let b: [u8; 10] = [0; 10]
+    let k: u64 = 9
+    let v = n
+    b[k] = (v & 127).to_u8()
+    v >>= 7
+    while v > 0 { v -= 1; k -= 1; b[k] = 128 | (v & 127).to_u8(); v >>= 7 }
+    out.push_bytes(b[k..10])
+}
+
+/// Puts all of pack `k`, a pack of the store with other objects than this one, in front of what is to be written, as it is.
+pub fn Packer.lead(mut p: Packer, k: u64, o: bgit.Odb, f: bgit.Files) fails { bgit.Fault } {
+    let n = o.packs[k].n
+    if p.pos != 0 || p.count + n > 0xffffffff { fail bgit.fault("too many objects for a pack") }
+    let deltas: u64 = 0
+    let d = f.pack_of(k)
+    for i in 0..n { let at = bgit.pack_offset(f.idx_of(k), n, i); if at + 20 < d.len() && (d[at] >> 4) & 7 > 5 { deltas += 1 } }
+    p.whole = .Some(k)
+    p.count += n
+    p.deltas += deltas
+    p.reused += deltas
+}
+
+/// Appends the next bytes of the pack, a megabyte or a little more; false when that was the end.
+pub fn Packer.next(mut p: Packer, mut out: Vec<u8>, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if p.done { return false }
+    let from = out.len()
+    if p.pos == 0 {
+        out.push_bytes(b"PACK")
+        out.push_u32_be(2)
+        out.push_u32_be(p.count.to_u32())
+        p.pos = 12
+    }
+    if p.whole is .Some(k) {
+        let d = f.pack_of(k)
+        let end = d.len() - 20
+        if p.from == 0 { p.check.push(d[0..12]); p.from = 12 }
+        let to = std.num.min<u64>(p.from + 1048576, end)
+        out.push_bytes(d[p.from..to])
+        p.check.push(d[p.from..to])
+        p.pos += to - p.from
+        p.from = to
+        p.sum.push(out[from..out.len()])
+        if to == end { if p.check.end() != bgit.to_id(d, end) { fail bgit.fault("a pack is damaged: its checksum is wrong") }; p.whole = .None }
+        return true
+    }
+    let chain: Vec<u32> = []
+    while p.at < p.recs.len() && out.len() - from < 1048576 {
+        // Bases go first.
+        let i = p.at.to_u32()
+        while i != NONE && !p.recs[i.to_u64()].outer && p.off[i.to_u64()] == 0 { chain.push(i); i = p.recs[i.to_u64()].base }
+        while chain.len() > 0 {
+            let x = chain[chain.len() - 1].to_u64()
+            chain.truncate(chain.len() - 1)
+            p.put(x, mut out, mut o, f, mut c)?
+        }
+        p.at += 1
+    }
+    if p.at == p.recs.len() {
+        p.sum.push(out[from..out.len()])
+        p.id = p.sum.end()
+        out.push_bytes(p.id)
+        p.done = true
+        return true
+    }
+    p.sum.push(out[from..out.len()])
+    true
+}
+priv fn Packer.put(mut p: Packer, i: u64, mut out: Vec<u8>, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    let r = p.recs[i].clone()
+    let from = out.len()
+    p.off[i] = p.pos
+    if r.base != NONE {
+        let b = r.base.to_u64()
+        let ofs = p.opt.ofs_delta && !p.recs[b].outer
+        push_head(mut out, if ofs { 6 } else { 7 }, if r.reused { r.made.to_u64() } else { p.made[r.made.to_u64()].size })
+        if ofs { push_distance(mut out, p.pos - p.off[b]) } else { out.push_bytes(p.recs[b].id) }
+        if r.reused { out.push_bytes(f.pack_of(r.pack.to_u64())[r.at..r.end]) } else {
+            let d = std.mem.take(mut p.made[r.made.to_u64()].data)
+            out.push_bytes(d)
+        }
+    } else {
+        push_head(mut out, r.kind, r.size)
+        if r.pack != NONE && r.ekind < 5 && p.opt.reuse_object { out.push_bytes(f.pack_of(r.pack.to_u64())[r.at..r.end]) } else {
+            let h = o.need(f, r.id, 0)?
+            let s = o.load(f, mut c, h, r.kind, bgit.NOPIN)?
+            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(c.bytes(s), p.opt.level, mut p.z, mut out)
+        }
+    }
+    p.entries.push(Entry { id: r.id, crc: std.hash.crc32(out[from..out.len()]), off: p.pos })
+    p.pos += out.len() - from
+}
+
+/// The index (version 2) of a pack with these entries and this checksum.
+pub fn index_of(entries: [Entry], pack: [u8; 20]) -> Vec<u8> fails { bgit.Fault } {
+    let v = entries.to_vec()
+    v.sort_unstable_by({ (a: Entry, b: Entry) -> Ordering => std.bytes.cmp(a.id, b.id) })
+    let out: Vec<u8> = Vec.with_capacity_u8(1072 + v.len() * 28)
+    out.push_bytes(b"\xfftOc")
+    out.push_u32_be(2)
+    let k: u64 = 0
+    for b in 0..256u64 { while k < v.len() && v[k].id[0].to_u64() <= b { k += 1 }; out.push_u32_be(k.to_u32()) }
+    for e in v { out.push_bytes(e.id) }
+    for e in v { out.push_u32_be(e.crc) }
+    let far: Vec<u64> = []
+    for e in v { if e.off < 0x80000000 { out.push_u32_be(e.off.to_u32()) } else { out.push_u32_be(0x80000000 | far.len().to_u32()); far.push(e.off) } }
+    for x in far { out.push_u64_be(x) }
+    out.push_bytes(pack)
+    out.push_bytes(bgit.sha1(out)?)
+    out
+}
+
+/// The `.rev` file of a pack: which places its objects have in the index, in the order of the pack.
+pub fn reverse_of(entries: [Entry], pack: [u8; 20]) -> Vec<u8> fails { bgit.Fault } {
+    let v: Vec<u32> = [i.to_u32() for i in 0..entries.len()]
+    v.sort_unstable_by({ (a: u32, b: u32) -> Ordering => std.bytes.cmp(entries[a.to_u64()].id, entries[b.to_u64()].id) })
+    let pos: Vec<u32> = Vec.filled<u32>(v.len(), 0)
+    for i in 0..v.len() { pos[v[i].to_u64()] = i.to_u32() }
+    let out: Vec<u8> = b"RIDX\0\0\0\x01\0\0\0\x01".to_vec()
+    for x in pos { out.push_u32_be(x) }
+    out.push_bytes(pack)
+    out.push_bytes(bgit.sha1(out)?)
+    out
+}
+/// The `.mtimes` file of a pack with this index.
+priv fn times_of(idx: [u8], times: Ids) -> Vec<u8> fails { bgit.Fault } {
+    let v: Vec<u8> = b"MTME\0\0\0\x01\0\0\0\x01".to_vec()
+    for i in 0..bgit.be32(idx, 8 + 255 * 4) { v.push_u32_be(std.num.clamp<i64>(times.get(bgit.to_id(idx, 1032 + i * 20)) ?? 0, 0, 0xffffffff).to_u32()) }
+    v.push_bytes(idx[idx.len() - 40..idx.len() - 20])
+    v.push_bytes(bgit.sha1(v)?)
+    v
+}
+/// Writes a whole file and waits until the disk has it.
+priv fn put_file(tmp: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let fd = std.os.open_bytes(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o444) catch { e => fail bgit.fault_io("cannot create", tmp, e) }
+    let w = try { bgit.write_fd(fd, d)?; std.os.sync(fd)? }
+    std.os.close_quiet(move fd)
+    if w is .Err(e) { fail bgit.fault_io("cannot write", tmp, e) }
+}
+
+/// Writes `<base>-<id>.pack` with its `.rev` and then `.idx`, readable by all and writable by none, and returns the path without the ending.
+/// Nothing appears under these names before it is whole and on the disk.
+pub fn Packer.save(mut p: Packer, base: [u8], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if p.whole.is_some() || p.from > 0 { fail bgit.fault("unsupported: files for a pack that was not looked into") }
+    let tmp: Vec<u8> = []
+    let raw: i32 = -1
+    for i in 0..1000 {
+        // A name that `git prune` cleans up after a crash.
+        tmp = bgit.join(bgit.parent(base), "tmp_pack_bgit_${std.perf.now_ns()}_$i")
+        raw = try { std.os.into_raw(std.os.open_bytes(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o444)?) } catch { e => { if e.code == std.os.EEXIST { continue }; fail bgit.fault_io("cannot create", tmp, e) } }
+        break
+    }
+    if raw < 0 { fail bgit.fault("cannot create a file beside ${bgit.text(base)}: too many are left over") }
+    let fd = std.os.from_raw(raw)
+    let r = try {
+        let buf: Vec<u8> = []
+        while p.next(mut buf, mut o, f, mut c)? { bgit.write_fd(fd, buf) catch { e => fail bgit.fault_io("cannot write", tmp, e) }; buf.clear() }
+        std.os.sync(fd) catch { e => fail bgit.fault_io("cannot write", tmp, e) }
+    }
+    std.os.close_quiet(move fd)
+    let side: Vec<Vec<u8>> = []
+    let done: Result<Vec<u8>, bgit.Fault> = if r is .Err(e) { Result.Err(e.clone()) } else { try {
+        let to = with_end(base, "-${bgit.hex(p.id)}")
+        let idx = index_of(p.entries, p.id)?
+        let files: Vec<(str, Vec<u8>)> = []
+        if p.rev { files.push((".rev", reverse_of(p.entries, p.id)?)) }
+        if p.times is .Some(t) { files.push((".mtimes", times_of(idx, t)?)) }
+        files.push((".idx", idx))
+        for x in files { let q = with_end(tmp, x.0); side.push(q.clone()); put_file(q, x.1)? }
+        bgit.rename(tmp, with_end(to, ".pack")) catch { e => fail bgit.fault_io("cannot rename", tmp, e) }
+        for x in files { let q = with_end(tmp, x.0); bgit.rename(q, with_end(to, x.0)) catch { e => fail bgit.fault_io("cannot rename", q, e) } }
+        std.os.sync_dir_bytes(bgit.parent(base)) catch { _ => {} }
+        to
+    } }
+    match move done { .Ok(v) => v, .Err(e) => { std.os.unlink_bytes_quiet(tmp); for q in side { std.os.unlink_bytes_quiet(q) }; fail e } }
+}
+priv fn with_end(p: [u8], e: str) -> Vec<u8> { let v = p.to_vec(); v.push_bytes(std.bytes.of_str(e)); v }

@@ -1,0 +1,31 @@
+# bgit.history
+
+`git log`, `git show` and `git shortlog` as a library; `cli/log.blood` and `cli/shortlog.blood` only read options and settings.
+
+- `History.start(s, f, tips, lefts, Options)`, then `next` until `None`. Without exclusions and `--topo-order` it reads no more of history than it gives out.
+  `Options` has order, dates, numbers, parents, people and words (`Match`), and paths with git's simplification: a commit that leaves the paths as a parent has them is passed over, and of a merge only such a parent is followed. `full` and `sparse` change that; `join` gives shown commits shown parents (`--parents`, `--graph`).
+- `Graph`: the picture beside the commits, one line at a time.
+- `Changes`: which differences belong to a commit (`-M`, `--diff-filter`, `-S`, `--follow`, `--full-diff`) and in which forms. `Joint` is a merge against all parents (`-c`, `--cc`).
+- `Printer.tool` (from `bgit.sign`) answers the placeholders about signatures, and with `signed` shows them above each commit. Without it no signature is looked at.
+- `Printer.commit` puts head, message, notes, differences and graph together.
+- `Shortlog` gathers titles by name.
+
+Kept from git, though odd:
+- `log` forgets the parents of a commit once it is shown. With dates that go back, a child that comes later is then not joined to what is behind it (`Options.forget`).
+- With `--reverse` nothing is forgotten; a shown commit keeps the parents that it was shown with, so a line may go on through a merge whose lines had met in one commit.
+- Limits by date and an order: with `--topo-order` or `--date-order`, commits that `--until`, `--since` or `--since-as-filter` leave out take no part in the order, so they hold back no parent.
+- An old commit (`--since`) in a walk whose set has to be known first excludes all that it reaches, by the parents that were left when it was simplified. Else the walk only ends there, and lines go on through it.
+- A merge is judged when the walk meets it, by what is known then to be excluded. If later some of its parents turn out to be excluded and others not, it is judged again.
+- With `--first-parent`, paths and `--parents` or `--graph`: only the first parent is compared, but the others count as being of interest; a merge whose first parent alone is excluded changes nothing.
+  Lines go through merges along the first parent, also where the merge is shown. A parent that the walk has not met stays as it is, and if the walk comes to it after all it is shown, whatever it changes, and ends there.
+- A `--diff-filter` with small letters only, and no differences asked for, shows nothing.
+- `-c` without rename detection shows a change of type as `M`.
+- `--text` changes nothing in a merge against all parents: what is binary there stays so. The attributes of the path in the result count for all sides.
+
+Refused: `-G`, `-L`, `--boundary`, `--cherry*`, `--left-only`, `--ancestry-path`, `--simplify-merges`, `--simplify-by-decoration`, `--children`, `--source`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs, output in other sets than UTF-8.
+There is no pager.
+
+Tests: `history/test.py [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.
+
+In a merge against all parents git ends a line at a NUL (in files that `diff` marks as text), and with `-U0` gives a hunk that only takes lines away at the end the length 2^64 - 1. Here the
+line is whole and the length 0.

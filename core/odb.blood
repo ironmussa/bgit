@@ -1,0 +1,539 @@
+/// Read-only object access: idx v2 packs and loose objects, with a bounded cache of decoded objects.
+namespace bgit
+
+/// The mapped files, which outlive everything read from them.
+pub linear struct Files { idx: Vec<std.ReadMap>, pack: Vec<std.ReadMap>, graph: Vec<std.ReadMap>, midx: Vec<std.ReadMap> }
+pub fn Files.new() -> Files { Files { idx: Vec.new_linear<std.ReadMap>(), pack: Vec.new_linear<std.ReadMap>(), graph: Vec.new_linear<std.ReadMap>(), midx: Vec.new_linear<std.ReadMap>() } }
+pub fn Files.close(move f: Files) {
+    let Files { idx, pack, graph, midx } = move f
+    Vec.drain_with(move idx) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
+    Vec.drain_with(move pack) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
+    Vec.drain_with(move graph) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
+    Vec.drain_with(move midx) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
+}
+@inline
+pub fn Files.idx_of(f: Files, k: u64) -> [u8] { f.idx.view_linear()[k].view_of() }
+@inline
+pub fn Files.pack_of(f: Files, k: u64) -> [u8] { f.pack.view_linear()[k].view_of() }
+@inline
+pub fn Files.graph_of(f: Files, k: u64) -> [u8] { f.graph.view_linear()[k].view_of() }
+
+/// `n` objects, numbered from `start`.
+@derive(Copy)
+struct Pack { n: u64, start: u64 }
+
+@inline @overflow(wrap)
+pub fn pack_offset(d: [u8], n: u64, p: u64) -> u64 {
+    let o = be32(d, 1032 + n * 24 + p * 4)
+    if o & 0x80000000 == 0 { return o }
+    let q = 1032 + n * 28 + (o & 0x7fffffff) * 8
+    // 0 is no valid offset: `entry_head` refuses it.
+    if q + 48 > d.len() { return 0 }
+    be64(d, q)
+}
+
+/// Whether the 256 counts at `at` of an index or commit-graph rise and end at `n`; `find_sorted` relies on it.
+pub fn good_counts(d: [u8], at: u64, n: u64) -> bool {
+    let last: u64 = 0
+    for i in 0u64..256 {
+        let v = be32(d, at + i * 4)
+        if v < last { return false }
+        last = v
+    }
+    last == n
+}
+
+const MISSING: u64 = 0xffffffffffffffff
+
+/// Position of the id at `ids[at..]` in the sorted id table at `names`, or `MISSING`; by interpolation then a linear walk.
+@overflow(wrap)
+pub fn find_sorted(d: [u8], fan: u64, names: u64, ids: [u8], at: u64) -> u64 {
+    let hi = be32(ids, at)
+    let b = hi >> 24
+    let lo_i = if b == 0 { 0 } else { be32(d, fan + (b - 1) * 4) }
+    let hi_i = be32(d, fan + b * 4)
+    if lo_i >= hi_i { return MISSING }
+    let i = lo_i + (((hi & 0xffffff) * (hi_i - lo_i)) >> 24)
+    while i > lo_i && be32(d, names + i * 20) >= hi { i -= 1 }
+    while i < hi_i {
+        let p = names + i * 20
+        let v = be32(d, p)
+        if v > hi { return MISSING }
+        if v == hi && std.bytes.load_u64_le(d, p + 4) == std.bytes.load_u64_le(ids, at + 4) && std.bytes.load_u64_le(d, p + 12) == std.bytes.load_u64_le(ids, at + 12) { return i }
+        i += 1
+    }
+    MISSING
+}
+
+/// Two-way set-associative cache of decoded objects, bounded by slots and by bytes.
+/// Delta results are written over old content, so that reusing a buffer needs no zeroing; `lens` has the used part.
+pub struct Cache { keys: Vec<u64>, mru: Vec<u8>, kinds: Vec<u8>, vals: Vec<Vec<u8>>, lens: Vec<u64>, shift: u64, held: u64, hand: u64, limit: u64, tmp: Vec<u8>, tmp_len: u64 }
+pub const NOPIN: u64 = 0xffffffffffffffff
+
+pub fn Cache.new(bits: u64, limit: u64) -> Cache {
+    let n = 1u64 << bits
+    let vals: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+    for _ in 0..n { vals.push([]) }
+    Cache { keys: Vec.filled<u64>(n, 0), mru: Vec.filled<u8>(n / 2, 0), kinds: Vec.filled<u8>(n, 0), vals, lens: Vec.filled<u64>(n, 0), shift: 65 - bits, held: 0, hand: 0, limit, tmp: [], tmp_len: 0 }
+}
+@inline
+pub fn Cache.bytes(c: Cache, slot: u64) -> [u8] { c.vals[slot][0..c.lens[slot]] }
+@inline @overflow(wrap)
+priv fn set_of(c: Cache, key: u64) -> u64 { ((key * 0x9E3779B97F4A7C15) >> c.shift) * 2 }
+@inline @overflow(wrap)
+priv fn cache_get(mut c: Cache, key: u64) -> u64 {
+    let s = set_of(c, key)
+    let way: u64 = if c.keys[s] == key { 0 } else if c.keys[s + 1] == key { 1 } else { return MISSING }
+    c.mru[s / 2] = way.to_u8()
+    s + way
+}
+/// Moves `tmp` into the cache, never into slot `pin`.
+@overflow(wrap)
+priv fn cache_put(mut c: Cache, key: u64, kind: u8, pin: u64) -> u64 {
+    let s = set_of(c, key)
+    let way = 1 - c.mru[s / 2].to_u64()
+    if c.keys[s] == 0 { way = 0 } else if c.keys[s + 1] == 0 { way = 1 }
+    if s + way == pin { way = 1 - way }
+    let at = s + way
+    c.held = c.held + c.tmp.cap() - c.vals[at].cap()
+    std.mem.swap(mut c.tmp, mut c.vals[at])
+    c.lens[at] = c.tmp_len
+    c.keys[at] = key
+    c.kinds[at] = kind
+    c.mru[s / 2] = way.to_u8()
+    if c.held > c.limit { trim(mut c, at, pin) }
+    at
+}
+@cold @overflow(wrap)
+priv fn trim(mut c: Cache, at: u64, pin: u64) {
+    for _ in 0..c.keys.len() {
+        let h = c.hand
+        c.hand = (h + 1) % c.keys.len()
+        if h == at || h == pin { continue }
+        c.held -= c.vals[h].cap()
+        c.vals[h] = []
+        c.keys[h] = 0
+        if c.held <= c.limit / 4 * 3 { break }
+    }
+}
+
+/// A multi-pack-index over some of the packs. `packs[i]` is the number here of its pack `i`, or `NOWHERE`.
+struct Midx { fan: u64, ids: u64, places: u64, packs: Vec<u32> }
+const NOWHERE: u32 = 0xffffffff
+
+/// A pack that appeared after the store was opened: its index and where it is.
+struct Late { path: Vec<u8>, idx: Vec<u8> }
+
+/// `alone` are the packs that no multi-pack-index covers. `known` are the paths of all indexes that were seen, and `stamps` the times of the
+/// pack folders when they were listed: a `git gc` that runs meanwhile may move objects from loose files or old packs into new ones.
+/// `given` has the objects that exist only in memory, by number.
+pub struct Odb { dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<[u8; 20]>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)> }
+
+const MAX_OBJECT: u64 = 536870912
+
+/// Decompresses the stream at `input[0]`, which must give `size` bytes, into the emptied `out`.
+@inline
+priv fn inflate(mut z: std.compress.deflate.InflateScratch, input: [u8], size: u64, mut out: Vec<u8>) fails { Fault } {
+    out.clear()
+    // The fast loop needs 328 spare bytes past the output (std.compress.deflate.InflateScratch).
+    out.reserve_u8(size + 400)
+    let opts = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: size }
+    let r = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(input, opts, mut z, mut out) catch { _ => fail Fault { msg: "bad zlib stream" } }
+    if r.written != size { fail Fault { msg: "bad zlib stream" } }
+}
+
+/// Opens the object store at `objects` (usually `<common dir>/objects`) and its alternates.
+pub fn Odb.open(objects: [u8], mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
+    let o = Odb { dirs: [], packs: [], midx: [], alone: [], known: Set.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new() }
+    o.dirs.push(objects.to_vec())
+    let k: u64 = 0
+    while k < o.dirs.len() {
+        if o.dirs.len() > 64 { fail fault("too many alternates") }
+        let t = read_optional(join(o.dirs[k], "info/alternates"))? ?? []
+        let at: u64 = 0
+        while at < t.len() {
+            let from = at
+            let end = std.bytes.next_line(t, mut at)
+            if from == end || t[from] == '#' { continue }
+            let p = if t[from] == '/' { t[from..end].to_vec() } else { join(o.dirs[k], t[from..end]) }
+            let known = false
+            for d in o.dirs { if std.bytes.eq(d, p) { known = true } }
+            if !known { o.dirs.push(p) }
+        }
+        open_packs(mut o, mut f, join(o.dirs[k], "pack"))?
+        k += 1
+    }
+    o
+}
+priv fn open_packs(mut o: Odb, mut f: Files, dir: [u8]) needs { std.os.Libc } fails { Fault } {
+    o.stamps.push(stamp(dir))
+    let names = list_names(dir) catch { _ => return }
+    let first = o.packs.len()
+    let had: Vec<Vec<u8>> = []
+    for name in names {
+        if !std.bytes.ends_with(name, ".idx") { continue }
+        let p = join(dir, name)
+        let stem = p[0..p.len() - 4].to_vec()
+        stem.push_bytes(b".pack")
+        // An index without its pack is on its way in or out.
+        let pm = std.os.mmap_ro_bytes(stem) catch { _ => continue }
+        // Or it goes right now; what was in it is in a newer pack, which a miss looks for.
+        let im = std.os.mmap_ro_bytes(p) catch { e => { std.ReadMap.close(move pm) catch { _ => {} }; if e.code == std.os.ENOENT { continue }; fail fault_io("cannot map", p, e) } }
+        f.pack.push_linear(move pm)
+        f.idx.push_linear(move im)
+        let k = o.packs.len()
+        let idx = f.idx_of(k)
+        let pack = f.pack_of(k)
+        if idx.len() < 1072 || be32(idx, 0) != 0xff744f63 || be32(idx, 4) != 2 { fail fault("unsupported or damaged pack index") }
+        let n = be32(idx, 8 + 255 * 4)
+        if idx.len() < 1032 + n * 28 + 40 || pack.len() < 32 || be32(pack, 0) != 0x5041434b || be32(pack, 8) != n || !good_counts(idx, 8, n) { fail fault("bad pack") }
+        o.packs.push(Pack { n, start: o.total })
+        o.total += n
+        had.push(name.clone())
+        let _ = o.known.insert(p)
+    }
+    // With few packs, looking into each is as fast.
+    let covered: Vec<bool> = [false for _ in had]
+    let r: Result<std.ReadMap, i32> = if had.len() < 3 { Result.Err(0) } else { try { .Ok(std.os.mmap_ro_bytes(join(dir, "multi-pack-index"))?) } catch { e => .Err(e.code) } }
+    match move r {
+        .Err(_) => {},
+        .Ok(m) => {
+            f.midx.push_linear(move m)
+            // One that is damaged or of another kind counts for nothing.
+            let x = midx_of(f.midx.view_linear()[o.midx.len()].view_of(), had, first) ?? Midx { fan: 0, ids: 0, places: 0, packs: [] }
+            for k in x.packs { if k != NOWHERE { covered[k.to_u64() - first] = true } }
+            o.midx.push(x)
+        },
+    }
+    for i in 0..had.len() { if !covered[i] { o.alone.push((first + i).to_u32()) } }
+}
+
+/// Reads the head of a multi-pack-index. `had` are the names of the indexes in the same folder, numbered from `first`.
+priv fn midx_of(d: [u8], had: [Vec<u8>], first: u64) -> Option<Midx> {
+    if d.len() < 32 || !starts(d, 0, b"MIDX\x01\x01") || d[7] != 0 { return .None }
+    let chunks = d[6].to_u64()
+    let end = d.len() - 20
+    let table = 12 + (chunks + 1) * 12
+    if table > end { return .None }
+    let x = Midx { fan: 0, ids: 0, places: 0, packs: [] }
+    let name: u64 = 0
+    let stop: [u64; 4] = [0; 4]
+    for i in 0..chunks {
+        let id = be32(d, 12 + i * 12)
+        let a = be64(d, 16 + i * 12)
+        let b = be64(d, 28 + i * 12)
+        if a < table || a > b || b > end { return .None }
+        if id == 0x504e414d { name = a; stop[0] = b } else if id == 0x4f494446 { x.fan = a; stop[1] = b } else if id == 0x4f49444c { x.ids = a; stop[2] = b } else if id == 0x4f4f4646 { x.places = a; stop[3] = b }
+    }
+    if name == 0 || x.fan == 0 || x.ids == 0 || x.places == 0 || stop[1] - x.fan != 1024 { return .None }
+    let n = be32(d, x.fan + 1020)
+    if stop[2] - x.ids != n * 20 || stop[3] - x.places != n * 8 || !good_counts(d, x.fan, n) { return .None }
+    for _ in 0..be32(d, 8) {
+        let e = std.bytes.find_byte(d, name, stop[0], 0)
+        if e >= stop[0] { return .None }
+        let k = NOWHERE
+        for j in 0..had.len() { if std.bytes.eq(had[j], d[name..e]) { k = (first + j).to_u32(); break } }
+        x.packs.push(k)
+        name = e + 1
+    }
+    .Some(x)
+}
+
+/// Looks again for packs and loose objects, after something was written by another program.
+pub fn Odb.reopen(mut o: Odb, move f: Files) -> Files needs { std.os.Libc } fails { Fault } {
+    let dir = o.dirs[0].clone()
+    Files.close(move f)
+    let g = Files.new()
+    let fresh = Odb.open(dir, mut g) catch { e => { Files.close(move g); fail e } }
+    for h in o.given.keys_view() { if o.given.lookup(h) is .Some(x) { fresh.give(o.loose[h.to_u64() - o.total], x.0, x.1) } }
+    o = fresh
+    g
+}
+
+/// A small number naming the object, or `None` if it does not exist.
+pub fn Odb.find(mut o: Odb, f: Files, ids: [u8], at: u64) -> Option<u32> needs { std.os.Libc } {
+    for j in 0..o.midx.len() {
+        if o.midx[j].packs.len() == 0 { continue }
+        let d = f.midx.view_linear()[j].view_of()
+        let i = find_sorted(d, o.midx[j].fan, o.midx[j].ids, ids, at)
+        if i == MISSING { continue }
+        let p = be32(d, o.midx[j].places + i * 8)
+        if p < o.midx[j].packs.len() && o.midx[j].packs[p] != NOWHERE { if in_pack(o, f, o.midx[j].packs[p].to_u64(), ids, at) is .Some(h) { return .Some(h) } }
+    }
+    for k in o.alone { if in_pack(o, f, k.to_u64(), ids, at) is .Some(h) { return .Some(h) } }
+    if find_loose(mut o, ids[at..at + 20]) is .Some(h) { return .Some(h) }
+    // A multi-pack-index that is not up to date may not tell all.
+    if o.midx.len() > 0 { for k in 0..o.packs.len() { if in_pack(o, f, k, ids, at) is .Some(h) { return .Some(h) } } }
+    .None
+}
+@inline
+priv fn in_pack(o: Odb, f: Files, k: u64, ids: [u8], at: u64) -> Option<u32> {
+    let i = find_sorted(f.idx_of(k), 8, 1032, ids, at)
+    if i == MISSING { .None } else { .Some((o.packs[k].start + i).to_u32()) }
+}
+@inline(never)
+priv fn find_loose(mut o: Odb, id: [u8]) -> Option<u32> needs { std.os.Libc } {
+    if o.loose_at.get_view(id.to_vec()) is .Some(h) { return .Some(h.to_owned()) }
+    let there = false
+    for d in o.dirs { if exists(loose_path(d, id)) { there = true } }
+    if !there && !o.find_late(id) { return .None }
+    .Some(o.add_loose(id))
+}
+/// The time of a folder to the nanosecond.
+priv fn stamp(dir: [u8]) -> (i64, i64) needs { std.os.Libc } { try { let t = std.sys.stat_mtime(std.os.stat_bytes(dir)?); (t.sec, t.nsec) } catch { std.os.Errno { .. } => (0, 0) } }
+/// Whether a pack that came after the store was opened has the object.
+@inline(never)
+priv fn Odb.find_late(mut o: Odb, id: [u8]) -> bool needs { std.os.Libc } {
+    for i in 0..o.dirs.len() {
+        if i >= o.stamps.len() { break }
+        let dir = join(o.dirs[i], "pack")
+        let now = stamp(dir)
+        if now == o.stamps[i] { continue }
+        o.stamps[i] = now
+        for name in (list_names(dir) catch { _ => continue }) {
+            let p = join(dir, name)
+            if !std.bytes.ends_with(name, ".idx") || o.known.contains(p) { continue }
+            let d = read_file(p) catch { _ => continue }
+            if d.len() < 1072 || be32(d, 0) != 0xff744f63 || be32(d, 4) != 2 { continue }
+            let n = be32(d, 8 + 255 * 4)
+            if d.len() < 1032 + n * 28 + 40 || !good_counts(d, 8, n) { continue }
+            let _ = o.known.insert(p.clone())
+            o.late.push(Late { path: p, idx: d })
+        }
+    }
+    for x in o.late { if find_sorted(x.idx, 8, 1032, id, 0) != MISSING { return true } }
+    false
+}
+/// Reads an object whose loose file is gone from the packs that are there now. Happens so seldom that opening all of them again does no harm.
+@cold
+priv fn load_late(mut o: Odb, mut c: Cache, key: u64, id: [u8; 20], pin: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let f = Files.new()
+    defer Files.close(move f)
+    let now = Odb.open(o.dirs[0], mut f)?
+    for k in 0..now.packs.len() {
+        let i = find_sorted(f.idx_of(k), 8, 1032, id, 0)
+        if i == MISSING { continue }
+        let own = Cache.new(4, 16777216)
+        let s = load_at(mut now, f, mut own, k, pack_offset(f.idx_of(k), now.packs[k].n, i), NOPIN, 0)?
+        c.tmp.clear()
+        c.tmp.push_bytes(own.bytes(s))
+        c.tmp_len = own.lens[s]
+        return cache_put(mut c, key, own.kinds[s], pin)
+    }
+    fail Fault { msg: "object ${hex(id)} not found" }
+}
+/// The number of the loose object `id`, without looking whether its file is there.
+pub fn Odb.add_loose(mut o: Odb, id: [u8]) -> u32 {
+    if o.loose_at.get_view(id.to_vec()) is .Some(h) { return h.to_owned() }
+    let h = (o.total + o.loose.len()).to_u32()
+    o.loose.push(to_id(id, 0))
+    o.loose_at.insert(id.to_vec(), h)
+    h
+}
+/// Adds an object that exists only in memory, with the type `kind` and the content `d`, whose id is `id`. It is found and loaded like any other, but only
+/// through this store.
+pub fn Odb.give(mut o: Odb, id: [u8; 20], kind: u8, d: [u8]) {
+    let h = o.add_loose(id)
+    o.given.insert(h, (kind, d.to_vec()))
+}
+pub fn Odb.need(mut o: Odb, f: Files, ids: [u8], at: u64) -> u32 needs { std.os.Libc } fails { Fault } {
+    match o.find(f, ids, at) { .Some(h) => h, .None => fail Fault { msg: "object ${hex(ids[at..at + 20])} not found" } }
+}
+/// The id of object number `h`.
+pub fn Odb.id_of(o: Odb, f: Files, h: u32) -> [u8; 20] {
+    let n = h.to_u64()
+    if n >= o.total { return o.loose[n - o.total] }
+    let k: u64 = 0
+    while n >= o.packs[k].start + o.packs[k].n { k += 1 }
+    to_id(f.idx_of(k), 1032 + (n - o.packs[k].start) * 20)
+}
+/// Where a loose object lives below the object folder `dir`.
+pub fn loose_path(dir: [u8], id: [u8]) -> Vec<u8> { join(dir, "${hex(id[0..1])}/${hex(id[1..20])}") }
+
+/// Like `load_any`, for an object that must have this `kind`.
+pub fn Odb.load(mut o: Odb, f: Files, mut c: Cache, h: u32, kind: u8, pin: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let s = o.load_any(f, mut c, h, pin)?
+    if c.kinds[s] != kind { fail Fault { msg: "object has an unexpected type" } }
+    s
+}
+/// Decodes object `h` into the cache and returns its slot; slot `pin` stays as it is. `c.kinds[slot]` is its type.
+pub fn Odb.load_any(mut o: Odb, f: Files, mut c: Cache, h: u32, pin: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let n = h.to_u64()
+    if n < o.total {
+        let k: u64 = 0
+        while n >= o.packs[k].start + o.packs[k].n { k += 1 }
+        let off = pack_offset(f.idx_of(k), o.packs[k].n, n - o.packs[k].start)
+        load_at(mut o, f, mut c, k, off, pin, 0)?
+    } else { load_loose(mut o, mut c, h, pin)? }
+}
+@inline(never)
+priv fn load_loose(mut o: Odb, mut c: Cache, h: u32, pin: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let key = (1u64 << 63) | h.to_u64()
+    let hit = cache_get(mut c, key)
+    if hit != MISSING { return hit }
+    if o.given.len() > 0 {
+        if o.given.get_view(h) is .Some(x) {
+            c.tmp.clear()
+            c.tmp.push_bytes(x.1)
+            c.tmp_len = x.1.len()
+            return cache_put(mut c, key, x.0, pin)
+        }
+    }
+    let id = o.loose[h.to_u64() - o.total]
+    let raw: Vec<u8> = []
+    let there = false
+    for d in o.dirs { if read_optional(loose_path(d, id))? is .Some(r) { raw = r; there = true; break } }
+    if !there { return load_late(mut o, mut c, key, id, pin)? }
+    // The size stands in the header, so decode as much as the largest object may have.
+    let opts = std.compress.deflate.Options { max_out: MAX_OBJECT + 64, max_blocks: std.u64.MAX, size_hint: raw.len() * 4 }
+    o.raw.clear()
+    let r = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, opts, mut o.scratch, mut o.raw) catch { _ => fail Fault { msg: "bad loose object" } }
+    let n = r.written
+    let nul = std.bytes.find_byte(o.raw, 0, n, 0)
+    let sp = std.bytes.find_byte(o.raw, 0, nul, ' ')
+    if nul >= n || sp >= nul { fail Fault { msg: "bad loose object" } }
+    let name: [u8] = o.raw[0..sp]
+    let .Some(kind) = kind_of(name) else { fail Fault { msg: "bad loose object" } }
+    let size: u64 = 0
+    for b in o.raw[sp + 1..nul] { if b < '0' || b > '9' || size > MAX_OBJECT { fail Fault { msg: "bad loose object" } }; size = size * 10 + (b - '0').to_u64() }
+    if size != n - nul - 1 { fail Fault { msg: "bad loose object" } }
+    c.tmp.clear()
+    c.tmp.push_bytes(o.raw[nul + 1..n])
+    c.tmp_len = size
+    cache_put(mut c, key, kind, pin)
+}
+
+@derive(Copy)
+struct Head { kind: u8, size: u64, at: u64, base: u64, pack: u64 }
+/// Entry header: the data starts at `at`, and `base` is 0 or the offset of the delta base in `pack`.
+@overflow(wrap)
+pub fn entry_head(o: Odb, f: Files, k: u64, off: u64) -> Head fails { Fault } {
+    let pack = f.pack_of(k)
+    // The shortest entry and the checksum after it take 29 bytes, so 20 bytes of header can be read freely.
+    if off < 12 || off > pack.len() || pack.len() - off < 29 { fail Fault { msg: "bad pack entry" } }
+    let at = off
+    let c = pack[at]
+    at += 1
+    let kind = (c >> 4) & 7
+    let size = (c & 15).to_u64()
+    let sh: u64 = 4
+    while c & 0x80 != 0 {
+        if sh > 56 { fail Fault { msg: "bad pack entry" } }
+        c = pack[at]
+        at += 1
+        size |= (c & 0x7f).to_u64() << sh
+        sh += 7
+    }
+    if size > MAX_OBJECT { fail Fault { msg: "unsupported: object above 512 MiB" } }
+    let base: u64 = 0
+    let bk = k
+    if kind == 6 {
+        c = pack[at]
+        at += 1
+        let v = (c & 0x7f).to_u64()
+        while c & 0x80 != 0 {
+            if v > 0xffffffffffff { fail Fault { msg: "bad pack entry" } }
+            c = pack[at]
+            at += 1
+            v = ((v + 1) << 7) | (c & 0x7f).to_u64()
+        }
+        if v == 0 || v > off { fail Fault { msg: "bad pack entry" } }
+        base = off - v
+    } else if kind == 7 {
+        if at + 20 > pack.len() { fail Fault { msg: "bad pack entry" } }
+        for i in 0..o.packs.len() {
+            bk = (k + i) % o.packs.len()
+            let p = find_sorted(f.idx_of(bk), 8, 1032, pack, at)
+            if p != MISSING { base = pack_offset(f.idx_of(bk), o.packs[bk].n, p); break }
+        }
+        at += 20
+        if base == 0 { fail Fault { msg: "delta base not found" } }
+    }
+    Head { kind, size, at, base, pack: bk }
+}
+
+@overflow(wrap)
+priv fn load_at(mut o: Odb, f: Files, mut c: Cache, k: u64, off: u64, pin: u64, depth: u64) -> u64 fails { Fault } {
+    let key = (k << 44) | off
+    let hit = cache_get(mut c, key)
+    if hit != MISSING { return hit }
+    if depth > 4096 { fail Fault { msg: "delta chain too deep" } }
+    let h = entry_head(o, f, k, off)?
+    let pack = f.pack_of(k)
+    let kind = h.kind
+    if h.base == 0 {
+        inflate(mut o.scratch, pack[h.at..pack.len()], h.size, mut c.tmp)?
+        c.tmp_len = h.size
+    } else {
+        let b = load_at(mut o, f, mut c, h.pack, h.base, pin, depth + 1)?
+        kind = c.kinds[b]
+        inflate(mut o.scratch, pack[h.at..pack.len()], h.size, mut o.delta)?
+        let (bs, i) = delta_size(o.delta, 0) catch { _ => fail Fault { msg: "bad delta" } }
+        let (rs, j) = delta_size(o.delta, i) catch { _ => fail Fault { msg: "bad delta" } }
+        if bs != c.lens[b] || rs > MAX_OBJECT { fail Fault { msg: "bad delta" } }
+        c.tmp_len = rs
+        if c.tmp.len() < rs { c.tmp.resize_u8(rs, 0) }
+        delta_apply(c.vals[b][0..bs], mut c.tmp.items.slice_mut(0, rs), o.delta, j) catch { _ => fail Fault { msg: "bad delta" } }
+    }
+    cache_put(mut c, key, kind, pin)
+}
+/// Size of the object, without resolving its delta chain.
+pub fn Odb.size(mut o: Odb, f: Files, mut c: Cache, h: u32) -> u64 needs { std.os.Libc } fails { Fault } {
+    let n = h.to_u64()
+    if n >= o.total { let s = load_loose(mut o, mut c, h, NOPIN)?; return c.lens[s] }
+    let k: u64 = 0
+    while n >= o.packs[k].start + o.packs[k].n { k += 1 }
+    let e = entry_head(o, f, k, pack_offset(f.idx_of(k), o.packs[k].n, n - o.packs[k].start))?
+    if e.base == 0 { return e.size }
+    let pack = f.pack_of(k)
+    inflate(mut o.scratch, pack[e.at..pack.len()], e.size, mut o.delta)?
+    let (_, i) = delta_size(o.delta, 0) catch { _ => fail Fault { msg: "bad delta" } }
+    let (size, _) = delta_size(o.delta, i) catch { _ => fail Fault { msg: "bad delta" } }
+    size
+}
+
+/// The type of object `h`, without decoding it unless it is loose.
+pub fn Odb.kind(mut o: Odb, f: Files, mut c: Cache, h: u32) -> u8 needs { std.os.Libc } fails { Fault } {
+    let n = h.to_u64()
+    if n >= o.total { let s = load_loose(mut o, mut c, h, NOPIN)?; return c.kinds[s] }
+    let k: u64 = 0
+    while n >= o.packs[k].start + o.packs[k].n { k += 1 }
+    let off = pack_offset(f.idx_of(k), o.packs[k].n, n - o.packs[k].start)
+    for _ in 0..4097 {
+        let e = entry_head(o, f, k, off)?
+        if e.base == 0 { return if e.kind == 0 || e.kind == 5 { fail Fault { msg: "bad pack entry" } } else { e.kind } }
+        k = e.pack
+        off = e.base
+    }
+    fail Fault { msg: "delta chain too deep" }
+}
+
+/// Whether the 20 bytes at `a[i..]` and `b[j..]` are the same.
+@inline
+pub fn same_id(a: [u8], i: u64, b: [u8], j: u64) -> bool {
+    std.bytes.load_u64_le(a, i) == std.bytes.load_u64_le(b, j) && std.bytes.load_u64_le(a, i + 8) == std.bytes.load_u64_le(b, j + 8) && std.bytes.load_u32_le(a, i + 16) == std.bytes.load_u32_le(b, j + 16)
+}
+
+@inline
+pub fn to_id(d: [u8], at: u64) -> [u8; 20] {
+    let id: [u8; 20] = [0; 20]
+    let _ = std.slice.copy_bytes(mut id, d[at..at + 20])
+    id
+}
+@inline
+priv fn digit(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { 255 } }
+@overflow(wrap)
+pub fn parse_id(d: [u8], at: u64) -> [u8; 20] fails { Fault } {
+    let id: [u8; 20] = [0; 20]
+    if d.len() < at + 40 { fail Fault { msg: "bad object id" } }
+    let bad: u8 = 0
+    let s = d[at..at + 40]
+    for i in 0u64..20 {
+        let a = digit(s[2 * i])
+        let b = digit(s[2 * i + 1])
+        bad |= a | b
+        id[i] = (a << 4) | b
+    }
+    if bad > 15 { fail Fault { msg: "bad object id" } }
+    id
+}

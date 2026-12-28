@@ -1,0 +1,304 @@
+/// Deciding how each object goes into a pack: a delta or a whole object copied from a pack that has it, a new delta, or compressed anew.
+namespace bgit.pack
+
+/// An object to pack. Objects with similar paths are compared with each other.
+pub struct Item { pub id: [u8; 20], pub path: Vec<u8> }
+
+pub struct Options {
+    /// How many objects each one is compared with, and how long chains of deltas may get. 0 makes no deltas.
+    pub window: u64 = 10
+    pub depth: u64 = 50
+    /// zlib's level from 0 to 9.
+    pub level: u8 = 6
+    /// Copy deltas, and compressed data, out of the packs that have them.
+    pub reuse_delta: bool = true
+    pub reuse_object: bool = true
+    /// Name bases in the pack by their distance, which is shorter than by id.
+    pub ofs_delta: bool = true
+    /// Objects that are larger are never made into deltas.
+    pub big: u64 = 536870912
+    /// Threads that look for deltas.
+    pub threads: u64 = 2
+}
+
+const NONE: u32 = 0xffffffff
+
+/// `base` is another record. With `reused`, the delta is the one in pack `pack`; else it is `made[new]`.
+/// An `outer` record is not written: the reader of a thin pack has it.
+struct Rec { id: [u8; 20], name: u32, kind: u8, ekind: u8, outer: bool, reused: bool, size: u64, pack: u32, at: u64, off: u64, end: u64, base: u32, made: u32, below: u32 }
+/// A new delta: compressed, and its size before that.
+struct Made { rec: u32, base: u32, size: u64, data: Vec<u8> }
+
+/// The order of paths by their ends: files with one name in different folders stand together, then those with one kind of ending.
+priv fn from_end(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for k in 1..n + 1 { let x = a[a.len() - k]; let y = b[b.len() - k]; if x != y { return x.cmp(y) } }
+    a.len().cmp(b.len())
+}
+/// Gives each record the rank of its path in that order; equal paths have equal ranks.
+priv fn rank(mut recs: Vec<Rec>, paths: Vec<Vec<u8>>) {
+    // Many objects share a path, so each is compared but once.
+    let known: Map<Vec<u8>, u32> = Map.new()
+    let own: Vec<u32> = Vec.with_capacity<u32>(recs.len())
+    for p in paths {
+        let i = known.index_of_slice(p.view_of()) catch { _ => std.u64.MAX }
+        if i != std.u64.MAX { own.push(i.to_u32()) } else { own.push(known.len().to_u32()); known.insert(p.clone(), 0) }
+    }
+    let names = known.keys_view()
+    let order: Vec<u32> = [i.to_u32() for i in 0..names.len()]
+    order.sort_by { (a: u32, b: u32) -> Ordering => from_end(names[a.to_u64()], names[b.to_u64()]) }
+    let place: Vec<u32> = Vec.filled<u32>(names.len(), 0)
+    for i in 0..order.len() { place[order[i].to_u64()] = i.to_u32() }
+    for i in 0..recs.len() { recs[i].name = place[own[i].to_u64()] }
+}
+
+/// Finds every object once; the first path counts.
+priv fn gather(mut o: bgit.Odb, f: bgit.Files, items: [Item], outer: [Item]) -> (Vec<Rec>, Map<u32, u32>) needs { std.os.Libc } fails { bgit.Fault } {
+    let recs: Vec<Rec> = Vec.with_capacity<Rec>(items.len() + outer.len())
+    let by: Map<u32, u32> = Map.new()
+    let paths: Vec<Vec<u8>> = []
+    for pass in 0..2u64 {
+        let list: [Item] = if pass == 0 { items } else { outer }
+        for x in list {
+            let h: u32 = 0
+            if pass == 0 { h = o.need(f, x.id, 0)? } else { let .Some(v) = o.find(f, x.id, 0) else { continue }; h = v }
+            if by.contains(h) { continue }
+            by.insert(h, recs.len().to_u32())
+            paths.push(x.path.clone())
+            recs.push(Rec { id: x.id, name: 0, kind: 0, ekind: 0, outer: pass == 1, reused: false, size: 0, pack: NONE, at: 0, off: 0, end: 0, base: NONE, made: NONE, below: 0 })
+        }
+    }
+    rank(mut recs, paths)
+    (recs, by)
+}
+
+/// The end of every entry of a pack, found by the start.
+priv struct Ends { starts: Vec<u64>, last: u64 }
+priv fn Ends.of(o: bgit.Odb, f: bgit.Files, k: u64) -> Ends {
+    let n = o.packs[k].n
+    let v: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { v.push(bgit.pack_offset(f.idx_of(k), n, i)) }
+    v.sort()
+    Ends { starts: v, last: f.pack_of(k).len() - 20 }
+}
+priv fn Ends.after(e: Ends, off: u64) -> u64 {
+    let a: u64 = 0
+    let b = e.starts.len()
+    while a < b { let m = (a + b) / 2; if e.starts[m] <= off { a = m + 1 } else { b = m } }
+    if a < e.starts.len() { e.starts[a] } else { e.last }
+}
+
+/// Looks at where the objects are now, and keeps the deltas that can stay.
+priv fn locate(mut recs: Vec<Rec>, by: Map<u32, u32>, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, opt: Options) needs { std.os.Libc } fails { bgit.Fault } {
+    let used: Vec<u64> = Vec.filled<u64>(o.packs.len(), 0)
+    // Records by place, to find the base of a delta.
+    let places: Map<u64, u32> = Map.new()
+    let handles: Vec<u32> = Vec.filled<u32>(recs.len(), 0)
+    for h in by.keys_view() {
+        let i = by.get_cloned(h) ?? 0
+        handles[i.to_u64()] = h
+        if h.to_u64() >= o.total { continue }
+        let k: u64 = 0
+        while h.to_u64() >= o.packs[k].start + o.packs[k].n { k += 1 }
+        let off = bgit.pack_offset(f.idx_of(k), o.packs[k].n, h.to_u64() - o.packs[k].start)
+        recs[i.to_u64()].pack = k.to_u32()
+        recs[i.to_u64()].off = off
+        places.insert((k << 44) | off, i)
+        used[k] += 1
+    }
+    let ends: Vec<Option<Ends>> = []
+    for k in 0..o.packs.len() { ends.push(if used[k] * 64 > o.packs[k].n { Option.Some(Ends.of(o, f, k)) } else { .None }) }
+    let z = std.compress.deflate.InflateScratch.new()
+    let tmp: Vec<u8> = []
+    for i in 0..recs.len() {
+        let h = handles[i]
+        recs[i].kind = o.kind(f, mut c, h)?
+        if recs[i].pack == NONE { recs[i].size = o.size(f, mut c, h)?; continue }
+        let k = recs[i].pack.to_u64()
+        let off = recs[i].off
+        let pack = f.pack_of(k)
+        let e = bgit.entry_head(o, f, k, off)?
+        recs[i].ekind = e.kind
+        recs[i].at = e.at
+        recs[i].size = if e.base == 0 { e.size } else { o.size(f, mut c, h)? }
+        if recs[i].outer { continue }
+        if ends[k] is .Some(x) { recs[i].end = x.after(off) } else {
+            tmp.clear()
+            tmp.reserve_u8(e.size + 400)
+            let lim = std.compress.deflate.Options { max_out: e.size, max_blocks: std.u64.MAX, size_hint: e.size }
+            let r = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[e.at..pack.len()], lim, mut z, mut tmp) catch { _ => fail bgit.fault("bad zlib stream") }
+            recs[i].end = e.at + r.consumed
+        }
+        // What is copied without a look inside must at least be what was written.
+        let idx = f.idx_of(k)
+        let n = o.packs[k].n
+        if recs[i].end > pack.len() - 20 || recs[i].end < e.at || bgit.be32(idx, 1032 + n * 20 + (h.to_u64() - o.packs[k].start) * 4) != std.hash.crc32(pack[off..recs[i].end]).to_u64() { fail bgit.fault("object ${bgit.hex(recs[i].id)} is damaged in its pack") }
+        if e.base != 0 && opt.reuse_delta && opt.reuse_object && opt.depth > 0 {
+            if places.get_cloned((e.pack << 44) | e.base) is .Some(b) { recs[i].base = b; recs[i].reused = true; recs[i].made = e.size.to_u32() }
+        }
+    }
+    cut_chains(mut recs, opt.depth)
+}
+/// Gives up reused deltas that would make a chain too long, and notes how long the chain below each object is.
+/// A base is always in the same pack as its delta or in one that is looked at before, so there are no rings.
+priv fn cut_chains(mut recs: Vec<Rec>, most: u64) {
+    let depth: Vec<u32> = Vec.filled<u32>(recs.len(), NONE)
+    let stack: Vec<u32> = []
+    for i in 0..recs.len() {
+        let at = i.to_u32()
+        while depth[at.to_u64()] == NONE && recs[at.to_u64()].base != NONE && stack.len() <= recs.len() { stack.push(at); at = recs[at.to_u64()].base }
+        if depth[at.to_u64()] == NONE { depth[at.to_u64()] = 0 }
+        while stack.len() > 0 {
+            let x = stack[stack.len() - 1].to_u64()
+            stack.truncate(stack.len() - 1)
+            if depth[x] != NONE { continue }
+            let d = depth[recs[x].base.to_u64()] + 1
+            if d.to_u64() > most { recs[x].base = NONE; recs[x].reused = false; recs[x].made = NONE; d = 0 }
+            depth[x] = d
+        }
+    }
+    let order: Vec<(u32, u32)> = []
+    for i in 0..recs.len() { if recs[i].base != NONE { order.push((NONE - depth[i], i.to_u32())) } }
+    order.sort()
+    for x in order {
+        let r = recs[x.1.to_u64()].below + 1
+        let b = recs[x.1.to_u64()].base.to_u64()
+        if recs[b].below < r { recs[b].below = r }
+    }
+}
+
+/// The objects to look at, similar ones next to each other: by kind, then by path, larger ones first, as it is cheap to leave a part out.
+priv fn candidates(recs: Vec<Rec>, opt: Options) -> Vec<u32> {
+    let v: Vec<(u8, u32, u64, u32)> = []
+    if opt.window == 0 || opt.depth == 0 { return [] }
+    let some = false
+    for i in 0..recs.len() {
+        let r = recs[i]
+        // What is tiny gains nothing, and what has a delta keeps it.
+        if r.reused || r.size < 50 || r.size > opt.big { continue }
+        if !r.outer { some = true }
+        v.push((r.kind, r.name, std.u64.MAX - r.size, i.to_u32()))
+    }
+    if !some { return [] }
+    v.sort()
+    [x.3 for x in v]
+}
+
+/// What the threads share.
+struct Plan { dir: Vec<u8>, recs: Vec<Rec>, list: Vec<u32>, cuts: Vec<u64>, opt: Options, turn: std.sync.Atomic<u64> }
+
+
+/// An object that later ones are compared with.
+struct Slot { rec: u32, depth: u64, data: Vec<u8>, index: Option<DeltaIndex> }
+
+/// How many bytes the objects of the window may take together.
+priv const ROOM: u64 = 268435456
+
+/// Looks for a base for each object of a part of the list, among those right before it. A delta has to save half of the object; of two
+/// the smaller is taken, where one byte counts for more the longer the chain is.
+priv fn search(p: Plan, from: u64, to: u64, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, mut z: std.compress.deflate.CompressScratch, mut out: Vec<Made>) needs { std.os.Libc } fails { bgit.Fault } {
+    let opt = p.opt
+    let near: Vec<Slot> = []
+    let room: u64 = 0
+    let kind: u8 = 0
+    for at in from..to {
+        let n = p.list[at]
+        let r = p.recs[n.to_u64()]
+        if r.kind != kind { near.clear(); room = 0; kind = r.kind }
+        let k = o.load_any(f, mut c, o.need(f, r.id, 0)?, bgit.NOPIN)?
+        let data = c.bytes(k).to_vec()
+        let depth: u64 = 0
+        if !r.outer {
+            let best: Option<(u64, Vec<u8>)> = .None
+            // What a delta may cost, with a chain counted in.
+            let least = data.len() / 2
+            let long = 2 * opt.depth
+            for j in 0..near.len() {
+                let i = near.len() - 1 - j
+                let after = near[i].depth
+                if after + 1 + r.below.to_u64() > opt.depth { continue }
+                let most = least * long / (long + after)
+                // The part that is new cannot be shorter than that.
+                if data.len() > near[i].data.len() + most { continue }
+                if near[i].index.is_none() { near[i].index = .Some(DeltaIndex.new(near[i].data)) }
+                let d: Option<Vec<u8>> = .None
+                if near[i].index is .Some(x) { d = x.delta(near[i].data, data, most) }
+                if d is .Some(y) {
+                    let cost = y.len() * (long + after) / long
+                    if cost < least { least = cost; best = .Some((i, y.clone())) }
+                }
+            }
+            if best is .Some(b) {
+                let packed: Vec<u8> = []
+                let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(b.1, opt.level, mut z, mut packed)
+                depth = near[b.0].depth + 1
+                out.push(Made { rec: n, base: near[b.0].rec, size: b.1.len(), data: packed })
+            }
+        }
+        room += data.len()
+        near.push(Slot { rec: n, depth, data, index: .None })
+        while near.len() > opt.window || (room > ROOM && near.len() > 1) { room -= near[0].data.len(); let _ = near.remove(0) catch { _ => break } }
+    }
+}
+
+/// Takes pieces of the list until none is left.
+priv fn work(p: Plan) -> Vec<Made> needs { std.os.Libc } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(p.dir, mut f)?
+    let c = bgit.Cache.new(9, 67108864)
+    let z = std.compress.deflate.CompressScratch.new()
+    let out: Vec<Made> = []
+    loop {
+        let i = p.turn.fetch_add(1, .Relaxed)
+        if i + 1 >= p.cuts.len() { break }
+        search(p, p.cuts[i], p.cuts[i + 1], mut o, f, mut c, mut z, mut out)?
+    }
+    out
+}
+/// Finds new deltas and writes them down in the records.
+priv fn compare(dir: [u8], mut recs: Vec<Rec>, opt: Options) -> Vec<Made> needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let list = candidates(recs, opt)
+    if list.len() == 0 { return [] }
+    // Pieces end where the kind or the path changes.
+    let threads = if list.len() < 500 { 1 } else { std.num.clamp<u64>(opt.threads, 1, 16) }
+    let step = if threads == 1 { list.len() } else { std.num.max<u64>(list.len() / (threads * 8), 200) }
+    let cuts: Vec<u64> = [0]
+    let at = step
+    while at < list.len() {
+        while at < list.len() && recs[list[at].to_u64()].name == recs[list[at - 1].to_u64()].name && recs[list[at].to_u64()].kind == recs[list[at - 1].to_u64()].kind { at += 1 }
+        if at < list.len() { cuts.push(at) }
+        at += step
+    }
+    cuts.push(list.len())
+    let p = std.sync.Shared.new(Plan { dir: dir.to_vec(), recs: recs.clone(), list, cuts, opt: opt.clone(), turn: std.sync.Atomic.new(0u64) })
+    let hs = Vec.new_linear<std.sys.Thread<Result<Vec<Made>, bgit.Fault>>>()
+    for _ in 1..threads {
+        match std.sys.Thread.spawn(p.share(), { move q =>
+            let r = q.with { x => try work(x) }
+            std.sync.Shared.release(move q)
+            r
+        }) {
+            .Ok(h) => Vec.push_linear(mut hs, move h),
+            // Fewer threads do the same work.
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
+        }
+    }
+    let outs: Vec<Result<Vec<Made>, bgit.Fault>> = []
+    outs.push(p.with { x => try work(x) })
+    Vec.drain_with(move hs) { move h => outs.push(std.sys.Thread.join(move h)) }
+    std.sync.Shared.release(move p)
+    let all: Vec<Made> = []
+    for r in move outs {
+        match move r {
+            .Ok(v) => { for m in move v { all.push(move m) } },
+            .Err(e) => fail e,
+        }
+    }
+    for i in 0..all.len() {
+        let r = all[i].rec.to_u64()
+        recs[r].base = all[i].base
+        recs[r].made = i.to_u32()
+    }
+    all
+}

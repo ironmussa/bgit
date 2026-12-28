@@ -1,0 +1,307 @@
+/// Finds the files that the index does not know, for `add`, `status`, `clean` and `ls-files -o`.
+///
+/// A folder is looked at from the inside: `visit` collects what is in it and tells its caller what it met; `Walk.folder` then decides whether the
+/// folder stands for all of that or not.
+namespace bgit.write
+
+/// What a walk collects. Without anything set: every untracked file that no rule excludes.
+pub struct WalkOptions {
+    /// Untracked folders appear as one `name/`; with `hide_empty` only if there is a file in them.
+    pub folders: bool = false, pub hide_empty: bool = false
+    /// Only what is excluded.
+    pub only_ignored: bool = false
+    /// Collect what is excluded in `ignored` too, with `matching` as the entry that a pattern names.
+    pub ignored: bool = false, pub matching: bool = false
+    /// Keep the files of untracked folders beside the folder.
+    pub contents: bool = false
+    /// Pass over other repositories, which otherwise appear as `name/`.
+    pub skip_nested: bool = false
+    /// Collect in `ignored` only what is excluded and named by a pathspec itself.
+    pub named: bool = false
+    /// Only look for what stands in the way of a checkout of the index.
+    pub killed: bool = false
+}
+
+/// What a folder holds, as far as it was looked at: something that no rule excludes, something that a rule does, and a folder in which nothing is meant.
+/// `strayed`: a folder of which only a part could be meant, and then nothing was.
+@derive(Copy)
+priv struct Met { open: bool = false, shut: bool = false, passed: bool = false, strayed: bool = false }
+
+/// Where in the index the paths of a folder are. `held` says that the index has a file at the place of the folder or of one above it.
+@derive(Copy)
+priv struct Span { from: u64, to: u64, held: bool = false }
+
+/// What the index has at a path.
+priv enum Place { Nothing, File, Repository, Folder { span: Span } }
+
+/// The names in a folder, without `.` and `..`: position and length in `text`, and the kind of file as the folder itself tells it, 0 where it does not.
+priv struct Listing { text: Vec<u8>, names: Vec<(u32, u32, u32)> }
+
+/// The results, sorted; folders end in a slash.
+pub struct Walk { o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs, home: Vec<u8>, names: Option<Names>, room: std.bytes.Bytes, pub found: Vec<Vec<u8>>, pub ignored: Vec<Vec<u8>> }
+
+/// Walks through the worktree below the pathspecs.
+pub fn Walk.run(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs) -> Walk needs { std.os.Libc } fails { bgit.Fault } {
+    let v = Walk { o: o.clone(), rules: rules.clone(), specs: specs.clone(), home: specs.common(), names: if w.set.fold { .Some(names_of(ix)) } else { .None }, room: std.bytes.Bytes.zeroed(32768), found: [], ignored: [] }
+    // No file has such a path, and `..` would lead out of the worktree.
+    if v.home.len() > 0 { for x in bgit.text(v.home).split("/") { if x == "" || x == "." || x == ".." { return v } } }
+    let l = v.listing(mut w, [])?
+    let _ = v.visit(mut w, ix, mut s, f, [], l, Span { from: 0, to: ix.entries.len() }, false, false)?
+    v.found.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    v.ignored.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    v
+}
+
+// ---- reading folders ----
+
+/// The next part of the way to the folder that all pathspecs share, if `dir` is on that way.
+priv fn Walk.ahead(v: Walk, dir: [u8]) -> Option<[u8]> from { v } {
+    let h: [u8] = v.home
+    if h.len() <= dir.len() { return .None }
+    let at = dir.len()
+    if at > 0 { if h[at] != '/' || !std.bytes.starts_with(h, dir) { return .None }; at += 1 }
+    .Some(h[at..std.bytes.find_byte(h, at, h.len(), '/')])
+}
+
+/// Whether `path` is that shared folder or above it.
+priv fn Walk.on_way(v: Walk, path: [u8]) -> bool { std.bytes.starts_with(v.home, path) && (v.home.len() == path.len() || v.home[path.len()] == '/') }
+
+/// The names in `dir`. On the way to the shared folder that is the next part of the way only, as nothing else can be meant.
+/// A folder that cannot be read counts as empty, with a warning.
+priv fn Walk.listing(mut v: Walk, mut w: Worktree, dir: [u8]) -> Listing needs { std.os.Libc } fails { bgit.Fault } {
+    if v.ahead(dir) is .Some(n) { let t = n.to_vec(); return Listing { names: [(0, t.len().to_u32(), 0)], text: t } }
+    let l = Listing { text: [], names: [] }
+    l.fill(full(w, dir), mut v.room) catch { e => w.notes.push(unreadable(dir, reason(e.code))) }
+    l
+}
+priv fn reason(code: i32) -> str { if code == std.os.ENOENT { "No such file or directory" } else if code == std.os.ENOTDIR { "Not a directory" } else if code == std.os.EACCES { "Permission denied" } else { "errno $code" } }
+priv fn unreadable(dir: [u8], why: str) -> str { "warning: could not open directory '${bgit.text(dir)}/': $why" }
+priv fn Listing.fill(mut l: Listing, dir: [u8], mut room: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.DirFd.open_dir_bytes(dir)?
+    defer std.os.DirFd.close_quiet(move fd)
+    let cur = std.os.DirCursor.new()
+    while cur.next(fd, mut room, 32768)? is .Some(e) {
+        let n = room.view_range(e.name_off, e.name_off + e.name_len)
+        if n[0] == '.' && (n.len() == 1 || (n.len() == 2 && n[1] == '.')) { continue }
+        l.names.push((l.text.len().to_u32(), n.len().to_u32(), match e.dtype { 4 => bgit.DIR, 8 => bgit.REG, 10 => bgit.LNK, _ => 0 }))
+        l.text.push_bytes(n)
+    }
+}
+priv fn Listing.name(l: Listing, i: u64) -> [u8] from { l } { let x = l.names[i]; l.text[x.0.to_u64()..(x.0 + x.1).to_u64()] }
+/// Whether the folder `path` with these names is the worktree of a repository.
+priv fn Listing.repository(l: Listing, w: Worktree, path: [u8]) -> bool needs { std.os.Libc } {
+    for i in 0..l.names.len() { if l.name(i).eq(b".git") { return bgit.git_dir_of(full(w, path)).is_some() } }
+    false
+}
+
+// ---- what the index has ----
+
+/// The first entry in the span whose path does not come before `name`, and `end` if that is not 0, both compared from byte `skip` on.
+priv fn Index.tail(ix: Index, s: Span, skip: u64, name: [u8], end: u8) -> u64 {
+    let (lo, hi) = (s.from, s.to)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let p = ix.path(ix.entries[mid])
+        let t = p[skip..p.len()]
+        let k = std.num.min<u64>(t.len(), name.len())
+        let o = std.bytes.cmp(t[0..k], name[0..k])
+        let less = if o != .Equal { o == .Less } else if t.len() < name.len() { true } else { end != 0 && (t.len() == name.len() || t[name.len()] < end) }
+        if less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+/// What is known at `path`, which ends in `name`, in a folder with the span `s`.
+priv fn Walk.place(v: Walk, ix: Index, s: Span, path: [u8], name: [u8]) -> Place {
+    if v.names.is_some() {
+        match v.known_folder(ix, path) {
+            1 => return .Folder { span: Span { from: 0, to: 0, held: s.held } },
+            2 => return .Repository,
+            _ => return if v.known_file(ix, path) { .File } else { .Nothing },
+        }
+    }
+    let skip = path.len() - name.len()
+    let i = ix.tail(s, skip, name, 0)
+    if i == s.to { return .Nothing }
+    let e = ix.entries[i]
+    let p = ix.path(e)
+    if p.len() == path.len() && p[skip..p.len()].eq(name) { return if e.mode == GITLINK { .Repository } else { .File } }
+    let from = ix.tail(Span { from: i, to: s.to }, skip, name, '/')
+    if from == s.to { return .Nothing }
+    let q = ix.path(ix.entries[from])
+    if q.len() <= path.len() || q[path.len()] != '/' || !q[skip..path.len()].eq(name) { return .Nothing }
+    // `0` comes right after `/`.
+    .Folder { span: Span { from, to: ix.tail(Span { from, to: s.to }, skip, name, '0') } }
+}
+
+// ---- collecting ----
+
+/// Goes through the folder `dir` with the names `l`. `shut` says that a rule excludes the folder and so all that is in it. With `quick` it ends as
+/// soon as something is met that is not excluded, or in an excluded folder something at all.
+priv fn Walk.visit(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, dir: [u8], l: Listing, span: Span, shut: bool, quick: bool) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    let met = Met {}
+    let path = dir.to_vec()
+    if dir.len() > 0 { path.push('/') }
+    let base = path.len()
+    for i in 0..l.names.len() {
+        let name = l.name(i)
+        if name.eq(b".git") { continue }
+        path.truncate(base)
+        path.push_bytes(name)
+        let place = v.place(ix, span, path, name)
+        let kind = l.names[i].2
+        if kind == bgit.REG && place is .File { continue }
+        if kind == 0 {
+            let m = bgit.lstat(full(w, path))
+            kind = match m { .Some(x) => x.mode & bgit.FMT, .None => 0 }
+            if kind != bgit.DIR && kind != bgit.LNK && dir.len() > 0 && !shut && v.ahead(dir).is_some() {
+                w.notes.push(unreadable(v.home, reason(if bgit.lstat(full(w, v.home)).is_none() && m.is_none() { std.os.ENOENT } else { std.os.ENOTDIR })))
+            }
+        }
+        let new = Met {}
+        if kind == bgit.DIR { new = v.folder(mut w, ix, mut s, f, path, place, shut, quick)?; if !new.open && !new.shut { met.passed = true } } else if kind == bgit.REG || kind == bgit.LNK {
+            if place is .File | .Repository { continue }
+            if v.o.killed && !span.held && !(place is .Folder { .. }) { continue }
+            new = v.file(mut w, ix, mut s, f, path, shut)
+        }
+        if new.strayed { met.strayed = true }
+        if new.open { met.open = true; if quick { return met } }
+        if new.shut { met.shut = true; if quick && shut { return met } }
+    }
+    met
+}
+
+/// Whether what is excluded gets collected at all.
+priv fn Walk.wants_shut(v: Walk) -> bool { v.o.only_ignored || v.o.ignored || v.o.named }
+/// Notes something that is excluded, at the place where the options want it.
+priv fn Walk.put_shut(mut v: Walk, move p: Vec<u8>) { if v.o.only_ignored { v.found.push(p) } else { v.ignored.push(p) } }
+
+/// A file or link that the index does not know.
+priv fn Walk.file(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8], shut: bool) -> Met needs { std.os.Libc } {
+    let meant = v.o.named || v.meant(mut w, ix, mut s, f, path)
+    if !meant && !v.o.only_ignored { return Met {} }
+    if shut || v.rules.excluded(path, false) {
+        if meant && v.wants_shut() && (!v.o.named || v.specs.name(path)) { v.put_shut(path.to_vec()) }
+        return Met { shut: meant }
+    }
+    if v.o.named && !v.meant(mut w, ix, mut s, f, path) { return Met {} }
+    if !v.o.only_ignored { v.found.push(path.to_vec()) }
+    Met { open: true }
+}
+priv fn Walk.meant(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8]) -> bool needs { std.os.Libc } {
+    if v.specs.is_empty() { return true }
+    let a = v.attributes(mut w, ix, mut s, f, path)
+    v.specs.matches(path, false, a)
+}
+priv fn slashed(path: [u8]) -> Vec<u8> { let p = path.to_vec(); p.push('/'); p }
+
+/// A folder: enters it, or lets it stand for what is in it.
+priv fn Walk.folder(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8], place: Place, shut: bool, quick: bool) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    let span = Span { from: 0, to: 0 }
+    match place {
+        .Repository => return Met {},
+        .Folder { span } => {
+            // `add` is told of an excluded folder also if the index has files in it.
+            if v.o.named && !shut && v.rules.excluded(path, true) { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+            if v.reach(mut w, ix, mut s, f, path) == .No && !v.near_shut(path) { return Met {} }
+            let l = v.listing(mut w, path)?
+            return v.visit(mut w, ix, mut s, f, path, l, span, shut, quick)?
+        },
+        .File => { span.held = true },
+        // What the index has no file for is not in the way of one.
+        .Nothing => { if v.o.killed { return Met {} } },
+    }
+    if shut || v.rules.excluded(path, true) { return v.shut_folder(mut w, ix, mut s, f, path, span)? }
+    let reach = if if v.on_way(path) { v.specs.on_way(path) } else { v.specs.near(path) } { v.reach(mut w, ix, mut s, f, path) } else { bgit.attr.Reach.No }
+    if reach == .No { return Met {} }
+    let l = v.listing(mut w, path)?
+    if l.repository(w, path) {
+        if reach != .Yes || v.o.skip_nested { return Met {} }
+        if !v.o.only_ignored { v.found.push(slashed(path)) }
+        return Met { open: true }
+    }
+    if !v.o.folders || reach != .Yes {
+        let part = v.visit(mut w, ix, mut s, f, path, l, span, false, quick)?
+        part.strayed = reach == .Below && !part.open
+        return part
+    }
+    let (n, m) = (v.found.len(), v.ignored.len())
+    let all = v.o.contents || v.wants_shut()
+    let met = if all || v.o.hide_empty { v.visit(mut w, ix, mut s, f, path, l, span, false, !all)? } else { Met { open: true } }
+    if v.o.only_ignored {
+        // Only a folder with nothing else in it is as good as excluded.
+        if v.o.hide_empty { v.found.truncate(n) }
+        if met.shut && !met.open { v.found.push(slashed(path)) }
+        // An empty folder is not excluded either.
+        return Met { open: met.open || (!met.shut && !v.o.hide_empty), shut: met.shut }
+    }
+    // A folder may be meant and nothing in it, as by `*/` with `glob`. git's `clean` leaves it if there is a folder in it.
+    if v.o.contents && !met.open && (met.strayed || (met.passed && v.specs.by_pattern(path))) { return Met { strayed: true } }
+    if met.open || !v.o.hide_empty {
+        if !v.o.contents { v.found.truncate(n) }
+        if v.tells(span) { v.found.push(slashed(path)) }
+        return Met { open: true, shut: met.shut }
+    }
+    if met.shut && v.o.ignored && !v.o.matching { v.ignored.truncate(m); v.ignored.push(slashed(path)) }
+    met
+}
+priv fn Walk.reach(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8]) -> bgit.attr.Reach needs { std.os.Libc } {
+    if v.specs.is_empty() { return .Yes }
+    let a = v.attributes(mut w, ix, mut s, f, path)
+    v.specs.reach(path, a)
+}
+
+/// Whether a folder may be told as one. In place of a file of the index it is a change to that file, and only `clean` and the search for what is in the
+/// way want to know of it.
+priv fn Walk.tells(v: Walk, s: Span) -> bool { !s.held || v.o.killed || v.o.contents }
+
+/// Whether excluded folders are to be looked for in `path`, a folder of the index, although no pathspec means it. git does so, too.
+priv fn Walk.near_shut(v: Walk, path: [u8]) -> bool { v.wants_shut() && !v.o.named && v.specs.near(path) }
+
+/// A folder that a rule excludes.
+priv fn Walk.shut_folder(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8], span: Span) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    if !v.wants_shut() || !v.specs.near(path) { return Met {} }
+    if v.o.named {
+        if v.specs.name(path) { v.ignored.push(path.to_vec()) }
+        return Met {}
+    }
+    let l = v.listing(mut w, path)?
+    if l.repository(w, path) {
+        if v.o.skip_nested { return Met {} }
+        if v.tells(span) { v.put_shut(slashed(path)) }
+        return Met { shut: true }
+    }
+    if !v.o.folders && !v.o.matching { return v.visit(mut w, ix, mut s, f, path, l, span, true, false)? }
+    if v.o.hide_empty && !v.o.matching {
+        let (n, m) = (v.found.len(), v.ignored.len())
+        let met = v.visit(mut w, ix, mut s, f, path, l, span, true, true)?
+        v.found.truncate(n)
+        v.ignored.truncate(m)
+        if !met.shut { return met }
+    }
+    if v.tells(span) { v.put_shut(slashed(path)) }
+    Met { shut: true }
+}
+/// The attributes for `path`, if a pathspec asks for them.
+priv fn Walk.attributes(v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8]) -> Option<bgit.attr.Attributes> needs { std.os.Libc } { attributes_for(v.specs, mut w, ix, mut s, f, path) }
+/// The attributes that `specs` need to judge `path`; `None` if they look at names only.
+pub fn attributes_for(specs: bgit.attr.Specs, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8]) -> Option<bgit.attr.Attributes> needs { std.os.Libc } {
+    if !specs.wants_attributes() { return .None }
+    let a = attributes_of(mut w, ix, mut s, f, path)
+    w.attrs = .Some(a.clone())
+    .Some(a)
+}
+
+priv fn Walk.known_file(v: Walk, ix: Index, path: [u8]) -> bool {
+    if ix.any_stage(path).is_some() { return true }
+    if v.names is .Some(n) { return n.paths.contains(small(path)) }
+    false
+}
+/// 0: the index knows nothing there; 1: files below it; 2: a submodule.
+priv fn Walk.known_folder(v: Walk, ix: Index, path: [u8]) -> u8 {
+    if ix.below(ix.first_below(path), path) { return 1 }
+    if v.names is .Some(n) { if n.dirs.contains(small(path)) { return 1 } }
+    let at = path.to_vec()
+    if v.names is .Some(n) { if n.paths.lookup(small(path)) is .Some(x) { at = x } }
+    match ix.any_stage(at) { .Some(e) => if e.mode == GITLINK { 2 } else { 0 }, .None => 0 }
+}
+

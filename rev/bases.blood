@@ -1,0 +1,139 @@
+/// Merge bases and ancestry.
+namespace bgit.rev
+
+const ONE: u8 = 1
+const TWO: u8 = 2
+const STALE: u8 = 4
+const RESULT: u8 = 8
+
+/// Marks on commits, cleared by going over what was marked. `queued` is how often a commit waits in the queue.
+struct Paint { flags: Vec<u8>, queued: Vec<u32>, touched: Vec<u32>, fresh: u64 }
+fn Paint.new() -> Paint { Paint { flags: [], queued: [], touched: [], fresh: 0 } }
+@inline
+priv fn Paint.get(p: Paint, n: u32) -> u8 { if n.to_u64() < p.flags.len() { p.flags[n.to_u64()] } else { 0 } }
+priv fn Paint.add(mut p: Paint, n: u32, flags: u8) {
+    let i = n.to_u64()
+    if i >= p.flags.len() {
+        p.flags.resize_u8(i + i / 2 + 64, 0)
+        widen(mut p.queued, i + i / 2 + 64)
+    }
+    if p.flags[i] == 0 { p.touched.push(n) }
+    if flags & STALE != 0 && p.flags[i] & STALE == 0 { p.fresh -= p.queued[i].to_u64() }
+    p.flags[i] |= flags
+}
+priv fn Paint.clear(mut p: Paint) {
+    for n in p.touched { p.flags[n.to_u64()] = 0; p.queued[n.to_u64()] = 0 }
+    p.touched.clear()
+    p.fresh = 0
+}
+priv fn Store.enqueue(mut s: Store, f: bgit.Files, mut q: Queue, n: u32, by_gen: bool) fails { bgit.Fault } {
+    q.push(if by_gen { s.generation(f, n)? } else { 0 }, s.date(n), n)
+    s.paint.queued[n.to_u64()] += 1
+    if s.paint.get(n) & STALE == 0 { s.paint.fresh += 1 }
+}
+
+/// After all that are at least as new.
+priv fn insert_by_date(s: Store, mut list: Vec<u32>, n: u32) {
+    let i = list.len()
+    list.push(n)
+    while i > 0 && s.date(list[i - 1]) < s.date(n) { list[i] = list[i - 1]; i -= 1 }
+    list[i] = n
+}
+
+/// Goes back from `one` and from `others` at once, newest first, and marks each commit with who reaches it: `ONE`, `TWO`. What both
+/// reach is given back in the order in which it was met; what lies behind it is `STALE`. It ends when only stale commits wait,
+/// or commits with a generation below `least`, which reach none of those asked about. (After gix-revision/src/merge_base/function.rs.)
+priv fn Store.meet(mut s: Store, f: bgit.Files, one: u32, others: [u32], least: u64) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    // Dates corrected in the commit-graph give the order. Levels alone do not, as that would lead far off; they only tell what need not be looked at.
+    let numbered = s.gens.on && s.gens.dates
+    let levels = s.gens.on && !numbered && least > 0
+    let q = Queue.new()
+    let v: Vec<u32> = []
+    s.paint.clear()
+    s.parse(f, one)?
+    s.paint.add(one, ONE)
+    s.enqueue(f, mut q, one, numbered)?
+    for x in others {
+        s.parse(f, x)?
+        s.paint.add(x, TWO)
+        s.enqueue(f, mut q, x, numbered)?
+    }
+    while s.paint.fresh > 0 && q.len() > 0 {
+        if numbered && q.items[0].key < least { break }
+        let n = q.pop()
+        s.paint.queued[n.to_u64()] -= 1
+        let marks = s.paint.get(n)
+        if marks & STALE == 0 {
+            s.paint.fresh -= 1
+            if marks & (ONE | TWO) == ONE | TWO {
+                if marks & RESULT == 0 { s.paint.add(n, RESULT); v.push(n) }
+                marks |= STALE
+            }
+        }
+        marks &= ONE | TWO | STALE
+        for i in 0..s.count_parents(n) {
+            let p = s.parent_at(n, i)
+            if s.paint.get(p) & marks == marks { continue }
+            s.parse(f, p)?
+            if levels { if s.generation(f, p)? < least { continue } }
+            s.paint.add(p, marks)
+            s.enqueue(f, mut q, p, numbered)?
+        }
+    }
+    v
+}
+
+/// The best common ancestors of `one` and any of `twos`, newest first: `git merge-base --all`.
+pub fn Store.merge_bases(mut s: Store, f: bgit.Files, one: u32, twos: [u32]) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    for x in twos { if x == one { return [one] } }
+    let met = s.meet(f, one, twos, 0)?
+    met.retain { n => s.paint.get(n) & STALE == 0 }
+    if met.len() > 1 { met = s.without_ancestors(f, met)? }
+    let v: Vec<u32> = []
+    for n in met { insert_by_date(s, mut v, n) }
+    v
+}
+/// Those of `list` that no other reaches, each once.
+priv fn Store.without_ancestors(mut s: Store, f: bgit.Files, list: Vec<u32>) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let left: Vec<u32> = []
+    for n in list { if !left.contains(n) { s.parse(f, n)?; left.push(n) } }
+    let least = FAR
+    for n in left { least = std.num.min<u64>(least, s.generation(f, n)?) }
+    let i: u64 = 0
+    while i < left.len() && left.len() > 1 {
+        let n = left[i]
+        let others = [x for x in left if x != n]
+        let _ = s.meet(f, n, others, least)?
+        // One walk tells whether another reaches this one, and which others this one reaches.
+        let gone = s.paint.get(n) & TWO != 0
+        let before = [x for x in left[0..i] if s.paint.get(x) & ONE == 0].len()
+        left.retain { x => if x == n { !gone } else { s.paint.get(x) & ONE == 0 } }
+        i = before + (if gone { 0 } else { 1 })
+    }
+    left
+}
+
+/// `git merge-base --independent`.
+pub fn Store.independent(mut s: Store, f: bgit.Files, list: Vec<u32>) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } { s.without_ancestors(f, list)? }
+
+/// The best common ancestors of all of `list`: `git merge-base --octopus --all`.
+pub fn Store.octopus_bases(mut s: Store, f: bgit.Files, list: Vec<u32>) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    if list.len() == 0 { return [] }
+    let have: Vec<u32> = [list[0]]
+    for i in 1..list.len() {
+        let next: Vec<u32> = []
+        for h in have { for b in s.merge_bases(f, list[i], [h])? { next.push(b) } }
+        have = next
+    }
+    s.without_ancestors(f, have)?
+}
+
+/// Whether `old` can be reached from `new` (a commit is its own ancestor).
+pub fn Store.is_ancestor(mut s: Store, f: bgit.Files, old: u32, new: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    s.parse(f, old)?
+    s.parse(f, new)?
+    let least = s.generation(f, old)?
+    if least > s.generation(f, new)? { return false }
+    let _ = s.meet(f, old, [new], least)?
+    s.paint.get(old) & TWO != 0
+}

@@ -1,0 +1,202 @@
+/// Sparse checkout: only paths that the patterns in `info/sparse-checkout` choose have files; the others are in the index with the
+/// skip-worktree bit.
+namespace bgit.worktree
+
+/// The patterns, the last match of which decides. A path without a match goes the way of its folder.
+pub struct Sparse { rows: Vec<Row> }
+priv struct Row { text: Vec<u8>, pat: bgit.attr.Pat, not: bool }
+
+pub fn Sparse.parse(d: [u8]) -> Sparse {
+    let s = Sparse { rows: [] }
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e].to_vec()
+        at = e + 1
+        for p in bgit.attr.lines(l) { s.rows.push(Row { text: l.clone(), pat: p, not: l[0] == '!' }) }
+    }
+    s
+}
+/// The patterns of a worktree if `core.sparseCheckout` is on and there is a file with some.
+pub fn Sparse.load(git_dir: [u8], cfg: bgit.config.Config) -> Option<Sparse> needs { std.os.Libc } fails { bgit.Fault } {
+    if !(cfg.bool(b"core.sparsecheckout")? ?? false) { return .None }
+    let .Some(d) = bgit.read_optional(bgit.join(git_dir, "info/sparse-checkout"))? else { return .None }
+    .Some(Sparse.parse(d))
+}
+priv fn Sparse.decide(s: Sparse, path: [u8], is_dir: bool) -> Option<bool> {
+    let name = path.len()
+    while name > 0 && path[name - 1] != '/' { name -= 1 }
+    let i = s.rows.len()
+    while i > 0 { i -= 1; if bgit.attr.matches(s.rows[i].text, s.rows[i].pat, path, name, 0, is_dir, false) { return .Some(!s.rows[i].not) } }
+    .None
+}
+/// Whether `path` has a file.
+pub fn Sparse.wants(s: Sparse, path: [u8]) -> bool {
+    let yes = false
+    for i in 0..path.len() { if path[i] == '/' { yes = s.decide(path[0..i], true) ?? yes } }
+    s.decide(path, false) ?? yes
+}
+
+/// Paths that stayed as they were although the patterns say otherwise.
+pub struct Left { pub changed: Vec<Vec<u8>> = [], pub split: Vec<Vec<u8>> = [], pub there: Vec<Vec<u8>> = [] }
+/// git's words for it, without the last line end; `None` if there are no such paths.
+pub fn Left.text(l: Left) -> Option<str> {
+    if l.changed.len() + l.split.len() + l.there.len() == 0 { return .None }
+    let s = ""
+    for x in [("are not up to date and were left despite sparse patterns", l.changed.clone()), ("are unmerged and were left despite sparse patterns", l.split.clone()), ("were already present and thus not updated despite sparse patterns", l.there.clone())] {
+        if x.1.len() == 0 { continue }
+        s.push("warning: The following paths ${x.0}:\n")
+        for p in x.1 { s.push("\t${bgit.text(p)}\n") }
+        s.push("\n")
+    }
+    s.push("After fixing the above paths, you may want to run `git sparse-checkout reapply`.")
+    .Some(s)
+}
+
+/// Takes the bit from entries whose file is there: the user made it, and it counts.
+pub fn show_present(w: bgit.write.Worktree, mut ix: bgit.write.Index) needs { std.os.Libc } {
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        if !e.skip || e.stage != 0 { continue }
+        let p = ix.path(e).to_vec()
+        if real_folder(w, p) && bgit.lstat(full(w, p)).is_some() { ix.entries[i].skip = false; ix.changed = true }
+    }
+}
+
+/// Brings index and files in line with other patterns; `None` wants everything. Files with changes stay, and are told.
+pub fn Site.sparsify(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, now: Option<Sparse>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let e = bgit.write.Edit.open(t.repo.git_dir, t.w.set.index_version)?
+    let v = t.filters()
+    let left = Left {}
+    t.from = bgit.attr.Origin {}
+    let r = try t.resettle(mut e.ix, mut s, f, mut v, now, mut left)
+    t.close(move v)
+    if left.text() is .Some(x) { t.w.notes.push(x) }
+    match r {
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
+        .Ok(_) => { bgit.write.Edit.save(move e, .Some(t.w.clone()), t.w.set.skip_hash, mut s, f)?; t.look_again(); t.sparse = now.clone(); t.index_changed(true, false)? },
+    }
+}
+priv fn Site.resettle(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, now: Option<Sparse>, mut left: Left) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    show_present(t.w, mut ix)
+    // As git: a file with other stat data stays, even if its content is the same.
+    t.note_fresh(mut ix, mut s, f, mut v)?
+    let write: Vec<u64> = []
+    let gone: Vec<Vec<u8>> = []
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        let p = ix.path(e).to_vec()
+        if e.stage != 0 { if left.split.len() == 0 || !std.bytes.eq(left.split[left.split.len() - 1], p) { left.split.push(p) }; continue }
+        let out = if now is .Some(x) { !x.wants(p) } else { false }
+        if out == e.skip { continue }
+        ix.changed = true
+        if out {
+            let there = real_folder(t.w, p) && bgit.lstat(full(t.w, p)).is_some()
+            if there && !e.fresh { left.changed.push(p); continue }
+            ix.entries[i].skip = true
+            if e.mode == bgit.write.GITLINK { drop_folders(t.w, p) } else if there { gone.push(p) } else { drop_folders(t.w, folder_of(p)) }
+        } else {
+            ix.entries[i].skip = false
+            if blocked(t.w, p) { left.there.push(p); continue }
+            write.push(i)
+        }
+    }
+    let rules = Rules.open(t.opt, t.w.common, t.w.top)
+    let how = prepare(ix, write, mut rules, mut s.odb, f, mut s.cache)?
+    bgit.write.delete_files(mut t.w, gone)?
+    t.failed = write_entries(t.w.top, mut ix, write, how, true, mut s.odb, f, mut s.cache, mut v, t.from)?
+}
+/// Whether something stands where a file has to go, or above it.
+fn blocked(w: bgit.write.Worktree, path: [u8]) -> bool needs { std.os.Libc } {
+    for i in 1..path.len() + 1 {
+        if i < path.len() && path[i] != '/' { continue }
+        let .Some(m) = bgit.lstat(full(w, path[0..i])) else { return false }
+        if i == path.len() || m.mode & bgit.FMT != bgit.DIR { return true }
+    }
+    false
+}
+
+// ---- cone mode ----
+
+/// The folders that cone mode has in whole. Files beside them, on every level above, and those at the top belong to it, too.
+pub struct Cone { pub whole: Vec<Vec<u8>> }
+priv fn sorted(move v: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    v.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    let out: Vec<Vec<u8>> = []
+    for x in v { if out.len() == 0 || !std.bytes.eq(out[out.len() - 1], x) { out.push(x.clone()) } }
+    out
+}
+priv fn below_one(all: [Vec<u8>], p: [u8]) -> bool { for i in 1..p.len() { if p[i] == '/' { for x in all { if std.bytes.eq(x, p[0..i]) { return true } } } }; false }
+priv fn escaped(p: [u8]) -> Vec<u8> { let v: Vec<u8> = []; for c in p { if c == '*' || c == '?' || c == '[' || c == '\\' { v.push('\\') }; v.push(c) }; v }
+priv fn plain_words(p: [u8]) -> Vec<u8> { let v: Vec<u8> = []; let i: u64 = 0; while i < p.len() { if p[i] == '\\' && i + 1 < p.len() { i += 1 }; v.push(p[i]); i += 1 }; v }
+/// Reads patterns that cone mode wrote. `None` if they have another form.
+pub fn Cone.parse(d: [u8]) -> Option<Cone> {
+    let all: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e].to_vec()
+        at = e + 1
+        if l.len() > 0 && l[0] != '#' { all.push(l) }
+    }
+    let c = Cone { whole: [] }
+    let i: u64 = 0
+    while i < all.len() {
+        let l: [u8] = all[i]
+        i += 1
+        if l.eq(b"/*") || l.eq(b"!/*/") { continue }
+        if l.len() < 3 || l[0] != '/' || l[l.len() - 1] != '/' { return .None }
+        let body = l[1..l.len() - 1]
+        for k in 0..body.len() { if (body[k] == '*' || body[k] == '?' || body[k] == '[') && (k == 0 || body[k - 1] != '\\') { return .None } }
+        // A folder that is there only for the way down is followed by the exception for what is in it.
+        let not = b"!".to_vec()
+        not.push_bytes(l)
+        not.push_bytes(b"*/")
+        if i < all.len() && std.bytes.eq(all[i], not) { i += 1; continue }
+        c.whole.push(plain_words(body))
+    }
+    c.whole = sorted(c.whole)
+    .Some(c)
+}
+pub fn Cone.of(folders: [Vec<u8>]) -> Cone {
+    let v: Vec<Vec<u8>> = []
+    for x in folders {
+        let p: Vec<u8> = []
+        let at: u64 = 0
+        while at < x.len() { let e = std.bytes.find_byte(x, at, x.len(), '/'); let w = x[at..e]; at = e + 1; if w.len() == 0 || w.eq(b".") { continue }; if p.len() > 0 { p.push('/') }; p.push_bytes(w) }
+        if p.len() > 0 { v.push(p) }
+    }
+    Cone { whole: sorted(v) }
+}
+pub fn Cone.patterns(c: Cone) -> Vec<u8> {
+    let out = b"/*\n!/*/\n".to_vec()
+    let up: Vec<Vec<u8>> = []
+    for x in c.whole { for i in 0..x.len() { if x[i] == '/' { let p = x[0..i].to_vec(); if !c.whole.any({ y => std.bytes.eq(y, p) }) && !below_one(c.whole, p) { up.push(p) } } } }
+    for p in sorted(up) { let e = escaped(p); out.push('/'); out.push_bytes(e); out.push_bytes(b"/\n!/"); out.push_bytes(e); out.push_bytes(b"/*/\n") }
+    for p in c.whole { if below_one(c.whole, p) { continue }; out.push('/'); out.push_bytes(escaped(p)); out.push_bytes(b"/\n") }
+    out
+}
+/// Folders outside of the cone that are still there. Those with untracked files are told; the rest, which at most have ignored files, go, as in git.
+pub fn Site.drop_outside(mut t: Site, ix: bgit.write.Index, now: Sparse) needs { std.os.Libc } fails { bgit.Fault } {
+    let last: Vec<u8> = []
+    for e in ix.entries {
+        if !e.skip || e.stage != 0 { continue }
+        let p = ix.path(e).to_vec()
+        if last.len() > 0 && bgit.starts(p, 0, last) && p.len() > last.len() && p[last.len()] == '/' { continue }
+        // The topmost folder of which nothing is wanted.
+        for i in 0..p.len() {
+            if p[i] != '/' { continue }
+            let d = p[0..i].to_vec()
+            let k = ix.first_below(d)
+            let all = true
+            while ix.below(k, d) { if !ix.entries[k].skip || ix.entries[k].stage != 0 { all = false; break }; k += 1 }
+            if !all { continue }
+            last = d.clone()
+            if !real_folder(t.w, d) || !(if bgit.lstat(full(t.w, d)) is .Some(m) { m.mode & bgit.FMT == bgit.DIR } else { false }) || now.decide(d, true) == .Some(true) { break }
+            let l = Look { old: ix.clone(), refused: Refused { staged: [], local: [], folders: [], here: [], untracked: [], removed: [] }, how: .One, gone: Set.new() }
+            if has_untracked(l, mut t.w, d)? { t.w.notes.push("warning: directory '${bgit.text(d)}/' contains untracked files, but is not in the sparse-checkout cone") } else { remove_tree(full(t.w, d)) catch { _ => { t.w.notes.push("warning: failed to remove directory '${bgit.text(d)}/'") } } }
+            break
+        }
+    }
+    t.look_again()
+}

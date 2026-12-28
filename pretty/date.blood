@@ -1,0 +1,260 @@
+/// Dates as git writes them (`--date=...`).
+namespace bgit.pretty
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/// A date taken apart. `year` is the full year, `mon` counts from 0. When dates are read, -1 means not known.
+@derive(Copy)
+pub struct Parts { pub year: i64, pub mon: i64, pub day: i64, pub hour: i64, pub min: i64, pub sec: i64, pub week: i64 }
+
+/// Days since 1970-01-01.
+pub fn days_from(year: i64, mon: i64, day: i64) -> i64 {
+    // Years that start in March have their leap day at the end.
+    let y = if mon < 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * ((mon + 10) % 12) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+/// The parts of a number of seconds since 1970, in the zone in which it was counted.
+pub fn parts(secs: i64) -> Parts {
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let r = secs - days * 86400
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 2 } else { mp - 10 }
+    Parts { year: yoe + era * 400 + (if m < 2 { 1 } else { 0 }), mon: m, day: doy - (153 * mp + 2) / 5 + 1, hour: r / 3600, min: r / 60 % 60, sec: r % 60, week: (days % 7 + 11) % 7 }
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Default, Relative, Iso, IsoStrict, Rfc, Short, Human, Raw, Unix, Custom }
+/// `custom` is the pattern of `format:`. With `local` dates are in the user's own zone.
+pub struct DateMode { pub kind: Kind = .Default, pub local: bool = false, pub custom: Vec<u8> = [] }
+
+/// Reads the value of `--date` or `log.date`. `terminal` is whether `auto:` counts.
+pub fn DateMode.parse(word: [u8], terminal: bool) -> DateMode fails { bgit.Fault } {
+    let w = word.to_vec()
+    if bgit.starts(w, 0, b"auto:") { w = if terminal { w[5..w.len()].to_vec() } else { b"default".to_vec() } }
+    if w.eq(b"local") { w = b"default-local".to_vec() }
+    let names = [("relative", Kind.Relative), ("iso8601-strict", .IsoStrict), ("iso-strict", .IsoStrict), ("iso8601", .Iso), ("iso", .Iso), ("rfc2822", .Rfc), ("rfc", .Rfc), ("short", .Short), ("default", .Default), ("human", .Human), ("raw", .Raw), ("unix", .Unix), ("format", .Custom)]
+    for x in names {
+        if !bgit.starts(w, 0, std.bytes.of_str(x.0)) { continue }
+        let m = DateMode { kind: x.1 }
+        let at = x.0.len()
+        if bgit.starts(w, at, b"-local") { m.local = true; at += 6 }
+        if m.kind == .Custom {
+            if at >= w.len() || w[at] != ':' { fail bgit.fault("date format missing colon separator: ${bgit.text(w)}") }
+            m.custom = w[at + 1..w.len()].to_vec()
+        } else if at < w.len() { break }
+        return m
+    }
+    fail bgit.fault("unknown date format ${bgit.text(w)}")
+}
+
+/// What the machine's clock and zone are asked for.
+pub fn now() -> i64 needs { std.sys.Clock, std.sys.Env } {
+    // git's tests set the time so; ours do too.
+    if std.sys.Env.var_bytes("GIT_TEST_DATE_NOW") is .Some(b) { if bgit.write.decimal(b.view_of()) is .Some(n) { return n.to_i64() } }
+    let ns = std.sys.Clock.wall().ns
+    (if ns >= 0 { ns } else { ns - 999999999 }) / 1000000000
+}
+/// Seconds east of Greenwich in the user's zone at the time `t`.
+pub fn east_at(t: i64) -> i64 needs { std.sys.Clock } {
+    let c = std.num.max<i64>(std.num.min<i64>(t, 9000000000), -9000000000)
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: c * 1000000000 }) catch { _ => 0 }
+}
+/// `-300` minutes are the zone `-500`.
+pub fn zone_of(minutes: i64) -> i64 { let a = if minutes < 0 { 0 - minutes } else { minutes }; let z = a / 60 * 100 + a % 60; if minutes < 0 { 0 - z } else { z } }
+pub fn minutes_of(zone: i64) -> i64 { let a = if zone < 0 { 0 - zone } else { zone }; let m = a / 100 * 60 + a % 100; if zone < 0 { 0 - m } else { m } }
+
+priv fn pad(mut v: Vec<u8>, n: i64, width: u64, fill: u8) {
+    let d: [u8; 20] = ['0'; 20]
+    let i: u64 = 20
+    let x = if n < 0 { 0 - n } else { n }
+    while x > 0 { i -= 1; d[i] = '0' + (x % 10).to_u8(); x /= 10 }
+    if i == 20 { i = 19 }
+    if n < 0 { v.push('-') }
+    for _ in 20 - i..width { v.push(fill) }
+    v.push_bytes(d[i..20])
+}
+priv fn put(mut v: Vec<u8>, s: str) { v.push_bytes(std.bytes.of_str(s)) }
+priv fn put_zone(mut v: Vec<u8>, zone: i64) { v.push(if zone < 0 { '-' } else { '+' }); pad(mut v, if zone < 0 { 0 - zone } else { zone }, 4, '0') }
+priv fn put_clock(mut v: Vec<u8>, p: Parts) { pad(mut v, p.hour, 2, '0'); v.push(':'); pad(mut v, p.min, 2, '0'); v.push(':'); pad(mut v, p.sec, 2, '0') }
+priv fn put_day(mut v: Vec<u8>, p: Parts) { pad(mut v, p.year, 4, '0'); v.push('-'); pad(mut v, p.mon + 1, 2, '0'); v.push('-'); pad(mut v, p.day, 2, '0') }
+priv fn put_short(mut v: Vec<u8>, name: str) { v.push_bytes(name[0..3]) }
+
+priv fn some(n: i64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+/// `n` parts of `size` seconds, rounded to the nearest whole.
+priv fn nearest(n: i64, size: i64) -> i64 { (n + size / 2) / size }
+/// How long ago `t` is, in the largest unit that still says something.
+pub fn relative(t: i64, now: i64) -> str {
+    if t > now { return "in the future" }
+    let secs = now - t
+    if secs < 90 { return "${some(secs, "second")} ago" }
+    let mins = nearest(secs, 60)
+    if mins < 90 { return "${some(mins, "minute")} ago" }
+    let hours = nearest(mins, 60)
+    if hours < 36 { return "${some(hours, "hour")} ago" }
+    let days = nearest(hours, 24)
+    if days < 14 { return "${some(days, "day")} ago" }
+    if days < 70 { return "${some(nearest(days, 7), "week")} ago" }
+    if days < 365 { return "${some(nearest(days, 30), "month")} ago" }
+    if days >= 1825 { return "${some((days + 183) / 365, "year")} ago" }
+    let months = nearest(days * 24, 365 * 2)
+    let years = some(months / 12, "year")
+    if months % 12 == 0 { "$years ago" } else { "$years, ${some(months % 12, "month")} ago" }
+}
+
+/// The plain default: `Thu Apr 7 15:13:13 2005 -0700`. For what never shows another form, such as headers.
+pub fn plain_date(secs: u64, zone: i64) -> str { let v: Vec<u8> = []; let (t, z) = sane(secs, zone); put_default(mut v, parts(t + minutes_of(z) * 60), z, true); bgit.text(v) }
+priv fn put_default(mut v: Vec<u8>, p: Parts, zone: i64, with_zone: bool) {
+    put_short(mut v, DAYS[p.week.to_u64()])
+    v.push(' ')
+    put_short(mut v, MONTHS[p.mon.to_u64()])
+    v.push(' ')
+    pad(mut v, p.day, 1, '0')
+    v.push(' ')
+    put_clock(mut v, p)
+    v.push(' ')
+    pad(mut v, p.year, 1, '0')
+    if with_zone { v.push(' '); put_zone(mut v, zone) }
+}
+/// Times that no calendar has become the start of 1970, as in git.
+priv fn sane(secs: u64, zone: i64) -> (i64, i64) { if secs > 67767976233532799 { (0, 0) } else { (secs.to_i64(), if zone > 2147483646 || zone < -2147483647 { 0 } else { zone }) } }
+
+/// The years with which git's own arithmetic works; elsewhere it shows no zone.
+priv fn known_year(y: i64) -> bool { y >= 1970 && y <= 2099 }
+
+/// Appends a date of a commit. `now` is for the forms that count from it.
+pub fn show_date(mut v: Vec<u8>, secs: u64, given_zone: i64, m: DateMode, now: i64) needs { std.sys.Clock } fails { bgit.Fault } {
+    let (t, zone) = sane(secs, given_zone)
+    if m.kind == .Unix { pad(mut v, t, 1, '0'); return }
+    let shift = minutes_of(zone) * 60
+    if m.local { shift = east_at(t); zone = if known_year(parts(t + shift).year) { zone_of(shift / 60) } else { 0 } }
+    if m.kind == .Raw { pad(mut v, t, 1, '0'); v.push(' '); put_zone(mut v, zone); return }
+    if m.kind == .Relative { put(mut v, relative(t, now)); return }
+    if !m.local && t + shift < 0 { fail bgit.fault("Timestamp before Unix epoch: $t ${zone}") }
+    let p = parts(t + shift)
+    match m.kind {
+        .Short => put_day(mut v, p),
+        .Iso => { put_day(mut v, p); v.push(' '); put_clock(mut v, p); v.push(' '); put_zone(mut v, zone) },
+        .IsoStrict => {
+            put_day(mut v, p)
+            v.push('T')
+            put_clock(mut v, p)
+            v.push(if zone < 0 { '-' } else { '+' })
+            let a = if zone < 0 { 0 - zone } else { zone }
+            pad(mut v, a / 100, 2, '0')
+            v.push(':')
+            pad(mut v, a % 100, 2, '0')
+        },
+        .Rfc => {
+            put_short(mut v, DAYS[p.week.to_u64()])
+            put(mut v, ", ")
+            pad(mut v, p.day, 1, '0')
+            v.push(' ')
+            put_short(mut v, MONTHS[p.mon.to_u64()])
+            v.push(' ')
+            pad(mut v, p.year, 1, '0')
+            v.push(' ')
+            put_clock(mut v, p)
+            v.push(' ')
+            put_zone(mut v, zone)
+        },
+        .Custom => strftime(mut v, m.custom, p, t, zone, m.local)?,
+        .Human => human(mut v, p, t, zone, m.local, now),
+        _ => put_default(mut v, p, zone, !m.local),
+    }
+}
+
+/// `--date=human`: only what the reader does not take for granted. `p` is the date in the zone of the commit.
+priv fn human(mut v: Vec<u8>, p: Parts, t: i64, zone: i64, local: bool, now: i64) needs { std.sys.Clock } {
+    let east = east_at(now)
+    let today = parts(now + east)
+    let same_year = p.year == today.year
+    let same_month = same_year && p.mon == today.mon
+    if same_month && p.day == today.day { put(mut v, relative(t, now)); return }
+    let near = same_month && p.day < today.day && p.day + 5 > today.day
+    // The zone is told only where the date is left out, and only if it is not the reader's own.
+    let show_zone = !local && zone_of(east / 60) != zone
+    if same_year { put_short(mut v, DAYS[p.week.to_u64()]); v.push(' ') }
+    if !near { put_short(mut v, MONTHS[p.mon.to_u64()]); v.push(' '); pad(mut v, p.day, 1, '0') }
+    if same_year { if !near { v.push(' ') }; pad(mut v, p.hour, 2, '0'); v.push(':'); pad(mut v, p.min, 2, '0') } else { v.push(' '); pad(mut v, p.year, 1, '0') }
+    if show_zone && near { v.push(' '); put_zone(mut v, zone) }
+}
+
+/// Week of the year: `from` is the first day of a week (0 Sunday, 1 Monday).
+priv fn week_of(p: Parts, yday: i64, from: i64) -> i64 { (yday + 7 - (p.week - from + 7) % 7) / 7 }
+/// Year and week by ISO 8601.
+priv fn iso_week(p: Parts, yday: i64) -> (i64, i64) {
+    let wday = (p.week + 6) % 7
+    let w = (yday - wday + 10) / 7
+    if w < 1 { let last = parts((days_from(p.year, 0, 1) - 1) * 86400); return iso_week(last, days_from(last.year, 11, 31) - days_from(last.year, 0, 1)) }
+    if w == 53 {
+        // The week belongs to the next year if its Thursday does.
+        let thursday = parts((days_from(p.year, 0, 1) + yday - wday + 3) * 86400)
+        if thursday.year != p.year { return (thursday.year, 1) }
+    }
+    (p.year, w)
+}
+
+/// `strftime` in the C locale, with git's own answers for `%z`, `%Z` and `%s`.
+priv fn strftime(mut v: Vec<u8>, f: [u8], p: Parts, t: i64, zone: i64, local: bool) fails { bgit.Fault } {
+    let yday = days_from(p.year, p.mon, p.day) - days_from(p.year, 0, 1)
+    let h12 = if p.hour % 12 == 0 { 12 } else { p.hour % 12 }
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' || i + 1 == f.len() { v.push(f[i]); i += 1; continue }
+        let c = f[i + 1]
+        i += 2
+        if (c == 'E' || c == 'O') && i < f.len() { c = f[i]; i += 1 }
+        let day = DAYS[p.week.to_u64()]
+        let month = MONTHS[p.mon.to_u64()]
+        match c {
+            '%' => v.push('%'),
+            'n' => v.push('\n'),
+            't' => v.push('\t'),
+            'a' => put_short(mut v, day),
+            'A' => put(mut v, day),
+            'b' | 'h' => put_short(mut v, month),
+            'B' => put(mut v, month),
+            'c' => { put_short(mut v, day); v.push(' '); put_short(mut v, month); v.push(' '); pad(mut v, p.day, 2, ' '); v.push(' '); put_clock(mut v, p); v.push(' '); pad(mut v, p.year, 1, '0') },
+            'C' => pad(mut v, p.year / 100, 2, '0'),
+            'd' => pad(mut v, p.day, 2, '0'),
+            'D' | 'x' => { pad(mut v, p.mon + 1, 2, '0'); v.push('/'); pad(mut v, p.day, 2, '0'); v.push('/'); pad(mut v, p.year % 100, 2, '0') },
+            'e' => pad(mut v, p.day, 2, ' '),
+            'F' => put_day(mut v, p),
+            'g' => pad(mut v, iso_week(p, yday).0 % 100, 2, '0'),
+            'G' => pad(mut v, iso_week(p, yday).0, 1, '0'),
+            'H' => pad(mut v, p.hour, 2, '0'),
+            'I' => pad(mut v, h12, 2, '0'),
+            'j' => pad(mut v, yday + 1, 3, '0'),
+            'k' => pad(mut v, p.hour, 2, ' '),
+            'l' => pad(mut v, h12, 2, ' '),
+            'm' => pad(mut v, p.mon + 1, 2, '0'),
+            'M' => pad(mut v, p.min, 2, '0'),
+            'p' => put(mut v, if p.hour < 12 { "AM" } else { "PM" }),
+            'P' => put(mut v, if p.hour < 12 { "am" } else { "pm" }),
+            'r' => { pad(mut v, h12, 2, '0'); v.push(':'); pad(mut v, p.min, 2, '0'); v.push(':'); pad(mut v, p.sec, 2, '0'); put(mut v, if p.hour < 12 { " AM" } else { " PM" }) },
+            'R' => { pad(mut v, p.hour, 2, '0'); v.push(':'); pad(mut v, p.min, 2, '0') },
+            's' => if known_year(p.year) { pad(mut v, t, 1, '0') } else { let z = minutes_of(zone) * 60; put(mut v, if z >= 0 { "${std.u64.MAX - z.to_u64()}" } else { "${0 - z - 1}" }) },
+            'S' => pad(mut v, p.sec, 2, '0'),
+            'T' | 'X' => put_clock(mut v, p),
+            'u' => pad(mut v, if p.week == 0 { 7 } else { p.week }, 1, '0'),
+            'U' => pad(mut v, week_of(p, yday, 0), 2, '0'),
+            'V' => pad(mut v, iso_week(p, yday).1, 2, '0'),
+            'w' => pad(mut v, p.week, 1, '0'),
+            'W' => pad(mut v, week_of(p, yday, 1), 2, '0'),
+            'y' => pad(mut v, p.year % 100, 2, '0'),
+            'Y' => pad(mut v, p.year, 1, '0'),
+            'z' => put_zone(mut v, zone),
+            'Z' => { if local { fail bgit.fault("unsupported: the name of the zone (%Z) in a local date") } },
+            _ => fail bgit.fault("unsupported: %${bgit.text([c])} in a date format"),
+        }
+    }
+}

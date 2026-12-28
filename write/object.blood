@@ -1,0 +1,376 @@
+/// The object model: signatures, commits, tags and trees. What is parsed writes back to the same bytes.
+namespace bgit.write
+
+// ---- signatures ----
+
+/// `Name <mail> SECONDS ZONE`. `time` is `None` where git shows no date; `zone` is the number as written: -0730 is -730.
+pub struct Signature { pub name: Vec<u8>, pub mail: Vec<u8>, pub time: Option<u64>, pub zone: i32 }
+
+/// Splits a header value by git's rules for damaged lines; `None` when there is no `<mail>`.
+pub fn Signature.parse(d: [u8]) -> Option<Signature> {
+    let n = d.len()
+    let lt = std.bytes.find_byte(d, 0, n, '<')
+    if lt == n { return .None }
+    let gt = std.bytes.find_byte(d, lt + 1, n, '>')
+    if gt == n { return .None }
+    // git looks from two bytes before the mail, so a name that touches `<` loses nothing.
+    let e = lt
+    while e > 0 && is_space(d[e - 1]) { e -= 1 }
+    let s = Signature { name: d[0..e].to_vec(), mail: d[lt + 1..gt].to_vec(), time: .None, zone: 0 }
+    let i = n
+    while d[i - 1] != '>' { i -= 1 }
+    while i < n && is_space(d[i]) { i += 1 }
+    let a = i
+    while i < n && d[i] >= '0' && d[i] <= '9' { i += 1 }
+    if i == a { return .Some(s) }
+    let b = i
+    while i < n && is_space(d[i]) { i += 1 }
+    if i >= n || (d[i] != '+' && d[i] != '-') { return .Some(s) }
+    let neg = d[i] == '-'
+    let z = i + 1
+    i = z
+    while i < n && d[i] >= '0' && d[i] <= '9' { i += 1 }
+    if i == z { return .Some(s) }
+    // Dates and zones that overflow count as 0.
+    s.time = .Some(decimal(d[a..b]) ?? 0)
+    let v = decimal(d[z..i]) ?? 0
+    let w: i32 = if v >= 2147483647 { 0 } else { v.to_i32() }
+    s.zone = if neg { 0 - w } else { w }
+    .Some(s)
+}
+
+priv fn crud(c: u8) -> bool { c <= 32 || c == ',' || c == ':' || c == ';' || c == '<' || c == '>' || c == '"' || c == '\\' || c == 39 }
+
+/// Drops what git does not allow in a name or mail: some characters at the ends; line ends and angle brackets everywhere.
+pub fn clean_ident(d: [u8]) -> Vec<u8> {
+    let a: u64 = 0
+    let b = d.len()
+    while a < b && crud(d[a]) { a += 1 }
+    while b > a && crud(d[b - 1]) { b -= 1 }
+    let v: Vec<u8> = []
+    for c in d[a..b] { if c != '\n' && c != '<' && c != '>' { v.push(c) } }
+    v
+}
+
+/// The header value for a new object.
+pub fn Signature.line(s: Signature) -> Vec<u8> fails { bgit.Fault } {
+    let name = clean_ident(s.name)
+    if std.bytes.find_byte(s.name, 0, s.name.len(), 0) < s.name.len() || std.bytes.find_byte(s.mail, 0, s.mail.len(), 0) < s.mail.len() { fail oops("NUL byte in a name or mail") }
+    if name.len() == 0 {
+        if s.name.len() == 0 { fail oops("empty ident name (for <${bgit.text(s.mail)}>) not allowed") }
+        fail oops("name consists only of disallowed characters: ${bgit.text(s.name)}")
+    }
+    let .Some(t) = s.time else { fail oops("a signature needs a date") }
+    let v = name
+    v.push_bytes(b" <")
+    v.push_bytes(clean_ident(s.mail))
+    v.push_bytes(b"> ")
+    push_dec(mut v, t.to_i64())
+    v.push(' ')
+    v.push(if s.zone < 0 { '-' } else { '+' })
+    let z = (if s.zone < 0 { 0 - s.zone } else { s.zone }).to_u32()
+    if z > 9999 || z % 100 > 59 { fail oops("bad time zone: ${s.zone}") }
+    for p in [1000u32, 100, 10, 1] { v.push('0' + (z / p % 10).to_u8()) }
+    v
+}
+
+// ---- commits and tags ----
+
+/// One header. `value` holds continuation lines without their leading space, joined by line ends.
+/// `bare` is a line without a space after the key.
+pub struct Header { pub key: Vec<u8>, pub value: Vec<u8>, pub bare: bool }
+
+/// The common form of commits and tags. `body` is what follows the empty line, or `None` if there is no such line;
+/// `open` says that the last header line has no line end.
+pub struct Record { pub headers: Vec<Header>, pub body: Option<Vec<u8>>, pub open: bool }
+
+pub fn Record.parse(d: [u8]) -> Record fails { bgit.Fault } {
+    let r = Record { headers: [], body: .None, open: false }
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == at { r.body = .Some(d[at + 1..d.len()].to_vec()); break }
+        if end == d.len() { r.open = true }
+        if d[at] == ' ' {
+            if r.headers.len() == 0 { fail oops("bad object: it starts with a continuation line") }
+            let k = r.headers.len() - 1
+            if r.headers[k].bare { fail oops("bad object: a continuation line after a header without a value") }
+            r.headers[k].value.push('\n')
+            r.headers[k].value.push_bytes(d[at + 1..end])
+        } else {
+            let sp = std.bytes.find_byte(d, at, end, ' ')
+            r.headers.push(Header { key: d[at..sp].to_vec(), value: if sp < end { d[sp + 1..end].to_vec() } else { [] }, bare: sp == end })
+        }
+        at = end + 1
+    }
+    r
+}
+
+pub fn Record.write(r: Record) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for h in r.headers {
+        v.push_bytes(h.key)
+        if !h.bare { v.push(' ') }
+        for c in h.value { v.push(c); if c == '\n' { v.push(' ') } }
+        v.push('\n')
+    }
+    if r.open && v.len() > 0 { v.truncate(v.len() - 1) }
+    if r.body is .Some(b) { v.push('\n'); v.push_bytes(b) }
+    v
+}
+
+/// The value of the first header `key`.
+pub fn Record.get(r: Record, key: [u8]) -> Option<[u8]> from { r } {
+    for i in 0..r.headers.len() { if std.bytes.eq(r.headers[i].key, key) { return .Some(r.headers[i].value.view_of()) } }
+    .None
+}
+
+pub fn Record.add(mut r: Record, key: [u8], value: [u8]) { r.headers.push(Header { key: key.to_vec(), value: value.to_vec(), bare: false }) }
+
+/// A commit: `tree`, `parent`s, `author`, `committer`, then any others (`encoding`, `gpgsig`, `mergetag`, ...) in their order.
+pub struct Commit { pub rec: Record }
+
+pub fn Commit.parse(d: [u8]) -> Commit fails { bgit.Fault } {
+    let c = Commit { rec: Record.parse(d)? }
+    if c.rec.headers.len() == 0 || !std.bytes.eq(c.rec.headers[0].key, "tree") { fail oops("bad commit: no tree") }
+    let _ = c.tree()?
+    let _ = c.parents()?
+    c
+}
+pub fn Commit.write(c: Commit) -> Vec<u8> { c.rec.write() }
+
+priv fn whole_id(v: [u8]) -> [u8; 20] fails { bgit.Fault } {
+    if v.len() != 40 { fail oops("bad object id") }
+    bgit.parse_id(v, 0)?
+}
+pub fn Commit.tree(c: Commit) -> [u8; 20] fails { bgit.Fault } { whole_id(c.rec.headers[0].value)? }
+pub fn Commit.parents(c: Commit) -> Vec<[u8; 20]> fails { bgit.Fault } {
+    let out: Vec<[u8; 20]> = []
+    for i in 1..c.rec.headers.len() {
+        if !std.bytes.eq(c.rec.headers[i].key, "parent") { break }
+        out.push(whole_id(c.rec.headers[i].value)?)
+    }
+    out
+}
+pub fn Commit.author(c: Commit) -> Option<Signature> { match c.rec.get(b"author") { .Some(v) => Signature.parse(v), .None => .None } }
+pub fn Commit.committer(c: Commit) -> Option<Signature> { match c.rec.get(b"committer") { .Some(v) => Signature.parse(v), .None => .None } }
+pub fn Commit.message(c: Commit) -> Vec<u8> { match c.rec.body { .Some(b) => b.clone(), .None => [] } }
+
+/// What a new commit is made of. `extra` comes after `encoding`, in this order.
+pub struct NewCommit { pub tree: [u8; 20], pub parents: Vec<[u8; 20]>, pub author: Signature, pub committer: Signature, pub encoding: Vec<u8> = [], pub extra: Vec<Header> = [], pub message: Vec<u8> }
+
+priv fn utf8_name(d: [u8]) -> bool { let l = lower(d); l.len() == 0 || std.bytes.eq(l, "utf-8") || std.bytes.eq(l, "utf8") }
+
+/// The ids without repetitions, in order; `git commit-tree` treats its parents so.
+pub fn once(ids: [[u8; 20]]) -> Vec<[u8; 20]> {
+    let out: Vec<[u8; 20]> = []
+    for p in ids { let twice = false; for q in out { if q == p { twice = true } }; if !twice { out.push(p) } }
+    out
+}
+
+/// The bytes of a new commit.
+pub fn NewCommit.write(n: NewCommit) -> Vec<u8> fails { bgit.Fault } {
+    if std.bytes.find_byte(n.message, 0, n.message.len(), 0) < n.message.len() { fail oops("a NUL byte in commit log message not allowed.") }
+    let r = Record { headers: [], body: .Some(n.message.clone()), open: false }
+    r.add(b"tree", std.bytes.of_str(bgit.hex(n.tree)))
+    for p in n.parents { r.add(b"parent", std.bytes.of_str(bgit.hex(p))) }
+    r.add(b"author", n.author.line()?)
+    r.add(b"committer", n.committer.line()?)
+    if !utf8_name(n.encoding) { r.add(b"encoding", n.encoding) }
+    for h in n.extra {
+        if h.key.len() == 0 || std.bytes.find_byte2(h.key, 0, h.key.len(), ' ', '\n') < h.key.len() { fail oops("bad header name") }
+        r.headers.push(h.clone())
+    }
+    r.write()
+}
+
+pub struct Tag { pub rec: Record }
+
+/// Parses a tag as git reads it: `object`, `type` and `tag` in this order; `tagger` may be missing in old ones.
+pub fn Tag.parse(d: [u8]) -> Tag fails { bgit.Fault } {
+    let t = Tag { rec: Record.parse(d)? }
+    let keys: [str; 3] = ["object", "type", "tag"]
+    if t.rec.headers.len() < 3 { fail oops("bad tag: headers missing") }
+    for i in 0..3 { if !std.bytes.eq(t.rec.headers[i].key, keys[i]) { fail oops("bad tag: no ${keys[i]} line") } }
+    let _ = t.object()?
+    let _ = t.kind()?
+    t
+}
+pub fn Tag.write(t: Tag) -> Vec<u8> { t.rec.write() }
+pub fn Tag.object(t: Tag) -> [u8; 20] fails { bgit.Fault } { whole_id(t.rec.headers[0].value)? }
+pub fn Tag.kind(t: Tag) -> u8 fails { bgit.Fault } {
+    let .Some(k) = bgit.kind_of(t.rec.headers[1].value) else { fail oops("bad tag: unknown type") }
+    k
+}
+pub fn Tag.name(t: Tag) -> Vec<u8> { t.rec.headers[2].value.clone() }
+pub fn Tag.tagger(t: Tag) -> Option<Signature> { match t.rec.get(b"tagger") { .Some(v) => Signature.parse(v), .None => .None } }
+
+/// The bytes of a new tag. The message is used as it is: see `clean_message`.
+pub fn new_tag(object: [u8; 20], kind: u8, name: [u8], tagger: Signature, message: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    if !ref_name_ok(name) { fail oops("'${bgit.text(name)}' is not a valid tag name.") }
+    let r = Record { headers: [], body: .Some(message.to_vec()), open: false }
+    r.add(b"object", std.bytes.of_str(bgit.hex(object)))
+    r.add(b"type", bgit.kind_name(kind))
+    r.add(b"tag", name)
+    r.add(b"tagger", tagger.line()?)
+    r.write()
+}
+
+/// `git check-ref-format` for what follows `refs/tags/`.
+pub fn ref_name_ok(n: [u8]) -> bool {
+    if n.len() == 0 || n[0] == '-' || n[n.len() - 1] == '.' { return false }
+    let from: u64 = 0
+    for i in 0..n.len() + 1 {
+        let c = if i < n.len() { n[i] } else { '/' }
+        if c == '/' {
+            let part = n[from..i]
+            if part.len() == 0 || part[0] == '.' || std.bytes.ends_with(part, ".lock") { return false }
+            from = i + 1
+            continue
+        }
+        let next = if i + 1 < n.len() { n[i + 1] } else { 0 }
+        if c <= 32 || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false }
+        if (c == '.' && next == '.') || (c == '@' && next == '{') { return false }
+    }
+    true
+}
+
+/// Checks the text of a tag as strictly as `git mktag`.
+pub fn check_tag(d: [u8]) -> Tag fails { bgit.Fault } {
+    let t = Tag.parse(d)?
+    if t.rec.open { fail oops("bad tag: unterminated header") }
+    if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() {
+        let body = match t.rec.body { .Some(b) => b.len(), .None => 0 }
+        if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() - body { fail oops("bad tag: NUL in a header") }
+    }
+    if !ref_name_ok(t.rec.headers[2].value) && (t.rec.headers[2].value.len() < 2 || t.rec.headers[2].value[0] != '-' || !ref_name_ok(t.rec.headers[2].value[1..])) { fail oops("bad tag: invalid 'tag' name") }
+    if t.rec.headers.len() < 4 || !std.bytes.eq(t.rec.headers[3].key, "tagger") { fail oops("bad tag: no tagger line") }
+    if t.rec.headers.len() > 4 { fail oops("bad tag: extra header") }
+    for h in t.rec.headers { if h.bare || std.bytes.find_byte(h.value, 0, h.value.len(), '\n') < h.value.len() { fail oops("bad tag: bad header") } }
+    check_ident(t.rec.headers[3].value)?
+    t
+}
+
+/// The rules of `git fsck` for a name line.
+pub fn check_ident(d: [u8]) fails { bgit.Fault } {
+    let n = d.len()
+    let i = std.bytes.find_byte2(d, 0, n, '<', '>')
+    if i == n { fail fault_ident("no email") }
+    if i == 0 { fail fault_ident("no space before the email") }
+    if d[i] == '>' { fail fault_ident("bad name") }
+    if d[i - 1] != ' ' { fail fault_ident("no space before the email") }
+    let j = std.bytes.find_byte2(d, i + 1, n, '<', '>')
+    if j == n || d[j] != '>' { fail fault_ident("bad email") }
+    if j + 1 >= n || d[j + 1] != ' ' { fail fault_ident("no space before the date") }
+    let a = j + 2
+    let b = std.bytes.find_byte(d, a, n, ' ')
+    if b > a + 1 && d[a] == '0' { fail fault_ident("zero-padded date") }
+    let .Some(_) = decimal(d[a..b]) else { fail fault_ident("bad date") }
+    if n - b != 6 || (d[b + 1] != '+' && d[b + 1] != '-') || decimal(d[b + 2..n]).is_none() { fail fault_ident("bad time zone") }
+}
+priv fn fault_ident(what: str) -> bgit.Fault { oops("bad author, committer or tagger line: $what") }
+
+// ---- trees ----
+
+pub const GITLINK: u32 = 0o160000
+
+/// One line of a tree. `zeros` counts the leading zeros that some old tools wrote before the mode.
+pub struct TreeEntry { pub mode: u32, pub name: Vec<u8>, pub id: [u8; 20], pub zeros: u8 = 0 }
+
+pub fn parse_tree(d: [u8]) -> Vec<TreeEntry> fails { bgit.Fault } {
+    let out: Vec<TreeEntry> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let sp = std.bytes.find_byte(d, at, d.len(), ' ')
+        let nul = std.bytes.find_byte(d, sp, d.len(), 0)
+        if nul + 21 > d.len() { fail oops("bad tree: too short") }
+        if nul == sp + 1 { fail oops("bad tree: empty name") }
+        let z = at
+        while z + 1 < sp && d[z] == '0' { z += 1 }
+        let .Some(mode) = octal(d[z..sp]) else { fail oops("bad tree: bad mode") }
+        if z - at > 200 { fail oops("bad tree: bad mode") }
+        out.push(TreeEntry { mode, name: d[sp + 1..nul].to_vec(), id: bgit.to_id(d, nul + 1), zeros: (z - at).to_u8() })
+        at = nul + 21
+    }
+    out
+}
+
+pub fn push_entry(mut v: Vec<u8>, mode: u32, name: [u8], id: [u8]) {
+    push_octal(mut v, mode)
+    v.push(' ')
+    v.push_bytes(name)
+    v.push(0)
+    v.push_bytes(id)
+}
+
+pub fn write_entries(es: [TreeEntry]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for e in es {
+        for _ in 0..e.zeros { v.push('0') }
+        push_entry(mut v, e.mode, e.name, e.id)
+    }
+    v
+}
+
+/// The order of names in a tree: a folder sorts as if its name ended in a slash.
+pub fn tree_order(a: TreeEntry, b: TreeEntry) -> Ordering {
+    let n = std.num.min<u64>(a.name.len(), b.name.len())
+    let o = std.bytes.cmp(a.name[0..n], b.name[0..n])
+    if o != .Equal { return o }
+    let x: u8 = if a.name.len() > n { a.name[n] } else if a.mode & bgit.FMT == bgit.DIR { '/' } else { 0 }
+    let y: u8 = if b.name.len() > n { b.name[n] } else if b.mode & bgit.FMT == bgit.DIR { '/' } else { 0 }
+    x.cmp(y)
+}
+
+/// The bytes of a tree with these entries, sorted as git wants them.
+pub fn new_tree(move es: Vec<TreeEntry>) -> Vec<u8> fails { bgit.Fault } {
+    for e in es {
+        if e.name.len() == 0 || std.bytes.find_byte(e.name, 0, e.name.len(), 0) < e.name.len() { fail oops("bad name in a tree") }
+        if std.bytes.find_byte(e.name, 0, e.name.len(), '/') < e.name.len() { fail oops("path ${bgit.text(e.name)} contains slash") }
+    }
+    es.sort_by { (a: TreeEntry, b: TreeEntry) -> Ordering => tree_order(a, b) }
+    write_entries(es)
+}
+
+/// The kind of object that an entry with this mode names; a submodule names a commit.
+pub fn kind_for(mode: u32) -> u8 { if mode & bgit.FMT == bgit.DIR { bgit.TREE } else if mode & bgit.FMT == GITLINK { bgit.COMMIT } else { bgit.BLOB } }
+
+// ---- messages ----
+
+@derive(Copy, Eq)
+pub enum Cleanup { Strip, Whitespace, Verbatim }
+
+/// Cleans a message as git does: `Whitespace` drops blanks at line ends and spare empty lines, `Strip` also lines that start with `#`.
+pub fn clean_message(d: [u8], how: Cleanup) -> Vec<u8> { if how == .Verbatim { d.to_vec() } else { strip_space(d, if how == .Strip { .Some('#') } else { .None }) } }
+/// Drops blanks at line ends and spare empty lines, and with `comment` the lines that start with that character.
+pub fn strip_space(d: [u8], comment: Option<u8>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let empty = false
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let from = at
+        at = end + 1
+        if comment is .Some(c) { if end > from && d[from] == c { continue } }
+        let e = end
+        while e > from && is_space(d[e - 1]) { e -= 1 }
+        if e == from { empty = true; continue }
+        if empty && v.len() > 0 { v.push('\n') }
+        empty = false
+        v.push_bytes(d[from..e])
+        v.push('\n')
+    }
+    v
+}
+
+/// Whether git would refuse the message as empty: only blanks and `Signed-off-by:` lines.
+pub fn message_is_empty(d: [u8], how: Cleanup) -> bool {
+    if how == .Verbatim && d.len() > 0 { return false }
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if !std.bytes.starts_with(d[at..end], "Signed-off-by: ") { for c in d[at..end] { if !is_space(c) { return false } } }
+        at = end + 1
+    }
+    true
+}

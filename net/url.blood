@@ -1,0 +1,212 @@
+/// Repository URLs, read the way git does.
+namespace bgit.net
+
+@derive(Copy, Eq, Show)
+pub enum Scheme { Local, File, Ssh, Http, Https, Git }
+
+/// Where a repository is. For ssh `host` may hold `user@`; `port` is 0 when none was given; `raw` is the text as given. For http
+/// the name and password stand in `user` and `pass`, decoded, and nowhere else.
+pub struct Url { pub scheme: Scheme, pub host: Vec<u8>, pub port: u64, pub path: Vec<u8>, pub raw: Vec<u8>, pub user: Option<Vec<u8>> = .None, pub pass: Option<Vec<u8>> = .None }
+
+pub fn Url.is_local(u: Url) -> bool { u.scheme is .Local | .File }
+
+priv fn index_of(d: [u8], from: u64, c: u8) -> u64 { std.bytes.find_byte(d, from, d.len(), c) }
+
+pub fn is_alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// `scheme://`, with a scheme as in RFC 3986: the position of the colon.
+priv fn scheme_end(d: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < d.len() && (is_alnum(d[i]) || (i > 0 && (d[i] == '+' || d[i] == '-' || d[i] == '.'))) { i += 1 }
+    if i > 0 && bgit.starts(d, i, b"://") { .Some(i) } else { .None }
+}
+
+/// Undoes `%xx`; a `%` that isn't followed by two digits stays, and so does `%00`.
+priv fn decode(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() {
+            let a = hex_digit(d[i + 1])
+            let b = hex_digit(d[i + 2])
+            if a < 16 && b < 16 && a + b > 0 { v.push((a * 16 + b).to_u8()); i += 3; continue }
+        }
+        v.push(d[i])
+        i += 1
+    }
+    v
+}
+
+/// Whether git takes `d` as a path and not as `host:path`.
+pub fn is_local_path(d: [u8]) -> bool {
+    if scheme_end(d) is .Some(_) { return false }
+    let colon = index_of(d, 0, ':')
+    colon == d.len() || index_of(d, 0, '/') < colon
+}
+
+/// Where `[` and `]` around a host stand, behind the user if there is one.
+priv fn brackets(d: [u8]) -> Option<(u64, u64)> {
+    let end = index_of(d, 0, '/')
+    for i in 0..end {
+        if d[i] != '[' || (i > 0 && d[i - 1] != '@') { continue }
+        let z = index_of(d, i, ']')
+        if z < end { return .Some((i, z)) }
+    }
+    .None
+}
+
+priv fn port_of(d: [u8]) -> Option<u64> {
+    if d.len() == 0 || d.len() > 5 { return .None }
+    let v: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v > 0 && v < 65536 { .Some(v) } else { .None }
+}
+
+/// Takes `host:port` apart. What is no port belongs to the host, and so does a name with more than one colon, which is an address.
+priv fn with_port(d: [u8]) -> (Vec<u8>, u64) {
+    let c = index_of(d, 0, ':')
+    if c == d.len() || index_of(d, c + 1, ':') < d.len() { return (d.to_vec(), 0) }
+    match port_of(d[c + 1..d.len()]) { .Some(p) => (d[0..c].to_vec(), p), .None => (d.to_vec(), 0) }
+}
+/// `[user@]host[:port]` without the brackets that an address has, and the port or 0. The port may stand in the brackets as well.
+priv fn split_host(d: [u8]) -> (Vec<u8>, u64) {
+    let .Some((a, z)) = brackets(d) else {
+        // A colon with nothing behind it says nothing.
+        if d.len() > 0 && index_of(d, 0, ':') == d.len() - 1 { return (d[0..d.len() - 1].to_vec(), 0) }
+        return with_port(d)
+    }
+    let (host, port) = with_port(d[a + 1..z])
+    if z + 1 < d.len() && d[z + 1] == ':' { if port_of(d[z + 2..d.len()]) is .Some(p) { host = d[a + 1..z].to_vec(); port = p } }
+    let v = d[0..a].to_vec()
+    v.push_bytes(host)
+    (v, port)
+}
+
+/// Reads a URL, an scp-like `host:path`, or a path.
+pub fn Url.parse(raw: [u8]) -> Url fails { bgit.Fault } {
+    if raw.len() == 0 { fail bgit.fault("empty repository URL") }
+    for c in raw { if c == 0 || c == '\n' { fail bgit.fault("a repository URL cannot hold a newline or NUL: ${quoted(anonymous(raw))}") } }
+    if is_local_path(raw) { return Url { scheme: .Local, host: [], port: 0, path: raw.to_vec(), raw: raw.to_vec() } }
+    let scheme: Scheme = .Ssh
+    let d = raw.to_vec()
+    let sep: u8 = ':'
+    if scheme_end(raw) is .Some(e) {
+        let s: [u8] = raw[0..e]
+        if s.eq(b"http") || s.eq(b"https") {
+            let h = e + 3
+            let p = h
+            while p < raw.len() && raw[p] != '/' && raw[p] != '?' && raw[p] != '#' { p += 1 }
+            if p == h { fail bgit.fault("no host in URL ${quoted(anonymous(raw))}") }
+            // As curl reads it: the last `@` ends the name and password.
+            let user: Option<Vec<u8>> = .None
+            let pass: Option<Vec<u8>> = .None
+            let a = h
+            for i in h..p { if raw[i] == '@' { a = i + 1 } }
+            if a > h {
+                let c = std.num.min<u64>(index_of(raw, h, ':'), a - 1)
+                user = .Some(decode(raw[h..c]))
+                if c < a - 1 { pass = .Some(decode(raw[c + 1..a - 1])) }
+            }
+            if a == p { fail bgit.fault("no host in URL ${quoted(anonymous(raw))}") }
+            let (host, port) = split_host(raw[a..p])
+            let plain = raw[0..h].to_vec()
+            plain.push_bytes(raw[a..raw.len()])
+            return Url { scheme: if s.len() == 4 { .Http } else { .Https }, host, port, path: raw[p..raw.len()].to_vec(), raw: plain, user, pass }
+        }
+        if s.eq(b"file") { scheme = .File } else if s.eq(b"git") { scheme = .Git } else if !s.eq(b"ssh") && !s.eq(b"git+ssh") && !s.eq(b"ssh+git") {
+            fail bgit.fault("unsupported: URL scheme '${quoted(s)}'")
+        }
+        d = decode(raw[e + 3..raw.len()])
+        sep = '/'
+        if scheme is .File {
+            if index_of(d, 0, '/') == d.len() { fail bgit.fault("no path in URL ${quoted(anonymous(raw))}") }
+            // git takes no notice of a host here.
+            return Url { scheme, host: [], port: 0, path: d[index_of(d, 0, '/')..d.len()].to_vec(), raw: raw.to_vec() }
+        }
+    } else {
+        let c = index_of(raw, 0, ':')
+        if bgit.starts(raw, c, b"::") && raw[0] != '[' && index_of(raw, 0, '@') > c { fail bgit.fault("unsupported: remote helper '${quoted(raw[0..c])}'") }
+    }
+    let from: u64 = if brackets(d) is .Some(b) { b.1 } else { 0 }
+    let p = index_of(d, from, sep)
+    if p >= d.len() || (sep == ':' && p + 1 == d.len()) { fail bgit.fault("no path in URL ${quoted(anonymous(raw))}") }
+    let path = if sep == ':' { d[p + 1..d.len()].to_vec() } else { d[p..d.len()].to_vec() }
+    if bgit.starts(path, 0, b"/~") { path = path[1..path.len()].to_vec() }
+    let (host, port) = split_host(d[0..p])
+    Url { scheme, host, port, path, raw: raw.to_vec() }
+}
+
+/// `raw` as it may be shown: without the name and the password of a user. It need not be a URL that can be read.
+pub fn anonymous(raw: [u8]) -> Vec<u8> {
+    if is_local_path(raw) { return raw.to_vec() }
+    let from: u64 = 0
+    let to = index_of(raw, 0, '/')
+    if scheme_end(raw) is .Some(e) {
+        from = e + 3
+        to = from
+        while to < raw.len() && raw[to] != '/' && raw[to] != '?' && raw[to] != '#' { to += 1 }
+    } else {
+        // In `user@host:path` an `@` behind the last colon is in the path.
+        while to > 0 && raw[to - 1] != ':' { to -= 1 }
+    }
+    let open = from < to && raw[from] == '['
+    let host = from
+    for i in from..to { if raw[i] == '@' { host = i + 1 } }
+    let v = raw[0..from].to_vec()
+    if open && host > from && index_of(raw, host, ']') < index_of(raw, host, '[') { v.push('[') }
+    v.push_bytes(raw[host..raw.len()])
+    v
+}
+
+/// The URL as FETCH_HEAD shows it: without slashes and `.git` at the end.
+pub fn display_url(url: [u8]) -> Vec<u8> {
+    let raw = anonymous(url)
+    let n = raw.len()
+    while n > 1 && raw[n - 1] == '/' { n -= 1 }
+    if n > 5 && raw[n - 4..n].eq(b".git") { n -= 4 }
+    raw[0..n].to_vec()
+}
+
+/// `'...'` for a POSIX shell, as git quotes.
+pub fn shell_quote(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = ['\'']
+    for c in d {
+        if c == '\'' || c == '!' {
+            v.push_bytes(b"'\\")
+            v.push(c)
+            v.push('\'')
+        } else { v.push(c) }
+    }
+    v.push('\'')
+    v
+}
+
+/// The folder that `git clone` makes for `raw` if none is named: the last part of the path, or the host.
+pub fn clone_dir(raw: [u8], bare: bool) -> Vec<u8> fails { bgit.Fault } {
+    let shown = anonymous(raw)
+    let d: [u8] = shown[(if scheme_end(shown) is .Some(e) { e + 3 } else { 0 })..shown.len()]
+    let n = d.len()
+    while n > 0 && (d[n - 1] == '/' || d[n - 1] <= ' ') { n -= 1 }
+    if std.bytes.ends_with(d[0..n], "/.git") { n -= 5 }
+    while n > 0 && d[n - 1] == '/' { n -= 1 }
+    if index_of(d[0..n], 0, '/') == n {
+        // Only a host is there, or a name behind it.
+        let k = n
+        while k > 0 && d[k - 1] >= '0' && d[k - 1] <= '9' { k -= 1 }
+        if k > 0 && d[k - 1] == ':' { n = k - 1 }
+    }
+    let a = n
+    while a > 0 && d[a - 1] != '/' && d[a - 1] != ':' { a -= 1 }
+    let last: [u8] = d[a..n]
+    if std.bytes.ends_with(last, ".git") { last = last[0..last.len() - 4] }
+    // Control characters and runs of blanks become one space, and none at the ends.
+    let v: Vec<u8> = []
+    for c in last { if c > ' ' && c != 127 { v.push(c) } else if v.len() > 0 && v[v.len() - 1] != ' ' { v.push(' ') } }
+    if v.len() > 0 && v[v.len() - 1] == ' ' { v.truncate(v.len() - 1) }
+    if v.len() == 0 { fail bgit.fault("No directory name could be guessed.\nPlease specify a directory on the command line") }
+    if bare { v.push_bytes(b".git") }
+    v
+}

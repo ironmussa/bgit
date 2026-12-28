@@ -1,0 +1,301 @@
+/// Which history a client gets: where a shallow one ends, whether both sides met, and what goes into the pack.
+namespace bgit.net
+
+priv fn mark_of(v: [u8], n: u32) -> u8 { if n.to_u64() < v.len() { v[n.to_u64()] } else { 0 } }
+priv fn mark_as(mut v: Vec<u8>, n: u32, bits: u8) { let i = n.to_u64(); if i >= v.len() { v.resize_u8(i + i / 2 + 64, 0) }; v[i] |= bits }
+
+/// The commit that `id` is or that a tag leads to, by its number.
+priv fn commit_number(mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(x) = s.peel(f, id, 0)? else { return .None }
+    if s.kind(f, x)? != bgit.COMMIT { return .None }
+    .Some(s.commits.find(mut s.odb, f, x, 0)?)
+}
+priv fn above(mut s: bgit.rev.Store, f: bgit.Files, n: u32) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    s.commits.load(mut s.odb, f, n)?
+    s.parents(n).to_vec()
+}
+priv fn numbers(mut s: bgit.rev.Store, f: bgit.Files, ids: [[u8; 20]]) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u32> = []
+    for id in ids { if commit_number(mut s, f, id)? is .Some(n) { v.push(n) } }
+    v
+}
+/// Marks everything that `from` leads to, but nothing behind the commits of `stop`. With `loose` it does not matter if some of it is missing.
+priv fn flood(mut s: bgit.rev.Store, f: bgit.Files, from: Vec<u32>, stop: Ids, loose: bool, mut marks: Vec<u8>, bit: u8) needs { std.os.Libc } fails { bgit.Fault } {
+    let todo = from.clone()
+    while (try todo.pop()).ok() is .Some(n) {
+        if mark_of(marks, n) & bit != 0 { continue }
+        mark_as(mut marks, n, bit)
+        if stop.v.len() > 0 { if stop.has(s.id_of(n)) { continue } }
+        match (try above(mut s, f, n)) {
+            .Ok(ps) => { for p in ps { if mark_of(marks, p) & bit == 0 { todo.push(p) } } },
+            .Err(e) => { if !loose { fail e.clone() } },
+        }
+    }
+}
+
+/// Where the history ends that a client asked for. `border` are its last commits; of these the client does not know `now`, and `whole` are commits that it
+/// had as last ones and that are no longer.
+pub struct Cut { pub border: Vec<[u8; 20]>, pub now: Vec<[u8; 20]>, pub whole: Vec<[u8; 20]> }
+
+const IN: u8 = 1
+const OUT: u8 = 2
+const LAST: u8 = 4
+
+/// Those of `known` that are here and that a client may have: `start` or `open` lead there.
+priv fn below(mut s: bgit.rev.Store, f: bgit.Files, start: Vec<u32>, open: Option<Ids>, known: Ids) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<u32> = []
+    if known.v.len() == 0 { return out }
+    let seen: Vec<u8> = []
+    flood(mut s, f, start, Ids.of([]), false, mut seen, IN)?
+    if open is .Some(x) { let from = numbers(mut s, f, x.v)?; flood(mut s, f, from, Ids.of([]), true, mut seen, IN)? }
+    for id in known.v { if s.odb.find(f, id, 0).is_some() { if commit_number(mut s, f, id)? is .Some(n) { if open.is_none() || mark_of(seen, n) & IN != 0 { out.push(n) } } } }
+    out
+}
+
+/// `known` are the last commits of the client's history now, and `exclude` what `d.exclude` stands for. Who asks for everything gets it for all of `known`,
+/// also if `wants` do not lead there, but only for what `open` leads to, or for all if that is `None`: else a client could name any commit to get what is below.
+pub fn cut_at(mut s: bgit.rev.Store, f: bgit.Files, wants: [[u8; 20]], d: Depth, known: Ids, exclude: [[u8; 20]], open: Option<Ids>) -> Cut needs { std.os.Libc } fails { bgit.Fault } {
+    let m: Vec<u8> = []
+    let own = Ids.of(s.commits.shallow.clone())
+    let last: Vec<u32> = []
+    let start = numbers(mut s, f, wants)?
+    if d.since.is_some() || d.exclude.len() > 0 {
+        let no = numbers(mut s, f, exclude)?
+        flood(mut s, f, no, Ids.of([]), false, mut m, OUT)?
+        let list: Vec<u32> = []
+        let todo = start.clone()
+        while (try todo.pop()).ok() is .Some(n) {
+            if mark_of(m, n) & (IN | OUT) != 0 { continue }
+            let ps = above(mut s, f, n)?
+            if d.since is .Some(t) { if s.commits.all[n.to_u64()].time < t { mark_as(mut m, n, OUT); continue } }
+            mark_as(mut m, n, IN)
+            list.push(n)
+            for p in ps { todo.push(p) }
+        }
+        if list.len() == 0 { fail bgit.fault("no commits selected for shallow requests") }
+        for n in list {
+            let end = own.has(s.id_of(n))
+            for p in s.parents(n) { if mark_of(m, p) & IN == 0 { end = true } }
+            if end { last.push(n) }
+        }
+    } else {
+        let level = start.clone()
+        let most: u64 = std.u64.MAX
+        if d.commits is .Some(k) { if k < WHOLE { most = k } }
+        if d.more is .Some(k) {
+            // Counted from where the client's history ends, whether `wants` lead there or not.
+            level = []
+            for n in below(mut s, f, start, open, known)? { level.push(n) }
+            if level.len() == 0 { level = start.clone() } else if k < WHOLE { most = k + 1 }
+        }
+        if most == std.u64.MAX { for n in below(mut s, f, start, open, known)? { level.push(n) } }
+        let unique: Vec<u32> = []
+        for n in level { if mark_of(m, n) & IN == 0 { mark_as(mut m, n, IN); unique.push(n) } }
+        level = unique
+        let k: u64 = 1
+        while level.len() > 0 {
+            let next: Vec<u32> = []
+            for n in level {
+                if k == most || own.has(s.id_of(n)) { last.push(n); continue }
+                for p in above(mut s, f, n)? { if mark_of(m, p) & IN == 0 { mark_as(mut m, p, IN); next.push(p) } }
+            }
+            level = next
+            k += 1
+        }
+    }
+    let c = Cut { border: [], now: [], whole: [] }
+    for n in last { mark_as(mut m, n, LAST); let id = s.id_of(n); c.border.push(id); if !known.has(id) { c.now.push(id) } }
+    for id in known.v {
+        if s.odb.find(f, id, 0).is_none() { continue }
+        let .Some(n) = commit_number(mut s, f, id)? else { continue }
+        if mark_of(m, n) & (IN | LAST) == IN { c.whole.push(id) }
+    }
+    c
+}
+/// The last commits of this repository, if it is shallow, that `wants` lead to.
+fn own_border(mut s: bgit.rev.Store, f: bgit.Files, wants: [[u8; 20]]) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<[u8; 20]> = []
+    if s.commits.shallow.len() == 0 { return out }
+    let m: Vec<u8> = []
+    let from = numbers(mut s, f, wants)?
+    flood(mut s, f, from, Ids.of([]), false, mut m, IN)?
+    for id in s.commits.shallow.clone() { if s.odb.find(f, id, 0).is_none() { continue }; let n = s.commits.find(mut s.odb, f, id, 0)?; if mark_of(m, n) & IN != 0 { out.push(id) } }
+    out
+}
+
+/// Finds out whether every commit that the client wants leads to one that it has.
+struct Meet { have: Vec<u32>, wants: Vec<u32>, state: Vec<u8>, round: u8, oldest: i64, asked: u64, ready: bool }
+const MET: u8 = 1
+
+fn Meet.new(move wants: Vec<u32>) -> Meet { Meet { have: [], wants: move wants, state: [], round: 0, oldest: 0x7fffffffffffffff, asked: 0, ready: false } }
+fn Meet.add(mut m: Meet, mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) needs { std.os.Libc } {
+    // What can't be read here can't be a common base.
+    if (try { if s.kind(f, id)? != bgit.COMMIT { return }; let n = s.commits.find(mut s.odb, f, id, 0)?; s.commits.load(mut s.odb, f, n)?; n }) is .Ok(n) {
+        mark_as(mut m.state, n, MET)
+        m.oldest = std.num.min<i64>(m.oldest, s.commits.all[n.to_u64()].time)
+        m.have.push(n)
+    }
+}
+fn Meet.done(mut m: Meet, mut s: bgit.rev.Store, f: bgit.Files) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if m.ready || m.have.len() == m.asked { return m.ready }
+    m.asked = m.have.len()
+    // Other bits count rounds, so that what was in vain is only remembered for this one.
+    m.round = if m.round == 252 { 4 } else { m.round + 4 }
+    if m.round == 4 { for i in 0..m.state.len() { m.state[i] &= MET } }
+    for w in m.wants.clone() { if !m.reaches(mut s, f, w)? { return false } }
+    m.ready = true
+    true
+}
+priv fn Meet.reaches(mut m: Meet, mut s: bgit.rev.Store, f: bgit.Files, want: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let v = mark_of(m.state, want)
+    if v & MET != 0 { return true }
+    if v & 252 == m.round { return false }
+    let path: Vec<(u32, u32)> = [(want, 0)]
+    s.commits.load(mut s.odb, f, want)?
+    while path.len() > 0 {
+        let top = path.len() - 1
+        let (n, i) = path[top]
+        let x = s.commits.all[n.to_u64()]
+        if i == x.nparents {
+            mark_as(mut m.state, n, 0)
+            m.state[n.to_u64()] = (m.state[n.to_u64()] & 3) | m.round
+            path.truncate(top)
+            continue
+        }
+        path[top] = (n, i + 1)
+        let p = s.commits.pool[(x.parents + i).to_u64()]
+        let v = mark_of(m.state, p)
+        if v & MET != 0 { for q in path { mark_as(mut m.state, q.0, MET) }; return true }
+        if v & 252 == m.round { continue }
+        s.commits.load(mut s.odb, f, p)?
+        if s.commits.all[p.to_u64()].time < m.oldest { mark_as(mut m.state, p, 0); m.state[p.to_u64()] = (m.state[p.to_u64()] & 3) | m.round; continue }
+        path.push((p, 0))
+    }
+    false
+}
+
+/// Trees and blobs of one selection. `seen` is by the number of the object.
+priv struct Gather { seen: Vec<u8>, items: Vec<bgit.pack.Item>, loose: bool }
+priv fn Gather.first(mut g: Gather, h: u32) -> bool { if mark_of(g.seen, h) != 0 { return false }; mark_as(mut g.seen, h, 1); true }
+/// Goes through a tree; its objects become items, or with `loose` are only remembered.
+priv fn Gather.tree(mut g: Gather, mut s: bgit.rev.Store, f: bgit.Files, root: [u8; 20]) needs { std.os.Libc } fails { bgit.Fault } {
+    let todo: Vec<([u8; 20], Vec<u8>)> = [(root, [])]
+    while (try todo.pop()).ok() is .Some(x) {
+        let .Some(h) = s.odb.find(f, x.0, 0) else { if g.loose { continue }; fail bgit.fault("object ${bgit.hex(x.0)} not found") }
+        if !g.first(h) { continue }
+        if !g.loose { g.items.push(bgit.pack.Item { id: x.0, path: x.1.clone() }) }
+        let k = s.odb.load(f, mut s.cache, h, bgit.TREE, bgit.NOPIN)?
+        let d = s.cache.bytes(k).to_vec()
+        let at: u64 = 0
+        while at < d.len() {
+            let e = bgit.rev.entry(d, at)?
+            at = e.end + 21
+            if e.mode == 0o160000 { continue }
+            let id = bgit.to_id(d, e.end + 1)
+            let path = x.1.clone()
+            if path.len() > 0 { path.push('/') }
+            path.push_bytes(d[e.name..e.end])
+            if path.len() > 1048576 { fail bgit.fault("tree too deep") }
+            if e.mode == bgit.DIR { todo.push((id, path)); continue }
+            let .Some(b) = s.odb.find(f, id, 0) else { if g.loose { continue }; fail bgit.fault("object ${bgit.hex(id)} not found") }
+            if g.first(b) && !g.loose { g.items.push(bgit.pack.Item { id, path }) }
+        }
+    }
+}
+
+/// What `wants` lead to up to the commits of `border`, without what `have` leads to up to those of `old`: the history of the client ends there now.
+/// It has the commits of `whole`, too, and gets their parents.
+pub fn pick(mut s: bgit.rev.Store, f: bgit.Files, wants: [[u8; 20]], have: [[u8; 20]], border: Ids, old: Ids, whole: [[u8; 20]]) -> bgit.pack.Selection needs { std.os.Libc } fails { bgit.Fault } {
+    let m: Vec<u8> = []
+    let g = Gather { seen: [], items: [], loose: true }
+    let theirs: Vec<u32> = []
+    let others: Vec<[u8; 20]> = []
+    for id in have {
+        if s.odb.find(f, id, 0) is .Some(h) { let _ = g.first(h) }
+        if (try commit_number(mut s, f, id)) is .Ok(x) { if x is .Some(n) { theirs.push(n) } }
+    }
+    let ends = numbers(mut s, f, whole)?
+    for n in ends { theirs.push(n) }
+    flood(mut s, f, theirs, old, true, mut m, OUT)?
+    // Below a commit whose parents the client does not have yet there may be more that it lacks.
+    let through = false
+    for id in old.v { if !border.has(id) { through = true } }
+    let shown: Vec<u32> = []
+    let todo: Vec<u32> = []
+    for id in wants {
+        let at = id
+        while s.kind(f, at)? == bgit.TAG {
+            if g.first(s.odb.need(f, at, 0)?) { others.push(at) }
+            let k = s.load(f, at)?
+            at = bgit.rev.parse_tag(s.cache.bytes(k))?.target
+        }
+        if s.kind(f, at)? == bgit.COMMIT { todo.push(s.commits.find(mut s.odb, f, at, 0)?) } else { others.push(at) }
+    }
+    for n in ends { for p in above(mut s, f, n)? { todo.push(p) } }
+    while (try todo.pop()).ok() is .Some(n) {
+        let v = mark_of(m, n)
+        if v & IN != 0 { continue }
+        mark_as(mut m, n, IN)
+        let gone = v & OUT != 0
+        if gone && !through { continue }
+        s.commits.load(mut s.odb, f, n)?
+        if !gone { shown.push(n) }
+        if border.has(s.id_of(n)) { continue }
+        for p in above(mut s, f, n)? { todo.push(p) }
+    }
+    // Trees that the client has: of its own ends, and next to what is new.
+    let near = theirs.clone()
+    for id in old.v { if s.odb.find(f, id, 0).is_some() { if (try commit_number(mut s, f, id)) is .Ok(.Some(n)) { if mark_of(m, n) & OUT != 0 { near.push(n) } } } }
+    for n in shown { for p in s.parents(n) { if mark_of(m, p) & OUT != 0 { near.push(p) } } }
+    let once: Vec<u8> = []
+    for n in near {
+        if mark_of(once, n) != 0 { continue }
+        mark_as(mut once, n, 1)
+        if (try s.commits.load(mut s.odb, f, n)).is_err() { continue }
+        let tree = s.commits.all[n.to_u64()].tree
+        let _ = try g.tree(mut s, f, tree)
+    }
+    g.loose = false
+    shown.sort_by { (a: u32, b: u32) -> Ordering => s.commits.all[b.to_u64()].time.cmp(s.commits.all[a.to_u64()].time) }
+    let out = bgit.pack.Selection { items: [], outer: [], commits: shown.len() }
+    for n in shown { out.items.push(bgit.pack.Item { id: s.id_of(n), path: [] }) }
+    for id in others {
+        if s.kind(f, id)? == bgit.TREE { g.tree(mut s, f, id)? } else if s.kind(f, id)? == bgit.TAG || g.first(s.odb.need(f, id, 0)?) { out.items.push(bgit.pack.Item { id, path: [] }) }
+    }
+    for n in shown { let t = s.commits.all[n.to_u64()].tree; g.tree(mut s, f, t)? }
+    for x in move g.items { out.items.push(move x) }
+    out
+}
+
+/// The first of `wants` that the client may not have: one that is neither one of `open` nor, with `deep`, reached from them.
+pub fn forbidden(mut s: bgit.rev.Store, f: bgit.Files, wants: [[u8; 20]], open: Ids, deep: bool) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let ask: Vec<[u8; 20]> = []
+    for id in wants { if !open.has(id) { ask.push(id) } }
+    if ask.len() == 0 { return .None }
+    if !deep { return .Some(ask[0]) }
+    if !strays(mut s, f, ask, open)? { return .None }
+    // The more of them, the more is forbidden: the first is found by halving.
+    let a: u64 = 0
+    let b = ask.len()
+    while b - a > 1 { let m = (a + b) / 2; if strays(mut s, f, ask[0..m], open)? { b = m } else { a = m } }
+    .Some(ask[a])
+}
+/// Whether any of `ask` leads to something that `open` does not lead to.
+priv fn strays(mut s: bgit.rev.Store, f: bgit.Files, ask: [[u8; 20]], open: Ids) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let tips: Vec<bgit.rev.Tip> = [bgit.rev.Tip { id, exclude: false, path: .None } for id in ask]
+    for x in open.v { tips.push(bgit.rev.Tip { id: x, exclude: true, path: .None }) }
+    let w = s.walk(f, tips, bgit.rev.WalkOptions { objects: true })?
+    if w.next(mut s, f)?.is_some() { return true }
+    let left = w.objects(mut s, f)?
+    if left.len() == 0 { return false }
+    // Tags are only reached from tags; trees and files can be anywhere in the history.
+    for x in left { if x.kind == bgit.TAG { return true } }
+    let m: Vec<u8> = []
+    let from = numbers(mut s, f, open.v)?
+    flood(mut s, f, from, Ids.of([]), true, mut m, IN)?
+    let g = Gather { seen: [], items: [], loose: true }
+    for id in open.v { let .Some(x) = s.peel(f, id, 0)? else { continue }; if s.kind(f, x)? == bgit.TREE { g.tree(mut s, f, x)? } else { let _ = g.first(s.odb.need(f, x, 0)?) } }
+    for n in 0..s.commits.all.len() { if mark_of(m, n.to_u32()) & IN != 0 && s.commits.all[n].loaded { let t = s.commits.all[n].tree; g.tree(mut s, f, t)? } }
+    for id in ask { let .Some(x) = s.peel(f, id, 0)? else { return true }; if mark_of(g.seen, s.odb.need(f, x, 0)?) == 0 && s.kind(f, x)? != bgit.COMMIT { return true } }
+    false
+}

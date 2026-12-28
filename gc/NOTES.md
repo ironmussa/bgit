@@ -1,0 +1,48 @@
+# bgit.gc: repack, prune, gc, reflog expiry, multi-pack-index
+
+    let r = bgit.gc.repack(repo, cfg, bgit.gc.RepackOptions { all: true, delete: true, rest: .Drop })?      // new packs, how many went
+    let gone = bgit.gc.prune(repo, cfg, bgit.gc.PruneOptions { limit, dry })?                              // unreachable loose objects, left-over files
+    let c = bgit.gc.gc(repo, cfg, bgit.gc.GcOptions { auto: true }, now)?                                  // all of it, in git's order
+    bgit.gc.needed(repo, cfg)?                                                                             // whether `gc --auto` would run
+    bgit.gc.expire(repo, cfg, git_dir, name, ExpireOptions {}, now, mut odb, f, mut cache)?                // one reflog; expire_all, delete_entry
+    bgit.gc.write_midx(objects, MidxOptions {}, mut notes)?                                                // verify_midx, expire_midx, repack_midx, Midx.open
+    unpack_objects, unpack_file, count_objects, prune_packed, server_info, loose_objects, Packs.open, roots, Reach, expiry
+
+Times are seconds; `NEVER` (0) and `NOW` are the ends. `Rest` says what becomes of unreachable objects in old packs: `.Drop` (-a), `.Loosen` (-A), `.Keep` (-k),
+`.Cruft` (--cruft, what `gc` does). `pack_objects` serves the options of the command that need to know the roots (`--all`, `--unpacked`, ...).
+The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, since it is bgit.worktree's.
+
+## What is never deleted
+- Roots: all refs, and of every worktree its HEAD, own refs (more than git: `refs/bisect`, `refs/worktree`, `refs/rewritten` of the other ones too), reflogs, index entries,
+  cached trees and entries kept for undoing a resolution. A root that can't be read, or something reachable that is missing, stops the command before it deletes anything.
+  Only ids in reflogs may be gone. As in git, `ORIG_HEAD`, `MERGE_HEAD`, `FETCH_HEAD` and their like are not roots.
+- With a limit, everything younger stays, and what it leads to.
+- `prune` lists the candidates first and reads the roots afterwards; before deleting it reads them again, and looks at the time of each file again.
+- `repack` lists the old packs first. The new pack is flushed to the disk and has its index before an old one goes; before that the roots are read again, and if one leads to
+  something that only an old pack has, the call fails and everything stays. Packs with `.keep` (also one that comes meanwhile) stay. The index of a pack goes first.
+- A small gap remains between the last look and the deletion, as in git: `prune --expire=now`, `gc --prune=now` and `repack -a -d` can hurt a writer that is about to
+  use garbage again. The default `gc` moves garbage to a cruft pack and keeps it for two weeks, which is safe with writers at work.
+- `gc.pid` is git's lock; whether its owner lives is read from /proc.
+
+## Differences from git 2.43
+- Deltas are chosen anew by bgit.pack, so packs have the same objects as git's and other bytes. Files that have only one right form (multi-pack-index, commit-graph, packed-refs,
+  info/refs, reflogs, `.rev`, `.mtimes`) are the same.
+- No bitmaps: a bare repository gets none (git writes one with `-a`), `-b` is unsupported. Also unsupported, with a message: partial clones, `--filter`, `--max-pack-size`,
+  `--max-cruft-size`, `--window-memory`, `--write-midx`, `--stale-fix`, `reflog expire -v`, `gc.recentObjectsHook`, `--strict` for unpack-objects, the pre-auto-gc hook.
+- `gc --auto` works in the foreground. No other command of bgit starts it by itself.
+- Old entries of the reflog are matched to `gc.<pattern>.*` as in git: the first section that fits decides alone.
+- `multi-pack-index repack` makes no pack without objects (git does if the chosen packs have none that count); with packs of the same age the one with the smaller name counts (git: the one
+  that the folder lists first). As in git, what an older file says about its packs stays, but any new pack wins over it.
+
+`python3 -I gc/test.py [--quick] [random|midx|unpack|cases|kill|race]`: the same command by git and bgit on two copies, compared file by file; kills at random moments; writers
+(git and bgit) at work in linked worktrees while everything is packed and pruned.
+
+## for core
+`work/pack/core-odb.patch` (the whole file is beside it, in work/pack/core/) does three things:
+- `Odb.find` uses a multi-pack-index if a folder with three or more packs has a sound one, then the packs that it does not cover, then loose files, then all packs.
+- A miss looks for packs that came after the store was opened, if the folder changed. Without that, a long command fails with "object ... not found" when a `gc` moves
+  loose objects into a pack behind its back (nothing is lost; seen about once in 100 commits in the `race` test).
+- `Odb.open` passes over a pack whose index goes while it is being opened.
+
+## for write
+`Store.write` fails with ENOENT if a `gc` removes the empty folder between `make_dirs` and the creation of the file, twice in a row (git has the same gap).

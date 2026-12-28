@@ -1,0 +1,290 @@
+/// A repository on which merges are carried out: index, files, refs and git's state files.
+namespace bgit.merge
+
+/// What a command has to tell: text for the output, text for errors and progress, a commit to be summed up as `git commit` does
+/// (`dated`: with its date; `branch` is the full ref HEAD was on), the changes between two commits as statistics, the
+/// long form of `git status`, or a commit as `git show --stat --summary` has it.
+pub enum Line { Out { d: Vec<u8> }, Err { d: Vec<u8> }, Commit { id: [u8; 20], root: bool, dated: bool, branch: Option<Vec<u8>> }, Stat { old: [u8; 20], new: [u8; 20] }, Status, Show { id: [u8; 20] } }
+
+/// Must end in `close`. `log` is what there is to tell so far, `author` signs commits that take nobody else's name.
+pub linear struct Work { pub t: bgit.worktree.Site, pub g: bgit.rev.Store, pub f: bgit.Files, pub w: Writer, pub m: Merger, pub log: Vec<Line>, pub author: Vec<u8> }
+
+/// `level` is for compression. Fails where the configuration asks for something that is not supported.
+pub fn Work.open(move t: bgit.worktree.Site, author: [u8], level: u8) -> Work needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    check_settings(t)?
+    let f = bgit.Files.new()
+    let r = try { (bgit.rev.Store.of(t.repo.clone(), mut f, true)?, TreeOptions.of_repo(t.repo, t.cfg, .None)?) }
+    match move r {
+        .Err(e) => { bgit.Files.close(move f); fail e },
+        .Ok(x) => {
+            let y = try Writer.open(t.repo, level)
+            match move y {
+                .Err(e) => { bgit.Files.close(move f); fail e },
+                .Ok(w) => { let m = Merger.new(x.1, t.repo); Work { t, g: x.0, f: move f, w: move w, m, log: [], author: author.to_vec() } },
+            }
+        },
+    }
+}
+pub fn Work.close(move k: Work) -> Vec<Line> {
+    let Work { f, w, log, .. } = move k
+    bgit.Files.close(move f)
+    Writer.close(move w)
+    log
+}
+
+priv fn check_settings(t: bgit.worktree.Site) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let c = t.cfg
+    if c.string(b"core.commentchar")? is .Some(v) { if !v.eq(b"#") { fail bgit.fault("unsupported: core.commentChar") } }
+    for n in [b"i18n.commitencoding".to_vec(), b"i18n.logoutputencoding".to_vec()] {
+        if c.string(n)? is .Some(v) { let l = bgit.config.lower(v); if !l.eq(b"utf-8") && !l.eq(b"utf8") { fail bgit.fault("unsupported: the setting ${bgit.text(n)}") } }
+    }
+}
+/// Fails if one of these hooks would run but the caller gave no `Site.hooks` to run them.
+fn Work.no_hooks(k: Work, names: Vec<str>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if k.t.hooks.is_some() { return }
+    let dir = match k.t.cfg.path(b"core.hookspath")? { .Some(x) => x, .None => bgit.join(k.t.repo.common, "hooks") }
+    for n in names { if bgit.exec_ok(bgit.join(dir, n)) { fail bgit.fault("unsupported: the $n hook") } }
+}
+
+fn Work.out(mut k: Work, s: str) { k.put(false, std.bytes.of_str(s)) }
+fn Work.err(mut k: Work, s: str) { k.put(true, std.bytes.of_str(s)) }
+fn Work.put(mut k: Work, err: bool, move d: Vec<u8>) { if d.len() > 0 { k.log.push(if err { Line.Err { d } } else { Line.Out { d } }) } }
+/// Advice as git prints it.
+fn Work.hint(mut k: Work, s: str) { for l in s.split("\n") { k.err("hint: $l\n") } }
+
+fn Work.path(k: Work, name: str) -> Vec<u8> { bgit.join(k.t.repo.git_dir, name) }
+/// The path as git shows it.
+fn Work.shown(k: Work, name: str) -> str { let p = k.path(name); bgit.text(if bgit.starts(p, 0, b"./") { p[2..p.len()] } else { p[0..p.len()] }) }
+fn Work.has(k: Work, name: str) -> bool needs { std.os.Libc } { bgit.exists(k.path(name)) }
+fn Work.read(k: Work, name: str) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } { bgit.read_optional(k.path(name))? }
+/// A state file without its line end.
+fn Work.word(k: Work, name: str) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = k.read(name)? else { return .None }
+    let n = d.len()
+    while n > 0 && bgit.write.is_space(d[n - 1]) { n -= 1 }
+    .Some(d[0..n].to_vec())
+}
+fn Work.write(k: Work, name: str, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let p = k.path(name)
+    let l = bgit.Lock.take(p)?
+    let r = try l.write(d)
+    if r is .Err(e) { bgit.Lock.rollback(move l); fail e.clone() }
+    bgit.Lock.commit(move l)?
+}
+fn Work.append(k: Work, name: str, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let v = k.read(name)? ?? []
+    v.push_bytes(d)
+    k.write(name, v)?
+}
+fn Work.drop(k: Work, name: str) needs { std.os.Libc } { std.os.unlink_bytes_quiet(k.path(name)) }
+/// Removes a folder of state files.
+fn Work.drop_folder(k: Work, name: str) needs { std.os.Libc } fails { bgit.Fault } {
+    let d = k.path(name)
+    for n in (bgit.list_names(d) catch { _ => return }) {
+        let p = bgit.join(d, n)
+        std.os.unlink_bytes(p) catch { e => fail bgit.fault_io("cannot remove", p, e) }
+    }
+    std.os.rmdir_bytes(d) catch { e => fail bgit.fault_io("cannot remove", d, e) }
+}
+
+fn Work.id(mut k: Work, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } { k.t.refs.id(name)? }
+fn Work.apply(mut k: Work, edits: Vec<bgit.refs.Edit>, note: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.t.who = bgit.refs.committer(k.t.cfg)?
+    k.change(edits, note, false)?
+}
+fn Work.change(mut k: Work, edits: Vec<bgit.refs.Edit>, note: [u8], force: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let r = try k.t.change(edits, note, force, mut k.w.s, k.w.f)
+    k.hear()
+    if r is .Err(e) { fail e.clone() }
+}
+/// Sets a ref of its own such as `CHERRY_PICK_HEAD`.
+fn Work.mark(mut k: Work, name: str, id: [u8; 20]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.apply([bgit.refs.Edit { name: std.bytes.of_str(name), change: .Set { id }, expect: .Any, deref: false }], b"")?
+}
+
+/// A commit as the commands need it.
+struct Item { id: [u8; 20], tree: [u8; 20], parents: Vec<[u8; 20]>, author: Option<Vec<u8>>, message: Vec<u8>, subject: Vec<u8> }
+fn Work.load(mut k: Work, id: [u8; 20]) -> Item needs { std.os.Libc } fails { bgit.Fault } {
+    let c = bgit.write.Commit.parse(k.w.s.read(k.w.f, id, bgit.COMMIT)?)?
+    if c.rec.get(b"encoding") is .Some(e) { let l = bgit.config.lower(e); if !l.eq(b"utf-8") && !l.eq(b"utf8") { fail bgit.fault("unsupported: commit ${bgit.hex(id)} in the encoding ${bgit.text(e)}") } }
+    let message = without_blank_start(c.message())
+    let author: Option<Vec<u8>> = if c.rec.get(b"author") is .Some(a) { .Some(a.to_vec()) } else { .None }
+    let e = std.bytes.find_byte(message, 0, message.len(), '\n')
+    Item { id, tree: c.tree()?, parents: c.parents()?, author, subject: message[0..e].to_vec(), message }
+}
+fn without_blank_start(d: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        for i in at..e { if !bgit.write.is_space(d[i]) { return d[at..d.len()].to_vec() } }
+        at = e + 1
+    }
+    []
+}
+fn Work.tree(mut k: Work, id: Option<[u8; 20]>) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } { match id { .Some(x) => k.load(x)?.tree, .None => bgit.write.EMPTY_TREE } }
+fn Work.short(mut k: Work, id: [u8; 20]) -> str needs { std.os.Libc } fails { bgit.Fault } { k.g.short(k.f, id, .None)? }
+
+/// The files may have changed since the last look.
+fn Work.look_again(mut k: Work) {
+    let old = k.t.w.clone()
+    k.t.w = bgit.write.Worktree.new(old.top, k.t.repo, old.set.clone())
+    k.t.w.stay = old.stay.clone()
+}
+/// The index, brought up to date and saved.
+fn Work.refresh(mut k: Work) -> bgit.write.Index needs { std.os.Libc } fails { bgit.Fault } {
+    k.look_again()
+    let e = bgit.write.Edit.open(k.t.repo.git_dir, k.t.w.set.index_version)?
+    let r = try e.ix.refresh(mut k.t.w, mut k.w.s, k.w.f)
+    if r is .Err(x) { bgit.write.Edit.abort(move e); fail x.clone() }
+    let ix = e.ix.clone()
+    bgit.write.Edit.save(move e, .Some(k.t.w.clone()), k.t.w.set.skip_hash, mut k.w.s, k.w.f)?
+    ix
+}
+/// Paths in which the index differs from `tree`.
+fn Work.staged(mut k: Work, ix: bgit.write.Index, tree: [u8; 20]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let y = if tree == bgit.write.EMPTY_TREE { bgit.write.Index.new(2) } else { bgit.write.read_tree(mut k.w.s, k.w.f, tree, 2)? }
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < ix.entries.len() || j < y.entries.len() {
+        if i < ix.entries.len() && ix.entries[i].ita { i += 1; continue }
+        let c = if i == ix.entries.len() { Ordering.Greater } else if j == y.entries.len() { Ordering.Less } else { std.bytes.cmp(ix.path(ix.entries[i]), y.path(y.entries[j])) }
+        if c == .Greater { out.push(y.path(y.entries[j]).to_vec()); j += 1; continue }
+        let e = ix.entries[i]
+        let path = ix.path(e).to_vec()
+        i += 1
+        if c == .Equal { let q = y.entries[j]; j += 1; if e.stage == 0 && e.mode == q.mode && e.id == q.id { continue } }
+        if out.len() == 0 || !std.bytes.eq(out[out.len() - 1], path) { out.push(path) }
+    }
+    out
+}
+/// Whether files differ from the refreshed index. Submodules do not count, as in git's rebase.
+fn unstaged(ix: bgit.write.Index) -> bool { for e in ix.entries { if e.stage == 0 && e.mode == bgit.write.GITLINK { continue }; if e.stage != 0 || ix.is_stale(e) { return true } }; false }
+
+/// Moves index and files from tree `a` to tree `b`. False, with the reasons told, if something would get lost.
+fn Work.go(mut k: Work, a: Option<[u8; 20]>, b: [u8; 20], cmd: str) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    k.look_again()
+    // A file that the system refuses to write stops it before index and refs change.
+    k.t.strict = true
+    let done = try k.t.update(mut k.w.s, k.w.f, a, .Some(b), .Two)
+    k.t.strict = false
+    for n in std.mem.take(mut k.t.w.notes) { k.err("$n\n") }
+    k.look_again()
+    if done is .Err(_) { if k.t.failed > 0 { return false } }
+    let r = done?
+    match r { .None => true, .Some(x) => { k.stopped(x, cmd); false } }
+}
+/// Takes index and files from one commit to the next, as `git read-tree -m -u`; false after telling what is in the way.
+pub fn Work.follow(mut k: Work, old: [u8; 20], new: [u8; 20]) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } { k.go(.Some(k.tree(.Some(old))?), k.tree(.Some(new))?, "merge")? }
+fn Work.stopped(mut k: Work, x: bgit.worktree.Stopped, cmd: str) {
+    match x {
+        .Unmerged(paths) => { for p in paths { let x = say("error: ").b(p).t(": unmerged\n"); k.put(true, x.v.clone()) } },
+        .Loss(why) => k.err(why.text(cmd)),
+    }
+}
+
+/// Puts the result of a merge into index and files, which are at tree `head`, and tells its messages if `loud`. False if local changes are in the way.
+pub fn Work.land(mut k: Work, r: Merged, head: [u8; 20], loud: bool) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for x in std.mem.take(mut k.m.said) { k.put(x.0, x.1.clone()) }
+    k.look_again()
+    let e = bgit.write.Edit.open(k.t.repo.git_dir, k.t.w.set.index_version)?
+    let v = bgit.attr.Converter.new(k.t.w.set.convert.clone())
+    let x = try k.land_in(mut e.ix, r, head, mut v)
+    k.t.w.notes.append_move(std.mem.take(mut v.notes))
+    bgit.attr.Converter.close(move v)
+    // What filters had to say.
+    for n in std.mem.take(mut k.t.w.notes) { k.err("$n\n") }
+    match x {
+        .Err(y) => { bgit.write.Edit.abort(move e); if y.msg == NOT_WRITTEN { return false }; fail y.clone() },
+        .Ok(.Some(y)) => { bgit.write.Edit.abort(move e); k.stopped(y, "merge"); return false },
+        .Ok(.None) => bgit.write.Edit.save(move e, .Some(k.t.w.clone()), k.t.w.set.skip_hash, mut k.w.s, k.w.f)?,
+    }
+    k.look_again()
+    k.write("AUTO_MERGE", std.bytes.of_str("${bgit.hex(r.tree)}\n"))?
+    if loud { k.put(false, r.report(false)); if r.warning() is .Some(w) { k.err(w) } }
+    true
+}
+const NOT_WRITTEN: str = "some files could not be written"
+priv fn Work.land_in(mut k: Work, mut ix: bgit.write.Index, r: Merged, head: [u8; 20], mut v: bgit.attr.Converter) -> Option<bgit.worktree.Stopped> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let bad = bgit.worktree.unmerged_paths(ix)
+    if bad.len() > 0 { return .Some(.Unmerged { paths: bad }) }
+    if k.t.sparse.is_some() { bgit.worktree.show_present(k.t.w, mut ix) }
+    ix.refresh_with(mut k.t.w, mut k.w.s, k.w.f, mut v)?
+    let p = match bgit.worktree.plan_with(mut k.t.w, mut k.w.s, k.w.f, mut v, ix, .Some(head), .Some(r.tree), .Two, false, k.t.sparse)? { .Err(why) => return .Some(.Loss { why }), .Ok(x) => x.clone() }
+    if k.t.sparse.is_some() {
+        // Conflicts are to be seen, also where a sparse checkout has no files.
+        for c in r.conflicts {
+            let (i, hit) = p.ix.find(c.path, 0)
+            if hit && p.ix.entries[i].skip { p.ix.entries[i].skip = false; if !p.write.any({ q => std.bytes.eq(q, c.path) }) { p.write.push(c.path.clone()) } }
+        }
+    }
+    if bgit.worktree.apply_with(mut p, mut k.t.w, mut k.w.s, k.w.f, mut v, k.t.opt, bgit.attr.Origin {})? > 0 { fail bgit.fault(NOT_WRITTEN) }
+    ix = p.ix
+    let at: u64 = 0
+    while at < r.conflicts.len() {
+        let path = r.conflicts[at].path.clone()
+        let _ = ix.remove(path)
+        while at < r.conflicts.len() && std.bytes.eq(r.conflicts[at].path, path) {
+            let c = r.conflicts[at].clone()
+            let e = bgit.write.Entry.new(c.mode, c.id, bgit.write.NO_STAT)
+            // A conflict may have a file and what is in a folder of the same name in one stage, which `put` does not allow. So each depth gets
+            // stages of its own first.
+            let depth: u64 = 0
+            for x in path { if x == '/' { depth += 1 } }
+            if depth > 80 { fail bgit.fault("unsupported: a conflict more than 80 folders deep") }
+            e.stage = 3 + (depth * 3).to_u8() + c.stage
+            if !(ix.put(path, e, true, true) is .Done) { fail bgit.fault("cannot note the conflict in '${bgit.text(path)}'") }
+            at += 1
+        }
+    }
+    for i in 0..ix.entries.len() { if ix.entries[i].stage > 3 { ix.entries[i].stage = (ix.entries[i].stage - 1) % 3 + 1 } }
+    .None
+}
+
+/// Runs the user's editor on a state file. An editor `:` does nothing, as in git.
+fn Work.edit(mut k: Work, name: str, sequence: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let line: Vec<u8> = []
+    if sequence { line = env("GIT_SEQUENCE_EDITOR"); if line.len() == 0 { line = k.t.cfg.string(b"sequence.editor")? ?? [] } }
+    if line.len() == 0 { line = env("GIT_EDITOR") }
+    if line.len() == 0 { line = k.t.cfg.string(b"core.editor")? ?? [] }
+    let term = env("TERM")
+    let dumb = term.len() == 0 || term.eq(b"dumb")
+    if line.len() == 0 && !dumb { line = env("VISUAL") }
+    if line.len() == 0 { line = env("EDITOR") }
+    if line.len() == 0 { if dumb { fail bgit.fault("Terminal is dumb, but EDITOR unset") }; line = b"vi".to_vec() }
+    if line.eq(b":") { return }
+    let p = bgit.config.absolute(k.path(name))?
+    if !std.bytes.is_valid_utf8(line) || !std.bytes.is_valid_utf8(p) { fail bgit.fault("unsupported: an editor or path that is not UTF-8") }
+    if !run_shell("${bgit.text(line)} \"$$@\"", [bgit.text(line), bgit.text(p)], k.t.w.top)? { fail bgit.fault("There was a problem with the editor '${bgit.text(line)}'.") }
+}
+/// Runs a shell line with the terminal of this process; whether it succeeded.
+priv fn run_shell(line: str, args: Vec<str>, dir: [u8]) -> bool needs { std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push(line.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    if !std.bytes.is_valid_utf8(dir) { fail bgit.fault("unsupported: a program in a worktree whose path is not UTF-8") }
+    cmd.cwd = bgit.text(dir)
+    let o = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let c = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run '$line': ${e.kind}") }
+    let r = std.sys.IoChild.close_exit(move c) catch { e => fail bgit.fault("cannot run '$line': ${e.kind}") }
+    r is .Code(0)
+}
+fn env(name: str) -> Vec<u8> needs { std.sys.Env } { match std.sys.Env.var_bytes(name) { .Some(b) => b.view_of().to_vec(), .None => [] } }
+/// Runs a shell line without input and keeps what it writes, so that it stands at its place among the other messages. False if it fails.
+fn Work.run_program(mut k: Work, line: str) -> bool needs { std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push(line.clone())
+    cmd.args.push(line.clone())
+    if !std.bytes.is_valid_utf8(k.t.w.top) { fail bgit.fault("unsupported: a program in a worktree whose path is not UTF-8") }
+    cmd.cwd = bgit.text(k.t.w.top)
+    let v = std.sys.run_capture_batch([cmd], 1) catch { _ => fail bgit.fault("cannot run '$line'") }
+    let ok = true
+    for r in v {
+        k.put(false, r.stdout.view_of().to_vec())
+        k.put(true, r.stderr.view_of().to_vec())
+        ok = r.status is .Code(0)
+    }
+    ok
+}

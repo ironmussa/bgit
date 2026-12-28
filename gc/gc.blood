@@ -1,0 +1,191 @@
+/// `git gc`: everything that keeps a repository small, in git's order.
+namespace bgit.gc
+
+pub struct GcOptions {
+    /// Only if there are many loose objects or packs.
+    pub auto: bool = false,
+    pub aggressive: bool = false,
+    /// Older unreachable objects go; without it, the configuration decides, or two weeks.
+    pub prune: Option<i64> = .None,
+    /// Delete no unreachable objects at all.
+    pub no_prune: bool = false,
+    /// Unreachable objects go into a pack of their own; without it, `gc.cruftPacks` decides.
+    pub cruft: Option<bool> = .None,
+    /// Leave the largest pack alone.
+    pub keep_largest: bool = false,
+    /// Run even if another process seems to do the same.
+    pub force: bool = false,
+}
+
+/// Whether `gc --auto` has something to do: more loose objects than `gc.auto` (guessed from one folder of 256), or more packs than
+/// `gc.autoPackLimit`. The second tells that it is the packs.
+pub fn needed(repo: bgit.Repo, cfg: bgit.config.Config) -> (bool, bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let most = cfg.int(b"gc.auto")? ?? 6700
+    if most <= 0 { return (false, false) }
+    let objects = bgit.join(repo.common, "objects")
+    let limit = cfg.int(b"gc.autopacklimit")? ?? 50
+    if limit > 0 {
+        let q = Packs.open(objects)?
+        let n: i64 = 0
+        for p in q.list { if !p.keep { n += 1 } }
+        Packs.close(move q)
+        if n > limit { return (true, true) }
+    }
+    let n: i64 = 0
+    for x in (bgit.list_names(bgit.join(objects, "17")) catch { _ => [] }) { if x.len() == 38 { n += 1 } }
+    (n > (most + 255) / 256, false)
+}
+
+priv fn number(d: [u8]) -> u64 { let v: u64 = 0; for c in d { if c < '0' || c > '9' || v > 99999999999 { break }; v = v * 10 + (c - '0').to_u64() }; v }
+/// Takes `gc.pid`, which git respects too; fails with "gc is already running" if a living process has it.
+priv fn enter(common: [u8], force: bool, now: i64) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(common, "gc.pid")
+    let host = trimmed(bgit.read_file(b"/proc/sys/kernel/hostname") catch { _ => b"unknown".to_vec() })
+    let me = bgit.read_link_at(b"/proc/self") catch { _ => b"0".to_vec() }
+    let l = bgit.Lock.take(p)?
+    let r = try {
+        if !force { if bgit.stat(p) is .Some(m) {
+            let d = trimmed(bgit.read_optional(p)? ?? [])
+            let sp = std.bytes.find_byte(d, 0, d.len(), ' ')
+            let there: [u8] = d[std.num.min<u64>(sp + 1, d.len())..d.len()]
+            // Nobody works for half a day, and a process that is gone does not work.
+            let alive = !there.eq(host) || !bgit.exists(b"/proc/self") || bgit.exists(bgit.join(b"/proc", d[0..sp]))
+            if now - m.mtime <= 43200 && number(d[0..sp]) > 0 && alive { fail bgit.fault("gc is already running on machine '${bgit.text(there)}' pid ${bgit.text(d[0..sp])} (use --force if not)") }
+        } }
+        let v = me.clone()
+        v.push(' ')
+        v.push_bytes(host)
+        l.write(v)?
+    }
+    if r is .Err(e) { let x = e.clone(); bgit.Lock.rollback(move l); fail x }
+    bgit.Lock.commit(move l)?
+    p
+}
+priv fn trimmed(d: [u8]) -> Vec<u8> { let n = d.len(); while n > 0 && (d[n - 1] == '\n' || d[n - 1] == ' ') { n -= 1 }; d[0..n].to_vec() }
+
+/// What was done, and what git would warn of.
+pub struct Cleaned { pub done: bool, pub notes: Vec<str> }
+
+/// Runs everything but `worktree prune`, which `before_graph` stands for: the caller does that.
+pub fn gc(repo: bgit.Repo, cfg: bgit.config.Config, o: GcOptions, now: i64) -> Cleaned needs { std.os.Libc, std.sys.Threads, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let out = Cleaned { done: false, notes: [] }
+    let objects = bgit.join(repo.common, "objects")
+    // All settings are read before anything changes.
+    let limit: i64 = if o.no_prune { NEVER } else { match o.prune { .Some(x) => x, .None => match cfg.string(b"gc.pruneexpire")? { .Some(v) => expiry(v, now)?, .None => now - 14 * 86400 } } }
+    let pack = pack_options(cfg)?
+    if o.aggressive {
+        pack.reuse_delta = false
+        pack.depth = bounded(cfg, b"gc.aggressivedepth", 50)?
+        pack.window = bounded(cfg, b"gc.aggressivewindow", 250)?
+    }
+    let refs = true
+    if cfg.string(b"gc.packrefs")? is .Some(v) { refs = if v.eq(b"notbare") { repo.workdir.is_some() } else { cfg.bool(b"gc.packrefs")? ?? true } }
+    let graph = (cfg.bool(b"gc.writecommitgraph")? ?? true) && (cfg.bool(b"core.commitgraph")? ?? true)
+    let resolved = days(cfg, b"gc.rerereresolved", 60, now)?
+    let unresolved = days(cfg, b"gc.rerereunresolved", 15, now)?
+    let all = true
+    if o.auto { let (yes, packs) = needed(repo, cfg)?; if !yes { return out }; all = packs }
+    let keep = big_packs(cfg, objects, o)?
+    let pid = enter(repo.common, o.force, now) catch { e => { if o.auto && e.msg.starts_with("gc is already running") { return out }; fail e } }
+    let r = try {
+        if refs { let f = bgit.Files.new(); defer bgit.Files.close(move f); let db = bgit.Odb.open(objects, mut f)?; let c = bgit.Cache.new(6, 16777216); let x = bgit.refs.Refs.open(repo, cfg)?; x.pack_all(true, mut db, f, mut c)? }
+        expire_all(repo, cfg, ExpireOptions {}, now, mut out.notes)?
+        if !precious(cfg)? {
+            let cruft = o.cruft ?? (cfg.bool(b"gc.cruftpacks")? ?? true)
+            let rest: Rest = if limit == NOW { .Drop } else if cruft { Rest.Cruft { limit } } else { Rest.Loosen { limit } }
+            let _ = repack(repo, cfg, RepackOptions { all, rest: if all { rest } else { .Drop }, delete: true, local: true, keep, server_info: cfg.bool(b"repack.updateserverinfo")? ?? true, rev: cfg.bool(b"pack.writereverseindex")? ?? true, pack })?
+            if limit != NEVER { let _ = prune(repo, cfg, PruneOptions { limit })? }
+        }
+        rerere(repo.common, resolved, unresolved)
+        if graph { write_graph(repo, cfg)? }
+        if o.auto { if needed(repo, cfg)? == (true, false) { out.notes.push("warning: There are too many unreachable loose objects; run 'git prune' to remove them.") } }
+    }
+    std.os.unlink_bytes_quiet(pid)
+    if r is .Err(e) { fail e.clone() }
+    out.done = true
+    out
+}
+priv fn bounded(cfg: bgit.config.Config, name: [u8], usual: i64) -> u64 fails { bgit.Fault } { std.num.clamp<i64>(cfg.int(name)? ?? usual, 0, 4095).to_u64() }
+priv fn days(cfg: bgit.config.Config, name: [u8], usual: i64, now: i64) -> i64 needs { std.sys.Clock } fails { bgit.Fault } {
+    let .Some(v) = cfg.string(name)? else { return now - usual * 86400 }
+    if bgit.config.parse_int(v) is .Ok(n) { return if n <= 0 && n > 0 - 1 { NOW } else { now - n * 86400 } }
+    expiry(v, now)?
+}
+/// How `repack` and `gc` compress, from the configuration.
+pub fn pack_options(cfg: bgit.config.Config) -> bgit.pack.Options fails { bgit.Fault } {
+    let level = cfg.int(b"pack.compression")? ?? (cfg.int(b"core.compression")? ?? -1)
+    if level < -1 || level > 9 { fail bgit.fault("bad pack compression level $level") }
+    let p = bgit.pack.Options { level: if level < 0 { 6 } else { level.to_u8() } }
+    p.window = bounded(cfg, b"pack.window", 10)?
+    p.depth = bounded(cfg, b"pack.depth", 50)?
+    p.ofs_delta = cfg.bool(b"repack.usedeltabaseoffset")? ?? true
+    let n = cfg.int(b"pack.threads")? ?? 0
+    if n > 0 { p.threads = n.to_u64() }
+    p
+}
+/// The packs that stay because they are large.
+priv fn big_packs(cfg: bgit.config.Config, objects: [u8], o: GcOptions) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let least = cfg.int(b"gc.bigpackthreshold")? ?? 0
+    let v: Vec<Vec<u8>> = []
+    if !o.keep_largest && least <= 0 { return v }
+    let q = Packs.open(objects)?
+    let best: u64 = 0
+    let name: Vec<u8> = []
+    for p in q.list {
+        if p.times.is_some() { continue }
+        let n = with_end(last_name(p.base), ".pack")
+        if o.keep_largest { if p.size > best { best = p.size; name = n } } else if p.size >= least.to_u64() { v.push(n) }
+    }
+    Packs.close(move q)
+    if name.len() > 0 { v.push(name) }
+    v
+}
+
+/// Expires every reflog. One that is locked, or whose ref can't be read, stays as it is and gets a line in `notes`.
+pub fn expire_all(repo: bgit.Repo, cfg: bgit.config.Config, o: ExpireOptions, now: i64, mut notes: Vec<str>) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let db = bgit.Odb.open(bgit.join(repo.common, "objects"), mut f)?
+    let c = bgit.Cache.new(9, 67108864)
+    for x in all_logs(repo.common) {
+        let r = try expire(repo, cfg, x.0, x.1, o, now, mut db, f, mut c)
+        if r is .Err(e) { notes.push("error: reflog of ${bgit.text(x.1)}: ${e.msg}") }
+    }
+}
+
+/// The commit-graph of all refs.
+fn write_graph(repo: bgit.Repo, cfg: bgit.config.Config) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let db = bgit.Odb.open(bgit.join(repo.common, "objects"), mut f)?
+    let c = bgit.Cache.new(6, 16777216)
+    let tips: Vec<[u8; 20]> = []
+    let r = bgit.refs.Refs.open(repo, cfg)?
+    for x in r.list(b"refs/")? {
+        if !(x.state is .Good) { continue }
+        let id = bgit.refs.peel(mut db, f, mut c, x.id)? ?? x.id
+        let .Some(h) = db.find(f, id, 0) else { continue }
+        if db.kind(f, mut c, h)? == bgit.COMMIT { tips.push(id) }
+    }
+    let _ = bgit.graph.write(repo.common, mut db, mut f, tips)?
+}
+
+/// `git rerere gc`: forgets recorded conflicts that were solved, or left alone, long ago.
+fn rerere(common: [u8], resolved: i64, unresolved: i64) needs { std.os.Libc } {
+    let top = bgit.join(common, "rr-cache")
+    for n in (bgit.list_names(top) catch { _ => return }) {
+        if n.len() != 40 { continue }
+        let dir = bgit.join(top, n)
+        for x in (bgit.list_names(dir) catch { _ => continue }) {
+            for w in ["preimage", "postimage"] {
+                if !bgit.starts(x, 0, w) || (x.len() > w.len() && x[w.len()] != '.') { continue }
+                let end = bgit.text(x[w.len()..x.len()])
+                let after = bgit.stat(bgit.join(dir, "postimage$end"))
+                let time = match after { .Some(m) => m.mtime, .None => match bgit.stat(bgit.join(dir, "preimage$end")) { .Some(m) => m.mtime, .None => continue } }
+                if time >= (if after.is_some() { resolved } else { unresolved }) { continue }
+                for y in ["thisimage", "preimage", "postimage"] { std.os.unlink_bytes_quiet(bgit.join(dir, "$y$end")) }
+            }
+        }
+        std.os.rmdir_bytes(dir) catch { _ => {} }
+    }
+}

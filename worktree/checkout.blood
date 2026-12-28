@@ -1,0 +1,217 @@
+/// Writing files of the worktree from the index: folders, links, permissions, line ends.
+namespace bgit.worktree
+
+/// Settings that change what a checkout writes.
+pub struct CheckoutOptions {
+    pub convert: bgit.attr.Options = bgit.attr.Options {}
+    /// Attribute files outside the worktree: of the installation and of the user.
+    pub system: Option<Vec<u8>> = .None
+    pub user: Option<Vec<u8>> = .None
+    pub fold: bool = false
+}
+
+/// What the configuration says about it.
+pub fn CheckoutOptions.of(cfg: bgit.config.Config) -> CheckoutOptions needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = CheckoutOptions { convert: bgit.attr.Options.of(cfg, [])?, fold: cfg.bool(b"core.ignorecase")? ?? false }
+    let off = std.sys.Env.var_bytes("GIT_ATTR_NOSYSTEM")
+    let skip = if off is .Some(x) { bgit.config.parse_bool(x) == .Some(true) } else { false }
+    if !skip { o.system = .Some(b"/etc/gitattributes".to_vec()) }
+    o.user = match cfg.path(b"core.attributesfile")? { .Some(p) => .Some(p), .None => cfg.user_file(b"attributes") }
+    o
+}
+
+priv fn index_of(d: [u8], from: u64, c: u8) -> u64 { std.bytes.find_byte(d, from, d.len(), c) }
+/// The folder of a path, without its slash.
+pub fn folder_of(p: [u8]) -> [u8] from { p } { match std.bytes.rfind_byte(p, '/') { .Some(i) => p[0..i], .None => p[0..0] } }
+priv fn base_name(p: [u8]) -> [u8] from { p } { match std.bytes.rfind_byte(p, '/') { .Some(i) => p[i + 1..p.len()], .None => p[0..p.len()] } }
+
+priv fn load_blob(mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, id: [u8; 20]) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let h = o.need(f, id, 0)?
+    o.load(f, mut c, h, bgit.BLOB, bgit.NOPIN)?
+}
+
+/// The attributes that apply while files are written: those of the index first, then of the worktree, as git reads them then.
+pub struct Rules { opt: CheckoutOptions, top: Vec<u8>, a: bgit.attr.Attributes }
+
+/// `common` is the folder with `info/attributes`.
+pub fn Rules.open(opt: CheckoutOptions, common: [u8], top: [u8]) -> Rules needs { std.os.Libc } { Rules { opt: opt.clone(), top: top.to_vec(), a: bgit.attr.Attributes.new(common, opt.system, opt.user, opt.fold) } }
+/// What has to be done to a file.
+pub fn Rules.of(mut r: Rules, ix: bgit.write.Index, path: [u8], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> bgit.attr.Conv needs { std.os.Libc } fails { bgit.Fault } {
+    while r.a.missing(path) is .Some(p) {
+        let text: Option<Vec<u8>> = .None
+        let (i, hit) = ix.find(p, 0)
+        if hit { if ix.entries[i].mode & bgit.FMT == bgit.REG { let s = load_blob(mut o, f, mut c, ix.entries[i].id)?; text = .Some(c.bytes(s).to_vec()) } } else {
+            let q = bgit.join(r.top, p)
+            if bgit.lstat(q) is .Some(m) { if m.mode & bgit.FMT == bgit.REG { text = bgit.read_optional(q)? } }
+        }
+        r.a.put(p, text)
+    }
+    r.a.conv(path, r.opt.convert.ends)
+}
+/// Opens the folder `dir` below `top`, creating what is missing. A file or link that stands in the way is an error, or goes with `force`.
+priv fn enter(top: std.os.DirFd, dir: [u8], force: bool) -> std.os.DirFd from {} needs { std.os.Libc } fails { bgit.Fault } {
+    let at = top.open_dir_at_nofollow_bytes(b".") catch { e => fail bgit.fault_io("cannot open", dir, e) }
+    let from: u64 = 0
+    while from < dir.len() {
+        let e = index_of(dir, from, '/')
+        let part: [u8] = dir[from..e]
+        from = e + 1
+        let r = try {
+            at.mkdir_at_bytes(part, 0o777) catch { x => if x.code != std.os.EEXIST { fail x } }
+            at.open_dir_at_nofollow_bytes(part) catch { x => {
+                if !force { fail x }
+                at.unlink_at_bytes(part, 0)?
+                at.mkdir_at_bytes(part, 0o777)?
+                at.open_dir_at_nofollow_bytes(part)?
+            } }
+        }
+        std.os.DirFd.close_quiet(move at)
+        match move r { .Ok(d) => at = move d, .Err(x) => fail bgit.fault_io("cannot create folder", dir, x) }
+    }
+    at
+}
+
+/// What the system says, in the words of git.
+priv fn why_not(e: std.os.Errno) -> str {
+    let c = e.code
+    if c == std.os.ENOENT { "No such file or directory" } else if c == std.os.EEXIST { "File exists" } else if c == std.os.ENOTDIR { "Not a directory" } else if c == 13 { "Permission denied" } else if c == 28 { "No space left on device" } else if c == 36 { "File name too long" } else if c == 30 { "Read-only file system" } else { "errno $c" }
+}
+priv fn write_item(dir: std.os.DirFd, path: [u8], mode: u32, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let name = base_name(path)
+    if mode == bgit.LNK {
+        let to = std.bytes.to_str(d) catch { _ => fail bgit.fault("unsupported: the link '${bgit.text(path)}' has a target that is not UTF-8") }
+        let n = std.bytes.to_str(name) catch { _ => fail bgit.fault("unsupported: a link with a name that is not UTF-8: '${bgit.text(path)}'") }
+        std.os.symlinkat(to, dir, n) catch { e => fail bgit.fault("unable to create symlink ${bgit.text(path)}: ${why_not(e)}") }
+        return
+    }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(name, flags, if mode == 0o100755 { 0o777 } else { 0o666 }) catch { e => fail bgit.fault("unable to create file ${bgit.text(path)}: ${why_not(e)}") }
+    let r = try bgit.write_fd(fd, d)
+    std.os.close_quiet(move fd)
+    if r is .Err(_) { fail bgit.fault("unable to write file ${bgit.text(path)}") }
+}
+
+/// Fails, before anything is written, where a file of `ix` cannot be written the way git would; gives the conversion for each of `which`.
+pub fn prepare(ix: bgit.write.Index, which: [u64], mut rules: Rules, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<bgit.attr.Conv> needs { std.os.Libc } fails { bgit.Fault } { prepare_from(ix, ix, which, mut rules, mut o, f, mut c)? }
+/// The same, with the attribute files of another index.
+pub fn prepare_from(ix: bgit.write.Index, attrs: bgit.write.Index, which: [u64], mut rules: Rules, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<bgit.attr.Conv> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<bgit.attr.Conv> = []
+    for i in which {
+        let e = ix.entries[i]
+        if o.find(f, e.id, 0).is_none() && e.mode != bgit.write.GITLINK { fail bgit.fault("unable to read the object ${bgit.hex(e.id)} of '${bgit.text(ix.path(e))}'") }
+        if e.mode == bgit.LNK {
+            let s = load_blob(mut o, f, mut c, e.id)?
+            if !std.bytes.is_valid_utf8(c.bytes(s)) || !std.bytes.is_valid_utf8(ix.path(e)) { fail bgit.fault("unsupported: the link '${bgit.text(ix.path(e))}' has a name or target that is not UTF-8") }
+        }
+        if e.mode & bgit.FMT != bgit.REG { out.push(bgit.attr.Conv { ends: .Keep, ident: false, filter: .None, encoding: [], bad_encoding: false }); continue }
+        let p = ix.path(e).to_vec()
+        out.push(rules.of(attrs, p, mut o, f, mut c)?)
+    }
+    out
+}
+
+/// Writes the entries `which` of `ix`, in rising order, into the folder `top` and notes their stat data. `how` is from `prepare`; `from`
+/// is told to filters.
+/// With `force` what stands at their places goes away, whole folders too; without, it is an error. Like git, goes on after a file that the
+/// system refuses to write: `v.notes` says which, and the result is their number.
+pub fn write_entries(top: [u8], mut ix: bgit.write.Index, which: [u64], how: [bgit.attr.Conv], force: bool, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, mut v: bgit.attr.Converter, from: bgit.attr.Origin) -> u64 needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let failed: u64 = 0
+    let root = std.os.DirFd.open_dir_bytes(top) catch { e => fail bgit.fault_io("cannot open", top, e) }
+    defer std.os.DirFd.close_quiet(move root)
+    let at: u64 = 0
+    while at < which.len() {
+        let dir = folder_of(ix.path(ix.entries[which[at]])).to_vec()
+        let fd = enter(root, dir, force)?
+        defer std.os.DirFd.close_quiet(move fd)
+        while at < which.len() && folder_of(ix.path(ix.entries[which[at]])).eq(dir) {
+            let i = which[at]
+            let e = ix.entries[i]
+            let path = ix.path(e).to_vec()
+            let full = bgit.join(top, path)
+            let there: Option<bgit.Meta> = if force { bgit.lstat(full) } else { .None }
+            if e.mode == bgit.write.GITLINK {
+                // The place of a submodule is an empty folder; one that is there stays as it is.
+                let is_dir = if there is .Some(m) { m.mode & bgit.FMT == bgit.DIR } else { false }
+                if there.is_some() && !is_dir { std.os.unlink_bytes(full) catch { x => fail bgit.fault_io("cannot remove", path, x) } }
+                if !is_dir { fd.mkdir_at_bytes(base_name(path), 0o777) catch { x => fail bgit.fault_io("cannot create folder", path, x) } }
+            } else {
+                let s = load_blob(mut o, f, mut c, e.id)?
+                // Before the old file goes, in case a filter fails.
+                let other: Option<Vec<u8>> = if how[at].none() { .None } else {
+                    let about = from.clone()
+                    about.blob = .Some(e.id)
+                    .Some(v.to_worktree(how[at], path, c.bytes(s).to_vec(), about)?)
+                }
+                if there is .Some(m) {
+                    if m.mode & bgit.FMT == bgit.DIR { fd.borrow_dir().remove_tree_at_bytes(base_name(path)) catch { x => fail bgit.fault_io("cannot remove", path, x) } }
+                    else { std.os.unlink_bytes(full) catch { x => fail bgit.fault_io("cannot remove", path, x) } }
+                }
+                let done = if other is .Some(d) { try write_item(fd, path, e.mode, d) } else { try write_item(fd, path, e.mode, c.bytes(s)) }
+                if done is .Err(x) {
+                    if x.msg.starts_with("unsupported:") { fail x.clone() }
+                    v.notes.push("error: ${x.msg}")
+                    failed += 1
+                    ix.entries[i].st = bgit.write.NO_STAT
+                    ix.entries[i].fresh = false
+                    at += 1
+                    continue
+                }
+            }
+            let .Some(seen) = bgit.write.look(full)? else { fail bgit.fault("'${bgit.text(path)}' disappeared") }
+            ix.entries[i].st = seen.st
+            ix.entries[i].fresh = true
+            at += 1
+        }
+    }
+    failed
+}
+
+/// Writes the files of `tree` into the folder `top`, which must hold nothing but `.git`, and the index into `git_dir`.
+/// All paths and attributes are checked before the first file is written. Gives warnings and errors about conversions.
+pub fn checkout(git_dir: [u8], top: [u8], tree: [u8; 20], mut o: bgit.Odb, f: bgit.Files, opt: CheckoutOptions, from: bgit.attr.Origin) -> Vec<str> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let c = bgit.Cache.new(10, 67108864)
+    let ix = bgit.write.Index.new(2)
+    list_tree(mut o, f, mut c, tree, b"", 0, mut ix)?
+    let all: Vec<u64> = []
+    for i in 0..ix.entries.len() { all.push(i) }
+    let rules = Rules.open(opt, git_dir, top)
+    let ends = prepare(ix, all, mut rules, mut o, f, mut c)?
+    let how = opt.convert.clone()
+    how.top = top.to_vec()
+    let v = bgit.attr.Converter.new(how)
+    let r = try write_entries(top, mut ix, all, ends, false, mut o, f, mut c, mut v, from)
+    let notes = std.mem.take(mut v.notes)
+    bgit.attr.Converter.close(move v)
+    if r is .Ok(n) { if n > 0 { fail bgit.fault("unable to checkout working tree\n${std.text.join(notes, "\n")}") } }
+    if r is .Err(e) { let text = ""; for n in notes { text.push("$n\n") }; fail bgit.fault(if text.is_empty() { e.msg.clone() } else { "${e.msg}\n${text[0..text.len() - 1]}" }) }
+    let bytes = ix.write(false)?
+    let l = bgit.Lock.take(bgit.join(git_dir, "index"))?
+    let done = try l.write(bytes)
+    if done is .Err(e) { bgit.Lock.rollback(move l); fail e.clone() }
+    bgit.Lock.commit(move l)?
+    notes
+}
+
+/// Lists a tree in an empty index. Every path passes git's `verify_path`, so nothing can land in `.git` or outside of the worktree;
+/// and none is given twice or as both a file and a folder.
+priv fn list_tree(mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, tree: [u8; 20], base: [u8], depth: u64, mut out: bgit.write.Index) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 2048 { fail bgit.fault("folders nested too deep") }
+    let h = o.need(f, tree, 0)?
+    let s = o.load(f, mut c, h, bgit.TREE, bgit.NOPIN)?
+    let d = c.bytes(s).to_vec()
+    for e in bgit.write.parse_tree(d)? {
+        let path = base.to_vec()
+        if path.len() > 0 { path.push('/') }
+        path.push_bytes(e.name)
+        let shown = bgit.text(path)
+        let kind = e.mode & bgit.FMT
+        if index_of(e.name, 0, '/') < e.name.len() || !bgit.write.path_ok(path, e.mode) { fail bgit.fault("invalid path '$shown'") }
+        if kind == bgit.DIR { list_tree(mut o, f, mut c, e.id, path, depth + 1, mut out)?; continue }
+        if kind != bgit.REG && kind != bgit.LNK && kind != bgit.write.GITLINK { fail bgit.fault("bad mode of '$shown'") }
+        let n = out.entries.len()
+        if n > 0 && !(std.bytes.cmp(out.path(out.entries[n - 1]), path) is .Less) { fail bgit.fault("bad tree: '$shown' is out of order") }
+        let r = out.put(path, bgit.write.Entry.new(bgit.write.tidy_mode(e.mode), e.id, bgit.write.NO_STAT), true, false)
+        if !(r is .Done) { fail bgit.fault("bad tree: '$shown' is both a file and a folder") }
+        if out.entries.len() != n + 1 { fail bgit.fault("bad tree: '$shown' twice") }
+    }
+}

@@ -1,0 +1,98 @@
+/// The tar format as git writes it: ustar, with pax headers for what does not fit.
+namespace bgit.archive
+
+/// `gone` is how much of the archive `take` has given away.
+pub struct Tar { out: std.bytes.Bytes, gone: u64, time: u64, umask: u32 }
+
+priv fn octal(mut h: Vec<u8>, at: u64, width: u64, v: u64) {
+    let x = v
+    for i in 0..width { h[at + width - 1 - i] = '0' + (x & 7).to_u8(); x >>= 3 }
+}
+priv fn put(mut h: Vec<u8>, at: u64, d: [u8]) { for i in 0..d.len() { h[at + i] = d[i] } }
+
+/// `prefix` goes to its own field, for a path that is too long for `name`.
+priv fn header(mut t: Tar, kind: u8, name: [u8], prefix: [u8], link: [u8], mode: u32, size: u64) {
+    let h: Vec<u8> = Vec.filled<u8>(512, 0)
+    put(mut h, 0, name)
+    octal(mut h, 100, 7, (mode & 0o7777).to_u64())
+    octal(mut h, 108, 7, 0)
+    octal(mut h, 116, 7, 0)
+    octal(mut h, 124, 11, size)
+    octal(mut h, 136, 11, t.time)
+    h[156] = kind
+    put(mut h, 157, link)
+    put(mut h, 257, b"ustar\x0000")
+    put(mut h, 265, b"root")
+    put(mut h, 297, b"root")
+    octal(mut h, 329, 7, 0)
+    octal(mut h, 337, 7, 0)
+    put(mut h, 345, prefix)
+    // The checksum counts its own field as spaces.
+    let sum: u64 = 256
+    for x in h { sum += x.to_u64() }
+    octal(mut h, 148, 7, sum)
+    t.out.push_bytes(h)
+}
+priv fn data(mut t: Tar, d: [u8]) {
+    t.out.push_bytes(d)
+    let rest = d.len() % 512
+    if rest > 0 { t.out.push_bytes(Vec.filled<u8>(512 - rest, 0)) }
+}
+/// One pax record: its length, which counts itself, a name and a value.
+priv fn record(mut v: Vec<u8>, key: str, value: [u8]) {
+    let body = key.len() + value.len() + 3
+    let n = body + 1
+    while "$n".len() + body != n { n = "$n".len() + body }
+    v.push_bytes(std.bytes.of_str("$n $key="))
+    v.push_bytes(value)
+    v.push('\n')
+}
+
+pub fn Tar.new(time: u64, umask: u32) -> Tar { Tar { out: std.bytes.Bytes.with_capacity(1048576), gone: 0, time, umask } }
+/// The commit's id, readable for `git get-tar-commit-id`.
+pub fn Tar.comment(mut t: Tar, id: [u8; 20]) {
+    let v: Vec<u8> = []
+    record(mut v, "comment", std.bytes.of_str(bgit.hex(id)))
+    header(mut t, 'g', b"pax_global_header", b"", b"", 0o666, v.len())
+    data(mut t, v)
+}
+/// Where to cut a long path so that its first part fits the prefix field; 0 if nowhere.
+priv fn cut(p: [u8]) -> u64 {
+    let i = p.len()
+    if i > 1 && p[i - 1] == '/' { i -= 1 }
+    i = std.num.min<u64>(i, 155)
+    loop { i -= 1; if i == 0 || p[i] == '/' { return i } }
+}
+/// A folder's path ends in a slash. `d` is the content or, for a link, its target.
+pub fn Tar.entry(mut t: Tar, id: [u8; 20], path: [u8], mode: u32, d: [u8]) fails { bgit.Fault } {
+    let f = mode & bgit.FMT
+    let kind: u8 = if f == bgit.LNK { '2' } else if f == bgit.REG { '0' } else { '5' }
+    let m: u32 = if f == bgit.LNK { mode | 0o777 } else if f == bgit.REG { (mode | (if mode & 0o100 != 0 { 0o777 } else { 0o666 })) & ~t.umask } else { (mode | 0o777) & ~t.umask }
+    if d.len() > 0o77777777777 { fail bgit.fault("unsupported: a file above 8 GiB in an archive") }
+    let more: Vec<u8> = []
+    let hex = bgit.hex(id)
+    let name = path.to_vec()
+    let prefix: Vec<u8> = []
+    if path.len() > 100 {
+        let n = cut(path)
+        let rest = path.len() - n - 1
+        if n > 0 && rest <= 100 { prefix = path[0..n].to_vec(); name = path[n + 1..path.len()].to_vec() } else { name = std.bytes.of_str("$hex.data"); record(mut more, "path", path) }
+    }
+    let link: Vec<u8> = []
+    if kind == '2' { if d.len() > 100 { link = std.bytes.of_str("see $hex.paxheader"); record(mut more, "linkpath", d) } else { link = d.to_vec() } }
+    if more.len() > 0 { header(mut t, 'x', std.bytes.of_str("$hex.paxheader"), b"", b"", 0o666, more.len()); data(mut t, more) }
+    header(mut t, kind, name, prefix, link, m, if kind == '0' { d.len() } else { 0 })
+    if kind == '0' { data(mut t, d) }
+}
+pub fn Tar.take(mut t: Tar, least: u64) -> Option<std.bytes.Bytes> {
+    if t.out.len() < least || t.out.is_empty() { return .None }
+    t.gone += t.out.len()
+    .Some(std.mem.replace(mut t.out, std.bytes.Bytes.new()))
+}
+/// Two empty records, and then up to a multiple of twenty.
+pub fn Tar.finish(move t: Tar) -> std.bytes.Bytes {
+    let Tar { out, gone, .. } = move t
+    let n = (gone + out.len()) / 512
+    out.push_bytes(Vec.filled<u8>(((n + 2 + 19) / 20 * 20 - n) * 512, 0))
+    out
+}

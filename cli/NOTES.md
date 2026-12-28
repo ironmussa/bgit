@@ -1,0 +1,55 @@
+# bgit.cli
+
+The program `bin/bgit`. `opts` parses command lines, `place` finds the repository, its settings, paths and identities, `main` chooses the command;
+`work` (worktree and index), `files` (ls-files, check-ignore, check-attr, clean), `objects` (objects and packs), `names` (refs, reflogs), `settings` (config), `stage` (add, rm), `mv`, `revparse`, `grep`, `difftree` (diff-tree, whatchanged), `index_tools` (checkout-index, merge-index, merge-one-file), `trailers`, `blame` (blame, annotate), `small` (version, var, stripspace, column,
+name-rev, patch-id, hook, show-index, get-tar-commit-id, for-each-repo, maintenance), `history` (rev-list, merge-base, describe, diff), `log`, `shortlog`, `cat` (ls-tree, cat-file), `people` (check-mailmap), `sign` (verify-commit, verify-tag), `net` (clone, fetch, ls-remote).
+Output and exit codes are git's: 128 for errors, 129 for wrong usage, 1 where git says 1. Texts of errors on stderr are not git's.
+What an option, a setting or a hook would change and this can't do ends with "unsupported:" and changes nothing. `-c` reaches every package through
+`GIT_CONFIG_PARAMETERS` in a layer over the environment; there is no `chdir`, so `-C` is a prefix of all paths (`Cx.path`).
+GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx` and leave the environment, so that hooks, transports and submodules don't take them for theirs; `Cx.repo` and
+`Place.open` are the only places that turn them, `core.worktree`, `core.bare` and GIT_CEILING_DIRECTORIES into a repository. Who makes a `Cx` for the same repository has to pass them on.
+
+## Only part of the command
+- `status`: needs `--porcelain` or `--short`; refuses when an added and a deleted file could be a rename (`--no-renames` works), and paths.
+- `log`, `show`, `shortlog`: what is refused is in history/NOTES.md. `rev-list` with paths, dates, people or words has no `--objects`.
+- `cat-file`: no `--textconv`, `--follow-symlinks`, `%(objectsize:disk)`, `%(deltabase)`. `ls-tree`, `check-mailmap`: complete.
+- `ls-files`: no `--debug`, `--with-tree`, `--resolve-undo`, `--recurse-submodules`, `-f`. `clean`: no `-i`. `check-ignore`, `check-attr`: complete.
+  `clean` tells the files of a folder that stays in sorted order; git in the order of the file system.
+- `hash-object`: no `--literally`. Filters run and line ends are converted as in `add`.
+- `blame`, `annotate` (blame.blood): lines and output of git; see blame/NOTES.md. Refused: `-M`, `-C`, `-S`, `--score-debug`, `--ignore-rev` of a commit that lines come from, `--reverse` with `--since`, encodings other than UTF-8, and options of rev-list but for `--since` and `--first-parent`.
+- `diff`, `diff-tree`, `diff-index`, `diff-files`: the options of `look.blood` (white space, words, colours, whole functions, prefixes, `diff.mnemonicPrefix`, `--binary`, text conversion) and several forms at once. `diff --no-index`, also outside of repositories (compare.blood); not for pipes inside folders. External diff programs and
+  settings `diff.*` that would change the output and are not known are refused.
+- `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
+- `add`: no `-p`, `-i`, `-e`, `--ignore-errors`. `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
+- `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no `-R`, no parents behind a commit on standard input.
+- `rev-parse`: no `--parseopt`, `--disambiguate`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
+- `grep`: no `-P`, `-p`, `-W`, `-O`, `--no-index`, `--recurse-submodules`, colours. One thread. `checkout-index`: no `--stage=all`, no absolute `--prefix`. `patch-id`: no binary files.
+- `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
+- `for-each-ref`: fields refname, refname:short, objectname, objectname:short, objecttype, symref, and `*` for the first two objects; sorted by refname.
+- `config`: `--fixed-value` for value patterns; types only when reading. `pack-refs` needs `--all`. `reflog`: show and exists. `verify-pack`: no `-v`.
+- `index-pack`: no `--stdin`. `read-tree`: one tree. `tag -l`: names only.
+
+## Differences
+- `remote remove` also takes `branch.<name>.merge` away if it has several values; git warns and leaves them. `remote rename` and `remove` write the configuration once, after the refs.
+- `commit` with nothing to commit prints that one line, not the status. Its summary has no "rewrite" lines (git breaks files that changed almost completely).
+- Pathspecs with all of git's magic work in `add`, `rm`, `ls-files`, `clean` and `check-ignore`. `status` takes none yet; in history those with attributes are refused.
+- `core.quotePath=false` counts in `status`, `diff` and the commands of `files`, not in `log`, which refuses such paths, nor in `--summary`.
+- No identity is guessed from the host name.
+- `core.hooksPath` stops `commit` even if no hook is there. `commit.template` stops it only without a message, as git ignores it otherwise.
+- `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_COMMON_DIR` and the like are refused; `init`, `clone`, `submodule` and submodules that move along also with GIT_DIR. No check of the owner (`safe.directory`). No `gc --auto`.
+- `core.untrackedCache`, `core.fsmonitor`, `core.splitIndex`: the index is written without them. `tag -d` leaves no empty `packed-refs`.
+- `add -N -v` tells all files that are tracked, git only some of them; `rm -n` of a submodule moves nothing, git moves its git dir even then. `mv -n` runs no hook. A wrong option of `submodule summary` ends with 129, in git with 1.
+- `grep '^$'`: git also finds an empty line behind the last line end. `interpret-trailers` with `trailer.*.command` and several files: git runs the command on the value of the file before.
+- `GIT_EDITOR` of `var` is `vi` without any setting; git tells what it was built with.
+- fetch, clone and push: see net/NOTES.md. `fetch` prints git's table. Refused: --refmap, --prefetch, --stdin, --negotiation-tip, --negotiate-only, --filter, --refetch, --server-option, -4, -6,
+  --no-show-forced-updates, --write-commit-graph. `-j` and fetch.parallel only change the words of an error. There is no gc and no commit-graph after a fetch.
+  With --dry-run git names a tag twice that only follows; bgit once. Without any remote, `fetch` does nothing, as in git.
+- remote: complete but for remotes in `.git/remotes` and `.git/branches`, and patterns that start with `!`. A rename sets the new names first and then deletes the old ones, where git goes the other
+  way. `remote show` refuses push refspecs that fit nothing.
+- pull: fetch, then our own merge or rebase.
+- Tests: `cli/mv_test.py` (mv, add, rm, sparse, submodules), `cli/where_test.py` (GIT_DIR and the like, rev-parse), `cli/small_test.py` (the small commands, grep, diff-tree), `cli/remote_test.py` (remote, fetch, pull, push with hook and submodules), `cli/blame_test.py` (blame, annotate).
+
+## For others
+- bgit.rev: `describe --long` on a commit whose nearest tag is a tag of a tag: git shows the id of the inner tag, this that of the commit.
+- bgit.refs: `committer` should take author or committer; `date_of` and the author in `place.blood` repeat it.
+- init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, --separate-git-dir, --template with a folder. An invalid name leaves nothing behind; git leaves half a repository. Test: `cli/init_test.py`.

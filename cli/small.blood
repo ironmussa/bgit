@@ -1,0 +1,406 @@
+/// Small commands that scripts use: version, var, stripspace, column, get-tar-commit-id, show-index, name-rev, patch-id, hook, for-each-repo, maintenance.
+namespace bgit.cli
+
+const VERSION: str = "0.1.0"
+/// version [--build-options]
+fn version(mut c: Cx) -> u8 fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--build-options --no-build-options")?
+    o.count(0, 0)?
+    c.line("bgit version $VERSION (works like git 2.43.0)")
+    if o.has("--build-options") { c.line("shell-path: /bin/sh") }
+    0
+}
+
+/// The editor by the rules of git, without a look at whether it exists.
+priv fn editor_name(cfg: bgit.config.Config, sequence: bool) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if sequence {
+        if env("GIT_SEQUENCE_EDITOR").len() > 0 { return .Some(env("GIT_SEQUENCE_EDITOR")) }
+        if cfg.string(b"sequence.editor")? is .Some(x) { return .Some(x) }
+    }
+    if env("GIT_EDITOR").len() > 0 { return .Some(env("GIT_EDITOR")) }
+    if cfg.string(b"core.editor")? is .Some(x) { return .Some(x) }
+    let dumb = env("TERM").len() == 0 || env("TERM").eq(b"dumb")
+    if !dumb && env("VISUAL").len() > 0 { return .Some(env("VISUAL")) }
+    if env("EDITOR").len() > 0 { return .Some(env("EDITOR")) }
+    if dumb { .None } else { .Some(b"vi".to_vec()) }
+}
+priv const VARS: [str; 12] = ["GIT_COMMITTER_IDENT", "GIT_AUTHOR_IDENT", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_DEFAULT_BRANCH", "GIT_SHELL_PATH", "GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", ""]
+/// The values of one of these variables; none if it has none.
+priv fn logical(p: Place, name: str) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let one: Option<Vec<u8>> = match name {
+        "GIT_COMMITTER_IDENT" => .Some(p.person(false)?.line()?),
+        "GIT_AUTHOR_IDENT" => .Some(p.person(true)?.line()?),
+        "GIT_EDITOR" => editor_name(p.cfg, false)?,
+        "GIT_SEQUENCE_EDITOR" => editor_name(p.cfg, true)?,
+        "GIT_PAGER" => .Some(if env("GIT_PAGER").len() > 0 { env("GIT_PAGER") } else { p.cfg.string(b"core.pager")? ?? (if env("PAGER").len() > 0 { env("PAGER") } else { b"pager".to_vec() }) }),
+        "GIT_DEFAULT_BRANCH" => .Some(p.cfg.string(b"init.defaultbranch")? ?? b"master".to_vec()),
+        "GIT_SHELL_PATH" => .Some(b"/bin/sh".to_vec()),
+        "GIT_ATTR_SYSTEM" => if bgit.config.parse_bool(env("GIT_ATTR_NOSYSTEM")) == .Some(true) { .None } else { .Some(b"/etc/gitattributes".to_vec()) },
+        "GIT_ATTR_GLOBAL" => match p.cfg.path(b"core.attributesfile")? { .Some(x) => .Some(x), .None => p.cfg.user_file("attributes") },
+        "GIT_CONFIG_SYSTEM" => if bgit.config.parse_bool(env("GIT_CONFIG_NOSYSTEM")) == .Some(true) { .None } else { .Some(if env("GIT_CONFIG_SYSTEM").len() > 0 { env("GIT_CONFIG_SYSTEM") } else { b"/etc/gitconfig".to_vec() }) },
+        _ => {
+            if env("GIT_CONFIG_GLOBAL").len() > 0 { return [env("GIT_CONFIG_GLOBAL")] }
+            let v: Vec<Vec<u8>> = []
+            let (home, x) = (env("HOME"), env("XDG_CONFIG_HOME"))
+            if x.len() > 0 { v.push(bgit.join(x, "git/config")) } else if home.len() > 0 { v.push(bgit.join(home, ".config/git/config")) }
+            if home.len() > 0 { v.push(bgit.join(home, ".gitconfig")) }
+            return v
+        },
+    }
+    match one { .Some(x) => [x.clone()], .None => [] }
+}
+/// var (-l | VARIABLE)
+fn var(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-l")?
+    if o.words.len() + (if o.has("-l") { 1u64 } else { 0u64 }) != 1 { fail bad_usage("var (-l | VARIABLE)") }
+    let p = match (try Place.open(c)) { .Ok(x) => x.clone(), .Err(_) => Place { repo: bgit.Repo { git_dir: [], common: [], workdir: .None }, cfg: bgit.config.Config.load_global()?, prefix: [] } }
+    if !o.has("-l") {
+        let name = t(o.words[0])
+        if !VARS.any({ x => x == name }) || name.len() == 0 { fail bad_usage("var (-l | VARIABLE)") }
+        let v = logical(p, name)?
+        for x in v { c.out.push_bytes(x); c.out.push_byte('\n') }
+        return if v.len() > 0 { 0 } else { 1 }
+    }
+    for x in p.cfg.vars { c.out.push_bytes(x.name); if x.value is .Some(v) { c.out.push_byte('='); c.out.push_bytes(v) }; c.out.push_byte('\n') }
+    for n in VARS {
+        if n.len() == 0 { continue }
+        for x in (logical(p, n) catch { _ => [] }) { c.out.push_str(n); c.out.push_byte('='); c.out.push_bytes(x); c.out.push_byte('\n') }
+    }
+    0
+}
+
+/// stripspace [-s | -c]
+fn stripspace(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-s|--strip-comments -c|--comment-lines")?
+    o.count(0, 0)?
+    if o.has("-s") && o.has("-c") { fail bad_usage("options '-s' and '-c' cannot be used together") }
+    let mark: Vec<u8> = b"#".to_vec()
+    if o.has("-s") || o.has("-c") {
+        let cfg = match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? }
+        if cfg.string(b"core.commentchar")? is .Some(v) { if v.eq(b"auto") { mark = b"#".to_vec() } else if v.len() != 1 { fail bgit.fault("core.commentChar should only be one ASCII character") } else { mark = v } }
+    }
+    let d = stdin()?
+    if !o.has("-c") { c.out.push_bytes(bgit.write.strip_space(d, if o.has("-s") { .Some(mark[0]) } else { .None })); return 0 }
+    for l in lines_of(d, '\n') { c.out.push_bytes(mark); if l.len() > 0 { if l[0] != '\t' { c.out.push_byte(' ') }; c.out.push_bytes(l) }; c.out.push_byte('\n') }
+    0
+}
+
+/// column [--command=NAME] [--[raw-]mode=MODE] [--width=N] [--indent=TEXT] [--nl=TEXT] [--padding=N]
+fn column(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--command: --mode? --raw-mode: --width: --indent: --nl: --padding:")?
+    o.count(0, 0)?
+    if o.got.len() > 0 { if o.has("--command") && o.got[0].0 != "--command" { fail bgit.fault("--command must be the first argument") } }
+    // Whether columns are made at all, by rows, and of their own widths each.
+    let (on, given, plain, rows, dense): (Option<bool>, bool, bool, bool, bool) = (.None, false, false, false, false)
+    let modes: Vec<Vec<u8>> = []
+    if (try c.repo()) is .Ok(r) { if bgit.config.Config.load(r)?.string(b"column.ui")? is .Some(v) { modes.push(v) } } else { if bgit.config.Config.load_global()?.string(b"column.ui")? is .Some(v) { modes.push(v) } }
+    if o.get("--command") is .Some(k) {
+        let cfg = match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? }
+        let own = b"column.".to_vec()
+        own.push_bytes(k)
+        if cfg.string(own)? is .Some(v) { modes.push(v) }
+    }
+    let from_config = modes.len()
+    for x in o.all("--mode") { modes.push(if x.len() == 0 { b"always".to_vec() } else { x.clone() }) }
+    for i in 0..modes.len() {
+        let m = modes[i]
+        let (said, layout) = (false, false)
+        for a in lines_of(m, ',') { for w in lines_of(a, ' ') {
+            match t(w) {
+                "" => {}, "always" => { on = .Some(true); said = true }, "never" => { on = .Some(false); said = true }, "auto" => { on = .Some(std.sys.Stdio.is_tty(1)); said = true },
+                "column" => { layout = true; plain = false; rows = false }, "row" => { layout = true; plain = false; rows = true }, "plain" => { layout = true; plain = true },
+                "dense" => dense = true, "nodense" => dense = false, _ => { let why = "unsupported option '${t(w)}'"; fail if i < from_config { bgit.fault(why) } else { bad_usage(why) } },
+            }
+        } }
+        if layout && !said { on = .Some(true) }
+        given = true
+    }
+    if o.number("--raw-mode")? is .Some(n) { on = .Some(n & 0x60 != 0 || n & 16 != 0); rows = n & 15 == 1; plain = n & 15 == 0 && false; dense = n & 128 != 0 }
+    let _ = given
+    let width = o.number("--width")? ?? ((bgit.write.decimal(env("COLUMNS")) ?? 80) - 1)
+    let pad = o.number("--padding")? ?? 1
+    let (indent, end) = (o.get("--indent") ?? [], o.get("--nl") ?? b"\n".to_vec())
+    let items = lines_of(stdin()?, '\n')
+    if !(on ?? false) { for x in items { c.out.push_bytes(x); c.out.push_byte('\n') }; return 0 }
+    if plain { for x in items { c.out.push_bytes(indent); c.out.push_bytes(x); c.out.push_bytes(end) }; return 0 }
+    if items.len() == 0 { return 0 }
+    let wide = [bgit.pretty.columns(x).to_u64() for x in items]
+    let cell: u64 = 0
+    for w in wide { cell = std.num.max<u64>(cell, w) }
+    cell += pad
+    let room = if width > indent.len() { width - indent.len() } else { 0 }
+    let columns = std.num.max<u64>(room / cell, 1)
+    let count = items.len()
+    let lines = (count + columns - 1) / columns
+    let sizes: Vec<u64> = [cell for _ in 0..columns]
+    if dense {
+        // As few lines as fit when each column is as wide as it needs.
+        while lines > 1 {
+            let less = lines - 1
+            let many = (count + less - 1) / less
+            let s: Vec<u64> = [0 for _ in 0..many]
+            for i in 0..count { let k = if rows { i % many } else { i / less }; s[k] = std.num.max<u64>(s[k], wide[i] + pad) }
+            let sum: u64 = 0
+            for x in s { sum += x }
+            if sum > room { break }
+            lines = less
+            columns = many
+            sizes = s
+        }
+        if columns == std.num.max<u64>(room / cell, 1) { let s: Vec<u64> = [0 for _ in 0..columns]; for i in 0..count { let k = if rows { i % columns } else { i / lines }; if k < columns { s[k] = std.num.max<u64>(s[k], wide[i] + pad) } }; sizes = s }
+    }
+    for y in 0..lines {
+        c.out.push_bytes(indent)
+        for x in 0..columns {
+            let i = if rows { y * columns + x } else { x * lines + y }
+            if i >= count { break }
+            c.out.push_bytes(items[i])
+            let next = if rows { i + 1 } else { i + lines }
+            if x + 1 < columns && next < count { for _ in wide[i]..sizes[x] { c.out.push_byte(' ') } }
+        }
+        c.out.push_bytes(end)
+    }
+    0
+}
+
+/// get-tar-commit-id < ARCHIVE: the commit that `git archive` has noted in the first header.
+fn get_tar_commit_id(mut c: Cx) -> u8 needs { std.sys.Stdio } fails { bgit.Fault } {
+    Opts.parse(c.args, "")?.count(0, 0)?
+    let d = std.bytes.Bytes.new()
+    while d.len() < 1024 { if (std.sys.Stdio.read_in(mut d) catch { _ => fail bgit.fault("get-tar-commit-id: read error") }) == 0 { break } }
+    if d.len() < 1024 { fail bgit.fault("get-tar-commit-id: EOF before reading tar header") }
+    let v = d.view_of()
+    if v[156] != 'g' || !bgit.starts(v, 512, b"52 comment=") { return 1 }
+    c.line(t(v[523..563]))
+    0
+}
+
+/// show-index [--object-format=sha1] < INDEX: what an index of a pack holds.
+fn show_index(mut c: Cx) -> u8 needs { std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--object-format:")?
+    if o.get("--object-format") is .Some(x) { if !x.eq(b"sha1") { fail unsupported("the object format ${t(x)}") } }
+    let d = stdin()?
+    if d.len() < 1064 { fail bgit.fault("unable to read header") }
+    let second = bgit.be32(d, 0) == 0xff744f63
+    if second && bgit.be32(d, 4) != 2 { fail bgit.fault("unknown index version") }
+    let base: u64 = if second { 8 } else { 0 }
+    let n = bgit.be32(d, base + 255 * 4)
+    let at = base + 1024
+    let size = if second { 28 } else { 24 }
+    if at + n * size > d.len() { fail bgit.fault("unable to read the index: it is cut off") }
+    for i in 0..n {
+        if !second { let e = at + i * 24; c.line("${bgit.be32(d, e)} ${bgit.hex(d[e + 4..e + 24])}"); continue }
+        let place = bgit.be32(d, at + n * 24 + i * 4)
+        if place & 0x80000000 != 0 { let k = at + n * 28 + (place & 0x7fffffff) * 8; if k + 8 > d.len() { fail bgit.fault("inconsistent 64b offset index") }; place = bgit.be64(d, k) }
+        c.line("$place ${bgit.hex(d[at + i * 20..at + i * 20 + 20])} (${bgit.hex(d[at + n * 20 + i * 4..at + n * 20 + i * 4 + 4])})")
+    }
+    0
+}
+
+/// patch-id [--stable | --unstable | --verbatim] < PATCH: a number for what a patch does, whatever the lines it stands at. Files are taken one by one
+/// and their numbers added up, or with --unstable all go into one.
+fn patch_id(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--stable --unstable --verbatim")?
+    o.count(0, 0)?
+    let cfg = match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? }
+    let exact = cfg.bool(b"patchid.verbatim")? ?? false
+    let apart = exact || (cfg.bool(b"patchid.stable")? ?? false)
+    for g in o.got { if g.0 == "--verbatim" { exact = true; apart = true } else if g.0 == "--stable" { apart = true; exact = false } else { apart = false; exact = false } }
+    let d = stdin()?
+    let commit = b"0000000000000000000000000000000000000000".to_vec()
+    let next: Option<Vec<u8>> = .None
+    let sum: [u8; 20] = [0; 20]
+    let text: Vec<u8> = []
+    let any = false
+    // Lines left of the hunk on both sides; in none, the lines of the head of a file count, too.
+    let (old, new): (u64, u64) = (0, 0)
+    let inside = false
+    let body = false
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        at = std.num.min<u64>(e + 1, d.len())
+        let l = d[from..at]
+        let hunk = old + new > 0
+        if !hunk {
+            let id: Option<Vec<u8>> = if bgit.starts(l, 0, b"commit ") { word_id(l, 7) } else if bgit.starts(l, 0, b"From ") { word_id(l, 5) } else { word_id(l, 0) }
+            if id is .Some(x) {
+                if any { file_done(mut sum, mut text, apart); patch_line(mut c, sum, commit) }
+                sum = [0; 20]
+                text.clear()
+                any = false
+                inside = false
+                commit = x.clone()
+                continue
+            }
+            if bgit.starts(l, 0, b"diff ") { if any && apart { file_done(mut sum, mut text, apart) }; inside = true; any = true; body = false }
+            if !inside { continue }
+            if bgit.starts(l, 0, b"index ") || (l[0] == '\\' && !exact) { continue }
+            if bgit.starts(l, 0, b"Binary files ") || bgit.starts(l, 0, b"GIT binary patch") { fail unsupported("patch-id of a patch with binary files") }
+            if bgit.starts(l, 0, b"@@ -") {
+                let k: u64 = 4
+                let a = span(l, k)
+                old = a.0
+                k = a.1
+                while k < l.len() && l[k] != '+' { k += 1 }
+                new = span(l, std.num.min<u64>(k + 1, l.len())).0
+                body = true
+                continue
+            }
+            // Behind the last hunk of a file comes something else.
+            if l[0] == '\n' || (body && !bgit.starts(l, 0, b"diff ") && l[0] != '\\') { inside = false; continue }
+        } else {
+            if l[0] == '\\' && !exact { continue }
+            if l[0] == '-' || l[0] == ' ' || l[0] == '\n' { if old > 0 { old -= 1 } }
+            if l[0] == '+' || l[0] == ' ' || l[0] == '\n' { if new > 0 { new -= 1 } }
+        }
+        for b in l { if exact || !bgit.write.is_space(b) { text.push(b) } }
+    }
+    let _ = next
+    if any { file_done(mut sum, mut text, apart); patch_line(mut c, sum, commit) }
+    0
+}
+priv fn patch_line(mut c: Cx, sum: [u8; 20], commit: [u8]) { c.line("${bgit.hex(sum)} ${t(commit)}") }
+priv fn file_done(mut sum: [u8; 20], mut text: Vec<u8>, apart: bool) {
+    let _ = apart
+    if text.len() == 0 { return }
+    let none: [u8; 20] = [0; 20]
+    let h = bgit.sha1(text) catch { _ => none }
+    let carry: u32 = 0
+    for i in 0..20 { carry += sum[i].to_u32() + h[i].to_u32(); sum[i] = (carry & 255).to_u8(); carry = carry >> 8 }
+    text.clear()
+}
+/// The number of lines in `12,3` or `12` at `at`, and what comes behind.
+priv fn span(l: [u8], from: u64) -> (u64, u64) {
+    let at = from
+    while at < l.len() && l[at] >= '0' && l[at] <= '9' { at += 1 }
+    if at >= l.len() || l[at] != ',' { return (1, at) }
+    let a = at + 1
+    at = a
+    while at < l.len() && l[at] >= '0' && l[at] <= '9' { at += 1 }
+    (bgit.write.decimal(l[a..at]) ?? 0, at)
+}
+priv fn word_id(l: [u8], at: u64) -> Option<Vec<u8>> {
+    if l.len() < at + 40 { return .None }
+    for x in l[at..at + 40] { if !((x >= '0' && x <= '9') || (x >= 'a' && x <= 'f')) { return .None } }
+    if l.len() > at + 40 && !bgit.write.is_space(l[at + 40]) { return .None }
+    .Some(l[at..at + 40].to_vec())
+}
+
+/// hook run [--ignore-missing] [--to-stdin=FILE] NAME [-- ARGUMENT...]
+fn hook_command(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if c.args.len() == 0 || !c.args[0].eq(b"run") { fail bad_usage("need a subcommand") }
+    let o = Opts.parse(c.args[1..c.args.len()].to_vec(), "--ignore-missing --no-ignore-missing --to-stdin:")?
+    if o.words.len() == 0 || o.dash == .Some(0) { fail bad_usage("hook run [--ignore-missing] [--to-stdin=FILE] NAME [-- ARGUMENT...]") }
+    if o.words.len() > 1 && o.dash != .Some(1) { fail bad_usage("hook run [--ignore-missing] [--to-stdin=FILE] NAME [-- ARGUMENT...]") }
+    let p = Place.open(c)?
+    let h = p.hooked()?
+    let name = t(o.words[0])
+    if h.find(name).is_none() { c.tell(mut h.notes); if last_of(o, "--ignore-missing", "--no-ignore-missing") { return 0 }; c.err.push_str("error: cannot find a hook named $name\n"); return 1 }
+    let input: Vec<u8> = if o.get("--to-stdin") is .Some(f) { c.file(f)? } else { [] }
+    c.say()?
+    let code = h.run(name, o.words[1..o.words.len()].to_vec(), input, [])?
+    c.tell(mut h.notes)
+    code_of(code)
+}
+
+/// name-rev [--tags] [--refs=PATTERN] [--exclude=PATTERN] [--name-only] [--no-undefined] [--always] (--all | --annotate-stdin | COMMIT...)
+fn name_rev(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--name-only --no-name-only --tags --no-tags --refs: --exclude: --all --annotate-stdin|--stdin --undefined --no-undefined --always --peel-tag")?
+    let whole = o.has("--all")
+    let text = o.has("--annotate-stdin")
+    if (if whole { 1u64 } else { 0u64 }) + (if text { 1u64 } else { 0u64 }) + (if o.words.len() > 0 { 1u64 } else { 0u64 }) > 1 { fail bad_usage("Specify either a list, or --all, not both!") }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let r = p.refs()?
+    let bare = o.has("--name-only")
+    let how = bgit.submodule.NameOptions { tags: last_of(o, "--tags", "--no-tags"), only: o.all("--refs"), without: o.all("--exclude") }
+    let ids: Vec<[u8; 20]> = []
+    let words: Vec<Vec<u8>> = []
+    for w in o.words {
+        let id: Option<[u8; 20]> = (try g.resolve(f, w)).ok()
+        let .Some(x) = id else { c.err.push_str("Could not get sha1 for ${t(w)}. Skipping.\n"); continue }
+        if (try g.kind(f, x)).is_err() { c.err.push_str("Could not get object for ${t(w)}. Skipping.\n"); continue }
+        ids.push(x)
+        words.push(w.clone())
+    }
+    let n = bgit.submodule.Names.read(mut g, f, mut r, how)?
+    let strip = bare && how.tags
+    if text {
+        let d = stdin()?
+        let at: u64 = 0
+        while at < d.len() {
+            let e = at
+            while e < d.len() && ((d[e] >= '0' && d[e] <= '9') || (d[e] >= 'a' && d[e] <= 'f')) { e += 1 }
+            if e == at { c.out.push_byte(d[at]); at += 1; continue }
+            // A word of forty digits that names a commit gets the name behind it.
+            let name: Option<Vec<u8>> = .None
+            if e - at == 40 && (e == d.len() || !((d[e] >= 'g' && d[e] <= 'z') || (d[e] >= 'A' && d[e] <= 'Z'))) { let id = bgit.parse_id(d, at)?; if (try g.kind(f, id)).is_ok() { name = n.of(mut g, f, id)? } }
+            if name is .Some(x) { if !bare { c.out.push_bytes(d[at..e]); c.out.push_str(" (") }; c.out.push_bytes(if strip && bgit.starts(x, 0, b"tags/") { x[5..x.len()].to_vec() } else { x.clone() }); if !bare { c.out.push_byte(')') } } else { c.out.push_bytes(d[at..e]) }
+            at = e
+        }
+        return 0
+    }
+    if whole {
+        // Those that have no name are told, too.
+        let tips: Vec<bgit.rev.Tip> = []
+        for x in r.list(b"refs/")? { if (g.peel(f, x.id, bgit.COMMIT) catch { _ => .None }) is .Some(y) { tips.push(bgit.rev.Tip { id: y, exclude: false, path: .None }) } }
+        let w = g.walk(f, tips, bgit.rev.WalkOptions {})?
+        while w.next(mut g, f)? is .Some(k) { ids.push(g.id_of(k)) }
+        words = [std.bytes.of_str(bgit.hex(x)) for x in ids]
+    }
+    for i in 0..ids.len() {
+        let name = n.of(mut g, f, ids[i])?
+        if !bare { c.out.push_bytes(words[i]); c.out.push_byte(' ') }
+        if name is .Some(x) { c.out.push_bytes(if strip && bgit.starts(x, 0, b"tags/") { x[5..x.len()].to_vec() } else { x.clone() }) }
+        else if !last_of(o, "--no-undefined", "--undefined") { c.out.push_str("undefined") } else if o.has("--always") { c.out.push_str(g.short(f, ids[i], .None)?) } else { fail bgit.fault("cannot describe '${bgit.hex(ids[i])}'") }
+        c.out.push_byte('\n')
+    }
+    0
+}
+
+/// for-each-repo --config=NAME [--] ARGUMENT...: runs one of our commands in each repository that a setting lists.
+fn for_each_repo(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let i: u64 = 0
+    let name: Vec<u8> = []
+    while i < c.args.len() {
+        let x: [u8] = c.args[i]
+        if bgit.starts(x, 0, b"--config=") { name = x[9..x.len()].to_vec() } else if x.eq(b"--config") && i + 1 < c.args.len() { i += 1; name = c.args[i].clone() } else if x.eq(b"--") { i += 1; break } else if x.len() > 0 && x[0] == '-' { fail bad_usage("unknown option: ${t(x)}") } else { break }
+        i += 1
+    }
+    if name.len() == 0 { fail bgit.fault("missing --config=<config>") }
+    let cfg = match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? }
+    let .Some(me) = bgit.config.link_target(b"/proc/self/exe")? else { fail bgit.fault("cannot find out where this program is") }
+    for v in cfg.all(bgit.config.canonical(name)?) {
+        let dir = v.string()?
+        let words: Vec<Vec<u8>> = [b"-C".to_vec(), dir]
+        for x in c.args[i..c.args.len()] { words.push(x.clone()) }
+        c.say()?
+        let code = bgit.hooks.shell(bgit.net.shell_quote(me), words, c.dir, [])?
+        if code != 0 { return code_of(code) }
+    }
+    0
+}
+
+/// maintenance run [--auto] [--quiet] [--task=(gc|pack-refs|commit-graph|incremental-repack|loose-objects)]...: `gc` unless a task is named.
+fn maintenance(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    if c.args.len() == 0 || !["run", "start", "stop", "register", "unregister"].any({ x => x == t(c.args[0]) }) { fail bad_usage("need a subcommand") }
+    if !c.args[0].eq(b"run") { fail unsupported("maintenance ${t(c.args[0])}: nothing is scheduled") }
+    let o = Opts.parse(c.args[1..c.args.len()].to_vec(), "--auto --no-auto --quiet --no-quiet --task: --schedule:")?
+    o.count(0, 0)?
+    refuse(o, ["--schedule"])?
+    let tasks = o.all("--task")
+    for x in tasks { if !["gc", "commit-graph", "prefetch", "loose-objects", "incremental-repack", "pack-refs"].any({ y => y == t(x) }) { c.err.push_str("error: '${t(x)}' is not a valid task\n"); return 129 } }
+    if tasks.len() == 0 { tasks.push(b"gc".to_vec()) }
+    for x in tasks {
+        let auto = last_of(o, "--auto", "--no-auto")
+        if x.eq(b"gc") { let k = c.with(if auto { [b"--auto".to_vec(), b"--quiet".to_vec()] } else { [b"--quiet".to_vec()] }); let code = gc(mut k)?; c.err.push_bytes(k.err); if code != 0 { return code } }
+        else if x.eq(b"pack-refs") && !auto { let k = c.with([b"--all".to_vec(), b"--prune".to_vec()]); let code = pack_refs(mut k)?; if code != 0 { return code } }
+        else if x.eq(b"commit-graph") && !auto { let k = c.with([b"write".to_vec(), b"--reachable".to_vec()]); let code = commit_graph(mut k)?; if code != 0 { return code } }
+        else if !auto { fail unsupported("maintenance task ${t(x)}") }
+    }
+    0
+}

@@ -1,0 +1,359 @@
+/// Commands that read history: log, rev-parse, rev-list, merge-base, describe, diff; and the lines `commit` prints.
+namespace bgit.cli
+
+/// The date as `2005-04-07`, in UTC.
+pub fn day(s: bgit.write.Signature) -> str { let p = bgit.pretty.parts((s.time ?? 0).to_i64()); "${p.year}-${p.mon / 9}${(p.mon + 1) % 10}-${p.day / 10}${p.day % 10}" }
+/// The first paragraph of a message on one line, and where the rest starts.
+fn subject(d: [u8]) -> (Vec<u8>, u64) { let v: Vec<u8> = []; let at = bgit.pretty.subject(mut v, d, " "); (v, at) }
+
+/// `-5` is `-n5`.
+fn numbers(a: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for x in a {
+        if x.len() > 1 && x[0] == '-' && bgit.write.decimal(x[1..x.len()]).is_some() { let y = b"-n".to_vec(); y.push_bytes(x[1..x.len()]); v.push(y) } else { v.push(x.clone()) }
+    }
+    v
+}
+
+const WALK: str = " --topo-order --date-order --first-parent -n|--max-count: --skip: --all --reverse --merges --no-merges"
+
+/// The commits that the options ask for.
+priv fn walked(mut s: bgit.rev.Store, f: bgit.Files, o: Opts, objects: bool) -> (Vec<u32>, bgit.rev.Walk) needs { std.os.Libc } fails { bgit.Fault } {
+    let w = bgit.rev.WalkOptions { first_parent: o.has("--first-parent"), objects }
+    for g in o.got { if g.0 == "--topo-order" { w.order = .Topo } else if g.0 == "--date-order" { w.order = .Date } }
+    let filter = o.has("--merges") || o.has("--no-merges")
+    let skip = o.number("--skip")? ?? 0
+    let max = o.number("-n")?
+    if !filter { w.skip = skip; w.max = max }
+    let tips: Vec<bgit.rev.Tip> = []
+    if o.has("--all") {
+        for r in bgit.rev.refs(s.repo, b"refs/")? { if s.odb.find(f, r.id, 0).is_some() { tips.push(bgit.rev.Tip { id: r.id, exclude: false, path: .None }) } }
+        if s.repo.resolve(b"HEAD")? is .Some(h) { tips.push(bgit.rev.Tip { id: h, exclude: false, path: .None }) }
+    }
+    for x in o.words { for y in (s.expand(f, x) catch { e => if e.msg.starts_with("unknown revision") { fail bgit.fault("ambiguous argument '${t(x)}': unknown revision or path not in the working tree.") } else { fail e } }) { tips.push(y.clone()) } }
+    let walk = s.walk(f, tips, move w)?
+    let v: Vec<u32> = []
+    let left = max ?? std.u64.MAX
+    while v.len() < left || !filter {
+        let .Some(n) = walk.next(mut s, f)? else { break }
+        if filter {
+            let many = s.parents(n).len() > 1
+            if (many && o.has("--no-merges")) || (!many && o.has("--merges")) { continue }
+            if skip > 0 { skip -= 1; continue }
+        }
+        v.push(n)
+    }
+    if o.has("--reverse") { v.reverse() }
+    (v, walk)
+}
+priv fn no_paths(o: Opts) fails { bgit.Fault } { if o.dash is .Some(k) { if k < o.words.len() { fail unsupported("limiting history to paths") } } }
+
+fn flush(mut c: Cx) needs { std.sys.Stdio } fails { bgit.Fault } {
+    if c.held { return }
+    std.sys.Stdio.write_out(c.out) catch { _ => fail bgit.fault("cannot write the output") }
+    c.out.clear()
+}
+
+/// rev-list [OPTIONS] REVISION...
+fn rev_list(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    // What only chooses among all commits goes the short way.
+    let plain = try Opts.parse(numbers(c.args), "--count --parents --objects$WALK")
+    if plain is .Err(_) { return rev_list_chosen(mut c)? }
+    let o = Opts.parse(numbers(c.args), "--count --parents --objects$WALK")?
+    if o.dash.is_some() || o.words.any({ w => bgit.lstat(c.path(w)).is_some() }) { return rev_list_chosen(mut c)? }
+    if o.words.len() == 0 && !o.has("--all") { fail bad_usage("rev-list needs a revision") }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let (list, walk) = walked(mut s, f, o, o.has("--objects"))?
+    let n = list.len()
+    if !o.has("--count") {
+        for x in list {
+            c.out.push_str(bgit.hex(s.id_of(x)))
+            if o.has("--parents") { for q in s.parents(x) { c.out.push_byte(' '); c.out.push_str(bgit.hex(s.id_of(q))) } }
+            c.out.push_byte('\n')
+        }
+    }
+    if o.has("--objects") {
+        for x in walk.objects(mut s, f)? {
+            n += 1
+            if o.has("--count") { continue }
+            c.out.push_str(bgit.hex(x.id))
+            c.out.push_byte(' ')
+            c.out.push_bytes(x.path[0..std.bytes.find_byte(x.path, 0, x.path.len(), '\n')])
+            c.out.push_byte('\n')
+        }
+    }
+    if o.has("--count") { c.line("$n") }
+    0
+}
+
+/// merge-base [-a|--all] A B... | --octopus | --independent | --is-ancestor A B
+fn merge_base(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-a|--all --octopus --independent --is-ancestor")?
+    let one = o.has("--octopus") || o.has("--independent")
+    o.count(if one { 1 } else { 2 }, if o.has("--is-ancestor") { 2 } else { std.u64.MAX })?
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let n: Vec<u32> = []
+    for x in o.words { n.push(s.resolve_commit(f, x) catch { _ => fail bgit.fault("Not a valid object name ${t(x)}") }) }
+    if o.has("--is-ancestor") { return if s.is_ancestor(f, n[0], n[1])? { 0 } else { 1 } }
+    let r = if o.has("--independent") { s.independent(f, n)? } else if o.has("--octopus") { s.octopus_bases(f, n)? } else { s.merge_bases(f, n[0], n[1..n.len()])? }
+    for x in r { c.id_line(s.id_of(x)); if !o.has("-a") && !o.has("--independent") { break } }
+    if r.len() == 0 { 1 } else { 0 }
+}
+
+/// describe [--tags] [--all] [--long] [--abbrev=N] [--exact-match] [--always] [--first-parent] [--candidates=N] [REVISION...]
+fn describe(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--tags --all --long --abbrev: --exact-match --always --first-parent --candidates:")?
+    let d = bgit.rev.DescribeOptions { tags: o.has("--tags"), all: o.has("--all"), long: o.has("--long"), always: o.has("--always"), first_parent: o.has("--first-parent"), abbrev: o.number("--abbrev")? }
+    if o.number("--candidates")? is .Some(n) { d.candidates = n }
+    if o.has("--exact-match") { d.candidates = 0 }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    if o.words.len() == 0 { o.words.push(b"HEAD".to_vec()) }
+    for x in o.words {
+        let id = s.resolve(f, x) catch { _ => fail bgit.fault("Not a valid object name ${t(x)}") }
+        c.out.push_bytes(s.describe(f, id, d)?)
+        c.out.push_byte('\n')
+    }
+    0
+}
+
+// ---- differences ----
+
+priv const FORMS: [str; 9] = ["--raw", "--name-status", "--name-only", "--numstat", "--stat", "--shortstat", "--summary", "-s", "-p"]
+/// Options of `LOOKS` that ask for a patch.
+const IS_PATCH: [str; 2] = ["-U", "--binary"]
+/// The forms of output that are asked for, in the order in which they stand; `usual` if there are none.
+fn forms_of(o: Opts, usual: str) -> Vec<str> fails { bgit.Fault } {
+    let v: Vec<str> = []
+    if o.has("--quiet") || o.has("-q") { return ["-q"] }
+    for k in FORMS {
+        let on = false
+        for g in o.got {
+            if g.0 == k || (k == "-p" && (g.0 == "-U" || g.0 == "--binary" || g.0 == "--patch-with-stat" || g.0 == "--patch-with-raw")) || (k == "--stat" && g.0 == "--patch-with-stat") || (k == "--raw" && g.0 == "--patch-with-raw") { on = true }
+            // Each of these ends an earlier `-s`, which itself puts an end to a patch.
+            if k == "-s" && (g.0 == "-p" || g.0 == "-U") { on = false }
+        }
+        if on { v.push(k.clone()) }
+    }
+    let alone: u64 = 0
+    for k in v { if k == "--name-only" || k == "--name-status" || k == "-s" { alone += 1 } }
+    if alone > 1 { fail bgit.fault("options '--name-only', '--name-status', '--check', and '-s' cannot be used together") }
+    if alone == 1 { for k in v { if k == "--name-only" || k == "--name-status" || k == "-s" { return [k.clone()] } } }
+    if v.len() == 0 { [usual.clone()] } else { v }
+}
+/// Whether a form shows more than names and ids.
+fn looks_inside(forms: Vec<str>) -> bool { forms.any({ k => k == "-p" || k == "--stat" || k == "--numstat" || k == "--shortstat" }) }
+
+/// diff [OPTIONS] A B | diff A..B | diff-tree [-r] [OPTIONS] A B
+fn diff(mut c: Cx, plumbing: bool) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-p|-u|--patch --raw --name-status --name-only --stat --numstat --shortstat --summary --patch-with-stat --patch-with-raw -s|--no-patch -r -t -z -M|--find-renames? -C|--find-copies? --find-copies-harder --no-renames -l: --abbrev? --exit-code --quiet --merge-base$LOOKS")?
+    let p = Place.open(c)?
+    if !plumbing { known_settings(p.cfg)? }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let ends: Vec<[u8; 20]> = []
+    // Two revisions or a range, then paths.
+    let most = o.dash ?? o.words.len()
+    let k: u64 = 0
+    while k < most && ends.len() < 2 {
+        let x = o.words[k]
+        let v: Vec<bgit.rev.Tip> = []
+        let r = try s.expand(f, x)
+        match r {
+            .Ok(y) => v = y.clone(),
+            .Err(e) => { if e.msg.starts_with("unknown revision") { fail bgit.fault("ambiguous argument '${t(x)}': unknown revision or path not in the working tree.") }; fail e.clone() },
+        }
+        let dots = std.bytes.find(x, 0, x.len(), b"...")
+        if v.len() == 1 { ends.push(v[0].id) } else if ends.len() == 0 && dots < x.len() && v.len() >= 2 {
+            // From where both sides parted.
+            if v.len() < 3 { fail bgit.fault("${t(x)}: no merge base") }
+            if v.len() > 3 { c.err.push_str("warning: ${t(x)}: multiple merge bases, using ${bgit.hex(v[2].id)}\n") }
+            ends = [v[2].id, v[0].id]
+        } else if ends.len() == 0 && v.len() == 2 && dots == x.len() { ends = [v[1].id, v[0].id] } else { fail unsupported("'${t(x)}' in diff") }
+        k += 1
+    }
+    let paths = o.words[k..o.words.len()].to_vec()
+    if k < most { if o.dash.is_some() { fail unsupported("more than two revisions in diff") }; for x in paths { if bgit.lstat(c.path(x)).is_none() && !x.any({ y => y == '*' || y == '?' || y == '[' || y == ':' }) { fail bgit.fault("ambiguous argument '${t(x)}': unknown revision or path not in the working tree.") } } }
+    if ends.len() == 2 && o.has("--merge-base") {
+        let (x, y) = (s.peel(f, ends[0], bgit.COMMIT)?, s.peel(f, ends[1], bgit.COMMIT)?)
+        let .Some(one) = x else { fail bgit.fault("--merge-base only works with commits") }
+        let .Some(two) = y else { fail bgit.fault("--merge-base only works with commits") }
+        let bases = s.merge_bases(f, s.commit(f, one)?, [s.commit(f, two)?])?
+        if bases.len() == 0 { fail bgit.fault("no merge base found") }
+        if bases.len() > 1 { fail bgit.fault("multiple merge bases found") }
+        ends[0] = s.id_of(bases[0])
+    }
+    if ends.len() != 2 { fail unsupported("differences with the index or the worktree: give two revisions") }
+    let trees: Vec<[u8; 20]> = []
+    for x in ends { let .Some(q) = s.peel(f, x, bgit.TREE)? else { fail unsupported("differences between other things than trees") }; trees.push(q) }
+    let text = patch_options(p.cfg, o, plumbing)?
+    let renames = false
+    let copies = false
+    if !plumbing {
+        renames = true
+        if p.cfg.var(b"diff.renames") is .Some(v) {
+            let w = bgit.config.lower(v.value ?? b"true".to_vec())
+            if w.eq(b"copies") || w.eq(b"copy") { copies = true } else { renames = v.bool()? }
+        }
+    }
+    let how = bgit.diff.RenameOptions { copies }
+    if p.cfg.int(b"diff.renamelimit")? is .Some(n) { how.limit = std.num.max<i64>(n, 0).to_u64() }
+    let forms = forms_of(o, if plumbing { "--raw" } else { "-p" })?
+    for g in o.got {
+        if g.0 == "-M" || g.0 == "-C" {
+            renames = true
+            if g.0 == "-C" { if how.copies && o.all("-C").len() > 1 { how.harder = true }; how.copies = true }
+            if g.1.len() > 0 { let .Some(n) = bgit.diff.parse_score(g.1) else { fail bad_usage("invalid argument to find-renames") }; how.least = n }
+        }
+        if g.0 == "--find-copies-harder" { renames = true; how.copies = true; how.harder = true }
+        if g.0 == "--no-renames" { renames = false }
+    }
+    if o.number("-l")? is .Some(n) { how.limit = n }
+    let raw = bgit.diff.RawOptions { nul: o.has("-z"), high: text.high }
+    if o.get("--abbrev") is .Some(v) { if v.len() == 0 { fail unsupported("--abbrev without a number") }; text.abbrev = .Some(natural(v)?); raw.abbrev = text.abbrev } else if !plumbing { raw.abbrev = .Some(s.default_abbrev()) }
+    let deep = !plumbing || o.has("-r") || o.has("-t") || looks_inside(forms) || forms[0] == "-q" || forms[0] == "--summary"
+    let topt = bgit.diff.TreeOptions { recursive: deep, show_trees: o.has("-t") }
+    if renames { topt.renames = .Some(move how) }
+    let pairs: Vec<bgit.diff.Pair> = []
+    if paths.len() == 0 { pairs = bgit.diff.trees(mut s, f, .Some(trees[0]), .Some(trees[1]), topt)? } else {
+        let some = bgit.history.Changes.new(bgit.diff.PatchOptions {})
+        some.recursive = deep
+        some.show_trees = o.has("-t")
+        some.renames = topt.renames.clone()
+        some.specs = .Some(p.specs(paths, true)?)
+        pairs = some.between(mut s, f, .Some(trees[0]), trees[1])?
+    }
+    let status = o.has("--exit-code") || o.has("--quiet")
+    show_pairs(mut c, p, mut s, f, pairs, pairs, forms, raw, move text, status, plumbing, Set.new())?
+}
+
+/// Prints the differences `pairs` in all of `forms`, and returns the exit status: 1 for differences if `status` asks for that. `named` are
+/// the same pairs as the forms without content show them. `staged` is whether files of attributes in the index count. `dirty` are submodules with
+/// changes of their own.
+fn show_pairs(mut c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, named: Vec<bgit.diff.Pair>, forms: Vec<str>, raw: bgit.diff.RawOptions, move text: bgit.diff.PatchOptions, status: bool, staged: bool, dirty: Set<Vec<u8>>) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    if pairs.len() == 0 { return 0 }
+    // Where some differences do not count, only the output tells whether there are any.
+    let loose = text.ignore != .Nothing || text.ignore_blank_lines
+    let quiet = forms[0] == "-q" || forms[0] == "-s"
+    let found = !quiet
+    let q: Vec<bgit.diff.Patcher> = []
+    let colors = text.colors.clone()
+    if looks_inside(forms) || (quiet && loose && status) { q.push(any_patcher(p, mut s, f, move text, staged)?) }
+    let n: Vec<Option<bgit.diff.Count>> = []
+    if forms.any({ k => k == "--stat" || k == "--numstat" || k == "--shortstat" }) {
+        n = q[0].counts(mut s, f, pairs)?
+        found = n.any({ x => x.is_some() })
+    }
+    let above = false
+    for form in forms {
+        if form == "--raw" || form == "--name-status" {
+            let how = raw.clone()
+            how.names = form == "--name-status"
+            bgit.diff.raw(s, f, named, how, mut c.out)?
+        } else if form == "--name-only" {
+            for x in named {
+                let name = if x.new.exists() || x.status == 'U' { x.new.path.clone() } else { x.old.path.clone() }
+                if raw.nul { c.out.push_bytes(name); c.out.push_byte(0) } else { bgit.diff.quote_as(mut c.out, b"", name, raw.high); c.out.push_byte('\n') }
+            }
+        } else if form == "--numstat" { bgit.diff.numstat_as(pairs, n, raw.nul, raw.high, mut c.out) } else if form == "--stat" {
+            let o = bgit.diff.StatOptions { colors: colors.clone(), high: raw.high }
+            if bgit.write.decimal(env("COLUMNS")) is .Some(w) { if w > 0 { o.width = w } }
+            bgit.diff.stat(pairs, n, o, mut c.out)
+        } else if form == "--shortstat" { bgit.diff.shortstat(n, mut c.out) } else if form == "--summary" {
+            if !raw.high { for x in pairs { if bgit.diff.needs_quotes_as(x.new.path, true) && !bgit.diff.needs_quotes_as(x.new.path, false) { fail unsupported("core.quotePath=false with --summary of ${t(x.new.path)}") } } }
+            let at = c.out.len()
+            made_and_moved(mut c, pairs)
+            if c.out.len() == at { continue }
+        } else {
+            if form == "-p" && above { c.out.push_byte(if raw.nul { 0 } else { '\n' }) }
+            if q.len() == 0 { continue }
+            for x in pairs {
+                text_of_files(p, mut q[0], mut s, f, x)?
+                let at = c.out.len()
+                if x.new.mode == bgit.write.GITLINK && dirty.contains(x.new.path) { link_patch(mut s, f, mut q[0], x, mut c.out)? } else { q[0].pair(mut s, f, x, mut c.out)? }
+                found = found || c.out.len() > at
+                if quiet { c.out.truncate(at); if found { break } }
+                if c.out.len() > 1048576 { flush(mut c)? }
+            }
+        }
+        above = true
+    }
+    if status && (found || !loose) { 1 } else { 0 }
+}
+
+/// What `git commit` prints about the new commit `id`.
+fn summary(mut c: Cx, p: Place, id: [u8; 20], root: bool, dated: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let names = p.refs()?
+    let at = names.resolve(b"HEAD")?
+    summary_on(mut c, p, id, root, dated, if at.symbolic { .Some(at.name.clone()) } else { .None })?
+}
+/// The same with the ref that HEAD was on at that time.
+fn summary_on(mut c: Cx, p: Place, id: [u8; 20], root: bool, dated: bool, branch: Option<Vec<u8>>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let n = s.commit(f, id)?
+    s.commits.load(mut s.odb, f, n)?
+    let ids: Vec<[u8; 20]> = [s.id_of(q) for q in s.parents(n)]
+    let x = bgit.pretty.Commit.load(mut s, f, id, ids)?
+    let place = if branch is .Some(b) { t(short_ref(s, b)?) } else { "detached HEAD" }
+    c.out.push_str("[$place${if root { " (root-commit)" } else { "" }} ${s.short(f, id, .None)?}] ")
+    c.out.push_bytes(subject(x.message()).0)
+    c.out.push_byte('\n')
+    let a = x.author_line()
+    if bgit.pretty.person_of(a) is .Some(w) {
+        let b = x.committer_line()
+        let same = match bgit.pretty.person_of(b) { .Some(v) => std.bytes.eq(a[w.name.0..w.mail.1], b[v.name.0..v.mail.1]), .None => false }
+        if !same { c.out.push_str(" Author: "); c.out.push_bytes(a[w.name.0..w.name.1]); c.out.push_str(" <"); c.out.push_bytes(a[w.mail.0..w.mail.1]); c.out.push_str(">\n") }
+        if dated { if w.when is .Some(k) { c.line(" Date: ${bgit.pretty.plain_date(bgit.write.decimal(a[k.0..k.1]) ?? 0, w.zone)}") } }
+    }
+    if x.parents.len() > 1 { return }
+    let old: Option<[u8; 20]> = if x.parents.len() == 1 { .Some(x.parents[0]) } else { .None }
+    let pairs = bgit.diff.trees(mut s, f, old, .Some(id), bgit.diff.TreeOptions { renames: .Some(bgit.diff.RenameOptions {}) })?
+    if pairs.len() == 0 { return }
+    let q = any_patcher(p, mut s, f, bgit.diff.PatchOptions {}, true)?
+    bgit.diff.shortstat(q.counts(mut s, f, pairs)?, mut c.out)
+    made_and_moved(mut c, pairs)
+}
+/// The lines of `--summary`: files that came, went, moved or changed their mode.
+fn made_and_moved(mut c: Cx, pairs: Vec<bgit.diff.Pair>) { bgit.history.summary_lines(pairs, mut c.out) }
+/// rev-list with paths, dates, people or words.
+priv fn rev_list_chosen(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(numbers(c.args), "--count --objects --timestamp --left-right --abbrev-commit$TIPS$LIMITS")?
+    if o.has("--objects") { fail unsupported("rev-list --objects with these options or paths") }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let b = tips_and_paths(c, p, mut s, f, o)?
+    if !b.given { fail bad_usage("rev-list needs a revision") }
+    let h = limits(p, o, b)?
+    if o.has("--no-walk") { h.still = true }
+    h.forget = true
+    let sides = o.has("--left-right")
+    let (left, right) = (0u64, 0u64)
+    let w = bgit.history.History.start(mut s, f, b.tips, b.lefts, move h)?
+    while w.next(mut s, f)? is .Some(n) {
+        let mark = w.mark(n)
+        if mark == '<' && sides { left += 1 } else { right += 1 }
+        if o.has("--count") { continue }
+        if o.has("--timestamp") { c.out.push_str("${s.commits.all[n.to_u64()].time} ") }
+        if sides { c.out.push_byte(mark) }
+        let id = s.id_of(n)
+        c.out.push_str(if o.has("--abbrev-commit") { s.short(f, id, digits(p)?)? } else { bgit.hex(id) })
+        if o.has("--parents") { for q in w.parents(s, n) { c.out.push_byte(' '); c.out.push_str(bgit.hex(s.id_of(q))) } }
+        c.out.push_byte('\n')
+        if c.out.len() > 1048576 { flush(mut c)? }
+    }
+    if o.has("--count") { c.line(if sides { "$left\t$right" } else { "$right" }) }
+    0
+}

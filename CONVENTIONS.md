@@ -1,0 +1,46 @@
+# bgit: a Git library in Blood
+
+Port of gitoxide's functions (reference: gix at commit 5fde445) with git 2.43 as the judge of results.
+
+## Layout
+One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder `X/` is package `bgit.X` (namespace `bgit.X`).
+- core: `sys` (Fault, byte paths, be32/be64/hex, files), `hash` (kinds, object_id, sha1, Lanes: 8 at once), `sha` (generated), `delta`,
+  `odb` (Files, Odb, Cache: packs, loose, alternates), `commits` (commit facts, commit-graph, shallow), `repo` (discover, resolve, head_id), `lock` (Lock).
+- A library function never prints and never exits: it returns a value or fails with `bgit.Fault { msg }`. Only `main` prints.
+- Every package has `main` in `main.blood`: a small command line for tests, `usage:` in its doc comment.
+
+## Rules
+- core/ has one owner (the coordinator). Do not edit it. If something is missing, write it in your package in a file `extra.blood` and list it in NOTES.md
+  under "for core"; if something is wrong, say exactly what.
+- Only touch your own folder, and add your package to `members` in workspace.blood (one word; others do the same, so re-read the file just before editing).
+  To check only yours: `blood check bgit.X`. If another package is broken at that moment, wait and retry; never fix it for them.
+- Paths, names and messages are bytes ([u8]), never assumed to be UTF-8. No `unsafe`, no C, no FFI symbols. `ffi: Ffi { symbols: [] }` in package.blood is
+  needed for std.os and is fine.
+- Copy no code between packages. Depend on the package that has it (Dep { name: "bgit", allow_ffi: true }), or list it under "for core".
+- Never special-case a test. What is not supported fails with a clear message that starts with "unsupported:", never with a wrong result.
+- Writers use Lock, write new content fully before renaming, and leave the repository unchanged on error.
+- Damaged input gives a Fault, never a trap or endless loop.
+- Blood 0.0.24: read `skills/blood/SKILL.md` and `docs/guide/{language,ownership,effects,perf}.md` of Blood; copy idioms from core/.
+
+## Tests
+`X/test.py` (Python 3, run as `python3 -I X/test.py [--quick]`): builds the binary to bin/X, makes repositories below
+work/X, compares with git (and gix where noted) byte for byte, exit 0 only if all pass, prints counts. Plus `test` blocks in
+`X/X_tests.blood` for pure functions and property tests of parsers.
+Set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, fixed dates and names for determinism.
+
+## Working in parallel (from round 1)
+- Every function also appears in the program: put it in your own file `cli/<area>.blood` and add only the dispatch and usage lines to `cli/main.blood`. Tests in
+  `X/test.py` run it through `bin/bgit` where that makes sense. Build with your own database and output while others build:
+  `blood build ... --db work/X/db -o bin/X`; only rebuild `bin/bgit` when you need it, to `work/X/bgit`.
+- Another package may be edited only by its owner of the round, except for making an item `pub` or fixing a plain bug: then rerun its suite and say so.
+- Library first: a function takes ids, stores and options and returns values or Faults; the command line only parses and prints.
+- Only two cores are shared by everyone. Test with `--quick` while developing and one full run at the end. Never time things for a claim.
+- Commit only when asked. Nothing is ever pushed or sent to a real server: remotes in tests are folders and local processes under work/X.
+- Hand back: what works, the public API in short, tests with counts, known differences from git, and what core or others should get.
+
+## Licence: the library is to be MIT
+- git is GPL-2.0. Do not open git's source code (`/home/claude/bench/repos/wt` apart from its `Documentation/`, `git.git`, the web, or from memory) and do not copy its tables, comments or structure.
+  What you may use: git's documentation (man pages, `Documentation/`, the format and protocol descriptions), what the program `git` does when you run it, RFCs, and gitoxide
+  (MIT/Apache-2.0, /home/claude/src/gitoxide; name the file you follow in NOTES.md). The repositories above may still be used as data in tests.
+- Whoever compares our code with git's source writes down what is found as behaviour, never as code, and does not write the replacement.
+- Messages that have to be the same as git's are taken from its output.

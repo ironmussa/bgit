@@ -1,0 +1,259 @@
+/// `rev-parse`.
+namespace bgit.cli
+
+priv const LOCAL_ENV: [str; 15] = ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]
+/// What `rev-list` knows, by the beginning of the word.
+priv const FOR_LIST: [str; 40] = ["--all", "--bisect", "--boundary", "--cherry", "--count", "--date-order", "--dense", "--disk-usage", "--first-parent", "--full-history", "--glob=", "--header", "--in-commit-order", "--left-", "--right-", "--max-", "--merges", "--min-", "--missing=", "--no-merges", "--no-max-parents", "--no-min-parents", "--not", "--objects", "--parents", "--pretty", "--format=", "--quiet", "--remove-empty", "--reverse", "--simplify", "--single-worktree", "--skip=", "--sparse", "--stdin", "--topo-order", "--unpacked", "--no-walk", "--date=", "-n"]
+priv fn for_list(x: [u8]) -> bool {
+    if x.len() > 1 && x[1] >= '0' && x[1] <= '9' { return true }
+    FOR_LIST.any({ k => bgit.starts(x, 0, k) })
+}
+
+/// What is printed and how, as the options before a word have set it.
+priv struct Parse {
+    revs: bool = true, others: bool = true, flags: bool = true, words: bool = true, not: bool = false, sq: bool = false
+    symbolic: bool = false, full: bool = false, short_name: bool = false, short: Option<Option<u64>> = .None
+    verify: bool = false, quiet: bool = false, but: Vec<Vec<u8>> = [], from: Vec<u8> = [], given: Option<Vec<u8>> = .None, count: u64 = 0, held: std.bytes.Bytes
+}
+priv fn Parse.put(q: Parse, mut c: Cx, d: [u8]) { if q.sq { shell_word(mut c.out, d); c.out.push_byte(' ') } else { c.out.push_bytes(d); c.out.push_byte('\n') } }
+priv fn shell_word(mut out: std.bytes.Bytes, d: [u8]) { let v: Vec<u8> = []; quoted(mut v, d); out.push_bytes(v) }
+priv fn Parse.other(q: Parse, mut c: Cx, x: [u8]) {
+    let flag = x.len() > 0 && x[0] == '-'
+    if if flag { !q.flags } else { !q.words } { return }
+    if if flag && for_list(x) { q.revs } else { q.others } { q.put(mut c, x) }
+}
+
+/// One object that a word means. `name` is how the word calls it, if it has a name.
+priv fn Parse.rev(mut q: Parse, mut c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20], exclude: bool, name: Option<Vec<u8>>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if !q.revs { return }
+    q.count += 1
+    let v: Vec<u8> = []
+    if exclude != q.not { v.push('^') }
+    if (q.symbolic || q.full || q.short_name) && name is .Some(n) {
+        if q.full || q.short_name {
+            let .Some(full) = s.name_of_ref(n)? else { return }
+            // HEAD that is on a branch is that branch.
+            v.push_bytes(if q.short_name { if full.eq(b"HEAD") { full.clone() } else { short_ref(s, full)? } } else { full.clone() })
+        } else { v.push_bytes(n) }
+    } else if q.full || q.short_name { return } else { v.push_bytes(std.bytes.of_str(if q.short is .Some(n) { s.short(f, id, n)? } else { bgit.hex(id) })) }
+    let _ = p
+    if q.verify { q.held.push_bytes(v); q.held.push_byte('\n') } else { q.put(mut c, v) }
+}
+/// Here a star also fits slashes.
+priv fn loose_match(pattern: [u8], name: [u8]) -> bool { bgit.config.wildmatch([if c == '/' { 1 } else { c } for c in pattern], [if c == '/' { 1 } else { c } for c in name], false) }
+/// Refs below `dir` that fit `pattern`, less those that `--exclude` named.
+priv fn Parse.refs(mut q: Parse, mut c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, dir: str, pattern: Option<Vec<u8>>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = p.refs()?
+    let glob: Option<Vec<u8>> = .None
+    if pattern is .Some(x) {
+        let g = if bgit.starts(x, 0, b"refs/") { x.clone() } else if dir == "refs/" { bgit.join(b"refs", x) } else { let v = std.bytes.of_str(dir); v.push_bytes(x); v }
+        if !g.any({ b => b == '*' || b == '?' || b == '[' }) { if g[g.len() - 1] != '/' { g.push('/') }; g.push('*') }
+        glob = .Some(g)
+    }
+    for x in r.list(std.bytes.of_str(dir))? {
+        if glob is .Some(g) { if !loose_match(g, x.name) { continue } }
+        // Below `refs/heads/` and the like, the patterns of `--exclude` count from there.
+        let seen: [u8] = if dir == "refs/" { x.name } else { x.name[dir.len()..x.name.len()] }
+        if q.but.any({ y => loose_match(y, seen) }) { continue }
+        if q.full || q.symbolic || q.short_name { q.rev(mut c, p, mut s, f, x.id, false, .Some(if q.symbolic && !q.full && dir != "refs/" { seen.to_vec() } else { x.name.clone() }))? } else { q.rev(mut c, p, mut s, f, x.id, false, .None)? }
+    }
+    q.but = []
+}
+/// A word that may be a revision or a range; false if it is none.
+priv fn Parse.word(mut q: Parse, mut c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, w: [u8]) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = try s.expand(f, p.spec(w)?)
+    let tips: Vec<bgit.rev.Tip> = match r { .Ok(v) => v.clone(), .Err(e) => { if e.msg.starts_with("unknown revision") { return false }; if q.verify && q.quiet { return false }; fail e.clone() } }
+    let names: Vec<Option<Vec<u8>>> = []
+    // Of a range, `--verify` shows both ends before it fails.
+    let checked = q.verify
+    if tips.len() > 1 { q.verify = false }
+    if q.symbolic || q.full || q.short_name {
+        let two = std.bytes.find(w, 0, w.len(), b"..")
+        if two < w.len() && tips.len() >= 2 {
+            let three = two + 2 < w.len() && w[two + 2] == '.'
+            let a = if two == 0 { b"HEAD".to_vec() } else { w[0..two].to_vec() }
+            let b = w[two + (if three { 3 } else { 2 })..w.len()].to_vec()
+            names = [.Some(if b.len() == 0 { b"HEAD".to_vec() } else { b }), .Some(a)]
+        } else if tips.len() == 1 { names = [.Some(if w[0] == '^' { w[1..w.len()].to_vec() } else { w.to_vec() })] }
+    }
+    for i in 0..tips.len() { q.rev(mut c, p, mut s, f, tips[i].id, tips[i].exclude, if i < names.len() { names[i].clone() } else { .None })? }
+    q.verify = checked
+    true
+}
+
+/// A path as `--path-format` wants it: `form` is 'a' for absolute, 'r' for relative to the folder of the user, else `usual` is taken.
+priv fn formed(c: Cx, form: u8, usual: [u8], from_top: bool) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let _ = from_top
+    if form == 0 { return usual.to_vec() }
+    let q = c.path(usual)
+    let whole = if bgit.exists(q) { bgit.config.real_path(q)? } else { bgit.join(bgit.config.real_path(bgit.parent(q)) catch { _ => bgit.config.absolute(bgit.parent(q))? }, q[(match std.bytes.rfind_byte(q, '/') { .Some(i) => i + 1, .None => 0 })..q.len()]) }
+    if form == 'a' { whole } else { bgit.submodule.path_from(bgit.config.real_path(c.dir)?, whole) }
+}
+/// How git names the git dir from the folder of the user.
+priv fn git_dir_name(c: Cx, p: Place) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let real = bgit.config.real_path(p.repo.git_dir)?
+    let here = bgit.config.real_path(c.dir)?
+    if c.git_dir is .Some(g) {
+        let inside = if p.repo.workdir is .Some(t) { p.prefix.len() > 0 && !std.bytes.eq(bgit.config.real_path(t)?, here) } else { false }
+        // What a `.git` file leads to is told as it is.
+        if inside || !bgit.is_git_dir(c.path(g)) { return real }
+        return if c.bare && g.eq(b".") { real } else { g.clone() }
+    }
+    if real.eq(here) && p.prefix.len() == 0 { return b".".to_vec() }
+    if std.bytes.eq(real, bgit.join(here, ".git")) { return b".git".to_vec() }
+    real
+}
+priv fn common_name(c: Cx, p: Place) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let g = git_dir_name(c, p)?
+    if !std.bytes.eq(p.repo.git_dir, p.repo.common) { return bgit.config.real_path(p.repo.common)? }
+    // Found on the way up, it is told as that way.
+    if g[0] == '/' && !c.told_where() && p.prefix.len() > 0 && !p.cfg.has(b"core.worktree") { return bgit.submodule.path_from(bgit.config.real_path(c.dir)?, g) }
+    g
+}
+/// The place of a file of the repository: some belong to one worktree, the rest to all.
+priv fn Place.inner(p: Place, dir: [u8], common: [u8], x: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if x.eq(b"hooks") || bgit.starts(x, 0, b"hooks/") { if p.cfg.path(b"core.hookspath")? is .Some(h) { return if x.len() > 6 { bgit.join(h, x[6..x.len()]) } else { h } } }
+    let shared = false
+    for k in ["branches", "common", "hooks", "info", "logs", "lost-found", "modules", "objects", "refs", "remotes", "worktrees", "rr-cache", "svn"] { if x.eq(k) || (bgit.starts(x, 0, k) && x[k.len()] == '/') { shared = true } }
+    for k in ["config", "gc.pid", "packed-refs", "shallow"] { if x.eq(k) { shared = true } }
+    for k in ["info/sparse-checkout", "logs/HEAD"] { if x.eq(k) { shared = false } }
+    for k in ["refs/bisect", "refs/worktree", "refs/rewritten", "logs/refs/bisect", "logs/refs/worktree", "logs/refs/rewritten"] { if x.eq(k) || (bgit.starts(x, 0, k) && x[k.len()] == '/') { shared = false } }
+    let v = if shared { common.to_vec() } else { dir.to_vec() }
+    if v.eq(b".") { return x.to_vec() }
+    if v[v.len() - 1] != '/' { v.push('/') }
+    v.push_bytes(x)
+    v
+}
+
+/// rev-parse [OPTIONS] WORD...: revisions as ids or names, and where the repository is.
+fn rev_parse(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let a = c.args.clone()
+    if a.len() > 0 && a[0].eq(b"--parseopt") { fail unsupported("rev-parse --parseopt") }
+    if a.len() > 0 && a[0].eq(b"--sq-quote") { for x in a[1..a.len()] { c.out.push_byte(' '); shell_word(mut c.out, x) }; c.out.push_byte('\n'); return 0 }
+    if a.len() == 1 && a[0].eq(b"--local-env-vars") { for x in LOCAL_ENV { c.line(x) }; return 0 }
+    if a.len() > 0 && a[0].eq(b"--resolve-git-dir") {
+        if a.len() < 2 { fail bgit.fault("--resolve-git-dir requires an argument") }
+        let q = c.path(a[1])
+        if bgit.is_git_dir(q) { c.line(t(a[1])); return 0 }
+        let .Some(g) = git_dir_at(q) else { fail bgit.fault("not a gitdir '${t(a[1])}'") }
+        c.line(t(bgit.config.real_path(g)?))
+        return 0
+    }
+    if a.len() == 0 { return 0 }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let q = Parse { held: std.bytes.Bytes.new() }
+    let form: u8 = 0
+    let i: u64 = 0
+    // Whether only file names can come: after `--` or the first of them.
+    let files = false
+    let plain = false
+    let shown = q.count
+    while i < a.len() {
+        let x: [u8] = a[i]
+        i += 1
+        if files {
+            if q.words && q.others { let v = q.from.clone(); v.push_bytes(x); if x.eq(b"--") { q.put(mut c, x) } else { q.put(mut c, v) } }
+            if !plain && !x.eq(b"--") && q.others { if !there_is(c, p, q.from, x) { fail bgit.fault("${t(x)}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.") } }
+            continue
+        }
+        if x.eq(b"--") { files = true; plain = true; if q.flags && q.revs && q.others { q.put(mut c, x) }; continue }
+        if x.len() > 0 && x[0] == '-' {
+            let e = std.bytes.find_byte(x, 0, x.len(), '=')
+            let k = t(x[0..e])
+            let v: Option<Vec<u8>> = if e < x.len() { .Some(x[e + 1..x.len()].to_vec()) } else { .None }
+            if v.is_none() {
+                let done = true
+                if k == "--verify" { q.verify = true; q.flags = false; q.others = false } else if k == "-q" || k == "--quiet" { q.quiet = true }
+                else if k == "--sq" { q.sq = true } else if k == "--not" { q.not = !q.not } else if k == "--symbolic" { q.symbolic = true } else if k == "--symbolic-full-name" { q.full = true }
+                else if k == "--revs-only" { q.others = false } else if k == "--no-revs" { q.revs = false } else if k == "--flags" { q.words = false } else if k == "--no-flags" { q.flags = false }
+                else if k == "--abbrev-ref" { q.short_name = true } else if k == "--short" { q.short = .Some(.None); q.verify = true; q.flags = false; q.others = false }
+                else if k == "--default" || k == "--prefix" || k == "--git-path" {
+                    if i == a.len() { fail bgit.fault("$k requires an argument") }
+                    let w = a[i].clone()
+                    i += 1
+                    if k == "--default" { q.given = .Some(w) } else if k == "--prefix" { q.from = w } else { c.out.push_bytes(formed(c, form, p.inner(if std.bytes.eq(p.repo.git_dir, p.repo.common) { common_name(c, p)? } else { git_dir_name(c, p)? }, common_name(c, p)?, w)?, false)?); c.out.push_byte('\n') }
+                }
+                else if k == "--all" { q.refs(mut c, p, mut s, f, "refs/", .None)? }
+                else if k == "--branches" { q.refs(mut c, p, mut s, f, "refs/heads/", .None)? } else if k == "--tags" { q.refs(mut c, p, mut s, f, "refs/tags/", .None)? } else if k == "--remotes" { q.refs(mut c, p, mut s, f, "refs/remotes/", .None)? }
+                else if k == "--local-env-vars" { for y in LOCAL_ENV { c.line(y) } }
+                else if k == "--git-dir" { c.out.push_bytes(formed(c, form, git_dir_name(c, p)?, false)?); c.out.push_byte('\n') }
+                else if k == "--absolute-git-dir" { c.out.push_bytes(bgit.config.real_path(p.repo.git_dir)?); c.out.push_byte('\n') }
+                else if k == "--git-common-dir" { c.out.push_bytes(formed(c, form, common_name(c, p)?, false)?); c.out.push_byte('\n') }
+                else if k == "--show-toplevel" { c.out.push_bytes(formed(c, if form == 'r' { form } else { 0 }, bgit.config.real_path(p.top()?)?, true)?); c.out.push_byte('\n') }
+                else if k == "--show-prefix" { c.out.push_bytes(p.prefix); if p.prefix.len() > 0 { c.out.push_byte('/') }; c.out.push_byte('\n') }
+                else if k == "--show-cdup" {
+                    if p.repo.workdir is .Some(top) { if p.prefix.len() == 0 && !p.here(c)? { c.out.push_bytes(bgit.config.real_path(top)?) } else { c.out.push_bytes(bgit.submodule.up_from(p.prefix)) }; c.out.push_byte('\n') }
+                }
+                else if k == "--is-inside-work-tree" { c.line(if p.here(c)? { "true" } else { "false" }) }
+                else if k == "--is-inside-git-dir" {
+                    let (g, h) = (bgit.config.real_path(p.repo.git_dir)?, bgit.config.real_path(c.dir)?)
+                    // With a worktree of its own git looks from its top, unless the user is elsewhere.
+                    let apart = c.work_tree.is_some() || p.cfg.has(b"core.worktree")
+                    let free = if apart { !p.here(c)? && (c.git_dir.is_some() || !h.eq(g)) } else { c.git_dir.is_some() || !p.here(c)? }
+                    c.line(if free && (h.eq(g) || (bgit.starts(h, 0, g) && h[g.len()] == '/')) { "true" } else { "false" })
+                }
+                else if k == "--is-bare-repository" { c.line(if p.repo.workdir.is_none() && (p.cfg.bool(b"core.bare")? ?? (c.bare || !std.bytes.ends_with(p.repo.git_dir, "/.git") && !p.repo.git_dir.eq(b".git"))) { "true" } else { "false" }) }
+                else if k == "--is-shallow-repository" { c.line(if (bgit.read_optional(bgit.join(p.repo.common, "shallow"))? ?? []).len() > 0 { "true" } else { "false" }) }
+                else if k == "--show-object-format" { c.line("sha1") }
+                else if k == "--shared-index-path" {} else if k == "--show-superproject-working-tree" { if outer(p)? is .Some(o) { c.out.push_bytes(o); c.out.push_byte('\n') } }
+                else { done = false }
+                if done { continue }
+            } else if v is .Some(w) {
+                let done = true
+                if k == "--short" { q.short = .Some(.Some(std.num.max<u64>(natural(w)?, 4))); q.verify = true; q.flags = false; q.others = false } else if k == "--abbrev-ref" { if !w.eq(b"strict") && !w.eq(b"loose") { fail bgit.fault("unknown mode for --abbrev-ref: ${t(w)}") }; q.short_name = true }
+                else if k == "--branches" { q.refs(mut c, p, mut s, f, "refs/heads/", v)? } else if k == "--tags" { q.refs(mut c, p, mut s, f, "refs/tags/", v)? } else if k == "--remotes" { q.refs(mut c, p, mut s, f, "refs/remotes/", v)? } else if k == "--glob" { q.refs(mut c, p, mut s, f, "refs/", v)? }
+                else if k == "--exclude" { q.but.push(w.clone()) } else if k == "--path-format" { if w.eq(b"absolute") { form = 'a' } else if w.eq(b"relative") { form = 'r' } else { fail bgit.fault("unknown argument to --path-format: ${t(w)}") } }
+                else if k == "--show-object-format" { if !["storage", "input", "output"].any({ y => y == t(w) }) { fail bgit.fault("unknown mode for --show-object-format: ${t(w)}") }; c.line("sha1") }
+                else if k == "--since" || k == "--after" || k == "--until" || k == "--before" {
+                    let now = std.sys.Clock.wall().ns / 1000000000
+                    let at = bgit.pretty.approxidate(w, now) ?? now
+                    q.other(mut c, std.bytes.of_str(if k == "--since" || k == "--after" { "--max-age=$at" } else { "--min-age=$at" }))
+                }
+                else if k == "--disambiguate" || k == "--exclude-hidden" { fail unsupported("rev-parse $k") }
+                else { done = false }
+                if done { continue }
+            }
+            if q.verify { return no_single(q, "")? }
+            q.other(mut c, x)
+            continue
+        }
+        if x.len() > 0 { if q.word(mut c, p, mut s, f, x)? { continue } }
+        if q.verify { return no_single(q, "")? }
+        files = true
+        let w = q.from.clone()
+        w.push_bytes(x)
+        if q.words && q.others { q.put(mut c, w) }
+        if x.len() == 0 || !there_is(c, p, q.from, x) { if q.others { fail bgit.fault("ambiguous argument '${t(x)}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") } }
+    }
+    if q.given is .Some(w) { if q.count == shown { let _ = q.word(mut c, p, mut s, f, w)? } }
+    if q.verify { if q.count != 1 { return no_single(q, "")? }; if q.sq { let d = q.held.view_of().to_vec(); shell_word(mut c.out, d[0..d.len() - 1]); c.out.push_byte(' ') } else { c.out.push_bytes(q.held) } }
+    0
+}
+/// Whether a word names a file. With `--prefix` it counts from that folder of the worktree.
+priv fn there_is(c: Cx, p: Place, from: [u8], x: [u8]) -> bool needs { std.os.Libc } {
+    if from.len() == 0 || (x.len() > 0 && x[0] == '/') { return bgit.lstat(c.path(x)).is_some() }
+    let v = from.to_vec()
+    v.push_bytes(x)
+    bgit.lstat(bgit.join(p.repo.workdir ?? c.dir, v)).is_some()
+}
+priv fn no_single(q: Parse, what: str) -> u8 fails { bgit.Fault } { let _ = what; if q.quiet { return 1 }; fail bgit.fault("Needed a single revision") }
+/// Whether the user is in the worktree.
+fn Place.here(p: Place, c: Cx) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(top) = p.repo.workdir else { return false }
+    p.prefix.len() > 0 || std.bytes.eq(bgit.config.real_path(top)?, bgit.config.real_path(c.dir)?)
+}
+/// The worktree around a submodule: of the repository above that has it in its index.
+priv fn outer(p: Place) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(w) = p.repo.workdir else { return .None }
+    let top = bgit.config.real_path(w)?
+    let up = try bgit.Repo.discover(bgit.parent(top))
+    let .Ok(r) = up else { return .None }
+    let .Some(d) = r.workdir else { return .None }
+    let above = bgit.config.real_path(d)?
+    if !bgit.starts(top, 0, above) || top.len() <= above.len() + 1 { return .None }
+    let ix = bgit.write.read_index(r.git_dir, 2)?
+    match ix.any_stage(top[above.len() + 1..top.len()]) { .Some(e) => if e.mode == bgit.write.GITLINK { .Some(above) } else { .None }, .None => .None }
+}

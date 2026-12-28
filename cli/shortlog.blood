@@ -1,0 +1,99 @@
+/// shortlog
+namespace bgit.cli
+
+/// The numbers of `-w76,6,9`.
+priv fn wrapping(d: [u8]) -> (i64, i64, i64) fails { bgit.Fault } {
+    let n: [i64; 3] = [76, 6, 9]
+    let v = lines_of(d, ',')
+    if v.len() > 3 { fail bad_usage("-w[<width>[,<indent1>[,<indent2>]]]") }
+    for i in 0..v.len() { if v[i].len() > 0 { n[i] = natural(v[i])?.to_i64() } }
+    if n[0] > 0 && ((n[1] > 0 && n[0] <= n[1]) || (n[2] > 0 && n[0] <= n[2])) { fail bad_usage("-w[<width>[,<indent1>[,<indent2>]]]") }
+    (n[0], n[1], n[2])
+}
+priv fn person_name(m: bgit.pretty.Mailmap, line: [u8], mail: bool) -> Option<Vec<u8>> {
+    let .Some(p) = bgit.pretty.person_of(line) else { return .None }
+    let (n, a) = m.find(line[p.name.0..p.name.1], line[p.mail.0..p.mail.1]) ?? (line[p.name.0..p.name.1].to_vec(), line[p.mail.0..p.mail.1].to_vec())
+    if mail { n.push_bytes(b" <"); n.push_bytes(a); n.push('>') }
+    .Some(n)
+}
+
+/// shortlog [-n] [-s] [-e] [-c] [-w[W[,I1[,I2]]]] [--group=TYPE]... [REVISION...] [--] [PATH...]; without revisions it reads a log.
+fn shortlog(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    // Here -n and -c have other meanings than in log.
+    let o = Opts.parse(c.args, "$TIPS${LIMITS.replace(" -n|--max-count:", " --max-count:")} -n|--numbered -s|--summary -e|--email -c|--committer -w? --group: --no-group --format|--pretty? --date: --abbrev?")?
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let map = bgit.pretty.Mailmap.load(p.repo, p.cfg, mut s, f)?
+    let mail = o.has("-e")
+    let count = o.has("-s")
+    let wrap: Option<(i64, i64, i64)> = .None
+    if o.get("-w") is .Some(d) { wrap = .Some(wrapping(d)?) }
+    let (authors, committers) = (false, false)
+    let keys: Vec<Vec<u8>> = []
+    let forms: Vec<Vec<u8>> = []
+    for g in o.got {
+        if g.0 == "-c" { committers = true }
+        if g.0 == "--no-group" { authors = false; committers = false; keys.clear(); forms.clear() }
+        if g.0 != "--group" { continue }
+        let w = bgit.config.lower(g.1)
+        if w.eq(b"author") { authors = true } else if w.eq(b"committer") { committers = true } else if bgit.starts(g.1, 0, b"trailer:") { keys.push(g.1[8..g.1.len()].to_vec()) } else if bgit.starts(g.1, 0, b"format:") { forms.push(g.1[7..g.1.len()].to_vec()) } else if g.1.any({ x => x == '%' }) { forms.push(g.1.clone()) } else { fail bad_usage("unknown group type: ${t(g.1)}") }
+    }
+    if !authors && !committers && keys.len() == 0 && forms.len() == 0 { authors = true }
+    let r = bgit.history.Shortlog.new()
+    let tips = o.dash != .Some(0) && o.words.len() > 0
+    for x in ["--all", "--branches", "--tags", "--remotes", "--glob"] { tips = tips || o.has(x) }
+    if !tips && !std.sys.Stdio.is_tty(0) {
+        if keys.len() > 0 || forms.len() > 0 || (authors && committers) { fail bgit.fault(if keys.len() > 0 && !authors && !committers && forms.len() == 0 { "using --group=trailer with stdin is not supported" } else if forms.len() > 0 && !authors && !committers && keys.len() == 0 { "using --group=format with stdin is not supported" } else { "using multiple --group options with stdin is not supported" }) }
+        let mark = std.bytes.of_str(if authors { "Author: " } else { "Commit: " })
+        let raw = std.bytes.of_str(if authors { "author " } else { "committer " })
+        let v = lines_of(stdin()?, '\n')
+        let i: u64 = 0
+        while i < v.len() {
+            let l = v[i].clone()
+            i += 1
+            let from: u64 = if bgit.starts(l, 0, mark) { 8 } else if bgit.starts(l, 0, raw) { raw.len() } else { continue }
+            while i < v.len() && v[i].len() > 0 { i += 1 }
+            while i < v.len() && v[i].len() == 0 { i += 1 }
+            let title: Vec<u8> = if i < v.len() { v[i].clone() } else { [] }
+            i += 1
+            if person_name(map, l[from..l.len()], mail) is .Some(n) { r.add(n, title) }
+        }
+        r.write(count, o.has("-n"), wrap, mut c.out)
+        return 0
+    }
+    let b = tips_and_paths(c, p, mut s, f, o)?
+    let rest = o.clone()
+    rest.got.retain { g => g.0 != "-n" && g.0 != "-c" && g.0 != "-s" }
+    let h = limits(p, rest, b)?
+    if o.number("--max-count")? is .Some(n) { h.max = .Some(n) }
+    if authors { forms.push(std.bytes.of_str(if mail { "%aN <%aE>" } else { "%aN" })) }
+    if committers { forms.push(std.bytes.of_str(if mail { "%cN <%cE>" } else { "%cN" })) }
+    let look = bgit.pretty.Look { now: bgit.pretty.now(), map, least: digits(p)? }
+    if o.get("--date") is .Some(d) { look.date = bgit.pretty.DateMode.parse(d, false)? }
+    let title = b"%s".to_vec()
+    if o.get("--format") is .Some(w) { let y = style(p, w, 0)?; if y.form.is_none() { title = y.user.clone() } }
+    let once = keys.len() > 0 || forms.len() > 1
+    let tool: Option<bgit.sign.Tool> = if (!count && bgit.pretty.asks_proof(title)) || forms.any({ x => bgit.pretty.asks_proof(x) }) { .Some(bgit.sign.Tool.of(p.repo, p.cfg)?) } else { .None }
+    let w = bgit.history.History.start(mut s, f, b.tips, b.lefts, move h)?
+    while w.next(mut s, f)? is .Some(n) {
+        let id = s.id_of(n)
+        let more = bgit.pretty.Extra {}
+        if tool is .Some(x) { let y = x.clone(); let i = s.load(f, id)?; let raw = s.cache.bytes(i).to_vec(); let r = try y.check_commit(raw); c.err.push_bytes(y.told); more.proof = .Some(r?) }
+        let ids: Vec<[u8; 20]> = [s.id_of(q) for q in w.parents(s, n)]
+        let m = bgit.pretty.Commit.load(mut s, f, id, ids)?
+        let line: Vec<u8> = []
+        if !count { line = look.expand(mut s, f, m, title, more)?; if line.len() == 0 { line = b"<none>".to_vec() } }
+        let seen: Set<Vec<u8>> = Set.new()
+        if keys.len() > 0 {
+            let v: Vec<u8> = []
+            bgit.pretty.show_trailers(mut v, m.message(), bgit.pretty.TrailerOptions { keys: .Some(keys.clone()), only: true, unfold: true, value_only: true, separator: .Some([0]) })
+            if v.len() > 0 { v.push(0) }
+            for x in lines_of(v, 0) { let who = person_name(look.map, x, mail) ?? x.clone(); if seen.insert(who.clone()) { r.add(who, line) } }
+        }
+        for x in forms { let who = look.expand(mut s, f, m, x, more)?; if !once || seen.insert(who.clone()) { r.add(who, line) } }
+    }
+    r.write(count, o.has("-n"), wrap, mut c.out)
+    0
+}

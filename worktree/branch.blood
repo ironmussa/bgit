@@ -1,0 +1,235 @@
+/// Branches: their upstream, and making, renaming, copying and deleting them.
+namespace bgit.worktree
+
+priv fn key(sub: [u8], k: str) -> Vec<u8> { bgit.config.name_of(b"branch", sub, std.bytes.of_str(k)) }
+
+/// Where the refspec `spec` (`+refs/heads/*:refs/remotes/o/*`) puts `name`; with `back`, what it takes to get `name`.
+priv fn mapped(spec: [u8], name: [u8], back: bool) -> Option<Vec<u8>> {
+    let a: u64 = if spec.len() > 0 && spec[0] == '+' { 1 } else { 0 }
+    if spec.len() == 0 || spec[0] == '^' { return .None }
+    let c = index_of(spec, a, ':')
+    if c >= spec.len() { return .None }
+    let from: [u8] = if back { spec[c + 1..spec.len()] } else { spec[a..c] }
+    let to: [u8] = if back { spec[a..c] } else { spec[c + 1..spec.len()] }
+    let i = index_of(from, 0, '*')
+    if i == from.len() { return if from.eq(name) { .Some(to.to_vec()) } else { .None } }
+    let tail: [u8] = from[i + 1..from.len()]
+    let j = index_of(to, 0, '*')
+    if j == to.len() || name.len() < i + tail.len() || !bgit.starts(name, 0, from[0..i]) || !std.bytes.ends_with(name, tail) { return .None }
+    let v = to[0..j].to_vec()
+    v.push_bytes(name[i..name.len() - tail.len()])
+    v.push_bytes(to[j + 1..to.len()])
+    .Some(v)
+}
+
+/// The local ref that branch `short` follows, whether it exists or not; `None` without a complete configuration.
+pub fn upstream(cfg: bgit.config.Config, short: [u8]) -> Option<Vec<u8>> fails { bgit.Fault } {
+    let .Some(remote) = cfg.string(key(short, "remote"))? else { return .None }
+    let .Some(merge) = cfg.string(key(short, "merge"))? else { return .None }
+    if remote.eq(b".") { return .Some(merge) }
+    for v in cfg.all(bgit.config.name_of(b"remote", remote, b"fetch")) { if mapped(v.string()?, merge, false) is .Some(x) { return .Some(x) } }
+    .None
+}
+/// The remote and its ref behind the local ref `name`: `.` and itself for a branch, the remote that fetches it for a tracking ref.
+pub fn source_of(cfg: bgit.config.Config, name: [u8]) -> Option<(Vec<u8>, Vec<u8>)> fails { bgit.Fault } {
+    if bgit.starts(name, 0, b"refs/heads/") { return .Some((b".".to_vec(), name.to_vec())) }
+    for r in cfg.subsections(b"remote") {
+        for v in cfg.all(bgit.config.name_of(b"remote", r, b"fetch")) { if mapped(v.string()?, name, true) is .Some(x) { return .Some((r.clone(), x)) } }
+    }
+    .None
+}
+/// The one tracking ref for `refs/heads/<short>` among all remotes that exists, for `git checkout <short>`; with the number found.
+pub fn guess(cfg: bgit.config.Config, mut refs: bgit.refs.Refs, short: [u8]) -> (Option<Vec<u8>>, u64) needs { std.os.Libc } fails { bgit.Fault } {
+    let want = bgit.join(b"refs/heads", short)
+    let hits: Vec<(Vec<u8>, Vec<u8>)> = []
+    for r in cfg.subsections(b"remote") {
+        for v in cfg.all(bgit.config.name_of(b"remote", r, b"fetch")) {
+            if mapped(v.string()?, want, false) is .Some(x) { if refs.id(x)?.is_some() { hits.push((r.clone(), x)); break } }
+        }
+    }
+    if hits.len() == 1 { return (.Some(hits[0].1.clone()), 1) }
+    if cfg.string(b"checkout.defaultremote")? is .Some(d) { for h in hits { if std.bytes.eq(h.0, d) { return (.Some(h.1.clone()), 1) } } }
+    (.None, hits.len())
+}
+
+priv fn config_file(t: Site) -> Vec<u8> { bgit.join(t.repo.common, "config") }
+
+/// Makes branch `short` follow the local ref `to`. False if `to` belongs to no remote.
+pub fn Site.set_upstream(mut t: Site, short: [u8], to: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(x) = source_of(t.cfg, to)? else { return false }
+    let file = config_file(t)
+    bgit.config.replace(file, key(short, "remote"), x.0, .Any)?
+    bgit.config.replace(file, key(short, "merge"), x.1, .Any)?
+    if t.cfg.string(b"branch.autosetuprebase")? is .Some(v) {
+        let own = x.0.eq(b".")
+        if v.eq(b"always") || (v.eq(b"remote") && !own) || (v.eq(b"local") && own) { bgit.config.replace(file, key(short, "rebase"), b"true", .Any)? }
+    }
+    true
+}
+pub fn Site.unset_upstream(t: Site, short: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let file = config_file(t)
+    let a = bgit.config.unset(file, key(short, "remote"), .Any, true)?
+    let b = bgit.config.unset(file, key(short, "merge"), .Any, true)?
+    a || b
+}
+/// A name as git shortens it in messages: without `refs/heads/`, `refs/remotes/` or `refs/tags/`.
+pub fn shown_ref(name: [u8]) -> Vec<u8> {
+    for p in ["refs/heads/", "refs/remotes/", "refs/tags/", "refs/"] { if bgit.starts(name, 0, std.bytes.of_str(p)) { return name[p.len()..name.len()].to_vec() } }
+    name.to_vec()
+}
+
+/// How many commits only `a` has, and how many only `b`.
+pub fn ahead_behind(mut g: bgit.rev.Store, f: bgit.Files, a: [u8; 20], b: [u8; 20]) -> (u64, u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if a == b { return (0, 0) }
+    (only_in(mut g, f, a, b)?, only_in(mut g, f, b, a)?)
+}
+pub fn only_in(mut g: bgit.rev.Store, f: bgit.Files, a: [u8; 20], b: [u8; 20]) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let not = b"^".to_vec()
+    not.push_bytes(std.bytes.of_str(bgit.hex(b)))
+    let w = g.walk_specs(f, [std.bytes.of_str(bgit.hex(a)), not], bgit.rev.WalkOptions {})?
+    let n: u64 = 0
+    while w.next(mut g, f)? is .Some(_) { n += 1 }
+    n
+}
+
+/// What `checkout`, `switch` and `status` say about branch `short` at `id` and its upstream; empty without one.
+pub fn Site.tracking(mut t: Site, mut g: bgit.rev.Store, f: bgit.Files, short: [u8], id: [u8; 20]) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(up) = upstream(t.cfg, short)? else { return "" }
+    let name = bgit.text(shown_ref(up))
+    let .Some(other) = t.refs.id(up)? else { return "Your branch is based on '$name', but the upstream is gone.\n  (use \"git branch --unset-upstream\" to fixup)\n" }
+    let (a, b) = ahead_behind(mut g, f, id, other)?
+    if a == 0 && b == 0 { return "Your branch is up to date with '$name'.\n" }
+    if b == 0 { return "Your branch is ahead of '$name' by $a commit${if a == 1 { "" } else { "s" }}.\n  (use \"git push\" to publish your local commits)\n" }
+    if a == 0 { return "Your branch is behind '$name' by $b commit${if b == 1 { "" } else { "s" }}, and can be fast-forwarded.\n  (use \"git pull\" to update your local branch)\n" }
+    "Your branch and '$name' have diverged,\nand have $a and $b different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n"
+}
+
+/// Deletes refs with their reflogs, and what the configuration says about the branches among them.
+pub fn Site.delete_refs(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, names: [Vec<u8>]) needs { std.sys.Process, std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let edits: Vec<bgit.refs.Edit> = []
+    for n in names { edits.push(bgit.refs.Edit { name: n.clone(), change: .Delete, expect: .Any, deref: false }) }
+    t.change(edits, b"", false, mut s, f)?
+    for n in names { if bgit.starts(n, 0, b"refs/heads/") { let _ = bgit.config.remove_section(config_file(t), section_of(n[11..n.len()]))? } }
+}
+priv fn section_of(short: [u8]) -> Vec<u8> { let v = b"branch.".to_vec(); v.push_bytes(short); v }
+
+/// Renames branch `old` to `new`, or copies it: the ref, its reflog, the HEADs that are on it, and its configuration.
+/// `replace` allows an existing `new`.
+pub fn Site.move_branch(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, old: [u8], new: [u8], copy: bool, replace: bool) needs { std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let a = bgit.join(b"refs/heads", old)
+    let b = bgit.join(b"refs/heads", new)
+    let from = t.refs.id(a)?
+    let was = t.refs.id(b)?
+    if was.is_some() && !replace && !a.eq(b) { fail bgit.fault("a branch named '${bgit.text(new)}' already exists") }
+    let note = b"Branch: ".to_vec()
+    note.push_bytes(if copy { "copied " } else { "renamed " })
+    note.push_bytes(a)
+    note.push_bytes(b" to ")
+    note.push_bytes(b)
+    if a.eq(b) {
+        // Only the reflogs show it.
+        let .Some(id) = from else { if copy { fail bgit.fault("no branch named '${bgit.text(old)}'") }; return }
+        let sign = bgit.refs.Note { who: t.who.clone(), message: .Some(note.clone()) }
+        if t.refs.reflog(b)?.is_some() { t.refs.log(b, id, id, sign)? }
+        if t.head()?.branch == .Some(b.clone()) {
+            if !copy { t.refs.log(b"HEAD", id, bgit.refs.ZERO, sign)? }
+            t.refs.log(b"HEAD", id, id, sign)?
+        }
+        if copy { copy_section(config_file(t), old, new)?; return }
+        for x in trees(t.repo, t.cfg)? { if x.branch == .Some(b.clone()) && !same_place(x.git_dir, t.repo.git_dir) { t.log_elsewhere(x, id, id, sign)? } }
+        return
+    }
+    if from is .Some(id) {
+        let log = t.refs.reflog(a)?
+        // The new name first, so that a stop in between loses nothing; only `a` and `a/b` need it the other way round.
+        let nested = !copy && (bgit.starts(b, 0, a) && b[a.len()] == '/' || bgit.starts(a, 0, b) && a[b.len()] == '/')
+        let head = t.head()?
+        let on = if head.branch is .Some(x) { x.eq(a) } else { false }
+        // Deleting the branch that HEAD is on puts a line into the reflog of HEAD, too.
+        // The hook hears of the deletion only, as from git.
+        let said = std.bytes.of_str("${bgit.hex(id)} ${bgit.hex(bgit.refs.ZERO)} ")
+        said.push_bytes(a)
+        said.push('\n')
+        if on { said.push_bytes(std.bytes.of_str("${bgit.hex(id)} ${bgit.hex(bgit.refs.ZERO)} HEAD\n")) }
+        let hooks = if copy { Option<bgit.hooks.Hooks>.None } else { t.hooks.clone() }
+        if hooks is .Some(h) { let k = h.clone(); if !k.announce("prepared", said)? { let _ = k.announce("aborted", said)?; fail bgit.fault("ref updates aborted by hook") } }
+        if nested { t.silent([bgit.refs.Edit { name: a.clone(), change: .Delete, expect: .Is { id }, deref: false }], note, false, mut s, f)? }
+        let to = bgit.join(bgit.join(t.repo.common, "logs"), b)
+        if log is .Some(l) { small_file(to, l.data)? }
+        t.silent([bgit.refs.Edit.set(b, id, .Any)], note, log.is_some(), mut s, f)?
+        let sign = bgit.refs.Note { who: t.who.clone(), message: .Some(note.clone()) }
+        if log.is_some() { if was == .Some(id) { t.refs.log(b, id, id, sign)? } else { fix_last(to, id)? } }
+        if !copy {
+            if on {
+                // git tells of this as a delete and a create.
+                small_file(bgit.join(t.repo.git_dir, "HEAD"), ref_line(b))?
+                if !nested { t.refs.log(b"HEAD", id, bgit.refs.ZERO, sign)? }
+                t.refs.log(b"HEAD", bgit.refs.ZERO, id, sign)?
+            }
+            for x in trees(t.repo, t.cfg)? {
+                let at = if x.branch is .Some(n) { n.eq(a) } else { false }
+                if !at || same_place(x.git_dir, t.repo.git_dir) { continue }
+                small_file(bgit.join(x.git_dir, "HEAD"), ref_line(b))?
+                t.log_elsewhere(x, bgit.refs.ZERO, id, sign)?
+            }
+            if !nested { t.silent([bgit.refs.Edit { name: a.clone(), change: .Delete, expect: .Is { id }, deref: false }], b"", false, mut s, f)? }
+            if hooks is .Some(h) { let k = h.clone(); let _ = k.announce("committed", said)? }
+        }
+    } else {
+        let head = t.head()?
+        let on = if head.branch is .Some(x) { x.eq(a) } else { false }
+        if !on || copy { fail bgit.fault("no branch named '${bgit.text(old)}'") }
+        t.apply([bgit.refs.Edit.point(b"HEAD", b)], b"", false, mut s, f)?
+    }
+    if copy { copy_section(config_file(t), old, new)? } else {
+        if was.is_some() { let _ = bgit.config.remove_section(config_file(t), section_of(new))? }
+        let _ = bgit.config.rename_section(config_file(t), section_of(old), section_of(new))?
+    }
+}
+/// `apply` without a word to the hook.
+fn Site.silent(mut t: Site, edits: Vec<bgit.refs.Edit>, message: [u8], force_log: bool, mut s: bgit.write.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let p = t.refs.begin(edits, bgit.refs.Note { who: t.who.clone(), message: if message.len() > 0 { .Some(message.to_vec()) } else { .None }, force: force_log }, mut s.odb, f, mut s.cache)?
+    t.refs.commit(mut p)?
+}
+/// A line in the reflog of HEAD of another worktree.
+priv fn Site.log_elsewhere(t: Site, x: Tree, old: [u8; 20], new: [u8; 20], sign: bgit.refs.Note) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let refs = bgit.refs.Refs.open(bgit.Repo { git_dir: x.git_dir.clone(), common: t.repo.common.clone(), workdir: .None }, t.cfg)?
+    refs.log(b"HEAD", old, new, sign)?
+}
+priv fn ref_line(b: [u8]) -> Vec<u8> { let v = b"ref: ".to_vec(); v.push_bytes(b); v.push('\n'); v }
+/// The line that was just added says that the branch was new; git keeps the id it had.
+priv fn fix_last(log: [u8], id: [u8; 20]) needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = bgit.read_optional(log)? else { return }
+    if d.len() < 82 { return }
+    let at = match std.bytes.rfind_byte(d[0..d.len() - 1], '\n') { .Some(i) => i + 1, .None => 0 }
+    let v = d[0..at].to_vec()
+    v.push_bytes(std.bytes.of_str(bgit.hex(id)))
+    v.push_bytes(d[at + 40..d.len()])
+    small_file(log, v)?
+}
+/// Puts a copy of the section of branch `old` behind it, for `new`.
+priv fn copy_section(file: [u8], old: [u8], new: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let d = bgit.read_optional(file)? ?? []
+    let out: Vec<u8> = []
+    let held: Vec<u8> = []
+    let inside = false
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.num.min<u64>(index_of(d, at, '\n') + 1, d.len())
+        let line = d[at..e].to_vec()
+        at = e
+        let k: u64 = 0
+        while k < line.len() && (line[k] == ' ' || line[k] == '\t') { k += 1 }
+        if k < line.len() && line[k] == '[' {
+            out.push_bytes(held)
+            held.clear()
+            let named = bgit.config.resectioned(line, section_of(old), .Some(section_of(new)))?
+            inside = named.is_some()
+            if named is .Some(n) { held.push_bytes(n) }
+        } else if inside { held.push_bytes(line) }
+        out.push_bytes(line)
+    }
+    if held.len() > 0 && out.len() > 0 && out[out.len() - 1] != '\n' { out.push('\n') }
+    out.push_bytes(held)
+    if out.len() > d.len() { small_file(file, out)? }
+}

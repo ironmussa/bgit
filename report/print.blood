@@ -1,0 +1,174 @@
+/// The forms of `git status`.
+namespace bgit.report
+
+/// Escape sequences, empty without colour.
+pub struct Colors {
+    pub header: str = "", pub staged: str = "", pub changed: str = "", pub untracked: str = "", pub unmerged: str = "", pub no_branch: str = "", pub branch: str = ""
+    pub local: str = "", pub remote: str = ""
+}
+/// git's own colours with those of `color.status.<slot>`.
+pub fn Colors.of(cfg: bgit.config.Config) -> Colors fails { bgit.Fault } {
+    let c = Colors { staged: "\x1b[32m", changed: "\x1b[31m", untracked: "\x1b[31m", unmerged: "\x1b[31m", no_branch: "\x1b[31m", local: "\x1b[32m", remote: "\x1b[31m" }
+    for v in cfg.vars {
+        let at: u64 = if bgit.starts(v.name, 0, b"color.status.") { 13 } else if bgit.starts(v.name, 0, b"status.color.") { 13 } else { continue }
+        let k = bgit.text(v.name[at..v.name.len()])
+        if !["header", "added", "updated", "changed", "untracked", "unmerged", "nobranch", "branch", "localbranch", "remotebranch"].any({ x => x == k }) { continue }
+        let .Some(x) = bgit.pretty.color(v.string()?) else { fail bgit.fault("invalid color value: ${bgit.text(v.string()?)}") }
+        if k == "header" { c.header = x } else if k == "added" || k == "updated" { c.staged = x } else if k == "changed" { c.changed = x } else if k == "untracked" { c.untracked = x } else if k == "unmerged" { c.unmerged = x }
+        else if k == "nobranch" { c.no_branch = x } else if k == "branch" { c.branch = x } else if k == "localbranch" { c.local = x } else { c.remote = x }
+    }
+    if c.branch == "" { c.branch = c.header.clone() }
+    c
+}
+
+/// `folder` is that of the user, for relative paths; `numbers` is `core.quotePath`. `nul` ends lines with a NUL and quotes nothing.
+/// `comment` stands before every line of the long form in a commit message; `template` is for such a message, `quiet` leaves out what
+/// tells that there is nothing to commit. `git` is the git dir as it is shown. `stash` is the number of stashes, if it is to be told.
+pub struct Style {
+    pub colors: Colors = Colors {}, pub folder: Vec<u8> = [], pub numbers: bool = true, pub nul: bool = false, pub hints: bool = true, pub comment: Option<u8> = .None
+    pub branch: bool = false, pub quick: bool = false, pub stash: Option<u64> = .None, pub amend: bool = false, pub quiet: bool = false, pub template: bool = false, pub ignored: bool = false
+    pub git: Vec<u8> = []
+}
+pub fn Style.new() -> Style { Style { git: b".git".to_vec() } }
+/// The branch that HEAD is on, `None` when detached.
+pub struct Place { pub branch: Option<Vec<u8>>, pub tracking: Option<Tracking>, pub state: State }
+
+priv fn tint(mut out: std.bytes.Bytes, color: str, d: [u8]) { out.push_str(color); out.push_bytes(d); if color.len() > 0 { out.push_str("\x1b[m") } }
+priv fn tint_str(mut out: std.bytes.Bytes, color: str, d: str) { tint(mut out, color, std.bytes.of_str(d)) }
+
+/// Writes the long form line by line. It knows whether something stands in the line already, and puts the comment character of a commit message at the
+/// start of each, in the colour `color`; behind it a blank, unless the line is empty or starts with a tab.
+struct Lines { sign: Option<u8>, color: str, begun: bool = false }
+fn Style.lines(k: Style, color: str) -> Lines { Lines { sign: k.comment, color: color.clone() } }
+/// Adds `d`, which may have several lines. The colour never goes over the end of a line. Text without anything in it still begins the line.
+fn Lines.text(mut l: Lines, mut out: std.bytes.Bytes, color: str, d: [u8]) {
+    let at: u64 = 0
+    loop {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        if e > at || (e == d.len() && !l.begun) { l.piece(mut out, color, d[at..e]) }
+        if e == d.len() { return }
+        l.end(mut out)
+        at = e + 1
+        if at == d.len() { return }
+    }
+}
+priv fn Lines.piece(mut l: Lines, mut out: std.bytes.Bytes, color: str, d: [u8]) {
+    let v: Vec<u8> = []
+    if !l.begun { if l.sign is .Some(c) {
+        v.push(c)
+        if d.len() == 0 || d[0] != '\t' { v.push(' ') }
+        if color != l.color { tint(mut out, l.color, v); v.clear() }
+    } }
+    l.begun = true
+    v.push_bytes(d)
+    tint(mut out, color, v)
+}
+/// Ends the line, which may be empty.
+fn Lines.end(mut l: Lines, mut out: std.bytes.Bytes) {
+    if !l.begun { if l.sign is .Some(c) { tint(mut out, l.color, [c]) } else { tint(mut out, l.color, []) } }
+    out.push_byte('\n')
+    l.begun = false
+}
+/// One line, or several with line feeds between them. As in git, an empty line at the end of several has no sign.
+pub fn Style.line(k: Style, mut out: std.bytes.Bytes, color: str, s: str) {
+    let l = k.lines(color)
+    if s.len() > 0 { l.text(mut out, color, std.bytes.of_str(s)) }
+    if s.ends_with("\n") { out.push_byte('\n') } else { l.end(mut out) }
+}
+/// Lines of text, with the comment character before each.
+pub fn Style.text(k: Style, mut out: std.bytes.Bytes, d: [u8]) { if d.len() > 0 { let l = k.lines(""); l.text(mut out, "", d) } }
+fn Style.head(k: Style, mut out: std.bytes.Bytes, s: str) { k.line(mut out, k.colors.header, s) }
+fn Style.hint(k: Style, mut out: std.bytes.Bytes, s: str) { if k.hints { k.head(mut out, s) } }
+
+fn Style.name(k: Style, path: [u8], blanks: bool) -> Vec<u8> {
+    if k.nul { return path.to_vec() }
+    let p = relative(k.folder, path)
+    let b = std.bytes.Bytes.new()
+    put_name(mut b, p, k.numbers)
+    let v = b.view_of().to_vec()
+    // Names with a blank are quoted too in the short form.
+    if blanks && v.len() == p.len() && p.any({ c => c == ' ' }) { v = b"\"".to_vec(); v.push_bytes(p); v.push('"') }
+    v
+}
+
+const CONFLICTS: [str; 8] = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"]
+
+/// `--short`, or with a plain style `--porcelain`.
+pub fn Report.short(r: Report, k: Style, at: Place, mut out: std.bytes.Bytes) {
+    let end: u8 = if k.nul { 0 } else { '\n' }
+    if k.branch { short_branch(r, k, at, mut out); out.push_byte(end) }
+    for i in r.items {
+        if i.stages != 0 { tint_str(mut out, k.colors.unmerged, CONFLICTS[i.stages.to_u64()]) } else {
+            if i.x == 0 { out.push_byte(' ') } else { tint(mut out, k.colors.staged, [i.x]) }
+            if i.y == 0 { out.push_byte(' ') } else { tint(mut out, k.colors.changed, [i.y]) }
+        }
+        out.push_byte(' ')
+        if i.from is .Some(q) { if i.stages == 0 && !k.nul { out.push_bytes(k.name(q, true)); out.push_str(" -> ") } }
+        out.push_bytes(k.name(i.path, true))
+        out.push_byte(end)
+        if k.nul { if i.from is .Some(q) { out.push_bytes(q); out.push_byte(0) } }
+    }
+    for u in r.untracked { if k.nul { out.push_str("??") } else { tint_str(mut out, k.colors.untracked, "??") }; out.push_byte(' '); out.push_bytes(k.name(u, true)); out.push_byte(end) }
+    for u in r.ignored { if k.nul { out.push_str("!!") } else { tint_str(mut out, k.colors.untracked, "!!") }; out.push_byte(' '); out.push_bytes(k.name(u, true)); out.push_byte(end) }
+}
+/// In the short form the state of a submodule stands in the letter: ` M` for another commit, ` m` for changes in it, ` ?` for files there.
+pub fn Report.submodule_letters(mut r: Report) { for i in mut r.items { if i.y == 'M' && i.stages == 0 && !i.commits { if i.modified { i.y = 'm' } else if i.untracked { i.y = '?' } } } }
+
+priv fn short_branch(r: Report, k: Style, at: Place, mut out: std.bytes.Bytes) {
+    let h = k.colors.header.clone()
+    tint_str(mut out, h, "## ")
+    if r.commit.is_none() { tint_str(mut out, h, "No commits yet on ") }
+    let .Some(b) = at.branch else { tint_str(mut out, k.colors.no_branch, "HEAD (no branch)"); return }
+    tint(mut out, k.colors.local, b)
+    let .Some(t) = at.tracking else { return }
+    tint_str(mut out, h, "...")
+    tint(mut out, k.colors.remote, t.name)
+    if !t.gone && !t.other { return }
+    tint_str(mut out, h, " [")
+    if t.gone { tint_str(mut out, h, "gone") } else if k.quick { tint_str(mut out, h, "different") } else {
+        if t.ahead > 0 { tint_str(mut out, h, "ahead "); tint_str(mut out, k.colors.local, "${t.ahead}") }
+        if t.behind > 0 { tint_str(mut out, h, if t.ahead > 0 { ", behind " } else { "behind " }); tint_str(mut out, k.colors.remote, "${t.behind}") }
+    }
+    tint_str(mut out, h, "]")
+}
+
+priv fn six(m: u32) -> str { let v: Vec<u8> = []; let k: u32 = 18; while k > 0 { k -= 3; v.push('0' + ((m >> k) & 7).to_u8()) }; bgit.text(v) }
+/// `--porcelain=v2`; the report must have details.
+pub fn Report.porcelain(r: Report, k: Style, at: Place, mut out: std.bytes.Bytes) {
+    let end = if k.nul { "\0" } else { "\n" }
+    if k.branch {
+        out.push_str("# branch.oid ${if r.commit is .Some(c) { bgit.hex(c) } else { "(initial)" }}$end# branch.head ")
+        if at.branch is .Some(b) { out.push_bytes(b) } else { out.push_str("(detached)") }
+        out.push_str(end)
+        if at.tracking is .Some(t) {
+            out.push_str("# branch.upstream ")
+            out.push_bytes(t.name)
+            out.push_str(end)
+            if !t.gone { out.push_str(if !t.other { "# branch.ab +0 -0$end" } else if k.quick { "# branch.ab +? -?$end" } else { "# branch.ab +${t.ahead} -${t.behind}$end" }) }
+        }
+    }
+    if k.stash is .Some(n) { if n > 0 { out.push_str("# stash $n$end") } }
+    for pass in 0..2 {
+        for i in r.items {
+            if (i.stages != 0) != (pass == 1) { continue }
+            let module = i.head.mode == bgit.write.GITLINK || i.index.mode == bgit.write.GITLINK || i.work == bgit.write.GITLINK
+            let sub = if module { "S${if i.commits { "C" } else { "." }}${if i.modified { "M" } else { "." }}${if i.untracked { "U" } else { "." }}" } else { "N..." }
+            if pass == 1 {
+                out.push_str("u ${CONFLICTS[i.stages.to_u64()]} $sub ${six(i.sides[0].mode)} ${six(i.sides[1].mode)} ${six(i.sides[2].mode)} ${six(i.work)} ${bgit.hex(i.sides[0].id)} ${bgit.hex(i.sides[1].id)} ${bgit.hex(i.sides[2].id)} ")
+                out.push_bytes(k.name(i.path, false))
+                out.push_str(end)
+                continue
+            }
+            out.push_str(if i.from.is_some() { "2 " } else { "1 " })
+            out.push_byte(if i.x == 0 { '.' } else { i.x })
+            out.push_byte(if i.y == 0 { '.' } else { i.y })
+            out.push_str(" $sub ${six(i.head.mode)} ${six(i.index.mode)} ${six(i.work)} ${bgit.hex(i.head.id)} ${bgit.hex(i.index.id)} ")
+            if i.from.is_some() { out.push_byte(i.how); out.push_str("${i.score} ") }
+            out.push_bytes(k.name(i.path, false))
+            if i.from is .Some(q) { out.push_byte(if k.nul { 0 } else { '\t' }); out.push_bytes(k.name(q, false)) }
+            out.push_str(end)
+        }
+    }
+    for u in r.untracked { out.push_str("? "); out.push_bytes(k.name(u, false)); out.push_str(end) }
+    for u in r.ignored { out.push_str("! "); out.push_bytes(k.name(u, false)); out.push_str(end) }
+}

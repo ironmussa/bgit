@@ -1,0 +1,133 @@
+/// Proof that everything a set of ids needs is there, as `git rev-list --objects --stdin --not --all` gives it.
+namespace bgit.net
+
+const WANTED: u8 = 1
+/// Reachable from a local ref, so complete by the rules of the repository.
+const HELD: u8 = 2
+const WAITING: u8 = 4
+
+/// Places in `recent`, a power of two.
+const RECENT: u64 = 131072
+
+/// `recent` holds ids from trees that were looked up already: most entries of a tree are also in the tree before it, and this is
+/// far cheaper than the index. `headers` is only for loose objects whose kind is asked.
+priv struct Checker { cs: bgit.Commits, state: Vec<u8>, q: Queue, live: u64, seen: Vec<bool>, cache: bgit.Cache, headers: bgit.Cache, trees: Vec<u32>, recent: Vec<u8> }
+
+priv fn state_of(mut k: Checker, c: u32) -> u8 {
+    while k.state.len() < k.cs.all.len() { k.state.push(0) }
+    k.state[c.to_u64()]
+}
+/// Adds `bits` to a commit and puts it in line again if that changes something.
+priv fn paint(mut k: Checker, mut o: bgit.Odb, f: bgit.Files, c: u32, bits: u8) needs { std.os.Libc } fails { bgit.Fault } {
+    let i = c.to_u64()
+    let s = state_of(mut k, c)
+    if s & bits == bits { return }
+    k.cs.load(mut o, f, c)?
+    if s & WAITING != 0 {
+        if s & HELD == 0 && bits & HELD != 0 { k.live -= 1 }
+        k.state[i] = s | bits
+        return
+    }
+    k.state[i] = s | bits | WAITING
+    if (s | bits) & HELD == 0 { k.live += 1 }
+    k.q.push(k.cs.all[i].time, c)
+}
+/// True the first time.
+priv fn first_time(mut seen: Vec<bool>, h: u32) -> bool {
+    let i = h.to_u64()
+    while seen.len() <= i { seen.push(false) }
+    if seen[i] { return false }
+    seen[i] = true
+    true
+}
+
+/// The object a tag points to, and its kind.
+pub fn tag_target(d: [u8]) -> ([u8; 20], u8) fails { bgit.Fault } {
+    if !bgit.starts(d, 0, b"object ") || !bgit.starts(d, 47, b"\ntype ") { fail bgit.fault("bad tag object") }
+    let e = index_of(d, 53, '\n')
+    let .Some(kind) = bgit.kind_of(d[53..e]) else { fail bgit.fault("bad tag object") }
+    (bgit.parse_id(d, 7)?, kind)
+}
+/// Follows tags to something that isn't one.
+pub fn peel(mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, id: [u8; 20]) -> ([u8; 20], u8) needs { std.os.Libc } fails { bgit.Fault } {
+    let at = id
+    let said: u8 = 0
+    for _ in 0..4096 {
+        let h = o.need(f, at, 0)?
+        let s = o.load_any(f, mut c, h, bgit.NOPIN)?
+        if said != 0 && c.kinds[s] != said { fail bgit.fault("a tag calls ${bgit.hex(at)} a ${bgit.text(bgit.kind_name(said))}, which it is not") }
+        if c.kinds[s] != bgit.TAG { return (at, c.kinds[s]) }
+        let t = tag_target(c.bytes(s))?
+        at = t.0
+        said = t.1
+    }
+    fail bgit.fault("tags nested too deep")
+}
+
+/// Goes through the trees on the stack.
+priv fn walk_trees(mut k: Checker, mut o: bgit.Odb, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    while (try k.trees.pop()).ok() is .Some(h) {
+        let s = o.load(f, mut k.cache, h, bgit.TREE, bgit.NOPIN)?
+        let d = k.cache.bytes(s)
+        let at: u64 = 0
+        while at < d.len() {
+            let nul = index_of(d, at, 0)
+            if nul + 21 > d.len() || nul < at + 6 { fail bgit.fault("bad tree object") }
+            if bgit.starts(d, at, b"160000 ") { at = nul + 21; continue }
+            let r = (std.bytes.load_u32_le(d, nul + 1).to_u64() & (RECENT - 1)) * 20
+            if bgit.same_id(k.recent, r, d, nul + 1) { at = nul + 21; continue }
+            let x = o.need(f, d, nul + 1)?
+            let _ = std.slice.copy_bytes(mut k.recent.items.slice_mut(r, r + 20), d[nul + 1..nul + 21])
+            if first_time(mut k.seen, x) {
+                if bgit.starts(d, at, b"40000 ") { k.trees.push(x) } else if o.kind(f, mut k.headers, x)? != bgit.BLOB { fail bgit.fault("bad tree object: ${bgit.hex(d[nul + 1..nul + 21])} is not a blob") }
+            }
+            at = nul + 21
+        }
+    }
+}
+
+/// Fails unless all of `wants`, and all that they lead to, are there. What `held` leads to is taken as complete.
+/// The parents of the commits in `shallow` do not count.
+pub fn check_connected(mut o: bgit.Odb, mut f: bgit.Files, common: [u8], shallow: [[u8; 20]], wants: [[u8; 20]], held: [[u8; 20]]) needs { std.os.Libc } fails { bgit.Fault } {
+    let k = Checker { cs: commits_of(common, shallow, o, mut f)?, state: [], q: Queue { h: [], turn: 0 }, live: 0, seen: Vec.filled<bool>(o.total, false), cache: bgit.Cache.new(12, 100663296), headers: bgit.Cache.new(4, 16777216), trees: [], recent: Vec.filled<u8>(RECENT * 20, 0) }
+    // No id belongs there, so that the null id is not taken for a known one.
+    for i in 0..20u64 { k.recent[i] = 255 }
+    for id in held {
+        if o.find(f, id, 0).is_none() { continue }
+        let (c, kind) = peel(mut o, f, mut k.cache, id)?
+        if kind == bgit.COMMIT { let n = k.cs.find(mut o, f, c, 0)?; paint(mut k, mut o, f, n, HELD)? }
+    }
+    let roots: Vec<u32> = []
+    for id in wants {
+        let (c, kind) = peel(mut o, f, mut k.cache, id)?
+        if kind == bgit.COMMIT { let n = k.cs.find(mut o, f, c, 0)?; paint(mut k, mut o, f, n, WANTED)? } else if kind == bgit.TREE { roots.push(o.need(f, c, 0)?) }
+    }
+    let fresh: Vec<u32> = []
+    while k.live > 0 {
+        let .Some(w) = k.q.pop() else { break }
+        let i = w.idx.to_u64()
+        let s = k.state[i]
+        k.state[i] = s & ~WAITING
+        if s & HELD == 0 { k.live -= 1; fresh.push(w.idx) }
+        let x = k.cs.all[i]
+        for p in x.parents.to_u64()..(x.parents + x.nparents).to_u64() { let q = k.cs.pool[p]; paint(mut k, mut o, f, q, if s & HELD != 0 { HELD } else { WANTED })? }
+    }
+    // What the held commits next to the new ones have is there too.
+    for c in fresh {
+        let x = k.cs.all[c.to_u64()]
+        for p in x.parents.to_u64()..(x.parents + x.nparents).to_u64() {
+            let q = k.cs.pool[p].to_u64()
+            if k.state[q] & HELD == 0 { continue }
+            let h = o.need(f, k.cs.all[q].tree, 0)?
+            if first_time(mut k.seen, h) { k.trees.push(h) }
+        }
+    }
+    walk_trees(mut k, mut o, f)?
+    for c in fresh {
+        if k.state[c.to_u64()] & HELD != 0 { continue }
+        let h = o.need(f, k.cs.all[c.to_u64()].tree, 0)?
+        if first_time(mut k.seen, h) { k.trees.push(h); walk_trees(mut k, mut o, f)? }
+    }
+    for h in roots { if first_time(mut k.seen, h) { k.trees.push(h) } }
+    walk_trees(mut k, mut o, f)?
+}

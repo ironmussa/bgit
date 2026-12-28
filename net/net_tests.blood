@@ -1,0 +1,265 @@
+namespace bgit.net
+
+priv fn some_bytes(mut random: std.Tape, most: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..random.pick(most) { v.push(random.pick(256).to_u8()) }
+    v
+}
+
+test "packets survive any cutting" (seed: u64, mut random: std.Tape) {
+    let wire: Vec<u8> = []
+    let want: Vec<(Kind, Vec<u8>)> = []
+    for _ in 0..random.pick(12) + 1 {
+        let k = random.pick(8)
+        if k == 0 { put_flush(mut wire); want.push((Kind.Flush, [])) } else if k == 1 { put_delim(mut wire); want.push((Kind.Delim, [])) } else if k == 2 { wire.push_bytes(b"0002"); want.push((Kind.End, [])) } else {
+            let d = some_bytes(mut random, if k == 3 { 2000 } else { 20 })
+            put(mut wire, d)?
+            want.push((Kind.Data, d))
+        }
+    }
+    let r = Reader.new()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < wire.len() {
+        let step = std.num.min<u64>(random.pick(300) + 1, wire.len() - at)
+        r.feed(wire[at..at + step])
+        at += step
+        while r.next()? is .Some(p) {
+            assert p.kind == want[n].0
+            assert std.bytes.eq(r.data(p), want[n].1)
+            n += 1
+        }
+    }
+    assert n == want.len() && r.pending() == 0
+}
+
+test "garbage gives packets or a fault" (seed: u64, mut random: std.Tape) {
+    let r = Reader.new()
+    let d = some_bytes(mut random, 400)
+    for i in 0..d.len() { if random.pick(3) > 0 { d[i] = "0123456789abcdefABCDEFg".byte(random.pick(23)) } }
+    r.feed(d)
+    let n: u64 = 0
+    try { while r.next()? is .Some(p) { assert p.from <= p.to; n += 1 } } catch { bgit.Fault { .. } => {} }
+    assert n <= d.len()
+}
+
+test "packet limits" {
+    let v: Vec<u8> = []
+    put(mut v, Vec.filled<u8>(65516, 7))?
+    assert v.len() == 65520 && v[0..4].eq(b"fff0")
+    assert (try put(mut v, Vec.filled<u8>(65517, 7))).is_err()
+    for bad in ["0003", "fff1", "ffff", "00g0", "-001"] {
+        let r = Reader.new()
+        r.feed(std.bytes.of_str(bad))
+        assert (try r.next()).is_err()
+    }
+    let r = Reader.new()
+    r.feed(b"00")
+    assert r.next()?.is_none()
+}
+
+test "random lines in every parser" (seed: u64, mut random: std.Tape) {
+    let words = ["1111111111111111111111111111111111111111", " ", "refs/heads/a", "^{}", "HEAD", "symref-target:", "peeled:", "unborn", "version 2", "version 1", "shallow ", ":", "*", "+", "^", "/", "symref=HEAD:x", "ls-refs", "\0", "ssh://", "[", "]", "@", "%4", "file://", "-", "~", "http://", "."]
+    let a = Advert.new(random.pick(2) == 0)
+    let l = Listing { version: 2, refs: [], head: .None, unborn: false }
+    for _ in 0..8 {
+        let v: Vec<u8> = []
+        for _ in 0..random.pick(7) { v.push_bytes(std.bytes.of_str(words[random.pick(words.len())])) }
+        try { let _ = a.take(if random.pick(6) == 0 { .Flush } else { .Data }, v)? } catch { bgit.Fault { .. } => {} }
+        try { l.take(v)? } catch { bgit.Fault { .. } => {} }
+        try { let u = Url.parse(v)?; assert u.port < 65536 } catch { bgit.Fault { .. } => {} }
+        try { let s = Spec.parse(v)?; assert valid_ref(s.src, s.glob) || s.src.len() == 0 } catch { bgit.Fault { .. } => {} }
+        try { let _ = clone_dir(v, false)? } catch { bgit.Fault { .. } => {} }
+        try { let _ = tag_target(v)? } catch { bgit.Fault { .. } => {} }
+    }
+}
+
+priv fn wire_of(lines: [str]) -> Vec<u8> fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    for l in lines { if l == "0000" { put_flush(mut v) } else { put_str(mut v, l)? } }
+    v
+}
+const ONE: str = "1111111111111111111111111111111111111111"
+const TWO: str = "2222222222222222222222222222222222222222"
+
+test "a version 2 server, read in small pieces" {
+    let script = wire_of(["version 2\n", "agent=x\n", "ls-refs=unborn\n", "fetch=shallow\n", "object-format=sha1\n", "0000", "$ONE HEAD symref-target:refs/heads/a\n", "$ONE refs/heads/a\n", "$TWO refs/tags/t peeled:$ONE\n", "0000"])?
+    for most in [1u64, 3, 60, 5000] {
+        provide { std.sys.Host, http.TlsNone, Wire.Scripted(script, most) } {
+            let t = Talk.open(Url.parse(b"/x")?, Connect {})?
+            defer Talk.close(move t)
+            assert t.advert.version == 2 && t.advert.feature("ls-refs", "unborn")
+            let l = t.list([b"HEAD".to_vec()])?
+            assert l.refs.len() == 3 && bgit.text(l.head ?? []) == "refs/heads/a" && bgit.hex(l.refs[2].peeled ?? [0; 20]) == ONE
+            assert bgit.text(t.conn.sent) == "0014command=ls-refs\n0017agent=git/bgit-0.1\n0017object-format=sha1\n00010009peel\n000csymrefs\n000bunborn\n0014ref-prefix HEAD\n0000"
+        }
+    }
+}
+
+test "errors of a server" {
+    let cases: Vec<Vec<str>> = [["ERR go away\n"], ["version 2\n"], ["$ONE refs/heads/a\0symref=x", "$ONE refs/heads/a\n", "0000"], ["version 2\n", "ls-refs\n", "fetch\n", "object-format=sha256\n", "0000"], ["version 2\n", "0000"], ["$ONE\n"], ["$ONE a\0\n", "$TWO b^{}\n"]]
+    for bad in cases {
+        let script = wire_of(bad)?
+        provide { std.sys.Host, http.TlsNone, Wire.Scripted(script, 7) } {
+            let r = try ls_remote(b"/x", Connect {})
+            assert r.is_err()
+        }
+    }
+}
+
+priv fn remote_refs(names: [str]) -> Vec<RemoteRef> { [RemoteRef { name: std.bytes.of_str(n), id: [n.len().to_u8(); 20], peeled: .None, symref: .None } for n in names] }
+priv fn shown(ws: [Want]) -> str { std.text.join(["${bgit.text(w.src)}>${bgit.text(w.dst)}${if w.force { "!" } else { "" }}" for w in ws], " ") }
+priv fn specs_of(v: [str]) -> Vec<Spec> fails { bgit.Fault } {
+    let out: Vec<Spec> = []
+    for s in v { out.push(Spec.parse(std.bytes.of_str(s))?) }
+    out
+}
+
+test "refspecs choose refs" {
+    let refs = remote_refs(["HEAD", "refs/heads/a", "refs/heads/b/c", "refs/tags/a", "refs/tags/v"])
+    let r = Remote { name: b"o".to_vec(), specs: specs_of(["+refs/heads/*:refs/remotes/o/*"])? }
+    let (all, follow) = plan(refs, r, [], .Auto)?
+    assert follow && shown(all) == "refs/heads/a>refs/remotes/o/a! refs/heads/b/c>refs/remotes/o/b/c!"
+    // A tag comes before a branch of the same name.
+    let (one, f1) = plan(refs, r, specs_of(["a"])?, .Auto)?
+    assert !f1 && shown(one) == "refs/tags/a>"
+    let (two, _) = plan(refs, r, specs_of(["heads/a:x"])?, .Auto)?
+    assert shown(two) == "refs/heads/a>refs/heads/x refs/heads/a>refs/remotes/o/a!" && two[1].merge is .Ignore
+    let (three, _) = plan(refs, r, specs_of(["refs/heads/*:refs/y/*", "^refs/heads/b/*"])?, .Auto)?
+    assert shown(three) == "refs/heads/a>refs/y/a refs/heads/a>refs/remotes/o/a!"
+    assert (try plan(refs, r, specs_of(["nope"])?, .Auto)).is_err()
+    assert (try plan(refs, r, specs_of(["heads/a:x", "b/c:x"])?, .Auto)).is_err()
+}
+
+test "names a glob makes" {
+    assert bgit.text(glob_map(b"refs/*/x", b"refs/a/b/x", b"p/*/q") ?? []) == "p/a/b/q"
+    assert glob_map(b"a*a", b"a", b"*").is_none()
+    assert bgit.text(shell_quote(b"a'b!c")) == "'a'\\''b'\\!'c'"
+}
+
+test "names and passwords in URLs are kept apart and never shown" {
+    let u = Url.parse(b"https://al%20ice:p%40ss@Host.example:8443/a/b.git")?
+    assert u.user == Option.Some(b"al ice".to_vec()) && u.pass == Option.Some(b"p@ss".to_vec())
+    assert u.raw.eq(b"https://Host.example:8443/a/b.git") && u.host.eq(b"Host.example") && u.port == 8443
+    assert anonymous(b"https://a:b@h/x@y").eq(b"https://h/x@y") && anonymous(b"https://h/x@y").eq(b"https://h/x@y")
+    assert anonymous(b"https://a:b@c@h/x").eq(b"https://h/x") && anonymous(b"me@h:p").eq(b"h:p") && anonymous(b"/a@b").eq(b"/a@b")
+    assert Url.parse(b"http://a@h/")?.pass.is_none() && (try Url.parse(b"http://a:b@/x")).is_err()
+}
+
+test "hosts, ports and folders of URLs" {
+    for x in [("ssh://u@[::1]:22/p", "u@::1", 22u64, "/p"), ("[h:22]:p", "h", 22, "p"), ("u@[h:22]:p", "u@h", 22, "p"), ("[::1]:22:p", "::1", 0, "22:p"), ("ssh://h:/p", "h", 0, "/p"), ("ssh://h:2x/p", "h:2x", 0, "/p"), ("ssh://::1/~u/p", "::1", 0, "~u/p"), ("a:b@h:p", "a", 0, "b@h:p")] {
+        let u = Url.parse(std.bytes.of_str(x.0))?
+        assert bgit.text(u.host) == x.1 && u.port == x.2 && bgit.text(u.path) == x.3
+    }
+    for x in [("me@[::1]:p", "[::1]:p"), ("[me@h:22]:p", "[h:22]:p"), ("a:b@h:p", "h:p"), ("h:p@q", "h:p@q"), ("ssh://a:b@h:33/p@q", "ssh://h:33/p@q")] { assert bgit.text(anonymous(std.bytes.of_str(x.0))) == x.1 }
+    for x in [("h:22", "h"), ("u@h:", "h"), ("h:a/b.git/.git", "b"), ("ssh://u:p@h:22/", "h"), ("h:/.git", "h"), ("/a/b:33", "33"), ("ssh://h/a \t b/", "a b")] { assert bgit.text(clone_dir(std.bytes.of_str(x.0), false)?) == x.1 }
+    for x in ["", "/", "h:.git", "ssh://u@/"] { assert (try clone_dir(std.bytes.of_str(x), false)).is_err() }
+}
+
+test "which settings fit a URL" {
+    let u = Url.parse(b"https://me@git.example.com/team/repo.git")?
+    for p in ["https://git.example.com", "https://git.example.com:443/", "https://*.example.com", "https://me@git.example.com/team", "https://GIT.example.com/team/", "https://git.example.com/team/repo.git"] { assert fit(std.bytes.of_str(p), u).is_some() }
+    for p in ["http://git.example.com", "https://example.com", "https://git.example.com:444", "https://*.com", "https://*", "https://you@git.example.com", "https://git.example.com/tea", "https://git.example.com/team/repo.git/x", "git.example.com", "https://*.git.example.com"] { assert fit(std.bytes.of_str(p), u).is_none() }
+}
+
+test "a login goes to its own server only" {
+    let l = Login.given(Url.parse(b"http://a:b@h:81/x")?)?
+    assert !l.fits("http://h:81")
+    l.ready = true
+    assert l.fits(origin_of("http://H:81/y")?) && !l.fits(origin_of("http://h/x")?) && !l.fits(origin_of("https://h:81/x")?) && !l.fits(origin_of("http://i:81/x")?)
+    assert l.header() == "Basic YTpi"
+}
+
+test "refspecs for pushing" {
+    for good in [":", "+:", "a", "+a:b", ":b", "a~1:refs/x", "refs/*", "refs/*:refs/x/*", "^refs/a", "@", "@:b"] { let _ = PushSpec.parse(std.bytes.of_str(good))? }
+    for bad in ["", "+", "a:b..c", "refs/*:refs/x", "a:refs/*", "a~1", "^a:b", "^", "a b"] { assert (try PushSpec.parse(std.bytes.of_str(bad))).is_err() }
+}
+
+test "what is matched is unique, whatever the refspecs" (seed: u64, mut random: std.Tape) {
+    let names = ["refs/heads/a", "refs/heads/b", "refs/tags/a", "refs/x/c", "refs/heads/d/e"]
+    let texts = [":", "a", "b:a", "refs/heads/*", "+refs/heads/*:refs/x/*", "b", "refs/heads/d/e:q", ":a", ":refs/x/c", "^refs/heads/b", "zz", "refs/tags/a"]
+    for _ in 0..60 {
+        let mine: Vec<Source> = [Source { name: std.bytes.of_str(n), id: [1; 20], real: std.bytes.of_str(n) } for n in names if random.pick(3) > 0]
+        let refs: Vec<PushRef> = [PushRef { name: std.bytes.of_str(n), old: [2; 20], new: ZERO } for n in names if random.pick(3) > 0]
+        let there = refs.len()
+        let specs: Vec<PushSpec> = []
+        for _ in 0..random.pick(4) + 1 { specs.push(PushSpec.parse(std.bytes.of_str(texts[random.pick(12)]))?) }
+        let named: Vec<Option<Source>> = [Option.None for _ in specs]
+        let r = try match_push(mut refs, mine, specs, named, Matching { mirror: random.pick(6) == 0, prune: random.pick(4) == 0 })
+        let seen: Set<Vec<u8>> = Set.new()
+        for i in 0..refs.len() {
+            assert seen.insert(refs[i].name.clone())
+            // What is new on the server is never a deletion of nothing by pattern, and always has a source.
+            if i >= there && r.is_ok() { assert refs[i].peer.is_some() }
+            if refs[i].new != ZERO { assert refs[i].peer.is_some() }
+        }
+    }
+}
+
+test "which places a push means" {
+    let mine: Vec<Source> = [Source { name: std.bytes.of_str(n), id: [1; 20], real: std.bytes.of_str(n) } for n in ["refs/heads/a", "refs/heads/b", "refs/remotes/o/b", "refs/tags/a"]]
+    for x in [("b:q", "refs/heads/q<refs/heads/b"), ("o/b", "refs/remotes/o/b<refs/remotes/o/b"), ("tags/a:q", "refs/tags/q<refs/tags/a"), (":", "refs/heads/b<refs/heads/b"), ("refs/heads/*:refs/x/*", "refs/x/a<refs/heads/a refs/x/b<refs/heads/b"), (":b", "refs/heads/b<"),
+        ("a", "src refspec a matches more than one"), ("b:dd", "dst refspec dd matches more than one"), ("zz", "src refspec zz does not match any"), (":zz", "unable to delete 'zz': remote ref does not exist")] {
+        let refs: Vec<PushRef> = [PushRef { name: std.bytes.of_str(n), old: [2; 20], new: ZERO } for n in ["refs/heads/b", "refs/heads/dd", "refs/tags/dd"]]
+        let r = try match_push(mut refs, mine, [PushSpec.parse(std.bytes.of_str(x.0))?], [Option.None], Matching {})
+        assert x.1 == (match r { .Ok(_) => std.text.join(["${bgit.text(p.name)}<${bgit.text(p.peer ?? [])}" for p in refs if p.peer.is_some()], " "), .Err(e) => e.msg.clone() })
+    }
+}
+
+test "orders of a push" (seed: u64, mut random: std.Tape) {
+    let x = PushOrder.parse(std.bytes.of_str("$ONE $TWO refs/heads/a b"))?
+    assert bgit.hex(x.old) == ONE && bgit.hex(x.new) == TWO && bgit.text(x.name) == "refs/heads/a b"
+    for bad in ["", "$ONE $TWO", "$ONE $TWO ", "$ONE  $TWO x", "$ONE\t$TWO x", "x$ONE $TWO x"] { assert (try PushOrder.parse(std.bytes.of_str(bad))).is_err() }
+    let d = std.bytes.of_str("$ONE $TWO refs/heads/a")
+    for _ in 0..random.pick(6) { let i = random.pick(d.len()); d[i] = random.pick(256).to_u8() }
+    d.truncate(random.pick(d.len() + 1))
+    try { let y = PushOrder.parse(d)?; assert y.name.len() > 0 } catch { bgit.Fault { .. } => {} }
+}
+
+test "hidden refs" {
+    let h = Hiding { rules: [(true, b"refs/heads".to_vec()), (false, b"refs/heads/open".to_vec()), (true, b"refs/heads/open/not".to_vec())] }
+    for x in [("refs/heads/a", true), ("refs/heads", true), ("refs/headsup", false), ("refs/heads/open", false), ("refs/heads/open/a", false), ("refs/heads/opened", true), ("refs/heads/open/not", true), ("refs/heads/open/not/b", true), ("refs/tags/a", false)] { assert h.hides(std.bytes.of_str(x.0)) == x.1 }
+}
+
+test "prefixes choose refs" {
+    let l: Vec<Vec<u8>> = [b"HEAD".to_vec(), b"refs/heads/a".to_vec()]
+    assert has_prefix(l, b"HEAD") && has_prefix(l, b"refs/heads/ab") && !has_prefix(l, b"refs/heads/b") && !has_prefix(l, b"") && has_prefix([], b"x") && has_prefix([[]], b"x")
+}
+
+test "an entry of a pack, whole, cut and damaged" (seed: u64, mut random: std.Tape) {
+    let body = some_bytes(mut random, 300)
+    let d: Vec<u8> = []
+    d.push(0xb0 | (body.len() & 15).to_u8())
+    d.push((body.len() >> 4).to_u8() & 127)
+    let z = std.compress.deflate.CompressScratch.new()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(body, 6, mut z, mut d)
+    let whole = look_at(d, 0)
+    assert whole.0 is .Whole && whole.1 == body.len()
+    // What is cut never counts as damaged: the rest may still come.
+    for n in 0..d.len() { assert look_at(d[0..n], 0).0 is .Partial }
+    let i = random.pick(d.len())
+    d[i] = random.pick(256).to_u8()
+    let _ = look_at(d, 0)
+}
+
+test "side bands put together again" (seed: u64, mut random: std.Tape) {
+    let body = some_bytes(mut random, 3000)
+    let v: Vec<u8> = []
+    put_band(mut v, random.pick(1000) + 1, 1, body)?
+    let r = Reader.new()
+    r.feed(v)
+    let all: Vec<u8> = []
+    while r.next()? is .Some(p) { let d = r.data(p); assert d[0] == 1 && d.len() > 1; all.push_bytes(d[1..d.len()]) }
+    assert std.bytes.eq(all, body) && r.pending() == 0
+}
+
+test "proxies" {
+    let p = Proxy.parse(b"http://al:p%3Aw@a.b:81/")?
+    assert p.host == "a.b" && p.port == 81 && p.login == .Some("Basic YWw6cDp3")
+    let q = Proxy.parse(b"127.0.0.1:3")?
+    assert q.host == "127.0.0.1" && q.port == 3 && q.login.is_none()
+    assert Proxy.parse(b"a")?.port == 1080
+    for bad in ["socks5://a:1", "https://a:1", "http://", ":", "http://a b\n"] { assert (try Proxy.parse(std.bytes.of_str(bad))).is_err() }
+    for x in [("*", true), ("127.0.0.0/8", true), ("10.0.0.0/8", false), ("0.0.0.0/0", true), ("127.0.0.1/33", false), ("127.0.0.1/x", false), ("a, 127.0.0.1", true), ("0.0.1", true), ("7.0.0.1", false), ("", false)] { assert beside_proxy(std.bytes.of_str(x.0), b"127.0.0.1") == x.1 }
+    assert beside_proxy(b".example.org", b"git.Example.org") && !beside_proxy(b"ample.org", b"example.org")
+}

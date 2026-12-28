@@ -1,0 +1,110 @@
+/// `submodule summary`: which commits of the submodules a commit would bring in or leave behind.
+namespace bgit.cli
+
+/// What stands at one path on both sides, as mode and id; a mode of 0 is nothing.
+priv struct Shift { path: Vec<u8>, old: (u32, [u8; 20]), new: (u32, [u8; 20]) }
+priv const GONE: (u32, [u8; 20]) = (0, [0; 20])
+
+/// submodule summary [--cached | --files] [--for-status] [(-n | --summary-limit) N] [COMMIT] [--] [PATH...]
+fn sub_summary(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
+    // Options stand before all words.
+    let i: u64 = 0
+    let (cached, files, status) = (false, false, false)
+    let limit: Option<u64> = .None
+    let dash = false
+    while i < a.len() && a[i].len() > 1 && a[i][0] == '-' {
+        let x: [u8] = a[i]
+        i += 1
+        if x.eq(b"--") { dash = true; break }
+        if x.eq(b"--cached") { cached = true } else if x.eq(b"--files") { files = true } else if x.eq(b"--for-status") { status = true } else if x.eq(b"-q") || x.eq(b"--quiet") {}
+        else if x.eq(b"-n") || x.eq(b"--summary-limit") { if i == a.len() { fail bad_usage("submodule summary: $i") }; limit = .Some(bgit.write.decimal(a[i]) ?? (fail bad_usage("submodule summary: not a number: ${t(a[i])}"))); i += 1 }
+        else if bgit.starts(x, 0, b"--summary-limit=") { limit = .Some(natural(x[16..x.len()])?) } else { fail bad_usage("submodule summary: unknown option ${t(x)}") }
+    }
+    if limit == .Some(0) { return 0 }
+    if cached && files { fail bgit.fault("options '--cached' and '--files' cannot be used together") }
+    let h = Host.open(mut c, c.dir, [])?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(h.p.repo.clone(), mut f, true)?
+    let s = h.p.store(mut f)?
+    let words = a[i..a.len()].to_vec()
+    // The first word may be the commit to compare with.
+    let tree: Option<[u8; 20]> = .None
+    let base = b"HEAD".to_vec()
+    if words.len() > 0 && !dash { if (try g.resolve(f, words[0])).is_ok() { base = words[0].clone(); let _ = words.remove(0) catch { _ => [] } } }
+    if words.len() > 0 && words[0].eq(b"--") { let _ = words.remove(0) catch { _ => [] } }
+    if !files { if (try g.resolve(f, base)) is .Ok(id) { tree = g.peel(f, id, bgit.TREE)? } }
+    let old: bgit.write.Index = if files { h.ix.clone() } else if tree is .Some(id) { bgit.write.read_tree(mut s, f, id, 2)? } else { bgit.write.Index.new(2) }
+    let specs = h.p.specs(words, true)?
+    let list: Vec<Shift> = []
+    let (k, j): (u64, u64) = (0, 0)
+    while k < old.entries.len() || j < h.ix.entries.len() {
+        let order: Ordering = if k == old.entries.len() { .Greater } else if j == h.ix.entries.len() { .Less } else { std.bytes.cmp(old.path(old.entries[k]), h.ix.path(h.ix.entries[j])) }
+        let x = Shift { path: [], old: GONE, new: GONE }
+        if order != .Greater { let e = old.entries[k]; x.path = old.path(e).to_vec(); x.old = (e.mode, e.id); k += 1 }
+        if order != .Less { let e = h.ix.entries[j]; x.path = h.ix.path(e).to_vec(); x.new = (e.mode, e.id); j += 1; while h.ix.at_path(j, x.path) { j += 1 } }
+        if x.old.0 != bgit.write.GITLINK && x.new.0 != bgit.write.GITLINK { continue }
+        if !specs.matches(x.path, true, .None) { continue }
+        let staged = x.new
+        if !cached && x.new.0 != 0 {
+            // What the worktree has now.
+            let m = bgit.lstat(bgit.join(h.top, x.path))
+            if m is .Some(y) { if y.mode & bgit.FMT == bgit.DIR { if bgit.submodule.open(h.top, x.path) is .Some(r) { if bgit.submodule.head_of(r) is .Some(id) { x.new = (bgit.write.GITLINK, id) } } } else if x.new.0 == bgit.write.GITLINK { x.new = (y.mode, x.new.1) } } else { x.new = GONE }
+        }
+        if x.old != x.new || x.old != staged { list.push(x) }
+    }
+    for x in list {
+        if status && x.old.0 == bgit.write.GITLINK && x.new.0 == bgit.write.GITLINK { if h.mods.at(x.path) is .Some(m) { if (h.p.cfg.string(bgit.submodule.key(m.name, "ignore"))? ?? (m.ignore ?? [])).eq(b"all") { continue } } }
+        h.tell_shift(mut c, x, limit)?
+    }
+    0
+}
+priv fn kind_word(m: u32) -> str { if m == bgit.write.GITLINK { "submodule" } else { "blob" } }
+fn Host.tell_shift(h: Host, mut c: Cx, x: Shift, limit: Option<u64>) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
+    let shown = t(h.shown(x.path))
+    let at = bgit.join(h.top, x.path)
+    let sub = bgit.submodule.open(h.top, x.path)
+    let link = bgit.write.GITLINK
+    let has = (true, true)
+    let words = (bgit.hex(x.old.1)[0..7].clone(), bgit.hex(x.new.1)[0..7].clone())
+    if sub is .Some(r) {
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let g = bgit.rev.Store.of(r.clone(), mut f, true)?
+        for side in 0..2 {
+            let z = if side == 0 { x.old } else { x.new }
+            if z.0 != link { continue }
+            let there = (try g.commit(f, z.1)).is_ok() && g.odb.find(f, z.1, 0).is_some()
+            if there { let w = g.short(f, z.1, .None)?; if side == 0 { words.0 = w } else { words.1 = w } } else if side == 0 { has.0 = false } else { has.1 = false }
+        }
+    }
+    let line = "* $shown "
+    let turned = x.old.0 != 0 && x.new.0 != 0 && (x.old.0 == link) != (x.new.0 == link)
+    if turned { line.push("${words.0}(${kind_word(x.old.0)})->${words.1}(${kind_word(x.new.0)})") } else { line.push("${words.0}...${words.1}") }
+    if x.new.0 != link || sub.is_none() { c.line("$line:"); c.line(""); return }
+    if !has.0 || !has.1 {
+        c.line("$line:")
+        let miss: Vec<str> = []
+        if !has.0 { miss.push(bgit.hex(x.old.1)) }
+        if !has.1 { miss.push(bgit.hex(x.new.1)) }
+        c.line(if miss.len() == 2 { "  Warn: $shown doesn't contain commits ${miss[0]} and ${miss[1]}" } else { "  Warn: $shown doesn't contain commit ${miss[0]}" })
+        c.line("")
+        return
+    }
+    let both = x.old.0 == link
+    let range = std.bytes.of_str(if both { "${bgit.hex(x.old.1)}...${bgit.hex(x.new.1)}" } else { bgit.hex(x.new.1) })
+    let k = Cx { dir: at, args: [b"--first-parent".to_vec(), b"--count".to_vec(), range.clone(), b"--".to_vec()], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), held: true }
+    let _ = rev_list(mut k)?
+    let n = bgit.write.decimal(k.out.view_of()[0..std.num.max<u64>(k.out.len(), 1) - 1]) ?? 0
+    c.line("$line ($n):")
+    k.out.clear()
+    k.args = [b"--first-parent".to_vec(), b"--no-decorate".to_vec(), b"--no-color".to_vec(), b"--no-notes".to_vec(), std.bytes.of_str(if both { "--format=tformat:  %m %s" } else { "--format=tformat:  > %s" })]
+    // Of a submodule that is new only the last commit is told.
+    let most: Option<u64> = if both { limit } else { .Some(1) }
+    if most is .Some(y) { k.args.push(std.bytes.of_str("-n$y")) }
+    k.args.push(range)
+    k.args.push(b"--".to_vec())
+    let _ = log(mut k)?
+    c.out.push_bytes(k.out)
+    c.line("")
+}

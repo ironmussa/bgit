@@ -1,0 +1,254 @@
+/// `git clone`.
+namespace bgit.net
+
+priv fn name_origin() -> Vec<u8> { b"origin".to_vec() }
+priv fn name_master() -> Vec<u8> { b"master".to_vec() }
+
+pub struct CloneOptions {
+    pub bare: bool = false
+    /// A bare repository with all refs under their own names.
+    pub mirror: bool = false
+    /// Where the git dir goes if not to `<dir>/.git`. It must not exist; the caller ties the two together.
+    pub git_dir: Option<Vec<u8>> = .None
+    /// Leaves the worktree empty, without an index.
+    pub no_checkout: bool = false
+    pub no_tags: bool = false
+    /// Only the branch that gets checked out, and the tags that point into it.
+    pub single: bool = false
+    pub depth: Option<u64> = .None
+    pub shallow_since: Option<i64> = .None
+    pub shallow_exclude: Vec<Vec<u8>> = []
+    /// Fail if the server is shallow itself.
+    pub reject_shallow: bool = false
+    pub origin: Vec<u8> = name_origin()
+    /// A branch or tag to check out in place of the server's HEAD.
+    pub branch: Option<Vec<u8>> = .None
+    /// `init.defaultBranch`, for a server that does not tell.
+    pub default_branch: Vec<u8> = name_master()
+    pub connect: Connect = Connect {}
+    pub index: IndexOptions = IndexOptions {}
+    pub max_pack: u64 = 0
+    pub checkout: bgit.worktree.CheckoutOptions = bgit.worktree.CheckoutOptions {}
+}
+
+/// `head` is the branch HEAD names (`refs/heads/...`), empty when it is detached; `commit` is what it leads to, if it exists.
+/// `notes` are warnings and errors of the checkout.
+pub struct CloneReport { pub git_dir: Vec<u8>, pub head: Vec<u8>, pub commit: Option<[u8; 20]>, pub refs: u64, pub messages: Vec<u8>, pub empty: bool, pub notes: Vec<str> }
+
+/// The topmost folder on the way to `p` that does not exist, or `None` if `p` does.
+priv fn first_missing(p: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if bgit.lstat(p).is_some() { return .None }
+    let at = p.to_vec()
+    loop {
+        let up = bgit.parent(at)
+        if up.len() >= at.len() || up.eq(b".") || bgit.exists(up) { return .Some(at) }
+        at = up
+    }
+}
+
+/// Clones `url` into `dir` (`who` signs the reflogs), which must not exist or be empty. On failure nothing stays behind.
+/// A local path should be absolute, because it is stored as it is.
+pub fn clone(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneReport needs { Wire, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
+    let missing = first_missing(dir)
+    if missing is .None {
+        let names = bgit.list_names(dir) catch { e => fail bgit.fault_io("cannot clone into", dir, e) }
+        if names.len() > 0 { fail bgit.fault("destination path '${quoted(dir)}' already exists and is not an empty directory") }
+    }
+    if opt.origin.len() == 0 || !storable_ref(bgit.join(b"refs/remotes", opt.origin)) { fail bgit.fault("'${quoted(opt.origin)}' is not a valid remote name") }
+    if opt.git_dir is .Some(g) { if bgit.lstat(g).is_some() { fail bgit.fault("'${quoted(g)}' already exists") } }
+    clone_into(url, dir, who, opt) catch { e => {
+        if opt.git_dir is .Some(g) { remove_tree(g) }
+        if missing is .Some(m) { remove_tree(m) } else {
+            for n in bgit.list_names(dir) catch { _ => [] } { remove_tree(bgit.join(dir, n)) }
+        }
+        fail e
+    } }
+}
+
+/// The branch that HEAD of the server stands for, when the server only gives its commit.
+priv fn guess_head(l: Listing, opt: CloneOptions) -> Option<Vec<u8>> {
+    if l.head is .Some(h) { return .Some(h.clone()) }
+    let .Some(k) = l.find(b"HEAD") else { return .None }
+    let id = l.refs[k].id
+    for b in [opt.default_branch.clone(), b"master".to_vec()] {
+        let full = bgit.join(b"refs/heads", b)
+        if l.find(full) is .Some(i) { if l.refs[i].id == id { return .Some(full) } }
+    }
+    for r in l.refs { if bgit.starts(r.name, 0, b"refs/heads/") && r.id == id { return .Some(r.name.clone()) } }
+    .None
+}
+
+priv fn with_value(d: [u8], section: str, sub: [u8], key: str, value: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let name = bgit.config.name_of(std.bytes.of_str(section), sub, std.bytes.of_str(key))
+    let .Some(v) = bgit.config.edited(d, name, .Some(value.to_vec()), .Any, false)? else { fail bgit.fault("cannot write the configuration") }
+    v
+}
+
+priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneReport needs { Wire, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
+    let bare = opt.bare || opt.mirror
+    let specs: Vec<Spec> = []
+    let text = if opt.mirror { b"+refs/*:refs/*".to_vec() } else if bare { b"+refs/heads/*:refs/heads/*".to_vec() } else {
+        let v = b"+refs/heads/*:refs/remotes/".to_vec()
+        v.push_bytes(opt.origin)
+        v.push_bytes(b"/*")
+        v
+    }
+    specs.push(Spec.parse(text)?)
+    if !opt.mirror && !opt.no_tags { specs.push(Spec.parse(b"refs/tags/*:refs/tags/*")?) }
+    let t = Talk.open(Url.parse(url)?, opt.connect)?
+    defer Talk.close(move t)
+    let asked = specs.clone()
+    asked.push(Spec.parse(b"HEAD")?)
+    if opt.branch is .Some(b) { asked.push(Spec.parse(bgit.join(b"refs/tags", b))?) }
+    let l = t.list(prefixes(asked, false))?
+    let ws: Vec<Want> = []
+    let head = guess_head(l, opt)
+    let head_id: Option<[u8; 20]> = if l.find(b"HEAD") is .Some(k) { .Some(l.refs[k].id) } else { .None }
+    if opt.branch is .Some(b) {
+        let full = bgit.join(b"refs/heads", b)
+        if l.find(full) is .Some(k) { head = .Some(full); head_id = .Some(l.refs[k].id) } else if l.find(bgit.join(b"refs/tags", b)) is .Some(k2) { head = .None; head_id = .Some(l.refs[k2].id) } else {
+            fail bgit.fault("Remote branch ${quoted(b)} not found in upstream ${quoted(opt.origin)}")
+        }
+    }
+    // Only a branch can be HEAD's ref; anything else is taken by its id.
+    let strange = if head is .Some(h) { !bgit.starts(h, 0, b"refs/heads/") } else { false }
+    if strange { head = .None }
+    if head is .Some(h) { if !storable_ref(h) { fail bgit.fault("bad ref name '${quoted(h)}' as HEAD of the server") } }
+
+    let has_spec = !bare || opt.mirror
+    if opt.single {
+        // The spec names one ref: the branch, or the tag that `branch` is. A detached HEAD has none.
+        specs = []
+        has_spec = opt.mirror
+        let config = text
+        text = []
+        if head is .Some(h) { if l.find(h).is_some() {
+            text = b"+".to_vec()
+            text.push_bytes(h)
+            text.push(':')
+            text.push_bytes(if bare { h.clone() } else { bgit.join(bgit.join(b"refs/remotes", opt.origin), h[11..h.len()]) })
+        } } else if opt.branch is .Some(b) { let n = bgit.join(b"refs/tags", b); text = b"+".to_vec(); text.push_bytes(n); text.push(':'); text.push_bytes(n) }
+        if text.len() > 0 { specs.push(Spec.parse(text)?); has_spec = !bare || opt.mirror }
+        if opt.mirror { text = config }
+    }
+    for s in specs { add_spec(l.refs, s, true, .Ignore, mut ws)? }
+
+    let gd = opt.git_dir.clone() ?? (if bare { dir.to_vec() } else { bgit.join(dir, ".git") })
+    if opt.git_dir.is_some() { bgit.make_dirs(dir)? }
+    for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] { bgit.make_dirs(bgit.join(gd, std.bytes.of_str(d)))? }
+    let cfg = std.bytes.of_str("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = $bare\n${if bare { "" } else { "\tlogallrefupdates = true\n" }}")
+    cfg = with_value(cfg, "remote", opt.origin, "url", url)?
+    if opt.no_tags { cfg = with_value(cfg, "remote", opt.origin, "tagOpt", b"--no-tags")? }
+    if has_spec { cfg = with_value(cfg, "remote", opt.origin, "fetch", text)? }
+    if opt.mirror { cfg = with_value(cfg, "remote", opt.origin, "mirror", b"true")? }
+
+    let wants: Vec<[u8; 20]> = [w.id for w in ws]
+    if head_id is .Some(id) { wants.push(id) }
+    let ids = Ids.of(move wants).v
+    let objects = bgit.join(gd, "objects")
+    if ids.len() > 0 {
+        let me = Local { common: gd.clone(), objects: objects.clone(), held: [], shallow: [] }
+        let q = Quarantine.open(objects)?
+        let r = try receive_all(q, mut t, l, me, ids, opt)
+        Quarantine.discard(move q)
+        if r is .Err(e) { fail e.clone() }
+    } else { t.bye() }
+
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(objects, mut f)?
+    let c = bgit.Cache.new(8, 16777216)
+    let packed: Vec<RemoteRef> = []
+    // Tags that came along or point to what did.
+    if opt.single && !opt.no_tags { for w in follow_tags(l, [], ws, mut o, f) { if o.find(f, w.id, 0).is_some() { ws.push(w.clone()) } } }
+    for w in ws {
+        let (x, kind) = peel(mut o, f, mut c, w.id)?
+        if bgit.starts(w.dst, 0, b"refs/heads/") && (kind != bgit.COMMIT || x != w.id) { fail bgit.fault("the branch '${quoted(w.dst)}' of the server is not a commit") }
+        packed.push(RemoteRef { name: w.dst.clone(), id: w.id, peeled: if x != w.id { .Some(x) } else { .None }, symref: .None })
+    }
+    packed.sort_by({ (a: RemoteRef, b: RemoteRef) -> Ordering => std.bytes.cmp(a.name, b.name) })
+    check_tree_of_names(packed)?
+    if packed.len() > 0 { write_packed(gd, packed)? }
+
+    let report = CloneReport { git_dir: gd.clone(), head: [], commit: .None, refs: packed.len(), messages: t.messages.clone(), empty: l.refs.len() == 0, notes: [] }
+    if head_id is .Some(id) {
+        let .Some(x) = commit_of(mut o, f, mut c, id)? else { fail bgit.fault("HEAD of the server is not a commit") }
+        report.commit = .Some(x)
+    }
+    let edits: Vec<bgit.refs.Edit> = []
+    let start = bgit.join(b"refs/heads", opt.default_branch)
+    if head is .Some(h) {
+        report.head = h.clone()
+        start = h.clone()
+        if !bare {
+            if report.commit is .Some(x) { edits.push(bgit.refs.Edit.create(h, x)) }
+            cfg = with_value(cfg, "branch", h[11..h.len()], "remote", opt.origin)?
+            cfg = with_value(cfg, "branch", h[11..h.len()], "merge", h)?
+        }
+    } else if report.commit is .Some(x) {
+        edits.push(bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id: x }, expect: .Any, deref: false })
+    } else if !bare {
+        // Nothing is known about HEAD: the first commit will go to the default branch.
+        cfg = with_value(cfg, "branch", opt.default_branch, "remote", opt.origin)?
+        cfg = with_value(cfg, "branch", opt.default_branch, "merge", start)?
+    }
+    let theirs: Option<Vec<u8>> = if bare { .None } else { guess_head(l, opt) }
+    if theirs is .Some(h) {
+        // `refs/remotes/origin/HEAD` follows the server's own HEAD, whatever was asked for.
+        if bgit.starts(h, 0, b"refs/heads/") && ws.any({ w => w.src.eq(h) }) {
+            let base = bgit.join(b"refs/remotes", opt.origin)
+            edits.push(bgit.refs.Edit.point(bgit.join(base, "HEAD"), bgit.join(base, h[11..h.len()])))
+        }
+    }
+    write_file(bgit.join(gd, "config"), cfg)?
+    let line = b"ref: ".to_vec()
+    line.push_bytes(start)
+    line.push('\n')
+    write_file(bgit.join(gd, "HEAD"), line)?
+    if edits.len() > 0 {
+        let repo = bgit.Repo { git_dir: gd.clone(), common: gd.clone(), workdir: .None }
+        let store = bgit.refs.Refs.open(repo, bgit.config.Config.load(repo)?)?
+        let m = b"clone: from ".to_vec()
+        m.push_bytes(anonymous(url))
+        store.apply(edits, bgit.refs.Note { who: who.to_vec(), message: .Some(m) }, mut o, f, mut c)?
+    }
+    if !bare && !opt.no_checkout {
+        if report.commit is .Some(x) {
+            let h = o.need(f, x, 0)?
+            let s = o.load(f, mut c, h, bgit.COMMIT, bgit.NOPIN)?
+            if !bgit.starts(c.bytes(s), 0, b"tree ") { fail bgit.fault("bad commit") }
+            let tree = bgit.parse_id(c.bytes(s), 5)?
+            let from = bgit.attr.Origin { ref_: report.head.clone(), treeish: .Some(x), blob: .None }
+            report.notes = bgit.worktree.checkout(gd, dir, tree, mut o, f, opt.checkout, from)?
+        }
+    }
+    report
+}
+/// A ref cannot be a folder of another one.
+priv fn check_tree_of_names(refs: [RemoteRef]) fails { bgit.Fault } {
+    let names: Vec<Vec<u8>> = [r.name.clone() for r in refs]
+    for n in names { for i in 5..n.len() { if n[i] == '/' && holds(names, n[0..i]) { fail bgit.fault("the server has both ref '${quoted(n[0..i])}' and '${quoted(n)}'") } } }
+}
+
+priv fn receive_all(q: Quarantine, mut t: Talk, l: Listing, me: Local, ids: [[u8; 20]], opt: CloneOptions) needs { Wire, std.os.Libc, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+    let fo = FetchOptions { connect: opt.connect.clone(), index: opt.index, max_pack: opt.max_pack }
+    let depth = Depth { commits: opt.depth, since: opt.shallow_since, exclude: opt.shallow_exclude.clone() }
+    let asked = depth.any()
+    let name = transfer(q, mut t, l, me, ids, [], fo, depth, !opt.no_tags, true)?
+    if !asked && opt.reject_shallow && t.border.shallow.len() > 0 { fail bgit.fault("source repository is shallow, reject to clone.") }
+    let border: Vec<[u8; 20]> = []
+    {
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let o = bgit.Odb.open(q.dir, mut f)?
+        for id in ids { if o.find(f, id, 0).is_none() { fail bgit.fault("the server did not send ${bgit.hex(id)}") } }
+        for x in Ids.of([y for y in t.border.shallow]).v { if o.find(f, x, 0).is_some() { border.push(x) } }
+        // The indexer saw every object: if none refers to something outside, nothing can be missing.
+        let closed = if name is .Some(n) { n.closed } else { false }
+        if !closed { check_connected(mut o, mut f, me.common, border, ids, [])? }
+    }
+    write_shallow(me.common, [], border)?
+    let done: Vec<Installed> = []
+    if name is .Some(n) { q.install_all([n.name.clone()], mut done)? }
+    for p in done { p.release() }
+}

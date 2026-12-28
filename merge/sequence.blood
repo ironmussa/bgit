@@ -1,0 +1,513 @@
+/// Several steps in a row, and going on after a stop: `cherry-pick`, `revert` and the todo lists of `rebase`.
+namespace bgit.merge
+
+/// One line of a todo list; `arg` is what stands behind the commit, `edit` whether the message of a merge is to be edited.
+struct Todo { cmd: Cmd, id: Option<[u8; 20]>, from: u64, end: u64, arg: Vec<u8>, edit: bool = false }
+/// A todo list with its text; `at` is the current item, `done` counts what `rebase-merge/done` has.
+struct List { d: Vec<u8>, items: Vec<Todo>, at: u64, done: u64, total: u64 }
+fn List.line(l: List, i: u64) -> [u8] { l.d[l.items[i].from..l.items[i].end] }
+/// The next command that does something, from the current item on.
+fn List.peek(l: List, skip: u64) -> Option<Cmd> { for i in l.at + skip..l.items.len() { if !l.items[i].cmd.idle() { return .Some(l.items[i].cmd) } }; .None }
+
+
+priv fn word_end(d: [u8], from: u64, end: u64) -> u64 { let i = from; while i < end && d[i] != ' ' && d[i] != '\t' { i += 1 }; i }
+priv fn blanks(d: [u8], from: u64, end: u64) -> u64 { let i = from; while i < end && (d[i] == ' ' || d[i] == '\t') { i += 1 }; i }
+
+/// Reads a todo list; false, with the reasons told, if some of its lines make no sense. Lines that do nothing are items too, so that the text can
+/// be cut at each of them.
+fn Work.parse_todo(mut k: Work, move d: Vec<u8>) -> (List, bool) needs { std.os.Libc } fails { bgit.Fault } {
+    if d.len() > 0 && d[d.len() - 1] != '\n' { d.push('\n') }
+    let l = List { d, items: [], at: 0, done: 0, total: 0 }
+    let good = true
+    // Whether there is something that a `fixup` can go into; that is so if the rebase has done something before.
+    let ground = k.has("rebase-merge/done")
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < l.d.len() {
+        let e = std.bytes.find_byte(l.d, at, l.d.len(), '\n')
+        line += 1
+        match k.todo_line(l.d[at..e])? {
+            .Ok(t) => {
+                if t.cmd.melds() && !ground { k.err("error: cannot '${t.cmd.name()}' without a previous commit\n"); good = false }
+                if !t.cmd.idle() { ground = true }
+                if t.cmd != .Comment { l.total += 1 }
+                l.items.push(Todo { cmd: t.cmd, id: t.id, from: at, end: e, arg: t.arg.clone(), edit: t.edit })
+            },
+            .Err(why) => {
+                k.put(true, say("error: ").b(why).t("\nerror: invalid line $line: ").b(without_return(l.d[at..e])).t("\n").v.clone())
+                good = false
+                l.items.push(Todo { cmd: .Comment, id: .None, from: at, end: e, arg: [] })
+            },
+        }
+        at = e + 1
+    }
+    (l, good)
+}
+priv fn without_return(d: [u8]) -> [u8] { if d.len() > 0 && d[d.len() - 1] == '\r' { d[0..d.len() - 1] } else { d[0..d.len()] } }
+priv fn command_of(w: [u8]) -> Option<Cmd> {
+    let word = bgit.text(w)
+    for c in [Cmd.Pick, Cmd.Revert, Cmd.Edit, Cmd.Reword, Cmd.Fixup, Cmd.Squash, Cmd.Exec, Cmd.Break, Cmd.Label, Cmd.Reset, Cmd.Merge, Cmd.UpdateRef, Cmd.Noop, Cmd.Drop] {
+        if word.len() > 0 && (word == c.name() || word == c.letter()) { return .Some(c) }
+    }
+    .None
+}
+/// One line of a list, or what is wrong with it.
+priv fn Work.todo_line(mut k: Work, given: [u8]) -> Result<Todo, Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = without_return(given)
+    let n = d.len()
+    let t = Todo { cmd: .Comment, id: .None, from: 0, end: 0, arg: [] }
+    let i = blanks(d, 0, n)
+    if i == n || d[i] == '#' { return .Ok(t) }
+    let e = word_end(d, i, n)
+    let .Some(cmd) = command_of(d[i..e]) else { return .Err(say("invalid command '").b(d[i..e]).t("'").v) }
+    t.cmd = cmd
+    let at = blanks(d, e, n)
+    if cmd == .Noop || cmd == .Break {
+        if at < n { return .Err(say("${cmd.name()} does not accept arguments: '").b(d[at..n]).t("\n'").v) }
+        return .Ok(t)
+    }
+    if at == n { return .Err(say("missing arguments for ${cmd.name()}").v) }
+    if cmd is .Exec | .Label | .Reset | .UpdateRef {
+        t.arg = d[at..n].to_vec()
+        if cmd == .Label {
+            let full = say("refs/rewritten/").b(t.arg).v
+            if t.arg.eq(b"#") || !bgit.refs.valid_name(full, false, false) { return .Err(say("'").b(t.arg).t("' is not a valid label").v) }
+        }
+        if cmd == .UpdateRef {
+            if !bgit.refs.valid_name(t.arg, true, false) { return .Err(say("'").b(t.arg).t("' is not a valid refname").v) }
+            if !bgit.starts(t.arg, 0, b"refs/") { return .Err(say("update-ref requires a fully qualified refname e.g. refs/heads/").b(t.arg).v) }
+        }
+        return .Ok(t)
+    }
+    let option = word_end(d, at, n)
+    if cmd == .Fixup && (d[at..option].eq(b"-C") || d[at..option].eq(b"-c")) { fail bgit.fault("unsupported: fixup ${bgit.text(d[at..option])} in a todo list") }
+    if cmd == .Merge {
+        if !d[at..option].eq(b"-C") && !d[at..option].eq(b"-c") { t.arg = d[at..n].to_vec(); return .Ok(t) }
+        t.edit = d[at..option].eq(b"-c")
+        at = blanks(d, option, n)
+    }
+    let end = word_end(d, at, n)
+    let id = k.g.resolve(k.f, d[at..end]) catch { _ => return .Err(say("could not parse '").b(d[at..end]).t("'").v) }
+    t.id = k.g.peel(k.f, id, bgit.COMMIT) catch { _ => .None }
+    if t.id.is_none() { return .Err(say("object ${bgit.hex(id)} is a ").b(bgit.kind_name(k.w.s.kind(k.w.f, id)?)).t(", not a commit").v) }
+    t.arg = d[blanks(d, end, n)..n].to_vec()
+    .Ok(t)
+}
+
+priv fn todo_path(a: Action) -> str { if a == .Rebase { "rebase-merge/git-rebase-todo" } else { "sequencer/todo" } }
+
+/// The list of a command that was stopped; `None`, with the reasons told, if it is of no use.
+fn Work.read_todo(mut k: Work, a: Action) -> Option<List> needs { std.os.Libc } fails { bgit.Fault } {
+    let path = todo_path(a)
+    let .Some(d) = k.read(path)? else { k.err("error: could not open '${k.shown(path)}': No such file or directory\n"); return .None }
+    let (l, good) = k.parse_todo(d)?
+    if a == .Rebase {
+        if !good { k.err("error: please fix this using 'git rebase --edit-todo'.\n"); return .None }
+        l.done = lines_that_count(k.read("rebase-merge/done")? ?? [])
+        l.total += l.done
+        return .Some(l)
+    }
+    if !good { k.err("error: unusable instruction sheet: '${k.shown(path)}'\n"); return .None }
+    if l.total == 0 { k.err("error: no commits parsed.\n"); return .None }
+    for t in l.items { if t.cmd != .Comment && t.cmd != (if a == .Revert { Cmd.Revert } else { Cmd.Pick }) { k.err("error: cannot ${a.name()} during a ${if a == .Revert { "cherry-pick" } else { "revert" }}.\n"); return .None } }
+    .Some(l)
+}
+priv fn lines_that_count(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < d.len() { let e = std.bytes.find_byte(d, at, d.len(), '\n'); let i = blanks(d, at, e); if i < e && d[i] != '#' && d[i] != '\r' { n += 1 }; at = e + 1 }
+    n
+}
+
+/// git's way to clear the line with the progress.
+fn Work.clear_line(mut k: Work) needs { std.sys.Env } {
+    let term = env("TERM")
+    if term.len() > 0 && !term.eq(b"dumb") { k.err("\r\u{1b}[K"); return }
+    let n: u64 = 80
+    if bgit.config.parse_int(env("COLUMNS")) is .Ok(x) { if x > 0 { n = x.to_u64() } }
+    let v: Vec<u8> = ['\r']
+    for _ in 0..std.num.min<u64>(n, 10000) { v.push(' ') }
+    v.push('\r')
+    k.put(true, v)
+}
+
+/// What a step of a rebase leads to: the next one, a stop with an exit status, or a stop with the same line at the top of the list again.
+@derive(Copy, Eq)
+priv enum After { Go, Halt { code: i32 }, Again { code: i32 } }
+
+/// Works through a list from its current item on, and ends the command if nothing stops it. The files say at each moment where it is.
+fn Work.run_list(mut k: Work, mut l: List, mut o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if o.action != .Rebase { return k.run_picks(mut l, mut o)? }
+    while k.next_line(mut l, !o.allow_ff)? is .Some(t) {
+        if (t.cmd != .Noop || !o.allow_ff) && !o.quiet { k.err("Rebasing (${l.done}/${l.total})\r") }
+        let reread = false
+        match k.do_line(l, t, mut o, mut reread)? {
+            .Go => {},
+            .Halt { code } => return code,
+            .Again { code } => { k.write(todo_path(.Rebase), l.d[t.from..l.d.len()])?; return code },
+        }
+        l.at += 1
+        if !reread { continue }
+        // The user, or a program, may have changed the list.
+        let now = k.read(todo_path(.Rebase))? ?? []
+        if std.bytes.eq(now, l.d[t.end + 1..l.d.len()]) { continue }
+        let .Some(n) = k.read_todo(.Rebase)? else { return -1 }
+        l = n
+    }
+    k.finish_rebase(o)?
+}
+/// Moves the next command of a rebase from `git-rebase-todo` to `done`, with the lines before it that do nothing.
+priv fn Work.next_line(mut k: Work, mut l: List, forced: bool) -> Option<Todo> needs { std.os.Libc } fails { bgit.Fault } {
+    let from = l.at
+    while l.at < l.items.len() && l.items[l.at].cmd == .Comment { l.at += 1 }
+    if from == l.items.len() { return .None }
+    let end = if l.at < l.items.len() { l.items[l.at].end + 1 } else { l.d.len() }
+    k.append("rebase-merge/done", l.d[l.items[from].from..end])?
+    k.write(todo_path(.Rebase), l.d[end..l.d.len()])?
+    if l.at == l.items.len() { return .None }
+    l.done += 1
+    k.write("rebase-merge/msgnum", std.bytes.of_str("${l.done}\n"))?
+    k.write("rebase-merge/end", std.bytes.of_str("${l.total}\n"))?
+    k.forget_step()
+    k.drop("rebase-merge/author-script")
+    // A list with nothing to do leaves what an earlier command has left.
+    if l.items[l.at].cmd != .Noop || forced { for n in ["REBASE_HEAD", "AUTO_MERGE", "MERGE_HEAD"] { k.drop(n) } }
+    .Some(l.items[l.at].clone())
+}
+/// Drops what a rebase keeps about the commit at which it has stopped.
+priv fn Work.forget_step(mut k: Work) needs { std.os.Libc } { for n in ["message", "stopped-sha", "amend", "patch"] { k.drop("rebase-merge/$n") } }
+priv fn Work.do_line(mut k: Work, l: List, t: Todo, mut o: PickOptions, mut reread: bool) -> After needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let line = l.line(l.at).to_vec()
+    match t.cmd {
+        .Noop | .Drop | .Comment => return .Go,
+        .Break => {
+            if !o.quiet { k.clear_line() }
+            let .Some(h) = k.id(b"HEAD")? else { fail bgit.fault("cannot read HEAD") }
+            let c = k.load(h)?
+            k.put(true, say("Stopped at ${k.short(h)?} (").b(c.subject).t(")\n").v.clone())
+            return .Halt { code: 0 }
+        },
+        .Exec => {
+            reread = true
+            let after = k.do_exec(t.arg, o)?
+            if after is .Again(_) { let _ = k.put_off(line) }
+            return after
+        },
+        .UpdateRef => { k.reach_follower(t.arg)?; return .Go },
+        .Label => return if k.set_label(t.arg)? == 0 { .Go } else { k.put_off(line) },
+        .Reset => return if k.reset_to(t.arg, mut o)? == 0 { .Go } else { k.put_off(line) },
+        _ => {},
+    }
+    if t.cmd == .Merge {
+        let fate = k.merge_again(t, mut o, mut reread)?
+        if fate == .Refused { if t.id is .Some(id) { k.mark("REBASE_HEAD", id)? }; return k.put_off(line) }
+        if t.id is .Some(id) { k.rewritten(id, l.peek(1))? }
+        if fate == .Done { return .Go }
+        if t.id is .Some(id) { k.keep_stop(k.load(id)?, false)?; k.could_not(id, t.arg)? } else {
+            k.write("rebase-merge/message", say("").b(k.read("MERGE_MSG")? ?? []).v)?
+            k.put(true, say("Could not merge ").b(t.arg).t("\n").v.clone())
+        }
+        return .Halt { code: 1 }
+    }
+    let id = t.id ?? (fail bgit.fault("a line without a commit"))
+    let follows = l.peek(1)
+    let last = !(follows is .Some(x) && x.melds())
+    let before = k.id(b"HEAD")?
+    let fate = k.pick(Step { cmd: t.cmd, id, last }, mut o, mut reread)?
+    // A series of picks may be waiting below the rebase.
+    if fate != .Refused && k.has("sequencer") { k.note_safety()? }
+    match fate {
+        .Refused => return k.put_off(line),
+        .Dropped => { k.rewritten(id, follows)?; return .Go },
+        .Done => {
+            if t.cmd != .Edit { k.rewritten(id, follows)?; return .Go }
+            if !o.quiet { k.clear_line() }
+            k.put(true, say("Stopped at ${k.short(id)?}...  ").b(t.arg).t("\n").v.clone())
+            return k.may_amend(id, 0, o)?
+        },
+        .Conflict | .Stopped(_) => {
+            // The commit itself was taken over, only its message failed.
+            if t.cmd == .Reword && k.id(b"HEAD")? != before { return k.may_amend(id, 1, o)? }
+            k.keep_stop(k.load(id)?, t.cmd.melds())?
+            k.could_not(id, t.arg)?
+            return .Halt { code: 1 }
+        },
+    }
+}
+priv fn Work.could_not(mut k: Work, id: [u8; 20], title: [u8]) needs { std.os.Libc } fails { bgit.Fault } { k.put(true, say("Could not apply ${k.short(id)?}... ").b(title).t("\n").v.clone()) }
+/// Stops at a commit that is in place and may be changed.
+priv fn Work.may_amend(mut k: Work, id: [u8; 20], code: i32, o: PickOptions) -> After needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.keep_stop(k.load(id)?, true)?
+    let sign = sign_word(o)
+    k.err("You can amend the commit now, with\n\n  git commit --amend $sign\n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue\n")
+    .Halt { code }
+}
+/// The option for signing as a user would type it.
+fn sign_word(o: PickOptions) -> str { if o.sign is .Some(s) { let v = shell_quoted([say("-S").b(s).v]); bgit.text(v[1..v.len()]) } else { "" } }
+/// A command that could not begin stays in the list.
+priv fn Work.put_off(mut k: Work, line: [u8]) -> After {
+    let s = say("Could not execute the todo command\n\n    ").b(line).t("\n\nIt has been rescheduled; To edit the command before continuing, please\nedit the todo list first:\n\n    git rebase --edit-todo\n    git rebase --continue").v
+    for l in lines_of(s) { k.put(true, say("hint: ").b(l).t("\n").v.clone()) }
+    .Again { code: -1 }
+}
+/// Notes the commit at which a rebase stops, with its patch and message.
+priv fn Work.keep_stop(mut k: Work, c: Item, amend: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let out = std.bytes.Bytes.new()
+    if c.parents.len() < 2 {
+        let p = bgit.diff.Patcher.new(bgit.diff.PatchOptions {})
+        let old: Option<[u8; 20]> = if c.parents.len() == 1 { .Some(k.tree(.Some(c.parents[0]))?) } else { .None }
+        // Only files at the top: that is how git has it.
+        for x in bgit.diff.trees(mut k.g, k.f, old, .Some(c.tree), bgit.diff.TreeOptions {})? { if !(x.new.path.any({ c => c == '/' }) || x.old.path.any({ c => c == '/' })) { p.pair(mut k.g, k.f, x, mut out)? } }
+    }
+    k.write("rebase-merge/patch", out.view_of())?
+    if !k.has("rebase-merge/message") { k.write("rebase-merge/message", say("").b(c.message).t("\n").v)? }
+    k.write("rebase-merge/stopped-sha", std.bytes.of_str("${bgit.hex(c.id)}\n"))?
+    k.mark("REBASE_HEAD", c.id)?
+    if amend { k.intend_to_amend()? }
+}
+/// Runs a program of the user. It has to end well and to leave index and files as they are in HEAD.
+priv fn Work.do_exec(mut k: Work, line: [u8], o: PickOptions) -> After needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let s = bgit.text(line)
+    if !o.quiet { k.clear_line() }
+    k.err("Executing: $s\n")
+    let good = k.run_program(s)?
+    k.look_again()
+    let clean = k.clean_worktree("", true)?
+    if good && clean { return .Go }
+    let after = if good { "warning: execution succeeded: $s\nbut left changes to the index and/or the working tree.\nCommit or stash your changes, and then run\n" } else { "warning: execution failed: $s\n${if clean { "" } else { "and made changes to the index and/or the working tree.\n" }}You can fix the problem, and then run\n" }
+    k.err("$after\n  git rebase --continue\n\n\n")
+    if !good && o.reschedule { .Again { code: 1 } } else { .Halt { code: 1 } }
+}
+/// `cherry-pick` and `revert`: the list begins with the commit at hand.
+priv fn Work.run_picks(mut k: Work, mut l: List, mut o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    while l.at < l.items.len() {
+        let t = l.items[l.at].clone()
+        if t.id is .Some(id) {
+            k.write(todo_path(o.action), l.d[t.from..l.d.len()])?
+            // As git does, even if this stands in the middle of a rebase.
+            k.forget_step()
+            let reread = false
+            match k.pick(Step { cmd: t.cmd, id }, mut o, mut reread)? {
+                .Done | .Dropped => k.note_safety()?,
+                .Conflict => { k.note_safety()?; return 1 },
+                .Stopped { code } => { k.note_safety()?; return code },
+                .Refused => return -1,
+            }
+        }
+        l.at += 1
+    }
+    if k.has("sequencer") { k.drop_folder("sequencer")? }
+    0
+}
+
+fn Work.tell_unmerged(mut k: Work, ix: bgit.write.Index) { for p in bgit.worktree.unmerged_paths(ix) { let s = say("").b(p).t(": needs merge\n"); k.put(false, s.v.clone()) } }
+/// Whether index and files are as in HEAD; if not, git's errors for `rebase` are told, with `more` behind them.
+fn Work.clean_worktree(mut k: Work, more: str, tell: bool) -> bool needs { std.os.Libc } fails { bgit.Fault } { k.clean_for("rebase", more, tell)? }
+/// The same for another command.
+pub fn Work.clean_for(mut k: Work, what: str, more: str, tell: bool) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let ix = k.refresh()?
+    k.tell_unmerged(ix)
+    let a = unstaged(ix)
+    let head = k.id(b"HEAD")?
+    let b = false
+    for p in k.staged(ix, k.tree(head)?)? { let (i, hit) = ix.find(p, 0); if !hit || ix.entries[i].mode != bgit.write.GITLINK { b = true } }
+    if tell {
+        if a { k.err("error: cannot $what: You have unstaged changes.\n") }
+        if b { k.err(if a { "error: additionally, your index contains uncommitted changes.\n" } else { "error: cannot $what: Your index contains uncommitted changes.\n" }) }
+        if (a || b) && more.len() > 0 { k.err("error: $more\n") }
+    }
+    !a && !b
+}
+
+priv fn Work.intend_to_amend(mut k: Work) needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(h) = k.id(b"HEAD")? else { fail bgit.fault("cannot read HEAD") }
+    k.write("rebase-merge/amend", std.bytes.of_str("${bgit.hex(h)}\n"))?
+}
+
+/// Notes that a commit has become HEAD, or will once the `next` steps have gone into it.
+fn Work.rewritten(mut k: Work, id: [u8; 20], next: Option<Cmd>) needs { std.os.Libc } fails { bgit.Fault } {
+    k.append("rebase-merge/rewritten-pending", std.bytes.of_str("${bgit.hex(id)}\n"))?
+    if !(next is .Some(c) && c.melds()) { k.flush_rewritten()? }
+}
+fn Work.flush_rewritten(mut k: Work) needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = k.read("rebase-merge/rewritten-pending")? else { return }
+    let .Some(h) = k.id(b"HEAD")? else { return }
+    let v: Vec<u8> = []
+    for w in lines_of(d) { v.push_bytes(w); v.push_bytes(std.bytes.of_str(" ${bgit.hex(h)}\n")) }
+    k.append("rebase-merge/rewritten-list", v)?
+    k.drop("rebase-merge/rewritten-pending")
+}
+
+// ---- cherry-pick and revert ----
+
+/// The options as git keeps them for `--continue`: a configuration file with one section.
+priv const OPTS: str = "sequencer/opts"
+priv fn cleanup_word(c: bgit.write.Cleanup) -> str { match c { .Verbatim => "verbatim", .Whitespace => "whitespace", .Strip => "strip" } }
+priv fn Work.save_options(k: Work, o: PickOptions) needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<(str, Vec<u8>)> = []
+    let yes = b"true".to_vec()
+    if o.no_commit { v.push(("no-commit", yes.clone())) }
+    if o.edit is .Some(e) { v.push(("edit", if e { yes.clone() } else { b"false".to_vec() })) }
+    for x in [("allow-empty", o.allow_empty), ("allow-empty-message", o.allow_empty_message), ("keep-redundant-commits", o.keep_redundant), ("signoff", o.sign_off), ("record-origin", o.origin), ("allow-ff", o.allow_ff)] { if x.1 { v.push((x.0.clone(), yes.clone())) } }
+    if o.mainline > 0 { v.push(("mainline", std.bytes.of_str("${o.mainline}"))) }
+    if o.strategy is .Some(s) { v.push(("strategy", s.clone())) }
+    if o.sign is .Some(s) { v.push(("gpg-sign", s.clone())) }
+    for x in o.xopts { v.push(("strategy-option", x.clone())) }
+    if o.rerere is .Some(r) { v.push(("allow-rerere-auto", if r { yes.clone() } else { b"false".to_vec() })) }
+    if o.cleanup is .Some(c) { v.push(("default-msg-cleanup", std.bytes.of_str(cleanup_word(c)))) }
+    for x in v { bgit.config.add(k.path(OPTS), std.bytes.of_str("options.${x.0}"), x.1)? }
+}
+priv fn Work.saved_options(k: Work, move o: PickOptions) -> PickOptions needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = k.read(OPTS)? else { return o }
+    let (vars, good) = bgit.config.parse_text(d)
+    if !good { fail bgit.fault("malformed options sheet: '${k.shown(OPTS)}'") }
+    let given: Vec<Vec<u8>> = []
+    for x in vars {
+        match bgit.text(x.name) {
+            "options.no-commit" => o.no_commit = x.bool()?,
+            "options.edit" => o.edit = .Some(x.bool()?),
+            "options.allow-empty" => o.allow_empty = x.bool()?,
+            "options.allow-empty-message" => o.allow_empty_message = x.bool()?,
+            "options.keep-redundant-commits" => o.keep_redundant = x.bool()?,
+            "options.signoff" => o.sign_off = x.bool()?,
+            "options.record-origin" => o.origin = x.bool()?,
+            "options.allow-ff" => o.allow_ff = x.bool()?,
+            "options.mainline" => { let n = x.int()?; if n < 0 { fail bgit.fault("malformed options sheet: '${k.shown(OPTS)}'") }; o.mainline = n.to_u64() },
+            "options.strategy" => o.strategy = .Some(x.string()?),
+            "options.gpg-sign" => o.sign = .Some(x.string()?),
+            "options.strategy-option" => given.push(x.string()?),
+            "options.allow-rerere-auto" => o.rerere = .Some(x.bool()?),
+            "options.default-msg-cleanup" => o.cleanup = .Some(cleanup_named(x.string()?)?),
+            w => fail bgit.fault("invalid key: $w"),
+        }
+    }
+    if given.len() > 0 { o.xopts = given }
+    o
+}
+
+pub fn Work.pick_all(mut k: Work, ids: Vec<[u8; 20]>, single: bool, move o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if ids.len() == 0 { k.err("error: empty commit set passed\n"); return -1 }
+    k.set_strategy(o)?
+    let cmd: Cmd = if o.action == .Revert { .Revert } else { .Pick }
+    if single {
+        let reread = false
+        let fate = k.pick(Step { cmd, id: ids[0] }, mut o, mut reread)?
+        // A series may be waiting below.
+        if fate != .Refused && k.has("sequencer") { k.note_safety()? }
+        return match fate { .Done | .Dropped => 0, .Conflict => 1, .Stopped { code } => code, .Refused => -1 }
+    }
+    if k.has("sequencer") {
+        let name = (k.last_action()? ?? .Pick).name()
+        k.err("error: $name is already in progress\n")
+        if k.advises("sequencerinuse") { k.hint("try \"git $name (--continue | ${if k.has("CHERRY_PICK_HEAD") || k.has("REVERT_HEAD") { "--skip | " } else { "" }}--abort | --quit)\"") }
+        return -1
+    }
+    let d: Vec<u8> = []
+    for id in ids { let c = k.load(id)?; d.push_bytes(say("${cmd.name()} ${k.short(id)?} ").b(c.subject).t("\n").v) }
+    let head = k.id(b"HEAD")?
+    let dir = k.path("sequencer")
+    std.os.mkdir_bytes(dir, 0o777) catch { e => fail bgit.fault_io("could not create sequencer directory", dir, e) }
+    k.write("sequencer/head", std.bytes.of_str("${bgit.hex(head ?? [0; 20])}\n"))?
+    k.save_options(o)?
+    k.note_safety()?
+    let l = List { d, items: [], at: 0, done: 0, total: ids.len() }
+    let at: u64 = 0
+    for id in ids { let e = std.bytes.find_byte(l.d, at, l.d.len(), '\n'); l.items.push(Todo { cmd, id: .Some(id), from: at, end: e, arg: [] }); at = e + 1 }
+    k.run_list(mut l, mut o)?
+}
+/// Which command the files in `sequencer` belong to.
+fn Work.last_action(k: Work) -> Option<Action> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = k.read("sequencer/todo")? ?? []
+    let i = blanks(d, 0, d.len())
+    match command_of(d[i..word_end(d, i, d.len())]) { .Some(.Pick) => .Some(.Pick), .Some(.Revert) => .Some(.Revert), _ => .None }
+}
+
+/// Concludes one pick or revert after a conflict, as `git commit`.
+priv fn Work.conclude_pick(mut k: Work, o: PickOptions, tty: bool) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.has("CHERRY_PICK_HEAD") && !k.has("REVERT_HEAD") { k.err("error: no cherry-pick or revert in progress\n"); return -1 }
+    let edit = if o.edit is .Some(e) { e } else { tty }
+    k.git_commit(Committing { message: .None, edit, cleanup: .Strip, sign: k.usual_sign()?, verify: true })?
+}
+/// `--continue`: commits what was resolved, and goes on with the rest.
+pub fn Work.pick_continue(mut k: Work, move o: PickOptions, tty: bool) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.has("sequencer") { return k.conclude_pick(o, tty)? }
+    let p = k.saved_options(o)?
+    k.set_strategy(p)?
+    let .Some(l) = k.read_todo(p.action)? else { return -1 }
+    if k.has("CHERRY_PICK_HEAD") || k.has("REVERT_HEAD") {
+        let n = k.conclude_pick(p, tty)?
+        if n != 0 { return n }
+    }
+    k.go_on_picking(l, mut p)?
+}
+/// Goes on behind the first commit of the list, which is done or skipped.
+priv fn Work.go_on_picking(mut k: Work, given: List, mut o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let ix = k.refresh()?
+    if k.staged(ix, k.tree(k.id(b"HEAD")?)?)?.len() > 0 { k.error_dirty(o.action, ix); return -1 }
+    let l = given.clone()
+    while l.at < l.items.len() && l.items[l.at].cmd == .Comment { l.at += 1 }
+    l.at += 1
+    k.run_list(mut l, mut o)?
+}
+/// Brings index and files back to commit `id`, keeping other changes: `git reset --merge`.
+fn Work.reset_merge(mut k: Work, id: Option<[u8; 20]>) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.look_again()
+    k.t.who = bgit.refs.committer(k.t.cfg)?
+    let name = if id is .Some(x) { std.bytes.of_str(bgit.hex(x)) } else { b"HEAD".to_vec() }
+    let to = if id.is_some() { id } else { k.id(b"HEAD")? }
+    let done = try k.t.reset(mut k.w.s, k.w.f, to, name, .Merge)
+    if !k.has_written(done.is_err(), name) { return false }
+    let r = done?
+    match r {
+        .None => true,
+        .Some(.Loss(why)) => { k.err("error: ${why.first()}\nfatal: Could not reset index file to revision '${bgit.text(name)}'.\n"); false },
+        .Some(x) => { k.stopped(x, "merge"); false },
+    }
+}
+/// `--abort`: back to where the sequence began, unless the user has gone elsewhere since.
+pub fn Work.pick_abort(mut k: Work) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let head = k.id(b"HEAD")?
+    if !k.has("sequencer") {
+        if !k.has("CHERRY_PICK_HEAD") && !k.has("REVERT_HEAD") { k.err("error: no cherry-pick or revert in progress\n"); return -1 }
+        if head.is_none() { k.err("error: cannot abort from a branch yet to be born\n"); return -1 }
+        return if k.reset_merge(head)? { 0 } else { 128 }
+    }
+    let w = k.word("sequencer/head")? ?? []
+    let from = bgit.parse_id(w, 0) catch { _ => fail bgit.fault("stored pre-cherry-pick HEAD file '${k.shown("sequencer/head")}' is corrupt") }
+    let known = k.word("sequencer/abort-safety")? ?? []
+    let same = if head is .Some(h) { known.eq(std.bytes.of_str(bgit.hex(h))) } else { known.len() == 0 }
+    if !same { k.err("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!\n") } else {
+        if from == [0; 20] { k.err("error: cannot abort from a branch yet to be born\n"); return -1 }
+        if !k.reset_merge(.Some(from))? { return -1 }
+    }
+    if k.has("sequencer") { k.drop_folder("sequencer")? }
+    0
+}
+/// `--skip`: throws away what was begun of the commit at hand, and goes on with the rest.
+pub fn Work.pick_skip(mut k: Work, move o: PickOptions, tty: bool) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let _ = tty
+    let name = o.action.name()
+    let head = k.id(b"HEAD")?
+    if !k.has(if o.action == .Revert { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }) {
+        if k.last_action()? != .Some(o.action) { k.err("error: no $name in progress\n"); return -1 }
+        let known = k.word("sequencer/abort-safety")? ?? []
+        if !(head is .Some(h) && known.eq(std.bytes.of_str(bgit.hex(h)))) {
+            k.err("error: there is nothing to skip\n")
+            if k.advises("sequencerinuse") { k.hint("have you committed already?\ntry \"git $name --continue\"") }
+            return -1
+        }
+    }
+    if head.is_none() { k.err("error: cannot abort from a branch yet to be born\n"); return -1 }
+    if !k.reset_merge(head)? { k.err("error: failed to skip the commit\n"); return -1 }
+    if !k.has("sequencer") { return 0 }
+    let p = k.saved_options(o)?
+    k.set_strategy(p)?
+    let .Some(l) = k.read_todo(p.action)? else { return -1 }
+    k.go_on_picking(l, mut p)?
+}
+/// `--quit`: forgets the sequence and leaves everything else.
+pub fn Work.pick_quit(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if k.has("sequencer") { k.drop_folder("sequencer")? }
+    k.keep_autostash()?
+    k.t.clear_state()
+}

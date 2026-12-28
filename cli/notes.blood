@@ -1,0 +1,148 @@
+/// notes [--ref=R] [list [OBJECT]] | add [-f] [--allow-empty] [--[no-]separator] [--[no-]stripspace] (-m TEXT | -F FILE | -C BLOB | -c BLOB)... [OBJECT] | append ... | edit [OBJECT] | show [OBJECT] | copy [-f] FROM [TO] | remove [OBJECT...] | prune [-n] [-v] | get-ref
+namespace bgit.cli
+
+fn notes(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--ref: -m|--message: -F|--file: -C|--reuse-message: -c|--reedit-message: -f|--force --allow-empty -n|--dry-run -v|--verbose --ignore-missing --stdin --for-rewrite: --separator? --no-separator --stripspace --no-stripspace")?
+    for x in ["--stdin", "--for-rewrite"] { if o.has(x) { fail unsupported("notes $x") } }
+    let p = Place.open(c)?
+    let cmd = if o.words.len() == 0 { "list" } else { t(o.words[0]) }
+    let rest: [Vec<u8>] = if o.words.len() == 0 { [] } else { o.words[1..o.words.len()] }
+    let name: Vec<u8> = b"refs/notes/commits".to_vec()
+    if p.cfg.string(b"core.notesref")? is .Some(v) { name = v }
+    if std.sys.Env.var_bytes("GIT_NOTES_REF") is .Some(v) { name = v.view_of().to_vec() }
+    if o.get("--ref") is .Some(v) { name = if bgit.starts(v, 0, b"refs/notes/") { v } else { bgit.join(if bgit.starts(v, 0, b"notes/") { "refs" } else { "refs/notes" }, v) } }
+    if cmd == "get-ref" { c.line(t(name)); return 0 }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let s = p.store(mut f)?
+    let r = p.refs()?
+    let old = r.id(name)?
+    let n = match old { .Some(x) => bgit.notes.Notes.read(mut s, f, bgit.write.Commit.parse(s.read(f, x, bgit.COMMIT)?)?.tree()?)?, .None => bgit.notes.Notes.new() }
+    let changes = cmd == "add" || cmd == "append" || cmd == "edit" || cmd == "copy" || cmd == "remove" || cmd == "prune"
+    if changes && !bgit.starts(name, 0, b"refs/notes/") { fail bgit.fault("refusing to $cmd notes in ${t(name)} (outside of refs/notes/)") }
+    if cmd == "list" && rest.len() == 0 { for x in n.all { c.line("${bgit.hex(x.text)} ${bgit.hex(x.about)}") }; return 0 }
+    let code: u8 = 0
+    let changed = false
+    let gone = cmd == "remove" || cmd == "prune"
+    let by = cmd.clone()
+    let draft = false
+    if cmd == "remove" {
+        let which = rest.to_vec()
+        if which.len() == 0 { which.push(b"HEAD".to_vec()) }
+        for w in which {
+            let id = g.resolve(f, w) catch { _ => { c.err.push_str("error: Failed to resolve '${t(w)}' as a valid ref.\n"); return 1 } }
+            if n.remove(id) { changed = true; c.err.push_str("Removing note for object ${t(w)}\n") } else { c.err.push_str("Object ${t(w)} has no note\n"); if !o.has("--ignore-missing") { code = 1 } }
+        }
+        if code != 0 { return code }
+    } else if cmd == "prune" {
+        let lost: Vec<[u8; 20]> = []
+        for x in n.all { if s.odb.find(f, x.about, 0).is_none() { lost.push(x.about) } }
+        for x in lost { if o.has("-n") || o.has("-v") { c.line(bgit.hex(x)) }; if !o.has("-n") { let _ = n.remove(x); changed = true } }
+        if !changed { return 0 }
+    } else {
+        let copy = cmd == "copy"
+        if !(copy || cmd == "add" || cmd == "append" || cmd == "edit" || cmd == "show" || cmd == "list") { fail bad_usage("unknown subcommand: `$cmd'") }
+        if rest.len() > (if copy { 2 } else { 1 }) || (copy && rest.len() == 0) { fail bad_usage("notes $cmd") }
+        let from: Option<[u8; 20]> = if copy { .Some(g.resolve(f, rest[0]) catch { _ => fail bgit.fault("failed to resolve '${t(rest[0])}' as a valid ref.") }) } else { .None }
+        let k: u64 = if copy { 1 } else { 0 }
+        let w = if rest.len() > k { rest[k].clone() } else { b"HEAD".to_vec() }
+        let id = g.resolve(f, w) catch { _ => fail bgit.fault("failed to resolve '${t(w)}' as a valid ref.") }
+        let have = n.get(id)
+        if cmd == "show" || cmd == "list" {
+            let .Some(x) = have else { c.err.push_str("error: no note found for object ${bgit.hex(id)}.\n"); return 1 }
+            if cmd == "list" { c.id_line(x) } else { c.out.push_bytes(s.read(f, x, bgit.BLOB)?) }
+            return 0
+        }
+        let v: Vec<u8> = []
+        let edit = false
+        if !copy {
+            for q in o.got {
+                let blob = q.0 == "-C" || q.0 == "-c"
+                if !(blob || q.0 == "-m" || q.0 == "-F") { continue }
+                if v.len() > 0 { v.push_bytes(gap(o)) }
+                if blob {
+                    let b = g.resolve(f, q.1) catch { _ => fail bgit.fault("failed to resolve '${t(q.1)}' as a valid ref.") }
+                    v.push_bytes(s.read(f, b, bgit.BLOB) catch { _ => fail bgit.fault("cannot read note data from non-blob object '${t(q.1)}'.") })
+                    if q.0 == "-c" { edit = true }
+                } else { v.push_bytes(if q.0 == "-m" { q.1.clone() } else { c.file(q.1)? }) }
+                if strips(o) ?? !blob { v = bgit.write.strip_space(v, .None) }
+            }
+        }
+        let given = v.len() > 0
+        if have.is_some() && (copy || cmd == "add") {
+            if o.has("-f") { c.err.push_str("Overwriting existing notes for object ${bgit.hex(id)}\n") }
+            else if given || copy { c.err.push_str("error: Cannot ${if copy { "copy" } else { "add" }} notes. Found existing notes for object ${bgit.hex(id)}. Use '-f' to overwrite existing notes\n"); return 1 }
+            else { by = "edit" }
+        }
+        if by == "edit" && given { c.err.push_str("The -m/-F/-c/-C options have been deprecated for the 'edit' subcommand.\nPlease use 'git notes add -f -m/-F/-c/-C' instead.\n") }
+        if from is .Some(a) {
+            let .Some(x) = n.get(a) else { c.err.push_str("error: missing notes on source object ${bgit.hex(a)}. Cannot copy.\n"); return 1 }
+            n.set(id, x)
+            changed = true
+        } else {
+            if edit || !given {
+                p.writable()?
+                let mark = bgit.editor.comment_char(p.cfg, [])?
+                if !given && by != "append" { if have is .Some(x) { v = s.read(f, x, bgit.BLOB)? } }
+                v.push('\n')
+                let about = Cx { git_dir: c.git_dir.clone(), work_tree: c.work_tree.clone(), dir: c.dir.clone(), args: [b"--stat".to_vec(), b"--no-notes".to_vec(), b"--no-color".to_vec(), std.bytes.of_str(bgit.hex(id))], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), held: true }
+                let _ = show(mut about)?
+                comment_out(mut v, b"\nWrite/edit the notes for the following object:\n\n", mark)
+                comment_out(mut v, about.out.view_of(), mark)
+                let r = try c.written(p, "NOTES_EDITMSG", v)
+                match r {
+                    .Ok(x) => { v = x }
+                    .Err(x) => { c.err.push_str("error: ${x.msg}\n"); fail bgit.fault("please supply the note contents using either -m or -F option") }
+                }
+                if strips(o) ?? true { v = bgit.write.strip_space(v, .Some(mark)) }
+                draft = true
+            }
+            if by == "append" { if have is .Some(x) {
+                let e = s.read(f, x, bgit.BLOB)?
+                if v.len() > 0 && e.len() > 0 { e.push_bytes(gap(o)) }
+                e.push_bytes(v)
+                v = e
+            } }
+            if v.len() > 0 || o.has("--allow-empty") { n.set(id, s.write(f, bgit.BLOB, v)?); changed = true } else {
+                c.err.push_str("Removing note for object ${bgit.hex(id)}\n")
+                gone = true
+                changed = n.remove(id)
+            }
+        }
+    }
+    if draft { bgit.remove(bgit.join(p.repo.git_dir, "NOTES_EDITMSG")) catch { _ => {} } }
+    if !changed { return code }
+    p.writable()?
+    let tree = n.write(mut s, f)?
+    let message = "Notes ${if gone { "removed" } else { "added" }} by 'git notes $by'"
+    let who = p.person(false)?
+    let commit = bgit.write.NewCommit { tree, parents: match old { .Some(x) => [x], .None => [] }, author: p.person(true)?, committer: who, message: std.bytes.of_str("$message\n") }
+    let id = s.write(f, bgit.COMMIT, commit.write()?)?
+    c.change(p, mut r, [bgit.refs.Edit.set(name, id, match old { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing })], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: .Some(std.bytes.of_str("notes: $message")) }, mut g.odb, f, mut g.cache)?
+    code
+}
+/// What stands between two texts of a note.
+priv fn gap(o: Opts) -> Vec<u8> {
+    let v = b"\n".to_vec()
+    for x in o.got { if x.0 == "--no-separator" { v = [] } else if x.0 == "--separator" { v = x.1.clone(); if v.len() == 0 || v[v.len() - 1] != '\n' { v.push('\n') } } }
+    v
+}
+/// What `--stripspace` says; without it, it depends on where a text comes from.
+priv fn strips(o: Opts) -> Option<bool> {
+    let v: Option<bool> = .None
+    for x in o.got { if x.0 == "--stripspace" { v = .Some(true) } else if x.0 == "--no-stripspace" { v = .Some(false) } }
+    v
+}
+/// Adds the lines of `d` as comments.
+priv fn comment_out(mut v: Vec<u8>, d: [u8], mark: u8) {
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        v.push(mark)
+        if d[at] != '\n' && d[at] != '\t' { v.push(' ') }
+        v.push_bytes(d[at..e])
+        v.push('\n')
+        at = e + 1
+    }
+}

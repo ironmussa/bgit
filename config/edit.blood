@@ -1,0 +1,234 @@
+/// Changing one file the way `git config` does: only the lines of the variable change, everything else stays byte for byte.
+namespace bgit.config
+
+/// Which of the values that a name already has are meant.
+pub enum Pick { Any, Equal { value: Vec<u8> }, None }
+
+/// `d` with `name` set to `value`, or without it for `None`. With `many`, all the picked values are replaced by the one, or removed.
+/// `.None` when there is nothing to remove.
+pub fn edited(d: [u8], name: [u8], value: Option<Vec<u8>>, pick: Pick, many: bool) -> Option<Vec<u8>> fails { bgit.Fault } {
+    let key = canonical(name)?
+    if value is .Some(v) { if std.bytes.find_byte(v, 0, v.len(), 0) < v.len() { fail bgit.fault("a config value cannot have a NUL byte") } }
+    let base = key_at(key) - 1
+    let p = match parse(d) { .Ok(p) => p, .Err(line) => fail bgit.fault("bad config line $line") }
+    for h in p.headers { if h.name.len() == 0 { fail bgit.fault("invalid section name ''") } }
+    let folded = lower(key[0..base])
+    let ours = [std.bytes.eq(h.name, if h.fold { folded.view_of() } else { key[0..base] }) for h in p.headers]
+    let picked: Vec<u64> = []
+    let place: Option<u64> = .None
+    let inside = false
+    for i in 0..p.pieces.len() {
+        let e = p.pieces[i]
+        if e.kind == SECTION { inside = ours[e.at]; if inside { place = .Some(i) }; continue }
+        if e.kind != ENTRY { continue }
+        if inside && picked.len() == 0 { place = .Some(i) }
+        if !p.vars[e.at].name.eq(key) || !(inside || picked.len() > 0) { continue }
+        let hit = match pick { .Any => true, .None => false, .Equal(v) => if p.vars[e.at].value is .Some(x) { x.eq(v) } else { false } }
+        if hit { picked.push(i) }
+    }
+    if picked.len() == 0 && value.is_none() { return .None }
+    if picked.len() > 1 && !many { fail bgit.fault("${bgit.text(name)} has multiple values") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len() + 64)
+    let from: u64 = 0
+    if picked.len() == 0 {
+        // After the last entry of the section, or at the end.
+        let end = match place { .Some(i) => p.pieces[i].to, .None => d.len() }
+        if end > 0 && end < d.len() && d[end - 1] != '\n' && d[end] == '\n' { end += 1 }
+        copy(mut out, d[0..end])
+        from = end
+    }
+    let gone = if value.is_none() { left_out(d, p, ours, picked) } else { [(p.pieces[i].from, p.pieces[i].to) for i in picked] }
+    let k: u64 = 0
+    while k < gone.len() {
+        let (to, next) = gone[k]
+        while to > 0 && is_blank(d[to - 1]) && d[to - 1] != '\n' { to -= 1 }
+        if to > from { copy(mut out, d[from..to]) }
+        from = next
+        k += 1
+    }
+    if value is .Some(v) {
+        if place.is_none() && picked.len() == 0 { write_header(mut out, name[0..base]) }
+        write_pair(mut out, name[base + 1..name.len()], v)
+    }
+    if from < d.len() { out.push_bytes(d[from..d.len()]) }
+    .Some(out)
+}
+/// Adds a part of the old file, and ends its last line.
+priv fn copy(mut out: Vec<u8>, d: [u8]) {
+    out.push_bytes(d)
+    if d.len() > 0 && d[d.len() - 1] != '\n' { out.push('\n') }
+}
+/// What goes when the entries `picked` are removed, as places in the file: those entries, or a whole section that is of no more use. Such a section has only
+/// entries that go, and no comment stands in it or between it and what comes before. Sections of the same name behind each other
+/// count as one, but one that stays does not hold those behind it.
+/// Of an empty line that ends in CR LF behind an entry only the LF stays, as in git.
+priv fn left_out(d: [u8], p: Parsed, ours: [bool], picked: [u64]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    // The section that is being read: where it starts, how much `out` had before it, and whether something keeps it.
+    let open = false
+    let start: u64 = 0
+    let had: u64 = 0
+    let kept = true
+    // A comment since the last entry or the last header of another name.
+    let remark = false
+    // The end of the last piece that is not blank, or the start of the first: there may be a mark (BOM) before it.
+    let last = if p.pieces.len() > 0 { p.pieces[0].from } else { 0 }
+    let k: u64 = 0
+    for i in 0..p.pieces.len() {
+        let e = p.pieces[i]
+        if e.kind == COMMENT { remark = true; kept = true }
+        if e.kind == ENTRY {
+            if k < picked.len() && picked[k] == i { out.push((e.from, if bgit.starts(d, e.to, b"\r\n") { e.to + 1 } else { e.to })); k += 1 } else { kept = true }
+            remark = false
+        }
+        if e.kind == SECTION {
+            if !open || kept || !ours[e.at] {
+                if open { whole(mut out, had, kept, start, e.from) }
+                open = ours[e.at]
+                start = last
+                had = out.len()
+                kept = remark
+            }
+            if !ours[e.at] { remark = false }
+        }
+        if e.kind != SPACE { last = e.to }
+    }
+    if open { whole(mut out, had, kept, start, p.pieces[p.pieces.len() - 1].to) }
+    out
+}
+/// Puts the section `from..to` in place of its entries, those in `out` from `had` on, if it may go.
+priv fn whole(mut out: Vec<(u64, u64)>, had: u64, kept: bool, from: u64, to: u64) { if !kept && out.len() > had { out.truncate(had); out.push((from, to)) } }
+priv fn write_header(mut out: Vec<u8>, section: [u8]) {
+    let dot = first_dot(section)
+    out.push('[')
+    out.push_bytes(section[0..dot])
+    if dot < section.len() {
+        out.push_bytes(b" \"")
+        for c in section[dot + 1..section.len()] { if c == '"' || c == '\\' { out.push('\\') }; out.push(c) }
+        out.push('"')
+    }
+    out.push_bytes(b"]\n")
+}
+priv fn write_pair(mut out: Vec<u8>, key: [u8], v: [u8]) {
+    let n = v.len()
+    let quote = n > 0 && (v[0] == ' ' || v[n - 1] == ' ')
+    for c in v { if c == ';' || c == '#' || c == '\r' { quote = true } }
+    out.push('\t')
+    out.push_bytes(key)
+    out.push_bytes(b" = ")
+    if quote { out.push('"') }
+    for c in v {
+        if c == '\n' { out.push_bytes(b"\\n") } else if c == '\t' { out.push_bytes(b"\\t") } else {
+            if c == '"' || c == '\\' { out.push('\\') }
+            out.push(c)
+        }
+    }
+    if quote { out.push('"') }
+    out.push('\n')
+}
+
+/// `d` with the sections named `old` called `new`, or without them for `None`. The section has to be written in the same case.
+/// `.None` if there is none.
+pub fn resectioned(d: [u8], old: [u8], new: Option<Vec<u8>>) -> Option<Vec<u8>> fails { bgit.Fault } {
+    if new is .Some(n) { if !section_ok(n) { fail bgit.fault("invalid section name: ${bgit.text(n)}") } }
+    let p = match parse(d) { .Ok(p) => p, .Err(line) => fail bgit.fault("bad config line $line") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len() + 64)
+    let from: u64 = 0
+    let found = false
+    let dropping = false
+    for e in p.pieces {
+        if e.kind != SECTION { continue }
+        let mine = p.headers[e.at].written(d[e.from..e.to], old)
+        // Blanks before the header on its line belong to it. If something else stands there, the header is only what stands behind that.
+        let line = e.from
+        while line > 0 && is_blank(d[line - 1]) && d[line - 1] != '\n' { line -= 1 }
+        if line > 0 && d[line - 1] != '\n' { continue }
+        if new is .Some(n) {
+            if !mine { continue }
+            out.push_bytes(d[from..line])
+            write_header(mut out, n)
+            from = e.to
+            while from < d.len() && is_blank(d[from]) { from += 1; if d[from - 1] == '\n' { break } }
+            if from < d.len() && d[from - 1] != '\n' { out.push('\t') }
+        } else if mine != dropping {
+            if mine { out.push_bytes(d[from..line]) }
+            from = line
+            dropping = mine
+        }
+        found = found || mine
+    }
+    if !found { return .None }
+    if !dropping { out.push_bytes(d[from..d.len()]) }
+    .Some(out)
+}
+/// Whether the header, which is `text` in the file, has the name `name` letter by letter.
+priv fn Header.written(h: Header, text: [u8], name: [u8]) -> bool {
+    let n = name.len()
+    if h.name.len() != n || text.len() < n + 2 { return false }
+    if h.fold { return text[1..n + 1].eq(name) }
+    let k = first_dot(name)
+    h.name[k..n].eq(name[k..n]) && text[1..k + 1].eq(name[0..k])
+}
+/// Whether a header can have this name: letters, digits, `-` and dots before the subsection, which may be anything on one line.
+priv fn section_ok(n: [u8]) -> bool {
+    if n.len() == 0 { return false }
+    let dot = first_dot(n)
+    for i in 0..n.len() { if if i < dot { !is_key(n[i]) } else { n[i] == '\n' || n[i] == 0 } { return false } }
+    true
+}
+
+/// What to do to a file.
+priv enum Change { Text { old: Vec<u8>, new: Vec<u8> }, Edit { name: Vec<u8>, value: Option<Vec<u8>>, pick: Pick, many: bool }, Section { old: Vec<u8>, new: Option<Vec<u8>> } }
+
+/// Applies one change under the file's lock. False, and the file as it was, if there was nothing to change.
+priv fn change(file: [u8], c: Change) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    // A link stays, and the file it names changes.
+    let path = file.to_vec()
+    for _ in 0..5 { if link_target(path)? is .Some(t) { path = if t.len() > 0 && t[0] == '/' { t } else { bgit.join(bgit.parent(path), t) } } else { break } }
+    let l = bgit.Lock.take(path)?
+    let r = try rewrite(l, path, c)
+    match move r {
+        .Ok(done) => { if done { bgit.Lock.commit(move l)? } else { bgit.Lock.rollback(move l) }; done },
+        .Err(e) => { bgit.Lock.rollback(move l); fail e },
+    }
+}
+priv fn rewrite(l: bgit.Lock, path: [u8], c: Change) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let d = bgit.read_optional(path)? ?? []
+    let new = try { match c {
+        .Edit { name, value, pick, many } => edited(d, name, value, pick, many)?,
+        .Section { old, new } => resectioned(d, old, new)?,
+        .Text { old, new } => { if !d.eq(old) { fail bgit.fault("another process has changed the configuration") }; Option.Some(new.clone()) },
+    } } catch { e => fail bgit.fault("${e.msg} (file ${bgit.text(path)})") }
+    let .Some(n) = new else { return false }
+    if bgit.stat(path) is .Some(m) { std.os.fchmod(l.fd.borrow().raw_fd(), m.mode & 0o7777) catch { e => fail bgit.fault_io("cannot set the mode of", path, e) } }
+    l.write(n)?
+    true
+}
+
+/// `git config <name> <value>`: one value, new or in place of the old one. Fails if there are several.
+pub fn set(file: [u8], name: [u8], value: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let _ = change(file, Change.Edit { name: name.to_vec(), value: .Some(value.to_vec()), pick: .Any, many: false })?
+}
+/// `git config --replace-all <name> <value>`; with `.Equal`, only that value is replaced.
+pub fn replace(file: [u8], name: [u8], value: [u8], pick: Pick) needs { std.os.Libc } fails { bgit.Fault } {
+    let _ = change(file, Change.Edit { name: name.to_vec(), value: .Some(value.to_vec()), pick: pick.clone(), many: true })?
+}
+/// `git config --add <name> <value>`.
+pub fn add(file: [u8], name: [u8], value: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let _ = change(file, Change.Edit { name: name.to_vec(), value: .Some(value.to_vec()), pick: .None, many: false })?
+}
+/// `git config --unset <name>`, or `--unset-all` with `many`. False if there is no such value.
+pub fn unset(file: [u8], name: [u8], pick: Pick, many: bool) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    change(file, Change.Edit { name: name.to_vec(), value: .None, pick: pick.clone(), many })?
+}
+/// `git config --rename-section`; `old` and `new` are written `section` or `section.subsection`. False if there is no `old`.
+pub fn rename_section(file: [u8], old: [u8], new: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    change(file, Change.Section { old: old.to_vec(), new: .Some(new.to_vec()) })?
+}
+pub fn remove_section(file: [u8], name: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } { change(file, Change.Section { old: name.to_vec(), new: .None })? }
+/// Puts `new` in place of all of the file's text, under its lock; fails if that is not `old` any more. For several changes that belong together,
+/// made with `edited` and `resectioned`.
+pub fn put_text(file: [u8], old: [u8], new: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    if std.bytes.eq(old, new) { return }
+    let _ = change(file, Change.Text { old: old.to_vec(), new: new.to_vec() })?
+}

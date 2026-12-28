@@ -1,0 +1,131 @@
+/// Receiving a pack: into a folder of its own, indexed and checked there, and only then moved to the other packs.
+namespace bgit.net
+
+/// `objects/tmp_objdir-...`, the name `git prune` cleans up after a crash. Its alternate is the object folder around it.
+/// Must end in `discard`.
+pub linear struct Quarantine { objects: Vec<u8>, dir: Vec<u8> }
+
+pub fn Quarantine.open(objects: [u8]) -> Quarantine needs { std.os.Libc, std.sys.Fs } fails { bgit.Fault } {
+    for _ in 0..100 {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bgit")
+        let dir = bgit.join(objects, "tmp_objdir-bgit-$pid-$nonce")
+        std.os.mkdir_bytes(dir, 0o700) catch { e => {
+            if e.code == std.os.EEXIST { continue }
+            fail bgit.fault_io("cannot create folder", dir, e)
+        } }
+        try {
+            bgit.make_dirs(bgit.join(dir, "pack"))?
+            bgit.make_dirs(bgit.join(dir, "info"))?
+            create_file(bgit.join(dir, "info/alternates"), b"..\n", 0o600, false)?
+        } catch { e => { remove_tree(dir); fail e } }
+        return Quarantine { objects: objects.to_vec(), dir }
+    }
+    fail bgit.fault("cannot create a temporary folder in ${quoted(objects)}")
+}
+pub fn Quarantine.discard(move q: Quarantine) needs { std.os.Libc } {
+    let Quarantine { dir, .. } = move q
+    remove_tree(dir)
+}
+
+/// How to index: threads (1 or 2) and the memory for inflated deltas.
+@derive(Copy)
+pub struct IndexOptions { pub threads: u64 = 2, pub budget: u64 = 201326592 }
+
+priv fn index_fault(e: bgit.indexpack.IndexError) -> bgit.Fault {
+    match e {
+        .BadEntry { at } => bgit.fault("bad pack: the entry at offset $at is damaged"),
+        .TooLarge { at } => bgit.fault("unsupported: the object at offset $at of the pack is larger than 2 GiB"),
+        .Unresolved { objects } => bgit.fault("bad pack: $objects objects are missing or need a base that isn't in the pack"),
+        .NotAPack => bgit.fault("bad pack: no pack header"),
+        .Version => bgit.fault("unsupported: pack version"),
+        .Collision => bgit.fault("SHA-1 collision attack detected"),
+        .PackChecksum => bgit.fault("bad pack: checksum mismatch"),
+        .JunkAtEnd => bgit.fault("bad pack: junk at the end"),
+    }
+}
+
+/// A pack that has come: its name (`pack-<id>`), and whether all that its objects refer to is in it, if that was asked for.
+pub struct Received { pub name: Vec<u8>, pub closed: bool }
+
+/// Receives one pack for `wants` into the quarantine; `None` if it has no objects.
+/// It is indexed while it arrives, as far as that goes; with `links` the indexer also looks at what the objects refer to.
+pub fn Quarantine.receive(q: Quarantine, mut t: Talk, wants: [[u8; 20]], mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, po: PackOptions, io: IndexOptions, links: bool) -> Option<Received> needs { Wire, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+    let tmp = bgit.join(q.dir, "pack/tmp_pack")
+    let fd = std.os.open_bytes(tmp, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o444) catch { e => fail bgit.fault_io("cannot create", tmp, e) }
+    let g = bgit.indexpack.Growing.new(io.budget, links)
+    let r = try {
+        let _ = t.fetch_pack(wants, mut n, mut o, f, fd, po, mut g)?
+        std.sys.Fs.sync(fd, .Stable) catch { _ => fail bgit.fault("cannot write the pack to the disk") }
+    }
+    std.os.close_quiet(move fd)
+    if r is .Err(e) { fail e.clone() }
+    q.finish(tmp, .Some(move g), io, mut o, f)?
+}
+/// Indexes the pack at `tmp`, or ends what `g` began, and gives both their names. A thin pack gets the bases that it lacks.
+fn Quarantine.finish(q: Quarantine, tmp: [u8], move g: Option<bgit.indexpack.Growing>, io: IndexOptions, mut o: bgit.Odb, f: bgit.Files) -> Option<Received> needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+    let m = std.os.mmap_ro_bytes(tmp) catch { _ => fail bgit.fault("bad pack: it is empty") }
+    defer { std.ReadMap.close(move m) catch { _ => {} } }
+    let pack = m.view_of()
+    let threads: u64 = if io.threads < 2 { 1 } else { 2 }
+    let done = match move g { .Some(x) => try bgit.indexpack.Growing.finish(move x, pack, threads, io.budget, 0x7fffffff), .None => try bgit.indexpack.index_closed(pack, threads, io.budget, 0x7fffffff, false) }
+    match move done {
+        .Ok(x) => {
+            if bgit.be32(pack, 8) == 0 { std.os.unlink_bytes_quiet(tmp); return .None }
+            .Some(q.name_it(tmp, pack, x.idx, x.closed)?)
+        },
+        .Err(e) => {
+            if !(e is .Unresolved { .. }) { fail index_fault(e) }
+            let bases = named_bases(pack)?
+            let skip = Ids.of([])
+            loop {
+                let .Some(full) = completed(pack, bases, skip, mut o, f)? else { fail index_fault(e) }
+                let idx = bgit.indexpack.index(full, threads, io.budget, 0x7fffffff) catch { x => fail index_fault(x) }
+                let two = doubles(idx)
+                if skip.v.len() == 0 && two.v.len() > 0 { skip = two; continue }
+                let at = with_end(tmp, "_full")
+                create_file(at, full, 0o444, true)?
+                std.os.unlink_bytes_quiet(tmp)
+                return .Some(q.name_it(at, full, idx, false)?)
+            }
+        },
+    }
+}
+priv fn Quarantine.name_it(q: Quarantine, tmp: [u8], pack: [u8], idx: [u8], closed: bool) -> Received needs { std.os.Libc, std.sys.Fs } fails { bgit.Fault } {
+    let name = std.bytes.of_str("pack-${bgit.hex(pack[pack.len() - 20..pack.len()])}")
+    let base = bgit.join(bgit.join(q.dir, "pack"), name)
+    create_file(with_end(base, ".idx"), idx, 0o444, true)?
+    bgit.rename(tmp, with_end(base, ".pack")) catch { e => fail bgit.fault_io("cannot rename", tmp, e) }
+    Received { name, closed }
+}
+priv fn with_end(p: [u8], e: str) -> Vec<u8> { let v = p.to_vec(); v.push_bytes(std.bytes.of_str(e)); v }
+
+/// A pack that was moved into place and is protected by its `.keep` until `release`.
+pub struct Installed { pub base: Vec<u8> }
+
+/// Moves the packs to the other packs, `.keep` first and `.idx` last, so that no reader sees a part of one. All or none.
+pub fn Quarantine.install_all(q: Quarantine, names: [Vec<u8>], mut out: Vec<Installed>) needs { std.os.Libc, std.sys.Fs } fails { bgit.Fault } {
+    for name in names {
+        install(q, name, mut out) catch { e => {
+            for p in out { p.undo() }
+            fail e
+        } }
+    }
+}
+priv fn install(q: Quarantine, name: [u8], mut out: Vec<Installed>) needs { std.os.Libc, std.sys.Fs } fails { bgit.Fault } {
+    let from = bgit.join(bgit.join(q.dir, "pack"), name)
+    let to = bgit.join(bgit.join(q.objects, "pack"), name)
+    if bgit.exists(with_end(to, ".idx")) && bgit.exists(with_end(to, ".pack")) { return }
+    bgit.make_dirs(bgit.parent(to))?
+    create_file(with_end(to, ".keep"), b"fetch by bgit\n", 0o600, false)?
+    out.push(Installed { base: to.clone() })
+    bgit.rename(with_end(from, ".pack"), with_end(to, ".pack")) catch { e => fail bgit.fault_io("cannot install", to, e) }
+    bgit.rename(with_end(from, ".idx"), with_end(to, ".idx")) catch { e => fail bgit.fault_io("cannot install", to, e) }
+}
+/// Lets `git gc` have the pack; for when the refs are in place.
+pub fn Installed.release(p: Installed) needs { std.os.Libc } { std.os.unlink_bytes_quiet(with_end(p.base, ".keep")) }
+/// Takes the pack out again.
+pub fn Installed.undo(p: Installed) needs { std.os.Libc } {
+    std.os.unlink_bytes_quiet(with_end(p.base, ".idx"))
+    std.os.unlink_bytes_quiet(with_end(p.base, ".pack"))
+    std.os.unlink_bytes_quiet(with_end(p.base, ".keep"))
+}

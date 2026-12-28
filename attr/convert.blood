@@ -1,0 +1,297 @@
+/// Content on its way into the repository and out of it: line ends, `ident` and `working-tree-encoding`.
+/// Filters are in filter.blood.
+namespace bgit.attr
+
+/// Line ends from the configuration: `core.autocrlf` and `core.eol`.
+@derive(Copy, Eq)
+pub enum Auto { No, Yes, Input }
+@derive(Copy)
+pub struct Ends { pub auto: Auto = .No, pub crlf: bool = false }
+
+/// What happens to line ends. `Text*` files are text, `Auto*` ones if they look like it; the end says what the worktree has.
+@derive(Copy, Eq, Show)
+pub enum Action { Keep, TextLf, TextCrlf, AutoLf, AutoCrlf }
+pub fn Action.guesses(a: Action) -> bool { a == .AutoLf || a == .AutoCrlf }
+pub fn Action.to_crlf(a: Action) -> bool { a == .TextCrlf || a == .AutoCrlf }
+
+/// How the content of one path is converted. `encoding` is empty for UTF-8; `bad_encoding` is for the attribute without a value.
+pub struct Conv { pub ends: Action, pub ident: bool, pub filter: Option<Vec<u8>>, pub encoding: Vec<u8>, pub bad_encoding: bool }
+/// Whether content stays as it is, whatever it is.
+@inline
+pub fn Conv.none(c: Conv) -> bool { c.ends == .Keep && !c.ident && c.filter.is_none() && c.encoding.len() == 0 && !c.bad_encoding }
+
+priv fn value(files: [AttrFile], v: Val) -> [u8] from { files } { files[v.file].text[v.at..v.at + v.len] }
+
+/// 0 undecided, 1 not text, 2 text, 3 text with LF, 4 to be guessed.
+priv fn text_kind(files: [AttrFile], v: Val) -> u8 {
+    if v.kind == 1 { return 2 }
+    if v.kind == 2 { return 1 }
+    if v.kind == 4 {
+        if std.bytes.eq(value(files, v), "input") { return 3 }
+        if std.bytes.eq(value(files, v), "auto") { return 4 }
+    }
+    0
+}
+
+/// How the content of `path` is converted, by its attributes and what the configuration says about line ends.
+pub fn conversion(files: [AttrFile], layers: [Layer], path: [u8], name: u64, e: Ends, fold: bool) -> Conv {
+    let a = attrs_of(files, layers, path, name, fold)
+    let c = Conv { ends: .Keep, ident: a[IDENT].kind == 1, filter: .None, encoding: [], bad_encoding: a[ENCODING].kind == 1 }
+    if a[FILTER].kind == 4 { c.filter = .Some(value(files, a[FILTER]).to_vec()) }
+    if a[ENCODING].kind == 4 { let n = value(files, a[ENCODING]); if !is_utf(n, b"8") { c.encoding = n.to_vec() } }
+    // `crlf` is the older name.
+    let text = text_kind(files, a[TEXT])
+    if text == 0 { text = text_kind(files, a[CRLF]) }
+    if text == 1 { return c }
+    // The line ends of the worktree: those of the file, or else those that the configuration wants.
+    let own: Option<bool> = .None
+    if a[EOL].kind == 4 { let v = value(files, a[EOL]); if std.bytes.eq(v, "crlf") { own = .Some(true) } else if std.bytes.eq(v, "lf") { own = .Some(false) } }
+    // `eol` counts more than the LF of `text=input`.
+    if text == 3 && own.is_none() { own = .Some(false) }
+    let crlf = own ?? (e.auto == .Yes || (e.auto == .No && e.crlf))
+    let guess = text == 4
+    // A file that nothing is said about is only looked at with `core.autocrlf`.
+    if text == 0 && own.is_none() { if e.auto == .No { return c }; guess = true }
+    c.ends = if guess { if crlf { .AutoCrlf } else { .AutoLf } } else if crlf { .TextCrlf } else { .TextLf }
+    c
+}
+
+// ---- line ends ----
+
+/// The line ends of a content, and whether it looks like something other than text.
+@derive(Copy)
+pub struct Stats { pub crlf: u64, pub lone_lf: u64, no_text: bool }
+pub fn Stats.of(d: [u8]) -> Stats {
+    let s = Stats { crlf: 0, lone_lf: 0, no_text: false }
+    let ends: u64 = 0
+    let odd: u64 = 0
+    let before: u8 = 0
+    for c in d {
+        if c == '\n' { ends += 1; if before == '\r' { s.crlf += 1 } else { s.lone_lf += 1 } } else {
+            // A carriage return that no line feed follows.
+            if before == '\r' { s.no_text = true }
+            if c == '\r' { ends += 1 } else if c < 32 { if c == 0 { s.no_text = true }; if c != 8 && c != 9 && c != 12 && c != 27 { odd += 1 } } else if c == 127 { odd += 1 }
+        }
+        before = c
+    }
+    if before == '\r' { s.no_text = true }
+    // The mark that old systems put at the end of a text is no fault.
+    if before == 0x1a { odd -= 1 }
+    if (d.len() - ends - odd - (if before == 0x1a { 1 } else { 0 })) / 128 < odd { s.no_text = true }
+    s
+}
+pub fn Stats.binary(s: Stats) -> bool { s.no_text }
+
+/// `none`, `lf`, `crlf`, `mixed` or `-text`, as `ls-files --eol` describes content.
+pub fn Stats.word(s: Stats) -> str { if s.binary() { "-text" } else if s.crlf > 0 { if s.lone_lf > 0 { "mixed" } else { "crlf" } } else if s.lone_lf > 0 { "lf" } else { "none" } }
+
+
+/// Whether the blob in the index has to be known to convert `d`: a file that git takes for text by a guess keeps its CRLFs if they
+/// are in the index already.
+pub fn wants_old(a: Action, d: [u8]) -> bool { a.guesses() && std.bytes.find_byte(d, 0, d.len(), '\r') < d.len() }
+/// Whether a blob is text with CRLFs.
+pub fn has_crlf(old: [u8]) -> bool { if std.bytes.find_byte(old, 0, old.len(), '\r') == old.len() { return false }; let s = Stats.of(old); s.crlf > 0 && !s.binary() }
+
+/// `core.safecrlf`: what to do when a round trip would not give the same file.
+@derive(Copy, Eq)
+pub enum Safe { No, Warn, Fail }
+
+/// Line ends on the way in. `keep`: the index has CRLFs, so that a file that is only guessed to be text keeps them.
+pub fn ends_to_git(a: Action, path: [u8], move d: Vec<u8>, keep: bool, safe: Safe, mut notes: Vec<str>) -> Vec<u8> fails { bgit.Fault } {
+    if a == .Keep || d.len() == 0 { return d }
+    if safe == .No && std.bytes.find_byte(d, 0, d.len(), '\r') == d.len() { return d }
+    let s = Stats.of(d)
+    if a.guesses() && s.binary() { return d }
+    let change = s.crlf > 0 && !(a.guesses() && keep)
+    if safe != .No {
+        // Whether a checkout writes CRLF: in a file that is only guessed to be text not if CRLFs stay in the blob.
+        let back = a.to_crlf() && (change || s.crlf == 0 || !a.guesses())
+        let p = bgit.text(path)
+        let (from, to) = if change && !back { ("CRLF", "LF") } else if s.lone_lf > 0 && back { ("LF", "CRLF") } else { ("", "") }
+        if from != "" {
+            if safe == .Fail { fail bgit.fault("$from would be replaced by $to in $p") }
+            notes.push("in the working copy of '$p', $from will be replaced by $to the next time Git touches it")
+        }
+    }
+    if !change { return d }
+    let v: Vec<u8> = Vec.with_capacity_u8(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let k = std.bytes.find_byte(d, at, d.len(), '\r')
+        v.push_bytes(d[at..k])
+        if k < d.len() && !(k + 1 < d.len() && d[k + 1] == '\n') { v.push('\r') }
+        at = k + 1
+    }
+    v
+}
+
+/// Line ends on the way out.
+pub fn ends_to_worktree(a: Action, move d: Vec<u8>) -> Vec<u8> {
+    if !a.to_crlf() { return d }
+    let s = Stats.of(d)
+    if s.lone_lf == 0 || (a.guesses() && (s.crlf > 0 || s.binary())) { return d }
+    let v: Vec<u8> = Vec.with_capacity_u8(d.len() + s.lone_lf)
+    let at: u64 = 0
+    while at < d.len() {
+        let k = std.bytes.find_byte(d, at, d.len(), '\n')
+        v.push_bytes(d[at..k])
+        if k < d.len() { if k == 0 || d[k - 1] != '\r' { v.push('\r') }; v.push('\n') }
+        at = k + 1
+    }
+    v
+}
+
+// ---- ident ----
+
+/// The next `$Id$` or `$Id: ...$` from `at` on: where it begins and ends, both dollars included.
+priv fn next_ident(d: [u8], at: u64) -> Option<(u64, u64)> {
+    let i = at
+    loop {
+        i = std.bytes.find(d, i, d.len(), b"$Id")
+        if i + 3 >= d.len() { return .None }
+        if d[i + 3] == '$' { return .Some((i, i + 4)) }
+        if d[i + 3] == ':' {
+            let end = std.bytes.find_byte(d, i + 4, d.len(), '$')
+            if end < d.len() && std.bytes.find_byte(d, i + 4, end, '\n') == end { return .Some((i, end + 1)) }
+        }
+        i += 3
+    }
+}
+
+pub fn ident_to_git(move d: Vec<u8>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let at: u64 = 0
+    while next_ident(d, at) is .Some(x) { v.push_bytes(d[at..x.0]); v.push_bytes(b"$Id$"); at = x.1 }
+    if at == 0 { return d }
+    v.push_bytes(d[at..d.len()])
+    v
+}
+
+/// Puts the id of the blob into each `$Id$`. What another program has put there stays: that has a blank in its text.
+pub fn ident_to_worktree(move d: Vec<u8>) -> Vec<u8> fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    let at: u64 = 0
+    let id = ""
+    while next_ident(d, at) is .Some(x) {
+        // Between `$Id: ` and the last sign before the dollar.
+        let foreign = x.1 - x.0 > 7 && std.bytes.find_byte(d, x.0 + 5, x.1 - 2, ' ') < x.1 - 2
+        if foreign { v.push_bytes(d[at..x.1]) } else {
+            if id == "" { id = bgit.hex(bgit.object_id(bgit.BLOB, d)?) }
+            v.push_bytes(d[at..x.0])
+            v.push_bytes(std.bytes.of_str("$$Id: $id $$"))
+        }
+        at = x.1
+    }
+    if id == "" { return d }
+    v.push_bytes(d[at..d.len()])
+    v
+}
+
+// ---- encodings ----
+
+/// Whether `n` is `UTF-<rest>` or `UTF<rest>`, in any case.
+priv fn is_utf(n: [u8], rest: [u8]) -> bool {
+    if n.len() < 3 || !same(n[0..3], b"utf", true) { return false }
+    let at: u64 = if n.len() > 3 && n[3] == '-' { 4 } else { 3 }
+    same(n[at..n.len()], rest, true)
+}
+
+/// Width of a unit in bytes, byte order for reading without a mark and for writing, and what stands at the start of a written file.
+@derive(Copy)
+priv struct Form { width: u64, big: bool, mark: bool, latin: bool }
+priv fn form_of(n: [u8]) -> Option<Form> {
+    if is_utf(n, b"16") || is_utf(n, b"16LE-BOM") { return .Some(Form { width: 2, big: false, mark: true, latin: false }) }
+    if is_utf(n, b"16BE-BOM") { return .Some(Form { width: 2, big: true, mark: true, latin: false }) }
+    if is_utf(n, b"16LE") { return .Some(Form { width: 2, big: false, mark: false, latin: false }) }
+    if is_utf(n, b"16BE") { return .Some(Form { width: 2, big: true, mark: false, latin: false }) }
+    if is_utf(n, b"32") { return .Some(Form { width: 4, big: false, mark: true, latin: false }) }
+    if is_utf(n, b"32LE") { return .Some(Form { width: 4, big: false, mark: false, latin: false }) }
+    if is_utf(n, b"32BE") { return .Some(Form { width: 4, big: true, mark: false, latin: false }) }
+    for x in ["iso-8859-1", "iso8859-1", "iso_8859-1", "latin1", "latin-1", "l1", "iso88591"] { if same(n, x, true) { return .Some(Form { width: 1, big: false, mark: false, latin: true }) } }
+    .None
+}
+priv fn unsupported_encoding(n: [u8]) -> bgit.Fault { bgit.fault("unsupported: working-tree-encoding=${bgit.text(n)}") }
+
+/// 0 none, 1 little endian, 2 big endian, for units of `width` bytes.
+priv fn mark_of(d: [u8], width: u64) -> u8 {
+    if width == 2 && d.len() >= 2 { if d[0] == 0xff && d[1] == 0xfe { return 1 }; if d[0] == 0xfe && d[1] == 0xff { return 2 } }
+    if width == 4 && d.len() >= 4 { if d[0] == 0xff && d[1] == 0xfe && d[2] == 0 && d[3] == 0 { return 1 }; if d[0] == 0 && d[1] == 0 && d[2] == 0xfe && d[3] == 0xff { return 2 } }
+    0
+}
+priv fn unit(d: [u8], at: u64, f: Form) -> u32 {
+    let v: u32 = 0
+    for k in 0..f.width { v = (v << 8) | d[if f.big { at + k } else { at + f.width - 1 - k }].to_u32() }
+    v
+}
+pub fn push_utf8(mut v: Vec<u8>, c: u32) {
+    if c < 0x80 { v.push(c.to_u8()) } else if c < 0x800 { v.push((0xc0 | (c >> 6)).to_u8()); v.push((0x80 | (c & 63)).to_u8()) } else if c < 0x10000 {
+        v.push((0xe0 | (c >> 12)).to_u8()); v.push((0x80 | ((c >> 6) & 63)).to_u8()); v.push((0x80 | (c & 63)).to_u8())
+    } else { v.push((0xf0 | (c >> 18)).to_u8()); v.push((0x80 | ((c >> 12) & 63)).to_u8()); v.push((0x80 | ((c >> 6) & 63)).to_u8()); v.push((0x80 | (c & 63)).to_u8()) }
+}
+
+/// Text in the encoding `n` as UTF-8; `None` if it is not valid. An encoding that is not known is unsupported.
+pub fn decode(n: [u8], d: [u8]) -> Option<Vec<u8>> fails { bgit.Fault } {
+    let .Some(f) = form_of(n) else { fail unsupported_encoding(n) }
+    let v: Vec<u8> = Vec.with_capacity_u8(d.len())
+    // iconv knows `UTF-16BE-BOM` only for writing: git handles the other one itself.
+    if is_utf(n, b"16BE-BOM") { return .None }
+    if f.latin { for c in d { push_utf8(mut v, c.to_u32()) }; return .Some(v) }
+    if d.len() % f.width != 0 { return .None }
+    let at: u64 = 0
+    // The forms without a byte order in their name read it from the mark.
+    if f.mark { let m = mark_of(d, f.width); if m != 0 { f.big = m == 2; at = f.width } }
+    while at < d.len() {
+        let c = unit(d, at, f)
+        at += f.width
+        if c >= 0xd800 && c < 0xe000 {
+            if f.width == 4 || c >= 0xdc00 || at == d.len() { return .None }
+            let l = unit(d, at, f)
+            if l < 0xdc00 || l > 0xdfff { return .None }
+            at += 2
+            c = 0x10000 + ((c - 0xd800) << 10) + (l - 0xdc00)
+        }
+        if c > 0x10ffff { return .None }
+        push_utf8(mut v, c)
+    }
+    .Some(v)
+}
+
+/// UTF-8 text in the encoding `n`; `None` if it is not valid or has a character that `n` lacks.
+pub fn encode(n: [u8], d: [u8]) -> Option<Vec<u8>> fails { bgit.Fault } {
+    let .Some(f) = form_of(n) else { fail unsupported_encoding(n) }
+    let v: Vec<u8> = Vec.with_capacity_u8(d.len() * f.width + 4)
+    if f.mark { push_unit(mut v, 0xfeff, f) }
+    let at: u64 = 0
+    while at < d.len() {
+        let x = std.bytes.decode_utf8_at(d, at) catch { _ => return .None }
+        let c = d[at].to_u32()
+        if x.len > 1 { c = c & (0x7f >> x.len.to_u32()); for k in 1..x.len { c = (c << 6) | (d[at + k] & 63).to_u32() } }
+        at += x.len
+        if f.latin { if c > 255 { return .None }; v.push(c.to_u8()); continue }
+        if f.width == 2 && c >= 0x10000 { push_unit(mut v, 0xd800 + ((c - 0x10000) >> 10), f); push_unit(mut v, 0xdc00 + ((c - 0x10000) & 0x3ff), f); continue }
+        push_unit(mut v, c, f)
+    }
+    .Some(v)
+}
+priv fn push_unit(mut v: Vec<u8>, c: u32, f: Form) { for k in 0..f.width { v.push((c >> (8 * (if f.big { f.width - 1 - k } else { k })).to_u32()).to_u8()) } }
+
+/// The encoding on the way in. With `strict` (when an object gets written) a problem is a Fault; otherwise the content stays and
+/// `notes` has the reason.
+pub fn encoding_to_git(n: [u8], path: [u8], move d: Vec<u8>, strict: bool, mut notes: Vec<str>) -> Vec<u8> fails { bgit.Fault } {
+    if n.len() == 0 || d.len() == 0 { return d }
+    let p = bgit.text(path)
+    let e = bgit.text(n)
+    let why = ""
+    if (is_utf(n, b"16BE") || is_utf(n, b"16LE")) && mark_of(d, 2) != 0 || (is_utf(n, b"32BE") || is_utf(n, b"32LE")) && mark_of(d, 4) != 0 { why = "BOM is prohibited in '$p' if encoded as $e" }
+    else if is_utf(n, b"16") && mark_of(d, 2) == 0 || is_utf(n, b"32") && mark_of(d, 4) == 0 { why = "BOM is required in '$p' if encoded as $e" }
+    else if decode(n, d)? is .Some(v) { return v.clone() } else { why = "failed to encode '$p' from $e to UTF-8" }
+    if strict { fail bgit.fault(why) }
+    notes.push(why)
+    d
+}
+pub fn encoding_to_worktree(n: [u8], path: [u8], move d: Vec<u8>, mut notes: Vec<str>) -> Vec<u8> fails { bgit.Fault } {
+    if n.len() == 0 || d.len() == 0 { return d }
+    if encode(n, d)? is .Some(v) { return v.clone() }
+    notes.push("failed to encode '${bgit.text(path)}' from UTF-8 to ${bgit.text(n)}")
+    d
+}

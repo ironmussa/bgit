@@ -1,0 +1,312 @@
+/// The per-thread state: eight SHA-1 lanes with collision detection, and what the finished objects feed.
+namespace bgit.indexpack
+
+@derive(Copy, Eq, Show)
+pub enum IndexError { NotAPack, Version, BadEntry { at: u64 }, TooLarge { at: u64 }, Collision, PackChecksum, JunkAtEnd, Unresolved { objects: u64 } }
+
+const NONE: u32 = 0xffffffff
+/// Room in front of every object for its `kind size\0` header.
+const PRE: u64 = 32
+const STREAM: u64 = 0xffffffffffffffff
+/// Marks lane tags that are entry numbers of the whole pack, not of one worker.
+const GLOBAL: u64 = 0x100000000
+const RING: u64 = 32
+/// Objects above this size do not stay in memory just because they were the last ones.
+const LARGE: u64 = 16777216
+
+/// An object id as three big-endian numbers, so that the derived order is the byte order.
+@derive(Copy, Eq, Ord)
+pub struct Id { a: u64, b: u64, c: u32 }
+
+priv fn id_at(d: [u8], at: u64) -> Id { Id { a: std.bytes.load_u64_be(d, at), b: std.bytes.load_u64_be(d, at + 8), c: std.bytes.load_u32_be(d, at + 16) } }
+
+/// One entry as a worker parsed it. `base` is an offset (kind 6) or a position in `refs` (kind 7).
+@derive(Copy)
+pub struct Ent { off: u64, data: u64, end: u64, size: u64, base: u64, pos: u64, crc: u32, keep: u32, kind: u8, wanted: bool }
+
+@derive(Copy)
+pub struct Rec { id: Id, ix: u32, kind: u8 }
+
+/// An object that another one names, with the type it must have.
+@derive(Copy, Eq, Ord)
+pub struct Need { id: Id, kind: u8 }
+
+/// What the objects of a pack refer to. `recent` has what was seen lately: most entries of a tree are in the next one too.
+pub struct Links { on: bool, recent: Vec<Need>, out: Vec<Need>, bad: bool }
+const RECENT: u64 = 131072
+pub fn Links.new(on: bool) -> Links { Links { on, recent: if on { Vec.filled<Need>(RECENT, Need { id: Id { a: 0, b: 0, c: 0 }, kind: 0 }) } else { [] }, out: [], bad: false } }
+@inline
+priv fn Links.add(mut l: Links, id: Id, kind: u8) {
+    let n = Need { id, kind }
+    let k = id.b & (RECENT - 1)
+    if l.recent[k] == n { return }
+    l.recent[k] = n
+    l.out.push(n)
+}
+priv fn hex_need(d: [u8], at: u64) -> Option<Id> {
+    let id = bgit.parse_id(d, at) catch { _ => return .None }
+    .Some(id_at(id, 0))
+}
+/// Notes the links of the object `d`. One that is not in good form counts as `bad`, and is left to a closer look.
+priv fn Links.read(mut l: Links, d: [u8], kind: u8) {
+    if kind == bgit.BLOB { return }
+    if kind == bgit.TREE {
+        let at: u64 = 0
+        while at < d.len() {
+            let nul = std.bytes.find_byte(d, at, d.len(), 0)
+            if nul + 21 > d.len() || nul < at + 6 { l.bad = true; return }
+            if d[at] == '4' { l.add(id_at(d, nul + 1), bgit.TREE) } else if !bgit.starts(d, at, b"160000 ") { l.add(id_at(d, nul + 1), bgit.BLOB) }
+            at = nul + 21
+        }
+        return
+    }
+    if kind == bgit.COMMIT {
+        if !bgit.starts(d, 0, b"tree ") { l.bad = true; return }
+        let at: u64 = 5
+        let what = bgit.TREE
+        loop {
+            let .Some(id) = hex_need(d, at) else { l.bad = true; return }
+            l.add(id, what)
+            if !bgit.starts(d, at + 40, b"\n") { l.bad = true; return }
+            at += 41
+            if !bgit.starts(d, at, b"parent ") { break }
+            at += 7
+            what = bgit.COMMIT
+        }
+        if !bgit.starts(d, at, b"author ") { l.bad = true }
+        return
+    }
+    let e = if bgit.starts(d, 0, b"object ") && bgit.starts(d, 47, b"\ntype ") { std.bytes.find_byte(d, 53, d.len(), '\n') } else { 0 }
+    if e < d.len() && e > 0 { if bgit.kind_of(d[53..e]) is .Some(k) { if hex_need(d, 7) is .Some(id) { l.add(id, k); return } } }
+    l.bad = true
+}
+
+/// A run of consecutive entries `es[first..first + count]` covering pack bytes `from..to`.
+@derive(Copy)
+pub struct Run { from: u64, to: u64, first: u64, count: u64 }
+
+/// A retired root, held for a moment because its first delta usually follows closely.
+pub struct Held { buf: Vec<u8>, ent: u32 }
+
+/// A base whose deltas are being resolved. Its bytes are in `buf`, or in `kept[from]` when that is not `NONE`.
+pub struct Frame { buf: Vec<u8>, from: u32, size: u64, next: u32, tag: u32, kind: u8, hashed: bool }
+
+/// Ref-deltas whose base is itself a delta: found by id as soon as the base is hashed.
+pub struct Pending { ids: Vec<Id>, heads: Vec<u32>, taken: Vec<std.sync.Atomic<bool>> }
+
+pub struct Work {
+    st: [u32; 40]
+    bufs: Vec<Vec<u8>>
+    at: [u64; 8]
+    left: [u64; 8]
+    tags: [u64; 8]
+    size: [u64; 8]
+    kind: [u8; 8]
+    /// Lane 7 carries the pack checksum: 0 whole blocks, 1 the padded tail, 2 done.
+    stage: u64
+    q: bgit.Queue
+    pool: Vec<Vec<u8>>
+    scratch: std.compress.deflate.InflateScratch
+    delta: Vec<u8>
+    es: Vec<Ent>
+    ids: Vec<Id>
+    refs: Vec<Id>
+    runs: Vec<Run>
+    pos: u64
+    /// Inflated deltas, in blocks that never move or grow.
+    blocks: Vec<Vec<u8>>
+    block: Vec<u8>
+    room: u64
+    /// Roots that deltas asked for.
+    kept: Vec<Vec<u8>>
+    ring: Vec<Held>
+    turn: u64
+    budget: u64
+    recs: Vec<Rec>
+    stack: Vec<Frame>
+    links: Links
+}
+
+const IV: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+
+priv fn reset(mut l: Work, i: u64) { for w in 0..5 { l.st[w * 8 + i] = IV[w] } }
+
+priv fn padded_tail(whole: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = whole[(whole.len() & ~63u64)..whole.len()].to_vec()
+    v.push(0x80)
+    while v.len() % 64 != 56 { v.push(0) }
+    v.push_u64_be(whole.len() * 8)
+    v
+}
+
+pub fn Work.new(stream: bool, pack: [u8], budget: u64) -> Work {
+    let bufs: Vec<Vec<u8>> = []
+    for _ in 0..8 { bufs.push([]) }
+    let l = Work {
+        st: [0; 40], bufs, at: [0; 8], left: [0; 8], tags: [0; 8], size: [0; 8], kind: [0; 8], stage: 2, q: bgit.Queue.new(), pool: [],
+        scratch: std.compress.deflate.InflateScratch.new(), delta: [], es: [], ids: [], refs: [], runs: [], pos: 0,
+        blocks: [], block: [], room: 0, kept: [], ring: [], turn: 0, budget, recs: [], stack: [], links: Links.new(false),
+    }
+    if stream { start_stream(mut l, pack) }
+    l
+}
+/// Gives lane 7, which must be free, the checksum of the pack.
+priv fn start_stream(mut l: Work, pack: [u8]) {
+    reset(mut l, 7)
+    l.tags[7] = STREAM
+    l.at[7] = 0
+    l.left[7] = (pack.len() - 20) / 64
+    if l.left[7] == 0 { stream_tail(mut l, pack) } else { l.stage = 0 }
+}
+
+priv fn stream_tail(mut l: Work, pack: [u8]) {
+    let v = padded_tail(pack[0..pack.len() - 20])
+    l.at[7] = 0
+    l.left[7] = v.len() / 64
+    l.bufs[7] = move v
+    l.stage = 1
+}
+
+priv fn lane_id(l: Work, i: u64) -> Id {
+    Id { a: (l.st[i].to_u64() << 32) | l.st[8 + i].to_u64(), b: (l.st[16 + i].to_u64() << 32) | l.st[24 + i].to_u64(), c: l.st[32 + i] }
+}
+
+/// Position of `id` in the sorted `ids`.
+priv fn find_pending(ids: [Id], id: Id) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match ids[mid].cmp(id) { .Less => { lo = mid + 1 }, .Equal => return .Some(mid), .Greater => { hi = mid } }
+    }
+    .None
+}
+
+/// Hands on the buffer of a hashed object: to the ring, to waiting ref-deltas, or back to the pool.
+priv fn retire(mut l: Work, i: u64, pend: Pending) {
+    let id = lane_id(l, i)
+    let tag = l.tags[i]
+    let buf = std.mem.take(mut l.bufs[i])
+    if l.links.on { let n = l.size[i]; let k = l.kind[i]; l.links.read(buf[PRE..PRE + n], k) }
+    if tag & GLOBAL != 0 {
+        let ix = (tag & 0xffffffff).to_u32()
+        l.recs.push(Rec { id, ix, kind: l.kind[i] })
+        if pend.ids.len() > 0 {
+            if find_pending(pend.ids, id) is .Some(g) {
+                let (_, first) = pend.taken[g].compare_exchange(false, true, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+                if first {
+                    l.stack.push(Frame { buf: move buf, from: NONE, size: l.size[i], next: pend.heads[g], tag: ix, kind: l.kind[i], hashed: true })
+                    return
+                }
+            }
+        }
+        l.pool.push(move buf)
+        return
+    }
+    l.ids[tag] = id
+    let held = Held { buf: move buf, ent: tag.to_u32() }
+    // Large ones would fill the memory: what a delta needs of them is inflated again.
+    if l.size[i] > LARGE { release(mut l, move held); return }
+    if l.ring.len() < RING { l.ring.push(move held); return }
+    let k = l.turn
+    l.turn = (k + 1) % RING
+    let old = std.mem.replace(mut l.ring[k], move held)
+    release(mut l, move old)
+}
+
+/// Keeps a root that some delta wants, if the budget allows it.
+priv fn release(mut l: Work, move h: Held) {
+    let e = h.ent.to_u64()
+    if l.es[e].wanted && l.budget >= l.es[e].size {
+        l.budget -= l.es[e].size
+        l.es[e].keep = l.kept.len().to_u32()
+        l.kept.push(move h.buf)
+    } else { l.pool.push(move h.buf) }
+}
+
+priv fn drop_ring(mut l: Work) { while l.ring.len() > 0 { let h = l.ring.pop() catch { _ => return }; release(mut l, move h) } }
+
+pub fn busy(l: Work) -> bool {
+    for i in 0..8 { if l.left[i] > 0 { return true } }
+    false
+}
+
+/// Advances every busy lane by the shortest remaining run, and retires what ends.
+pub fn step(mut l: Work, pack: [u8], pend: Pending) fails { IndexError } {
+    let k: u64 = std.u64.MAX
+    let some: u64 = 0
+    for i in 0..8 { if l.left[i] > 0 && l.left[i] < k { k = l.left[i]; some = i } }
+    let n = k * 64
+    // An idle lane repeats a busy one; its result is ignored.
+    let s: [u64; 8] = [some; 8]
+    for i in 0..8 { if l.left[i] > 0 { s[i] = i } }
+    let v7: [u8] = if l.stage == 0 { pack } else { l.bufs[7] }
+    let f: [u64; 8] = [0; 8]
+    for i in 0..8 { f[i] = l.at[s[i]] }
+    let m0: [u8] = if s[0] == 7 { v7 } else { l.bufs[s[0]] }
+    let m1: [u8] = if s[1] == 7 { v7 } else { l.bufs[s[1]] }
+    let m2: [u8] = if s[2] == 7 { v7 } else { l.bufs[s[2]] }
+    let m3: [u8] = if s[3] == 7 { v7 } else { l.bufs[s[3]] }
+    let m4: [u8] = if s[4] == 7 { v7 } else { l.bufs[s[4]] }
+    let m5: [u8] = if s[5] == 7 { v7 } else { l.bufs[s[5]] }
+    let m6: [u8] = if s[6] == 7 { v7 } else { l.bufs[s[6]] }
+    let m7: [u8] = if s[7] == 7 { v7 } else { l.bufs[s[7]] }
+    bgit.compress8(mut l.st, m0[f[0]..f[0] + n], m1[f[1]..f[1] + n], m2[f[2]..f[2] + n], m3[f[3]..f[3] + n], m4[f[4]..f[4] + n], m5[f[5]..f[5] + n], m6[f[6]..f[6] + n], m7[f[7]..f[7] + n], k, l.tags, mut l.q)
+    if l.q.hits.len() > 0 { fail .Collision }
+    for i in 0..8 {
+        if l.left[i] == 0 { continue }
+        l.at[i] += n
+        l.left[i] -= k
+        if l.left[i] > 0 { continue }
+        if i == 7 && l.stage < 2 {
+            if l.stage == 0 { stream_tail(mut l, pack); continue }
+            l.stage = 2
+            if lane_id(l, 7) != id_at(pack, pack.len() - 20) { fail .PackChecksum }
+            continue
+        }
+        retire(mut l, i, pend)
+    }
+}
+
+/// Frames the object in `buf[32..32 + size]` as a Git message and gives it a lane. `buf` has 72 bytes past the object.
+pub fn submit(mut l: Work, move buf: Vec<u8>, size: u64, kind: u8, tag: u64, pack: [u8], pend: Pending) fails { IndexError } {
+    let at = PRE - 1
+    buf[at] = 0
+    let v = size
+    loop {
+        at -= 1
+        buf[at] = '0' + (v % 10).to_u8()
+        v /= 10
+        if v == 0 { break }
+    }
+    let name: [u8] = if kind == 1 { b"commit " } else if kind == 2 { b"tree " } else if kind == 3 { b"blob " } else { b"tag " }
+    at -= name.len()
+    for i in 0..name.len() { buf[at + i] = name[i] }
+    let total = PRE - at + size
+    let blocks = (total + 72) / 64
+    let e = PRE + size
+    let last = at + blocks * 64
+    buf[e] = 0x80
+    for i in e + 1..last - 8 { buf[i] = 0 }
+    std.bytes.store_u64_le_slice(mut buf, last - 8, (total * 8).swap_bytes())
+    let i: u64 = 0
+    while l.left[i] > 0 { i += 1 }
+    reset(mut l, i)
+    l.at[i] = at
+    l.left[i] = blocks
+    l.tags[i] = tag
+    l.size[i] = size
+    l.kind[i] = kind
+    l.bufs[i] = move buf
+    // The checksum stream may refill its own lane, so step until one is really free.
+    loop {
+        for j in 0..8 { if l.left[j] == 0 { return } }
+        step(mut l, pack, pend)?
+    }
+}
+
+/// SHA-1 of one message, with collision detection.
+pub fn sha1(d: [u8]) -> Id fails { IndexError } {
+    let h = bgit.sha1(d) catch { _ => fail .Collision }
+    id_at(h, 0)
+}

@@ -1,0 +1,130 @@
+/// What the configuration (`merge.*`) and the attributes `merge` and `conflict-marker-size` say about merges.
+namespace bgit.merge
+
+/// How to merge a file: line by line, not at all, by taking both sides, or by a program of the configuration (its number there).
+@derive(Copy, Eq)
+pub enum Driver { Text, Binary, Union, Own { i: u64 } }
+
+/// The attributes of the paths of a repository. Without `files` every path is merged as text.
+pub struct Rules {
+    files: Vec<bgit.attr.Attributes> = [],
+    /// The folder with the `.gitattributes`, or else a tree with them.
+    top: Option<Vec<u8>> = .None, tree: Option<[u8; 20]> = .None,
+    /// `merge.default`, and for each `merge.<name>` its command and its `recursive`. `merged` is the
+    /// `.gitattributes` that a merge makes, for where the folder has none.
+    usual: Option<Vec<u8>> = .None, own: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> = [], merged: Option<Vec<u8>> = .None,
+}
+
+/// The rules for `r`: its worktree has the attributes, or in a bare repository the tree `head`.
+pub fn Rules.of_repo(r: bgit.Repo, c: bgit.config.Config, head: Option<[u8; 20]>) -> Rules needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if c.has(b"attr.tree") { fail bgit.fault("unsupported: the setting attr.tree") }
+    let user: Option<Vec<u8>> = match c.path(b"core.attributesfile")? { .Some(x) => .Some(x), .None => c.user_file("attributes") }
+    let system: Option<Vec<u8>> = .Some(b"/etc/gitattributes".to_vec())
+    if std.sys.Env.var("GIT_ATTR_NOSYSTEM") is .Some(v) { if bgit.config.parse_bool(v) == .Some(true) { system = .None } }
+    let x = Rules { files: [bgit.attr.Attributes.new(r.common, system, user, c.bool(b"core.ignorecase")? ?? false)], top: r.workdir.clone(), tree: if r.workdir.is_none() { head } else { .None }, usual: c.string(b"merge.default")? }
+    for n in c.subsections(b"merge") { x.own.push((n.clone(), c.string(bgit.config.name_of(b"merge", n, b"driver"))?, c.string(bgit.config.name_of(b"merge", n, b"recursive"))?)) }
+    x
+}
+
+priv fn Rules.read(x: Rules, mut s: bgit.rev.Store, f: bgit.Files, name: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    if x.top is .Some(d) {
+        let p = bgit.join(d, name)
+        let .Some(m) = bgit.lstat(p) else { return .None }
+        if kind(m.mode) != bgit.REG { return .None }
+        return bgit.read_optional(p)?
+    }
+    let .Some(t) = x.tree else { return .None }
+    let .Some(e) = s.at_path(f, t, name)? else { return .None }
+    if !regular(e.0) { return .None }
+    .Some(blob(mut s, f, Ver { mode: e.0, id: e.1 })?)
+}
+
+priv fn Rules.fill(mut x: Rules, mut s: bgit.rev.Store, f: bgit.Files, path: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    loop {
+        let .Some(n) = x.files[0].missing(path) else { break }
+        let d = x.read(mut s, f, n)?
+        if d.is_none() && n.eq(b".gitattributes") { d = x.merged.clone() }
+        x.files[0].put(n, d)
+    }
+}
+/// How the content of `path` changes on its way between repository and folder.
+fn Rules.conversion(mut x: Rules, mut s: bgit.rev.Store, f: bgit.Files, path: [u8], e: bgit.attr.Ends) -> bgit.attr.Conv needs { std.os.Libc } fails { bgit.Fault } {
+    if x.files.len() == 0 { fail bgit.fault("unsupported: renormalize without attributes") }
+    x.fill(mut s, f, path)?
+    x.files[0].conv(path, e)
+}
+/// The command of a driver.
+pub fn Rules.line(x: Rules, i: u64) -> Vec<u8> fails { bgit.Fault } { x.own[i].1.clone() ?? (fail bgit.fault("custom merge driver ${bgit.text(x.own[i].0)} lacks command line.")) }
+
+/// The driver of `path` and the size of its conflict markers. `inner` is for merges of merge bases.
+pub fn Rules.of(mut x: Rules, mut s: bgit.rev.Store, f: bgit.Files, path: [u8], inner: bool) -> (Driver, u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.files.len() == 0 { return (.Text, 7) }
+    x.fill(mut s, f, path)?
+    let how = x.files[0].get(path, b"merge")
+    let size: u64 = 7
+    if x.files[0].get(path, b"conflict-marker-size") is .Value { v } { size = marker_size(v) }
+    let name: Vec<u8> = match how { .Set => return (.Text, size), .Unset => return (.Binary, size), .Value { v } => v.clone(), .Unspecified => match x.usual { .Some(v) => v.clone(), .None => return (.Text, size) } }
+    (x.driver(name, inner)?, size)
+}
+priv fn Rules.driver(x: Rules, name: [u8], inner: bool) -> Driver fails { bgit.Fault } {
+    for i in 0..x.own.len() {
+        let d = x.own[i].clone()
+        if !std.bytes.eq(d.0, name) { continue }
+        if inner && d.2 is .Some(r) { return x.driver(r, false)? }
+        return .Own { i }
+    }
+    if name.eq(b"binary") { .Binary } else if name.eq(b"union") { .Union } else { .Text }
+}
+/// As `atoi`; 7 for what is no positive number.
+priv fn marker_size(v: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < v.len() && (v[i] == ' ' || (v[i] >= 9 && v[i] <= 13)) { i += 1 }
+    if i < v.len() && v[i] == '+' { i += 1 }
+    let n: u64 = 0
+    while i < v.len() && v[i] >= '0' && v[i] <= '9' && n < 1000000 { n = n * 10 + (v[i] - '0').to_u64(); i += 1 }
+    if n == 0 { 7 } else { n }
+}
+
+pub fn style_of(c: bgit.config.Config) -> Style fails { bgit.Fault } {
+    let .Some(v) = c.string(b"merge.conflictstyle")? else { return .Merge }
+    if v.eq(b"merge") { .Merge } else if v.eq(b"diff3") { .Diff3 } else if v.eq(b"zdiff3") { .Zdiff3 } else { fail bgit.fault("unknown style '${bgit.text(v)}' given for 'merge.conflictstyle'") }
+}
+
+/// The options of a merge of trees in repository `r`. `head` is the tree of HEAD, which only matters without a worktree.
+pub fn TreeOptions.of_repo(r: bgit.Repo, c: bgit.config.Config, head: Option<[u8; 20]>) -> TreeOptions needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = TreeOptions { style: style_of(c)?, rules: Rules.of_repo(r, c, head)? }
+    let deep = c.int(b"merge.verbosity")? ?? 2
+    if std.sys.Env.var("GIT_MERGE_VERBOSITY") is .Some(v) { deep = match bgit.config.parse_int(v) { .Ok(n) => n, .Err(_) => 2 } }
+    if deep > 2 { fail bgit.fault("unsupported: merge.verbosity above 2") }
+    o.conversions = bgit.attr.Options.of(c, r.workdir.clone() ?? r.git_dir.clone())?
+    if c.bool(b"merge.renormalize")? ?? false { o.renormalize = .Some(o.conversions.clone()) }
+    if c.int(b"diff.renamelimit")? is .Some(n) { o.limit = n }
+    if c.int(b"merge.renamelimit")? is .Some(n) { o.limit = n }
+    if c.string(b"merge.directoryrenames")? is .Some(v) {
+        if bgit.config.parse_bool(v) is .Some(b) { o.dir_renames = if b { .On } else { .Off } } else if bgit.config.lower(v).eq(b"conflict") { o.dir_renames = .Conflict }
+    }
+    o
+}
+/// Reads one `-X` option. False if git does not know it.
+pub fn TreeOptions.strategy_option(mut o: TreeOptions, x: [u8]) -> bool fails { bgit.Fault } {
+    if x.eq(b"ours") { o.favor = .Ours; return true }
+    if x.eq(b"theirs") { o.favor = .Theirs; return true }
+    // git's merge-ort takes these and always compares by histogram and with renames.
+    for w in [b"patience".to_vec(), b"histogram".to_vec(), b"no-renames".to_vec(), b"diff-algorithm=myers".to_vec(), b"diff-algorithm=default".to_vec(), b"diff-algorithm=minimal".to_vec(), b"diff-algorithm=patience".to_vec(), b"diff-algorithm=histogram".to_vec()] { if std.bytes.eq(w, x) { return true } }
+    if x.eq(b"find-renames") { o.similarity = 0; return true }
+    for w in [b"find-renames=".to_vec(), b"rename-threshold=".to_vec()] {
+        if !bgit.starts(x, 0, w) { continue }
+        let .Some(n) = bgit.diff.parse_score(x[w.len()..x.len()]) else { return false }
+        o.similarity = n
+        return true
+    }
+    // Each of these adds to those before it; what the widest one ignores includes the others.
+    for w in [("ignore-all-space", bgit.diff.Ignore.All), ("ignore-space-change", bgit.diff.Ignore.Amount), ("ignore-space-at-eol", bgit.diff.Ignore.AtEnd), ("ignore-cr-at-eol", bgit.diff.Ignore.CrAtEnd)] {
+        if o.ignore == w.1 { return x.eq(b"ignore-all-space") || x.eq(b"ignore-space-change") || x.eq(b"ignore-space-at-eol") || x.eq(b"ignore-cr-at-eol") }
+        if x.eq(std.bytes.of_str(w.0)) { o.ignore = w.1; return true }
+    }
+    if x.eq(b"renormalize") { o.renormalize = .Some(o.conversions.clone()); return true }
+    if x.eq(b"no-renormalize") { o.renormalize = .None; return true }
+    if x.eq(b"subtree") || bgit.starts(x, 0, b"subtree=") { fail bgit.fault("unsupported: the strategy option ${bgit.text(x)}") }
+    false
+}

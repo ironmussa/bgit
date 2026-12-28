@@ -1,0 +1,259 @@
+/// apply
+namespace bgit.cli
+
+const APPLY: str = "--stat --no-stat --numstat --no-numstat --summary --no-summary --check --index --cached --apply -R|--reverse -p: -C: --directory: --include: --exclude: --unidiff-zero --recount --inaccurate-eof --no-add --allow-overlap --allow-binary-replacement --binary --allow-empty -v|--verbose -q|--quiet -z --whitespace: --ignore-space-change|--ignore-whitespace --no-ignore-whitespace --reject -3|--3way --unsafe-paths -N|--intent-to-add --build-fake-ancestor:"
+
+/// Where patches are applied, and how. `code` is what the command ends with, `rerere` whether conflicts were left for `rerere` to look at.
+pub struct Applied { code: u8, conflicts: bool, ix: bgit.write.Index }
+
+/// apply [--stat] [--numstat] [--summary] [--check] [--index | --cached | --3way | --reject] [--apply] [-R] [-pN] [-CN] [--directory=D] [--include=P] [--exclude=P]
+/// [--whitespace=(nowarn | warn | fix | error | error-all)] [--ignore-whitespace] [--unsafe-paths] [--build-fake-ancestor=FILE] [FILE...]
+fn apply(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, APPLY)?
+    let (p, outside) = ground(c)?
+    let texts: Vec<(str, Option<Vec<u8>>)> = []
+    if o.words.len() == 0 { texts.push(("<stdin>", .Some(stdin()?))) }
+    for x in o.words {
+        if x.eq(b"-") { texts.push(("<stdin>", .Some(stdin()?))); continue }
+        let shown = if p.prefix.len() > 0 && x.len() > 0 && x[0] != '/' { t(bgit.join(p.prefix, t(x))) } else { t(x) }
+        let d: Option<Vec<u8>> = (try bgit.read_file(c.path(x))).ok()
+        texts.push((shown, d))
+    }
+    let r = apply_texts(mut c, p, outside, o, texts, .None)?
+    if r.conflicts && !o.has("--cached") { rerere_after(mut c, p)? }
+    r.code
+}
+/// The repository, or if there is none a stand-in for the folder.
+priv fn ground(c: Cx) -> (Place, bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = try Place.open(c)
+    match r {
+        .Ok(p) => (p.clone(), false),
+        .Err(e) => {
+            if !e.msg.starts_with("not a git repository") { fail e.clone() }
+            let here = bgit.config.absolute(c.dir)?
+            (Place { repo: bgit.Repo { git_dir: bgit.join(here, ".git"), common: bgit.join(here, ".git"), workdir: .Some(here) }, cfg: settings()?, prefix: [] }, true)
+        },
+    }
+}
+
+/// Applies the patches `texts`, each with its name; `None` for one that can't be read. With `own` the patches change that index, in memory, and no file.
+fn apply_texts(mut c: Cx, p: Place, outside: bool, o: Opts, texts: [(str, Option<Vec<u8>>)], own: Option<bgit.write.Index>) -> Applied needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    for x in ["-N", "--inaccurate-eof"] { if o.has(x) { fail unsupported("apply $x") } }
+    let k = bgit.apply.Options { reject: o.has("--reject"), three_way: o.has("-3"), index: o.has("--index"), cached: o.has("--cached") || own.is_some(), unsafe_paths: o.has("--unsafe-paths"), chatty: o.has("-v") }
+    if k.reject && k.three_way { c.err.push_str("error: options '--reject' and '--3way' cannot be used together\n"); return Applied { code: 128, conflicts: false, ix: bgit.write.Index.new(2) } }
+    if outside { for x in ["-3", "--index", "--cached"] { if o.has(x) { c.err.push_str("error: '${if x == "-3" { "--3way" } else { x }}' outside a repository\n"); return Applied { code: 128, conflicts: false, ix: bgit.write.Index.new(2) } } } }
+    let quiet = o.has("-q")
+    let only_look = o.has("--stat") || o.has("--numstat") || o.has("--summary") || o.has("--check") || o.has("--build-fake-ancestor")
+    let act = o.has("--apply") || !only_look || (k.reject && !only_look)
+    let word: Option<Vec<u8>> = match o.get("--whitespace") { .Some(x) => .Some(x), .None => p.cfg.string(b"apply.whitespace")? }
+    match word {
+        .None => { k.blanks = if act { .Warn } else { .Ignore } }
+        .Some(v) => {
+            if v.eq(b"warn") { k.blanks = .Warn } else if v.eq(b"nowarn") { k.blanks = .Ignore } else if v.eq(b"fix") || v.eq(b"strip") { k.blanks = .Mend } else if v.eq(b"error") { k.blanks = .Refuse }
+            else if v.eq(b"error-all") { k.blanks = .Refuse; k.all_blanks = true } else { c.err.push_str("error: unrecognized whitespace option '${t(v)}'\n"); return Applied { code: if o.has("--whitespace") { 129 } else { 128 }, conflicts: false, ix: bgit.write.Index.new(2) } }
+        }
+    }
+    if p.cfg.string(b"apply.ignorewhitespace")? is .Some(v) {
+        if v.eq(b"change") { k.fit.loose = true } else if !(v.eq(b"no") || v.eq(b"false") || v.eq(b"never") || v.eq(b"none")) { c.err.push_str("error: unrecognized whitespace ignore option '${t(v)}'\n"); return Applied { code: 128, conflicts: false, ix: bgit.write.Index.new(2) } }
+    }
+    for x in o.got { if x.0 == "--ignore-space-change" { k.fit.loose = true } else if x.0 == "--no-ignore-whitespace" { k.fit.loose = false } }
+    k.fit.zero = o.has("--unidiff-zero")
+    k.fit.overlap = o.has("--allow-overlap")
+    k.fit.no_add = o.has("--no-add")
+    k.fit.odd_end = o.has("--inaccurate-eof")
+    k.fit.reverse = o.has("-R")
+    if o.number("-C")? is .Some(x) { k.fit.context = x }
+    let how = bgit.apply.Reading { root: o.get("--directory") ?? [], recount: o.has("--recount") }
+    if how.root.len() > 0 && how.root[how.root.len() - 1] != '/' { how.root.push('/') }
+    if p.prefix.len() > 0 { how.inside = p.prefix.clone(); how.inside.push('/') }
+    how.strip = o.number("-p")?
+    how.garbage_ok = !act && !o.has("--check")
+
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let w = p.files()?
+    let s = p.store(mut f)?
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    defer { bgit.attr.Converter.close(move v) }
+    let saves = (k.index || k.three_way || k.cached) && act && own.is_none()
+    if saves { p.writable()? }
+    let s2 = p.store(mut f)?
+    let e: Option<bgit.write.Edit> = if saves { .Some(bgit.write.Edit.open(p.repo.git_dir, w.set.index_version)?) } else { .None }
+    let r = try {
+        let ix: bgit.write.Index = match own { .Some(x) => x.clone(), .None => if outside { bgit.write.Index.new(2) } else { bgit.write.read_index(p.repo.git_dir, 2)? } }
+        let desk = bgit.apply.Desk.new(mut f, w, move s, ix, p.cfg, p.repo, outside, k)?
+        let code = apply_each(mut c, p, o, mut desk, texts, how, f, mut v, act)?
+        (code, desk)
+    }
+    let result: Result<Applied, bgit.Fault> = match move r {
+        .Err(x) => .Err(x),
+        .Ok(x) => {
+            if !quiet { c.err.push_bytes(x.1.said.view_of()) }
+            .Ok(Applied { code: x.0.code, conflicts: x.1.conflicts, ix: x.1.ix.clone() })
+        }
+    }
+    if move e is .Some(e2) {
+        let save = false
+        if result is .Ok(x) { if x.code <= 1 && (x.code == 0 || x.conflicts) { save = true; e2.ix = x.ix.clone(); e2.ix.changed = true } }
+        if save { c.save_index(p, move e2, .Some(w.clone()), w.set.skip_hash, mut s2, f)? } else { bgit.write.Edit.abort(move e2) }
+    }
+    result?
+}
+struct Ended { code: u8 }
+/// Goes through the patches; the code of the command.
+priv fn apply_each(mut c: Cx, p: Place, o: Opts, mut k: bgit.apply.Desk, texts: [(str, Option<Vec<u8>>)], how: bgit.apply.Reading, f: bgit.Files, mut v: bgit.attr.Converter, act: bool) -> Ended needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let code: u8 = 0
+    let quiet = o.has("-q")
+    let writes = act
+    for x in texts {
+        let name = x.0.clone()
+        let .Some(d) = x.1.clone() else { k.said.push_str("error: can't open patch '$name': No such file or directory\n"); return Ended { code: 128 } }
+        let ps = bgit.apply.read(d, how) catch { e => { k.said.push_str("error: ${e.msg}\n"); return Ended { code: 128 } } }
+        if ps.len() == 0 && !o.has("--allow-empty") { k.said.push_str("error: No valid patches in input (allow with \"--allow-empty\")\n"); return Ended { code: 128 } }
+        if o.has("-R") { for i in 0..ps.len() { ps[i].reverse() } }
+        let mine: Vec<bgit.apply.Patch> = []
+        for q in move ps { if chosen(p, o, mut q) { mine.push(move q) } else if o.has("-v") || o.has("--reject") { k.said.push_str("Skipped patch '${q.title()}'.\n") } }
+        k.look_at_blanks(d, mut mine, name, f)?
+        // Undoing goes from the last change to the first.
+        if o.has("-R") { mine.reverse() }
+        if k.refused() { writes = false }
+        if (act && writes) || o.has("--check") {
+            match k.run(mine, d, f, mut v, act)? {
+                .Done => {}
+                .Stuck => { code = 1; continue }
+                .Failed => return Ended { code: 1 }
+                .Broken => return Ended { code: 128 }
+            }
+            if k.refused() { writes = false }
+        }
+        if o.get("--build-fake-ancestor") is .Some(to) {
+            let ix = k.ancestor(mine, f) catch { e => { if e.msg.starts_with("unsupported:") { fail e }; k.said.push_str("error: ${e.msg}\n"); return Ended { code: 128 } } }
+            put_file(c.path(to), ix.write(false)?)?
+        }
+        if quiet { continue }
+        if o.has("--stat") { stat_of(mut c, mine) }
+        if o.has("--numstat") {
+            for q in mine {
+                c.out.push_str(if q.binary { "-\t-\t" } else { "${q.added}\t${q.removed}\t" })
+                let n = (if q.new_name.is_some() { q.new_name.clone() } else { q.old_name.clone() }) ?? []
+                if o.has("-z") { c.out.push_bytes(n); c.out.push_byte(0) } else { put_name(mut c.out, n, true); c.out.push_byte('\n') }
+            }
+        }
+        if o.has("--summary") { for q in mine { summary_of(mut c, q) } }
+    }
+    if k.sum_up(writes) { return Ended { code: 128 } }
+    Ended { code }
+}
+
+/// Names in a patch count from the top of the worktree; in a folder below it, only what is there is patched. `--include` and `--exclude` choose too.
+fn chosen(p: Place, o: Opts, mut q: bgit.apply.Patch) -> bool {
+    let n = (if q.new_name.is_some() { q.new_name.clone() } else { q.old_name.clone() }) ?? []
+    if p.prefix.len() > 0 {
+        let inside = p.prefix.clone()
+        inside.push('/')
+        if q.top {
+            if !bgit.starts(n, 0, inside) { return false }
+        } else {
+            for i in 0u64..2 { let v = if i == 0 { q.old_name.clone() } else { q.new_name.clone() }; if v is .Some(x) { let y = inside.clone(); y.push_bytes(x); if i == 0 { q.old_name = .Some(y) } else { q.new_name = .Some(y) } } }
+            let y = inside.clone()
+            y.push_bytes(n)
+            n = y
+        }
+    }
+    let any = false
+    for g in o.got {
+        if g.0 != "--include" && g.0 != "--exclude" { continue }
+        if bgit.config.wildmatch(g.1, n, false) || match_flat(g.1, n) { return g.0 == "--include" }
+        if g.0 == "--include" { any = true }
+    }
+    !any
+}
+/// A pattern where `*` also takes slashes.
+priv fn match_flat(pat: [u8], n: [u8]) -> bool {
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    for x in pat { a.push(if x == '/' { 1 } else { x }) }
+    for x in n { b.push(if x == '/' { 1 } else { x }) }
+    bgit.config.wildmatch(a, b, false)
+}
+
+/// How many of `room` places stand for `part` if `largest` takes them all; where there is room enough, one for each.
+priv fn scaled(part: u64, largest: u64, room: u64) -> u64 { if largest <= room { part } else { (part * room * 2 + largest) / (largest * 2) } }
+/// The end of a name that has more than `wide` bytes, from a slash on if there is one in it.
+priv fn shortened(name: [u8], wide: u64) -> Vec<u8> {
+    if name.len() <= wide { return name.to_vec() }
+    let rest = name[name.len() - (wide - 3)..name.len()]
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let v = b"...".to_vec()
+    v.push_bytes(if slash < rest.len() { rest[slash..rest.len()] } else { rest })
+    v
+}
+/// Two names as `folders/{a => b}`, with the folders in front that they share.
+priv fn both_names(a: [u8], b: [u8]) -> str {
+    let shared: u64 = 0
+    let at: u64 = 0
+    loop {
+        let e = std.bytes.find_byte(a, at, a.len(), '/')
+        if e == a.len() || !bgit.starts(b, 0, a[0..e + 1]) { break }
+        at = e + 1
+        shared = at
+    }
+    if shared == 0 { return "${t(a)} => ${t(b)}" }
+    "${t(a[0..shared])}{${t(a[shared..a.len()])} => ${t(b[shared..b.len()])}}"
+}
+
+priv fn stat_of(mut c: Cx, ps: [bgit.apply.Patch]) {
+    let wide: u64 = 0
+    let most: u64 = 0
+    let plus: u64 = 0
+    let minus: u64 = 0
+    let names: Vec<Vec<u8>> = []
+    for q in ps {
+        let b = std.bytes.Bytes.new()
+        put_name(mut b, (if q.new_name.is_some() { q.new_name.clone() } else { q.old_name.clone() }) ?? [], true)
+        let n = b.view_of().to_vec()
+        // The column has room for the old names, too, though they are not shown.
+        for x in [q.old_name.clone() ?? [], q.new_name.clone() ?? []] { let z = std.bytes.Bytes.new(); put_name(mut z, x, true); wide = std.num.max<u64>(wide, z.len()) }
+        most = std.num.max<u64>(most, q.added + q.removed)
+        plus += q.added
+        minus += q.removed
+        names.push(n)
+    }
+    wide = std.num.min<u64>(wide, 50)
+    let n = ps.len()
+    let room = 70 - wide
+    for i in 0..n {
+        let name = shortened(names[i], wide)
+        c.out.push_byte(' ')
+        c.out.push_bytes(name)
+        for _ in name.len()..wide { c.out.push_byte(' ') }
+        c.out.push_str(" |")
+        if ps[i].binary { c.out.push_str("  Bin\n"); continue }
+        let all = ps[i].added + ps[i].removed
+        let number = "$all"
+        for _ in std.num.min<u64>(number.len(), 5)..5 { c.out.push_byte(' ') }
+        c.out.push_str("$number ")
+        let more = scaled(ps[i].added, most, room)
+        for _ in 0..more { c.out.push_byte('+') }
+        for _ in more..scaled(all, most, room) { c.out.push_byte('-') }
+        c.out.push_byte('\n')
+    }
+    if n == 0 { c.line(" 0 files changed"); return }
+    let s = " $n file${if n == 1 { "" } else { "s" }} changed"
+    if plus > 0 || minus == 0 { s = "$s, $plus insertion${if plus == 1 { "" } else { "s" }}(+)" }
+    if minus > 0 || plus == 0 { s = "$s, $minus deletion${if minus == 1 { "" } else { "s" }}(-)" }
+    c.line(s)
+}
+
+priv fn mode6(m: u32) -> str { let s = bgit.apply.octal(m); while s.len() < 6 { s = "0$s" }; s }
+priv fn summary_of(mut c: Cx, q: bgit.apply.Patch) {
+    let old = t(q.old_name ?? [])
+    let new = t(q.new_name ?? [])
+    let change = if q.old_mode != 0 && q.new_mode != 0 && q.old_mode != q.new_mode { " mode change ${mode6(q.old_mode)} => ${mode6(q.new_mode)}" } else { "" }
+    if !(q.creates is .No) { c.line(if q.new_mode != 0 { " create mode ${mode6(q.new_mode)} $new" } else { " create $new" }) }
+    else if !(q.deletes is .No) { c.line(if q.old_mode != 0 { " delete mode ${mode6(q.old_mode)} $old" } else { " delete $old" }) }
+    else if q.renames || q.copies {
+        c.line(" ${if q.renames { "rename" } else { "copy" }} ${both_names(q.old_name ?? [], q.new_name ?? [])} (${q.score}%)")
+        if change != "" { c.line(change) }
+    } else if q.score > 0 { c.line(" rewrite $new (${q.score}%)"); if change != "" { c.line(change) } } else if change != "" { c.line("$change $new") }
+}

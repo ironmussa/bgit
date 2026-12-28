@@ -1,0 +1,751 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The Myers search, the preparation for it and the sliding of hunks are translated from Rust, from the crate gix-imara-diff of gitoxide
+// (https://github.com/GitoxideLabs/gitoxide, commit 5fde445), which is imara-diff by Pascal Kuthe (https://github.com/pascalkuthe/imara-diff,
+// commit 32d1e45) as modified for gitoxide.
+// This file was changed for bgit: it is written in Blood, compares several versions of a file one after the other, and can choose as git does (`Rules.Git`).
+// It is under the Apache License 2.0, unlike most of bgit; see THIRD-PARTY.md for its text.
+
+/// Line diff after gix-imara-diff.
+/// Lines are interned once for all versions of a file, so that a diff works on numbers. Occurrence counts are only changed
+/// by the lines that differ from the text before, and flags are only scanned near the change.
+namespace bgit.diff
+
+const K: u64 = 0x9E3779B97F4A7C15
+const HIGH: u64 = 0xffffffff00000000
+
+@inline @overflow(wrap)
+priv fn hash_line(d: [u8]) -> u64 {
+    let n = d.len()
+    let h = n * K
+    if n >= 8 {
+        let i: u64 = 0
+        while i + 8 <= n {
+            h = (h ^ std.bytes.load_u64_le(d, i)) * K
+            h ^= h >> 29
+            i += 8
+        }
+        h = (h ^ std.bytes.load_u64_le(d, n - 8)) * K
+    } else {
+        let w: u64 = 0
+        for b in d { w = (w << 8) | b.to_u64() }
+        h = (h ^ w) * K
+    }
+    h ^ (h >> 32)
+}
+
+/// All distinct lines seen so far; the number of a line is its token.
+pub struct Lines { text: Vec<u8>, ends: Vec<u64>, table: Vec<u64>, mask: u64 }
+
+pub fn Lines.new() -> Lines { Lines { text: [], ends: Vec.filled<u64>(1, 0), table: Vec.filled<u64>(16384, 0), mask: 16383 } }
+@inline @overflow(wrap)
+pub fn Lines.num(l: Lines) -> u64 { l.ends.len() - 1 }
+@inline @overflow(wrap)
+pub fn Lines.line(l: Lines, t: u32) -> [u8] { l.text[l.ends[t.to_u64()]..l.ends[t.to_u64() + 1]] }
+
+@overflow(wrap)
+pub fn Lines.intern(mut l: Lines, line: [u8]) -> u32 {
+    let h = hash_line(line)
+    let tag = h & HIGH
+    let at = h & l.mask
+    loop {
+        let v = l.table[at]
+        if v == 0 { break }
+        if v & HIGH == tag {
+            let t = v.to_u32() - 1
+            if l.line(t).eq(line) { return t }
+        }
+        at = (at + 1) & l.mask
+    }
+    l.text.push_bytes(line)
+    l.ends.push(l.text.len())
+    let n = l.num()
+    l.table[at] = tag | n
+    if n * 2 > l.mask { grow(mut l) }
+    n.to_u32() - 1
+}
+@cold @overflow(wrap)
+priv fn grow(mut l: Lines) {
+    let n = l.table.len() * 4
+    l.mask = n - 1
+    l.table = Vec.filled<u64>(n, 0)
+    for t in 0..l.num() {
+        let h = hash_line(l.line(t.to_u32()))
+        let at = h & l.mask
+        while l.table[at] != 0 { at = (at + 1) & l.mask }
+        l.table[at] = (h & HIGH) | (t + 1)
+    }
+}
+
+/// Numbers of which the first `n` count. The rest is left from earlier use, so that no slot is written twice.
+pub struct List { v: Vec<u32>, n: u64 }
+pub fn List.new() -> List { List { v: [], n: 0 } }
+@inline @overflow(wrap)
+pub fn List.view_of(l: List) -> [u32] { l.v[0..l.n] }
+@inline @overflow(wrap)
+fn List.push(mut l: List, x: u32) { if l.n == l.v.len() { l.v.push(x) } else { l.v[l.n] = x }; l.n += 1 }
+/// Makes room for `n` numbers.
+@inline @overflow(wrap)
+priv fn List.room(mut l: List, n: u64) { if l.v.len() < n { l.v = Vec.filled<u32>(n + n / 4, 0) } }
+/// Appends `xs`, with `add` added to each. There must be room.
+@overflow(wrap)
+priv fn List.append(mut l: List, xs: [u32], add: u32) {
+    let n = xs.len()
+    let out = l.v.items.slice_mut(l.n, l.n + n)
+    let i: u64 = 0
+    let a = std.simd.u32x8.splat(add)
+    while i + 8 <= n { std.simd.u32x8.store_slice(std.simd.u32x8.wrapping_add(std.simd.u32x8.load_slice(xs, i), a), mut out, i); i += 8 }
+    while i < n { out[i] = xs[i] + add; i += 1 }
+    l.n += n
+}
+
+/// One version of the file: its tokens and the start of each line, plus the end of the last one.
+pub struct Version { toks: List, starts: List }
+pub fn Version.new() -> Version { Version { toks: List.new(), starts: List.new() } }
+
+@inline @overflow(wrap)
+priv fn prefix_toks(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min<u64>(a.len(), b.len())
+    let i: u64 = 0
+    while i + 16 <= n {
+        let e = (std.simd.u32x8.load_slice(a, i) == std.simd.u32x8.load_slice(b, i)) & (std.simd.u32x8.load_slice(a, i + 8) == std.simd.u32x8.load_slice(b, i + 8))
+        if e.bitmask() != 0xff { break }
+        i += 16
+    }
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+/// How many tokens at their ends two texts share.
+@inline @overflow(wrap)
+pub fn suffix_toks(a: [u32], b: [u32]) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    let n = std.num.min<u64>(la, lb)
+    let i: u64 = 0
+    while i + 16 <= n {
+        let x = la - i - 16
+        let y = lb - i - 16
+        let e = (std.simd.u32x8.load_slice(a, x) == std.simd.u32x8.load_slice(b, y)) & (std.simd.u32x8.load_slice(a, x + 8) == std.simd.u32x8.load_slice(b, y + 8))
+        if e.bitmask() != 0xff { break }
+        i += 16
+    }
+    while i < n && a[la - i - 1] == b[lb - i - 1] { i += 1 }
+    i
+}
+/// The place of `t` in `l[from..to]`, or `to`.
+@inline @overflow(wrap)
+pub fn find_tok(l: [u32], from: u64, to: u64, t: u32) -> u64 {
+    let i = from
+    let want = std.simd.u32x8.splat(t)
+    while i + 8 <= to {
+        let m = (std.simd.u32x8.load_slice(l, i) == want).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 8
+    }
+    while i < to { if l[i] == t { return i }; i += 1 }
+    to
+}
+
+@inline @overflow(wrap)
+pub fn next_line_end(d: [u8], at: u64) -> u64 {
+    let e = std.bytes.find_byte(d, at, d.len(), '\n')
+    if e < d.len() { e + 1 } else { e }
+}
+
+@overflow(wrap)
+pub fn tokenise(mut l: Lines, d: [u8], mut v: Version) {
+    v.toks.n = 0
+    v.starts.n = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let end = next_line_end(d, at)
+        v.toks.push(l.intern(d[at..end]))
+        v.starts.push(at.to_u32())
+        at = end
+    }
+    v.starts.push(d.len().to_u32())
+}
+
+/// How many of the ascending `starts[from..]` are at most `x`.
+@inline @overflow(wrap)
+pub fn count_upto(starts: [u32], from: u64, x: u64) -> u64 {
+    let lo = from
+    let hi = starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid].to_u64() <= x { lo = mid + 1 } else { hi = mid }
+    }
+    lo - from
+}
+
+/// Tokenises `d` into `v`, given the similar text `x` with version `xv`: lines are only hashed where the texts differ.
+@overflow(wrap)
+pub fn tokenise_like(mut l: Lines, d: [u8], mut v: Version, x: [u8], xv: Version) {
+    let toks = xv.toks.view_of()
+    let starts = xv.starts.view_of()
+    let n = toks.len()
+    v.toks.n = 0
+    v.starts.n = 0
+    let whole = x.len() > 0 && x[x.len() - 1] == '\n'
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < d.len() {
+        // Take over the lines that are equal from line `i` on.
+        let from = starts[i].to_u64()
+        let run = std.bytes.common_prefix_len(d[at..d.len()], x[from..x.len()])
+        let j = i + count_upto(starts, i, from + run) - 1
+        // The end of a last line without newline is only a line end if both texts end there.
+        if j == n && i < n && !whole && at + run < d.len() { j -= 1 }
+        ensure(mut v.toks, j - i)
+        ensure(mut v.starts, j - i)
+        v.toks.append(toks[i..j], 0)
+        v.starts.append(starts[i..j], at.to_u32() - from.to_u32())
+        at += starts[j].to_u64() - from
+        i = j
+        // Then hash lines until one is found near the same place.
+        while at < d.len() {
+            let end = next_line_end(d, at)
+            let t = l.intern(d[at..end])
+            v.toks.push(t)
+            v.starts.push(at.to_u32())
+            at = end
+            let to = std.num.min<u64>(n, i + 128)
+            let k = find_tok(toks, i, to, t)
+            if k < to { i = k + 1; break }
+            k = find_tok(toks, if i > 64 { i - 64 } else { 0 }, i, t)
+            if k < i { i = k + 1; break }
+        }
+    }
+    v.starts.push(d.len().to_u32())
+}
+/// Makes room for `more` numbers after those in use.
+@inline @overflow(wrap)
+priv fn ensure(mut l: List, more: u64) { if l.v.len() < l.n + more { widen(mut l, more) } }
+@cold @overflow(wrap)
+priv fn widen(mut l: List, more: u64) { let n = l.n + more + l.n / 4; while l.v.len() < n { l.v.push(0) } }
+
+/// How often each token occurs in one file.
+struct Counts { of: Vec<u32>, toks: List }
+priv fn Counts.new() -> Counts { Counts { of: [], toks: List.new() } }
+
+@overflow(wrap)
+priv fn Counts.become(mut c: Counts, toks: [u32], num: u64) {
+    while c.of.len() < num { c.of.push(0) }
+    let m = c.toks.n
+    let p = prefix_toks(c.toks.view_of(), toks)
+    let s = suffix_toks(c.toks.v[p..m], toks[p..toks.len()])
+    for t in c.toks.v[p..m - s] { c.of[t.to_u64()] -= 1 }
+    for t in toks[p..toks.len() - s] { c.of[t.to_u64()] += 1 }
+    if c.toks.v.len() < toks.len() { c.toks.room(toks.len()); p = 0; s = 0 } else if m != toks.len() { s = 0 }
+    c.toks.n = p
+    c.toks.append(toks[p..toks.len() - s], 0)
+    c.toks.n = toks.len()
+}
+
+/// `at..at + len` in the new file replaced `del` lines of the old one.
+@derive(Copy, Eq, Show)
+pub struct Change { at: u32, len: u32, del: u32 }
+
+/// As `diff.algorithm` of git. `Minimal` is Myers without shortcuts.
+@derive(Copy, Eq, Show)
+pub enum Algorithm { Myers, Minimal, Patience, Histogram }
+pub fn Algorithm.named(d: [u8]) -> Option<Algorithm> {
+    let n = bgit.config.lower(d)
+    if n.eq(b"myers") || n.eq(b"default") { .Some(.Myers) } else if n.eq(b"minimal") { .Some(.Minimal) } else if n.eq(b"patience") { .Some(.Patience) } else if n.eq(b"histogram") { .Some(.Histogram) } else { .None }
+}
+
+/// Whose heuristics to follow where git and gix differ in the result of `Myers` and `Minimal`:
+/// - a long snake counts for git by how far it is on the side where it has come less far, for gix by how far it is on both and how far
+///   from diagonal 0; and for snakes of the backward search the two allow other cells at the border;
+/// - for `Minimal`, git still drops very frequent lines before the search;
+/// - when a hunk may slide, a dedented line without a non-blank line after it is a block end for git and a start for gix,
+///   and a form feed is a blank for gix but not for git;
+/// - twenty blank lines are a border for git, whatever comes next, for gix only if there is one more line.
+@derive(Copy, Eq, Show)
+pub enum Rules { Git, Gix }
+
+/// Reuse one `Differ` for many diffs; the result of the last one is in `changes`, in ascending order.
+pub struct Differ {
+    old: Counts, new: Counts, minimal: bool,
+    removed: Vec<bool>, added: Vec<bool>,
+    rules: Rules, algorithm: Algorithm, work: Work,
+    status: Vec<u8>, t1: List, i1: List, t2: List, i2: List, kv: Vec<i32>, max_cost: u32,
+    changes: Vec<Change>,
+    /// Whether a hunk that may slide goes where the indentation suggests. Git does so in diffs, but not when it merges.
+    pub indent: bool,
+}
+pub fn Differ.new(algorithm: Algorithm, rules: Rules) -> Differ {
+    Differ { old: Counts.new(), new: Counts.new(), minimal: algorithm == .Minimal, rules, algorithm, work: Work.new(), removed: [], added: [], status: [], t1: List.new(), i1: List.new(), t2: List.new(), i2: List.new(), kv: [], max_cost: 0, changes: [], indent: true }
+}
+
+/// A power of two near the square root, which is enough for a limit.
+@overflow(wrap)
+priv fn rough_root(n: u64) -> u32 {
+    let bits = (64 - n.leading_zeros() + 1) / 2
+    if bits > 31 { std.u32.MAX } else { 1u32 << bits.to_u32() }
+}
+
+const NONE: u8 = 0
+const COMMON: u8 = 2
+
+@overflow(wrap)
+priv fn prune(toks: [u32], other: [u32], limit: u32, mut status: Vec<u8>, mut out: List, mut idx: List, mut changed: [bool]) {
+    let len = toks.len()
+    if status.len() < len { status.resize_u8(len * 2, 0) }
+    out.room(len)
+    idx.room(len)
+    let ts = out.v.items.slice_mut(0, len)
+    let ids = idx.v.items.slice_mut(0, len)
+    let st = status.items.slice_mut(0, len)
+    for i in 0..len {
+        let n = other[toks[i].to_u64()]
+        st[i] = (if n != 0 { 1u8 } else { 0u8 }) + (if n >= limit { 1u8 } else { 0u8 })
+    }
+    let n: u64 = 0
+    for i in 0..len {
+        let s = st[i]
+        let drop = s == NONE || (s == COMMON && prune_common(st, i))
+        // Few lines are dropped; writing first keeps the loop free of a hard branch.
+        ts[n] = toks[i]
+        ids[n] = i.to_u32()
+        n += if drop { 0u64 } else { 1u64 }
+        changed[i] = drop
+    }
+    out.n = n
+    idx.n = n
+}
+@overflow(wrap)
+priv fn prune_common(st: [u8], pos: u64) -> bool {
+    let none: u64 = 0
+    let common: u64 = 1
+    let stop = if pos > 100 { pos - 100 } else { 0 }
+    let i = pos
+    while i > stop {
+        i -= 1
+        if st[i] == NONE { none += 1 } else if st[i] == COMMON { common += 1 } else { break }
+    }
+    if none == 0 { return false }
+    let after: u64 = 0
+    i = pos
+    let end = std.num.min<u64>(st.len(), pos + 101)
+    while i < end {
+        if st[i] == NONE { after += 1 } else if st[i] == COMMON { common += 1 } else { break }
+        i += 1
+    }
+    after != 0 && none + after > 3 * common
+}
+
+const SNAKE: i32 = 20
+
+/// One direction of the search for a middle snake; `base` is where diagonal 0 is in `kv`.
+@derive(Copy)
+struct Search { base: i64, kmin: i32, kmax: i32, dmin: i32, dmax: i32 }
+
+@inline(always) @overflow(wrap)
+priv fn x_at(kv: [i32], base: i64, k: i32) -> i32 { kv[(base + k.to_i64()).to_u64()] }
+@inline(always) @overflow(wrap)
+priv fn x_set(mut kv: [i32], base: i64, k: i32, v: i32) { kv[(base + k.to_i64()).to_u64()] = v }
+
+@overflow(wrap)
+priv fn next_d(mut s: Search, mut kv: [i32], init: i32) {
+    if s.kmin > s.dmin { s.kmin -= 1; x_set(mut kv, s.base, s.kmin - 1, init) } else { s.kmin += 1 }
+    if s.kmax < s.dmax { s.kmax += 1; x_set(mut kv, s.base, s.kmax + 1, init) } else { s.kmax -= 1 }
+}
+
+@derive(Copy)
+struct Met { found: bool, x: i32, y: i32, snake: bool }
+
+/// One round of the forward search: whether and where it met the backward one.
+@overflow(wrap)
+priv fn forward(mut kv: [i32], f: Search, b: Search, odd: bool, t1: [u32], t2: [u32]) -> Met {
+    let n1 = t1.len().to_i32()
+    let n2 = t2.len().to_i32()
+    let k = f.kmax
+    let snake = false
+    while k >= f.kmin {
+        let l = x_at(kv, f.base, k - 1)
+        let r = x_at(kv, f.base, k + 1)
+        let x = if l >= r { l + 1 } else { r }
+        let y = x - k
+        let from = x
+        while x < n1 && y < n2 && t1[x.to_u64()] == t2[y.to_u64()] { x += 1; y += 1 }
+        if x - from > SNAKE { snake = true }
+        x_set(mut kv, f.base, k, x)
+        if odd && b.kmin <= k && k <= b.kmax && x_at(kv, b.base, k) <= x { return Met { found: true, x, y, snake } }
+        k -= 2
+    }
+    Met { found: false, x: 0, y: 0, snake }
+}
+@overflow(wrap)
+priv fn backward(mut kv: [i32], f: Search, b: Search, odd: bool, t1: [u32], t2: [u32]) -> Met {
+    let k = b.kmax
+    let snake = false
+    while k >= b.kmin {
+        let l = x_at(kv, b.base, k - 1)
+        let r = x_at(kv, b.base, k + 1)
+        let x = if l < r { l } else { r - 1 }
+        let y = x - k
+        let from = x
+        while x > 0 && y > 0 && t1[(x - 1).to_u64()] == t2[(y - 1).to_u64()] { x -= 1; y -= 1 }
+        if from - x > SNAKE { snake = true }
+        x_set(mut kv, b.base, k, x)
+        if !odd && f.kmin <= k && k <= f.kmax && x <= x_at(kv, f.base, k) { return Met { found: true, x, y, snake } }
+        k -= 2
+    }
+    Met { found: false, x: 0, y: 0, snake }
+}
+/// A long snake far along the search, when the cost has become high.
+@overflow(wrap)
+priv fn good_snake(kv: [i32], s: Search, back: bool, rules: Rules, ec: u32, t1: [u32], t2: [u32]) -> Met {
+    let n1 = t1.len().to_i32()
+    let n2 = t2.len().to_i32()
+    let best: i64 = 0
+    let bx: i32 = 0
+    let by: i32 = 0
+    let k = s.kmax
+    while k >= s.kmin {
+        let x = x_at(kv, s.base, k)
+        let y = x - k
+        // How many lines of each text the search has behind it.
+        let p = if back { n1 - x } else { x }
+        let q = if back { n2 - y } else { y }
+        // The backward search of gix may be at the very start of a text, but must have more than the snake behind it.
+        let shift: i32 = if back && rules == .Gix { 1 } else { 0 }
+        if SNAKE + shift <= p && p < n1 + shift && SNAKE + shift <= q && q < n2 + shift {
+            let score = if rules == .Git { 2 * std.num.min<i32>(p, q).to_i64() } else { p.to_i64() + q.to_i64() + (if k < 0 { 0 - k } else { k }).to_i64() }
+            if score > 4 * ec.to_i64() && score > best {
+                let xs = if back { x.to_u64() } else { (x - SNAKE).to_u64() }
+                let ys = if back { y.to_u64() } else { (y - SNAKE).to_u64() }
+                if prefix_toks(t1[xs..xs + 20], t2[ys..ys + 20]) == 20 { bx = x; by = y; best = score }
+            }
+        }
+        k -= 2
+    }
+    Met { found: best > 0, x: bx, y: by, snake: false }
+}
+@derive(Copy)
+struct Best { dist: i64, x: i32 }
+@overflow(wrap)
+priv fn best_forward(kv: [i32], f: Search, n1: i32, n2: i32) -> Best {
+    let b = Best { dist: -1, x: -1 }
+    let k = f.kmax
+    while k >= f.kmin {
+        let x = std.num.min<i32>(x_at(kv, f.base, k), n1)
+        let y = x.to_i64() - k.to_i64()
+        if y > n2.to_i64() { x = n2 + k; y = n2.to_i64() }
+        if x.to_i64() + y > b.dist { b = Best { dist: x.to_i64() + y, x } }
+        k -= 2
+    }
+    b
+}
+@overflow(wrap)
+priv fn best_backward(kv: [i32], s: Search) -> Best {
+    let b = Best { dist: std.i64.MAX, x: std.i32.MAX }
+    let k = s.kmax
+    while k >= s.kmin {
+        let x = std.num.max<i32>(x_at(kv, s.base, k), 0)
+        let y = x.to_i64() - k.to_i64()
+        if y < 0 { x = k; y = 0 }
+        if x.to_i64() + y < b.dist { b = Best { dist: x.to_i64() + y, x } }
+        k -= 2
+    }
+    b
+}
+
+@derive(Copy)
+struct Split { x: i32, y: i32, lo: bool, hi: bool }
+
+@overflow(wrap)
+priv fn split(mut kv: [i32], base: i64, back: i64, max_cost: u32, t1: [u32], t2: [u32], minimal: bool, rules: Rules) -> Split {
+    let n1 = t1.len().to_i32()
+    let n2 = t2.len().to_i32()
+    let f = Search { base, kmin: 0, kmax: 0, dmin: 0 - n2, dmax: n1 }
+    let b = Search { base: back, kmin: n1 - n2, kmax: n1 - n2, dmin: 0 - n2, dmax: n1 }
+    x_set(mut kv, base, 0, 0)
+    x_set(mut kv, back, n1 - n2, n1)
+    let odd = (n2 - n1) & 1 != 0
+    let ec: u32 = 0
+    loop {
+        ec += 1
+        next_d(mut f, mut kv, std.i32.MIN)
+        let m = forward(mut kv, f, b, odd, t1, t2)
+        if m.found { return Split { x: m.x, y: m.y, lo: true, hi: true } }
+        let snake = m.snake
+        next_d(mut b, mut kv, std.i32.MAX)
+        m = backward(mut kv, f, b, odd, t1, t2)
+        if m.found { return Split { x: m.x, y: m.y, lo: true, hi: true } }
+        if minimal { continue }
+        if (snake || m.snake) && ec > 256 {
+            m = good_snake(kv, f, false, rules, ec, t1, t2)
+            if m.found { return Split { x: m.x, y: m.y, lo: true, hi: false } }
+            m = good_snake(kv, b, true, rules, ec, t1, t2)
+            if m.found { return Split { x: m.x, y: m.y, lo: false, hi: true } }
+        }
+        if ec >= max_cost { break }
+    }
+    let x = best_forward(kv, f, n1, n2)
+    let y = best_backward(kv, b)
+    if x.dist > n1.to_i64() + n2.to_i64() - y.dist { Split { x: x.x, y: (x.dist - x.x.to_i64()).to_i32(), lo: true, hi: false } } else { Split { x: y.x, y: (y.dist - y.x.to_i64()).to_i32(), lo: false, hi: true } }
+}
+
+/// Myers on `t1[l1..h1]` and `t2[l2..h2]`; sets the flags of the changed lines, which start at `p1` and `p2`.
+@overflow(wrap)
+priv fn myers(mut w: Differ, p1: u64, p2: u64, l1: u64, h1: u64, l2: u64, h2: u64, minimal: bool) {
+    let a = l1
+    let b = h1
+    let c = l2
+    let d = h2
+    let least = minimal
+    loop {
+        while a < b && c < d && w.t1.v[a] == w.t2.v[c] { a += 1; c += 1 }
+        while a < b && c < d && w.t1.v[b - 1] == w.t2.v[d - 1] { b -= 1; d -= 1 }
+        if a == b { while c < d { w.added[p2 + w.i2.v[c].to_u64()] = true; c += 1 }; return }
+        if c == d { while a < b { w.removed[p1 + w.i1.v[a].to_u64()] = true; a += 1 }; return }
+        let base = w.t2.n.to_i64() + 1
+        let back = base + (w.t1.n + w.t2.n + 3).to_i64()
+        let s = split(mut w.kv.items.slice_mut(0, w.kv.len()), base, back, w.max_cost, w.t1.v[a..b], w.t2.v[c..d], least, w.rules)
+        myers(mut w, p1, p2, a, a + s.x.to_u64(), c, c + s.y.to_u64(), s.lo)
+        a += s.x.to_u64()
+        c += s.y.to_u64()
+        least = s.hi
+    }
+}
+
+@inline @overflow(wrap)
+priv fn run_end(c: [bool], from: u64, len: u64) -> u64 { let at = from; while at < len && c[at] { at += 1 }; at }
+@inline @overflow(wrap)
+priv fn run_start(c: [bool], from: u64) -> u64 { let at = from; while at > 0 && c[at - 1] { at -= 1 }; at }
+
+/// The region that can hold set flags, in the coordinates of one file.
+@derive(Copy)
+struct Win { lo: u64, hi: u64 }
+/// A hunk: `a0..a1` in the file whose changes slide, `b0..b1` at the same place in the other one.
+@derive(Copy)
+struct Hunk2 { a0: u64, a1: u64, b0: u64, b1: u64 }
+
+@inline @overflow(wrap)
+priv fn down(toks: [u32], mut c: [bool], o: [bool], olen: u64, mut h: Hunk2) -> bool {
+    if h.a1 >= toks.len() || toks[h.a0] != toks[h.a1] { return false }
+    c[h.a0] = false
+    c[h.a1] = true
+    h.a0 += 1
+    h.a1 = run_end(c, h.a1, toks.len())
+    h.b0 = h.b1 + 1
+    h.b1 = run_end(o, h.b0, olen)
+    true
+}
+@inline @overflow(wrap)
+priv fn up(toks: [u32], mut c: [bool], o: [bool], mut h: Hunk2) -> bool {
+    if h.a0 == 0 || toks[h.a0 - 1] != toks[h.a1 - 1] { return false }
+    c[h.a0 - 1] = true
+    c[h.a1 - 1] = false
+    h.a1 -= 1
+    h.a0 = run_start(c, h.a0 - 1)
+    h.b1 = h.b0 - 1
+    h.b0 = run_start(o, h.b1)
+    true
+}
+
+/// Slides the changes `c` of `toks` as git and gix do; `o` are the flags of the other file with `olen` lines, `look` the lines as they look in `looks`.
+@overflow(wrap)
+priv fn compact(looks: Lines, look: [u32], toks: [u32], mut c: [bool], w: Win, o: [bool], olen: u64, ow: Win, indented: bool, rules: Rules) -> Win {
+    let from = std.num.min<u64>(w.lo, ow.lo)
+    let out = w
+    let h = Hunk2 { a0: from, a1: from, b0: from, b1: from }
+    loop {
+        // The next hunk.
+        let off: u64 = 0
+        while h.a1 + off < w.hi && !c[h.a1 + off] { off += 1 }
+        if h.a1 + off >= w.hi { return out }
+        let seen: u64 = 0
+        loop {
+            let same: u64 = 0
+            // Looking further than the hunk would cost a scan of the whole file for each one.
+            while seen + same <= off && h.b1 + same < ow.hi && !o[h.b1 + same] { same += 1 }
+            if h.b1 + same >= ow.hi { same = olen - h.b1 }
+            if seen + same > off { h.b0 = h.b1 + (off - seen); h.b1 = h.b0; break }
+            seen += same
+            h.b0 = h.b1 + same
+            h.b1 = run_end(o, h.b0, olen)
+            if seen == off { break }
+        }
+        h.a0 = h.a1 + off
+        h.a1 = run_end(c, h.a0, toks.len())
+
+        let earliest: u64 = 0
+        let modification = false
+        loop {
+            while up(toks, mut c, o, mut h) {}
+            earliest = h.a1
+            modification = h.b0 != h.b1
+            let size = h.a1 - h.a0
+            while down(toks, mut c, o, olen, mut h) { modification = modification || h.b0 != h.b1 }
+            if size == h.a1 - h.a0 { break }
+        }
+        if h.a1 != earliest {
+            if modification {
+                while h.b0 == h.b1 { let _ = up(toks, mut c, o, mut h) }
+            } else if indented {
+                let best = best_end(looks, look, rules, h.a0, h.a1, earliest)
+                while h.a1 > best { let _ = up(toks, mut c, o, mut h) }
+            }
+        }
+        out.lo = std.num.min<u64>(out.lo, h.a0)
+        out.hi = std.num.max<u64>(out.hi, h.a1)
+    }
+}
+
+const BLANK: i32 = 255
+@overflow(wrap)
+priv fn indent(line: [u8], rules: Rules) -> i32 {
+    let n: i32 = 0
+    for c in line {
+        if c == ' ' { n += 1 } else if c == '\t' { n += 8 - n % 8 } else if c == '\r' || c == '\n' || (c == 12 && rules == .Gix) { } else { return n }
+        if n >= 200 { return 200 }
+    }
+    BLANK
+}
+@derive(Copy)
+struct Score { indent: i32, penalty: i32 }
+/// The most blank lines that are looked at next to a split.
+const BLANKS: u64 = 20
+/// What is next to a split on one side: `n` blank lines, and then a line with that indentation, or `BLANK` at the end of the file.
+@derive(Copy)
+struct Beside { n: i32, indent: i32 }
+/// Walks away from a split, over `lines`, upwards or down.
+@overflow(wrap)
+priv fn beside_split(l: Lines, lines: [u32], up: bool, rules: Rules) -> Beside {
+    let n = lines.len()
+    for i in 0..std.num.min<u64>(n, BLANKS) {
+        let x = indent(l.line(lines[if up { n - 1 - i } else { i }]), rules)
+        if x != BLANK { return Beside { n: i.to_i32(), indent: x } }
+    }
+    // With so many blanks it is as if a line without indentation followed. For gix there must be a line.
+    if n > BLANKS || (n == BLANKS && rules == .Git) { Beside { n: BLANKS.to_i32(), indent: 0 } } else { Beside { n: n.to_i32(), indent: BLANK } }
+}
+/// The score of a split before token `at`.
+@overflow(wrap)
+priv fn split_score(l: Lines, toks: [u32], rules: Rules, at: u64) -> Score {
+    let n = toks.len()
+    let eof = at == n
+    let above = beside_split(l, toks[0..at], true, rules)
+    let below = if eof { Beside { n: 0, indent: BLANK } } else { beside_split(l, toks[at + 1..n], false, rules) }
+    let here = if eof { BLANK } else { indent(l.line(toks[at]), rules) }
+    let p: i32 = 0
+    if above.indent == BLANK && above.n == 0 { p += 1 }
+    if eof { p += 21 }
+    let after: i32 = if here == BLANK { below.n + 1 } else { 0 }
+    let blanks = after + above.n
+    p += 6 * after - 30 * blanks
+    let ind = if here == BLANK { below.indent } else { here }
+    if ind != BLANK && above.indent != BLANK && ind != above.indent {
+        // A line that is indented less than the one above ends a block, or starts another one if what follows is indented more.
+        let starts = below.indent > ind && !(rules == .Git && below.indent == BLANK)
+        p += if blanks != 0 { if ind > above.indent { 10 } else { 17 } } else if ind > above.indent { -4 } else if starts { 24 } else { 23 }
+    }
+    Score { indent: if ind == BLANK { -1 } else { ind }, penalty: p }
+}
+@overflow(wrap)
+priv fn pair_score(l: Lines, toks: [u32], rules: Rules, from: u64, to: u64) -> Score {
+    let a = split_score(l, toks, rules, from)
+    let b = split_score(l, toks, rules, to)
+    Score { indent: a.indent + b.indent, penalty: a.penalty + b.penalty }
+}
+@overflow(wrap)
+priv fn best_end(l: Lines, toks: [u32], rules: Rules, a0: u64, a1: u64, earliest: u64) -> u64 {
+    let top = std.num.max<u64>(earliest, a0 - 1)
+    if a1 > top + 100 { top = a1 - 100 }
+    let size = a1 - a0
+    let best = pair_score(l, toks, rules, top - size, top)
+    let at = top
+    for end in top + 1..a1 + 1 {
+        let s = pair_score(l, toks, rules, end - size, end)
+        let w: i32 = if best.indent < s.indent { 60 } else if best.indent > s.indent { -60 } else { 0 }
+        if w + s.penalty - best.penalty <= 0 { best = s; at = end }
+    }
+    at
+}
+
+priv fn room(mut v: Vec<bool>, n: u64) { if v.len() < n { v = Vec.filled<bool>(n * 2, false) } }
+
+/// Myers between `old[a0..a1]` and `new[b0..b1]`, seen as whole files.
+@overflow(wrap)
+fn classic(mut w: Differ, num: u64, old: [u32], new: [u32], a0: u64, a1: u64, b0: u64, b1: u64) {
+    let a = old[a0..a1]
+    let b = new[b0..b1]
+    let p = prefix_toks(a, b)
+    let s = suffix_toks(a[p..a.len()], b[p..b.len()])
+    trimmed(mut w, num, a, b, a0, b0, p, a.len() - s, b.len() - s)
+}
+/// The same for all of `a` and `b`, which start at `a0` and `b0` in their files and differ only in `p..e1` and `p..e2`.
+@overflow(wrap)
+priv fn trimmed(mut w: Differ, num: u64, a: [u32], b: [u32], a0: u64, b0: u64, p: u64, e1: u64, e2: u64) {
+    if p == e1 { for i in b0 + p..b0 + e2 { w.added[i] = true }; return }
+    if p == e2 { for i in a0 + p..a0 + e1 { w.removed[i] = true }; return }
+    // Walking back in history, the old file of one diff is the new one of the next.
+    if w.old.toks.n == b.len() && prefix_toks(w.old.toks.view_of(), b) == b.len() { std.mem.swap(mut w.old, mut w.new) }
+    w.old.become(a, num)
+    w.new.become(b, num)
+    // From how many places on a line of the other file is too frequent to be a help.
+    let l1 = std.u32.MAX
+    let l2 = std.u32.MAX
+    if !w.minimal || w.rules == .Git { l1 = std.num.min<u32>(rough_root(a.len()), 1024); l2 = std.num.min<u32>(rough_root(b.len()), 1024) }
+    prune(a[p..e1], w.new.of, l1, mut w.status, mut w.t1, mut w.i1, mut w.removed.items.slice_mut(a0 + p, a0 + e1))
+    prune(b[p..e2], w.old.of, l2, mut w.status, mut w.t2, mut w.i2, mut w.added.items.slice_mut(b0 + p, b0 + e2))
+    let n1 = w.t1.n
+    let n2 = w.t2.n
+    if w.kv.len() < 2 * (n1 + n2 + 3) + 2 { w.kv = Vec.filled<i32>(4 * (n1 + n2 + 3), 0) }
+    w.max_cost = std.num.max<u32>(rough_root(n1 + n2 + 3), 256)
+    let minimal = w.minimal
+    myers(mut w, a0 + p, b0 + p, 0, n1, 0, n2, minimal)
+}
+
+/// Leaves the changes from `old` to `new` in `w.changes`.
+@overflow(wrap)
+pub fn Differ.diff(mut w: Differ, lines: Lines, old: [u32], new: [u32]) { w.diff_as(lines, old, new, lines, old, new) }
+/// The same where lines that count as equal may look different: `look_old` and `look_new` number them in `looks` as they are.
+@overflow(wrap)
+pub fn Differ.diff_as(mut w: Differ, lines: Lines, old: [u32], new: [u32], looks: Lines, look_old: [u32], look_new: [u32]) {
+    w.changes.clear()
+    let p = prefix_toks(old, new)
+    let s = suffix_toks(old[p..old.len()], new[p..new.len()])
+    let e1 = old.len() - s
+    let e2 = new.len() - s
+    if p == e1 && p == e2 { return }
+    // All flags are clear between diffs.
+    room(mut w.removed, old.len())
+    room(mut w.added, new.len())
+    let x = Win { lo: p, hi: e1 }
+    let y = Win { lo: p, hi: e2 }
+    match w.algorithm {
+        .Myers | .Minimal => trimmed(mut w, lines.num(), old, new, 0, 0, p, e1, e2),
+        .Patience => { patience(mut w, lines.num(), old, new); windows(w, old.len(), new.len(), mut x, mut y) }
+        .Histogram => { histogram(mut w, lines.num(), old, new); windows(w, old.len(), new.len(), mut x, mut y) }
+    }
+    let w1 = compact(looks, look_old, old, mut w.removed.items.slice_mut(0, w.removed.len()), x, w.added, new.len(), y, w.indent, w.rules)
+    let w2 = compact(looks, look_new, new, mut w.added.items.slice_mut(0, w.added.len()), y, w.removed, old.len(), w1, w.indent, w.rules)
+    let i = std.num.min<u64>(w1.lo, w2.lo)
+    let j = i
+    while i < w1.hi || j < w2.hi {
+        let i0 = i
+        let j0 = j
+        i = run_end(w.removed, i, old.len())
+        j = run_end(w.added, j, new.len())
+        if i > i0 || j > j0 { w.changes.push(Change { at: j0.to_u32(), len: (j - j0).to_u32(), del: (i - i0).to_u32() }) }
+        i += 1
+        j += 1
+    }
+    for k in w1.lo..w1.hi { w.removed[k] = false }
+    for k in w2.lo..w2.hi { w.added[k] = false }
+}
+
+/// Where flags are set: other algorithms than Myers may also change equal lines at the ends.
+@overflow(wrap)
+priv fn windows(w: Differ, n1: u64, n2: u64, mut x: Win, mut y: Win) {
+    let lo: u64 = 0
+    while lo < n1 && lo < n2 && !w.removed[lo] && !w.added[lo] { lo += 1 }
+    x = Win { lo, hi: n1 }
+    y = Win { lo, hi: n2 }
+    while x.hi > lo && !w.removed[x.hi - 1] { x.hi -= 1 }
+    while y.hi > lo && !w.added[y.hi - 1] { y.hi -= 1 }
+}

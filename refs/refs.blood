@@ -1,0 +1,222 @@
+/// Reading refs: one by name, or all below a prefix.
+namespace bgit.refs
+
+@derive(Copy, Eq)
+priv enum Logging { Never, Usual, Always }
+
+/// The refs of a repository, as one of its worktrees sees them.
+pub struct Refs { pub git_dir: Vec<u8>, pub common: Vec<u8>, priv packed: Packed, priv logging: Logging, priv lock_ms: i64, priv packed_ms: i64, priv refuse: Option<str>, priv hooks: Vec<u8> }
+
+/// What a ref holds: an object, or the name of another ref.
+pub enum Target { Id { id: [u8; 20] }, Symbolic { name: Vec<u8> } }
+
+/// The end of a chain of symbolic refs. `id` is `None` if `name` does not exist, as for a branch without commits.
+pub struct Resolved { pub name: Vec<u8>, pub id: Option<[u8; 20]>, pub symbolic: bool }
+
+/// Git skips the refs that are not `Good`: broken ones hold no id or lead nowhere, and `BadName` breaks the rules for names.
+@derive(Copy, Eq, Show)
+pub enum State { Good, Broken, BadName }
+
+/// One ref of a list. `target` is the end of the chain for a symbolic ref. `peeled` is what `packed-refs` says about the object
+/// behind a tag; `None` means unknown, and then `peel` finds it.
+pub struct Ref { pub name: Vec<u8>, pub id: [u8; 20], pub target: Option<Vec<u8>>, pub peeled: Option<[u8; 20]>, pub state: State, pub packed: bool }
+
+/// Fails with "unsupported:" for a repository that keeps refs in another way.
+pub fn Refs.open(repo: bgit.Repo, c: bgit.config.Config) -> Refs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    c.check_format()?
+    let r = Refs { git_dir: repo.git_dir.clone(), common: repo.common.clone(), packed: Packed.none(), logging: .Never, lock_ms: c.int(b"core.filesreflocktimeout")? ?? 100, packed_ms: c.int(b"core.packedrefstimeout")? ?? 1000, refuse: .None, hooks: [] }
+    let bare = c.bool(b"core.bare")? ?? repo.workdir.is_none()
+    r.logging = if c.var(b"core.logallrefupdates") is .Some(v) {
+        let word = bgit.config.lower(v.value ?? [])
+        if word.eq(b"always") { .Always } else if v.bool()? { .Usual } else { .Never }
+    } else if bare { .Never } else { .Usual }
+    if c.bool(b"core.prefersymlinkrefs")? ?? false { r.refuse = .Some("core.preferSymlinkRefs") }
+    if c.string(b"core.sharedrepository")? is .Some(s) {
+        let off = bgit.config.lower(s).eq(b"umask") || (bgit.config.parse_bool(s) is .Some(false))
+        if !off { r.refuse = .Some("core.sharedRepository") }
+    }
+    r.hooks = match c.path(b"core.hookspath")? { .Some(p) => p, .None => bgit.join(r.common, "hooks") }
+    r
+}
+
+/// A ref as it is stored. `folder` is set if there is a folder where its file would be.
+priv enum Raw { Missing { folder: bool }, Id { id: [u8; 20], packed: bool }, Symbolic { name: Vec<u8> }, Broken }
+
+priv fn blank(c: u8) -> bool { bgit.config.is_blank(c) }
+priv fn trimmed(d: [u8], from: u64) -> [u8] from { d } {
+    let a = from
+    let b = d.len()
+    while a < b && blank(d[a]) { a += 1 }
+    while b > a && blank(d[b - 1]) { b -= 1 }
+    d[a..b]
+}
+
+/// A file that is not a link; the failure is the system's error.
+priv fn read_plain(p: [u8]) -> Result<Vec<u8>, i32> needs { std.os.Libc } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let r: Result<Vec<u8>, i32> = try { .Ok(bgit.read_file_at(cwd.borrow_dir(), p)?) } catch { std.os.Errno { code } => .Err(code) }
+    let _ = std.os.DirFd.into_raw(move cwd)
+    r
+}
+/// The loose ref in the file `p`.
+priv fn loose(p: [u8]) -> Raw needs { std.os.Libc } fails { bgit.Fault } {
+    let d = match read_plain(p) {
+        .Ok(d) => d,
+        .Err(code) => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { return Raw.Missing { folder: false } }
+            if code == std.os.EISDIR { return Raw.Missing { folder: true } }
+            if code != std.os.ELOOP { fail bgit.fault("cannot read ${bgit.text(p)}: errno $code") }
+            // Old repositories have links as symbolic refs.
+            if bgit.config.link_target(p)? is .Some(t) { if bgit.starts(t, 0, b"refs/") && valid_name(t, false, false) { return Raw.Symbolic { name: t.clone() } } }
+            bgit.read_file(p) catch { e => {
+                if e.code == std.os.EISDIR { return Raw.Missing { folder: true } }
+                if e.code == std.os.ENOENT { return Raw.Missing { folder: false } }
+                return .Broken
+            } }
+        },
+    }
+    if bgit.starts(d, 0, b"ref:") { return Raw.Symbolic { name: trimmed(d, 4).to_vec() } }
+    if d.len() > 40 && !blank(d[40]) { return .Broken }
+    match hex_id(d, 0) { .Some(id) => Raw.Id { id, packed: false }, .None => .Broken }
+}
+
+/// Reads `packed-refs` again if it changed.
+fn Refs.refresh(mut r: Refs) needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(r.common, "packed-refs")
+    if stamp(p)? != r.packed.stamp { r.packed = Packed.open(p)? }
+}
+fn Refs.raw(mut r: Refs, name: [u8]) -> Raw needs { std.os.Libc } fails { bgit.Fault } {
+    let x = loose(r.path(name))?
+    if x is .Missing(_) {
+        r.refresh()?
+        if r.packed.find(name)? is .Some(w) { return Raw.Id { id: r.packed.id(w), packed: true } }
+    }
+    x
+}
+
+const MAX_CHAIN: u64 = 5
+
+/// What the ref `name` holds, or `None` if it does not exist.
+pub fn Refs.read(mut r: Refs, name: [u8]) -> Option<Target> needs { std.os.Libc } fails { bgit.Fault } {
+    if !valid_name(name, true, false) { fail bgit.fault("invalid ref name '${bgit.text(name)}'") }
+    match r.raw(name)? {
+        .Missing(_) => .None,
+        .Id { id, .. } => .Some(Target.Id { id }),
+        .Symbolic(t) => .Some(Target.Symbolic { name: t }),
+        .Broken => fail bgit.fault("ref '${bgit.text(name)}' is broken"),
+    }
+}
+/// Follows symbolic refs from `name` to the last one, which may not exist.
+pub fn Refs.resolve(mut r: Refs, name: [u8]) -> Resolved needs { std.os.Libc } fails { bgit.Fault } {
+    let at = name.to_vec()
+    for i in 0..MAX_CHAIN {
+        match r.read(at)? {
+            .None => return Resolved { name: at, id: .None, symbolic: i > 0 },
+            .Some(.Id(id)) => return Resolved { name: at, id: .Some(id), symbolic: i > 0 },
+            .Some(.Symbolic(t)) => { at = t },
+        }
+    }
+    fail bgit.fault("too many levels of symbolic refs from '${bgit.text(name)}'")
+}
+/// The id that `name` stands for in the end.
+pub fn Refs.id(mut r: Refs, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } { r.resolve(name)?.id }
+
+/// The names in the folder of refs `dir` (`refs/heads/`), sorted; those of folders end in a slash.
+fn Refs.folder(r: Refs, dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Vec<u8>> = []
+    let path = r.path(dir)
+    let o: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(path)?) } catch { std.os.Errno { code } => .Err(code) }
+    let fd = match move o {
+        .Ok(fd) => fd,
+        .Err(code) => { if code == std.os.ENOENT || code == std.os.ENOTDIR { return out }; fail bgit.fault("cannot open ${bgit.text(path)}: errno $code") },
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let cur = std.os.DirCursor.new()
+    loop {
+        let step = cur.next(fd, mut buf, 8192) catch { e => fail bgit.fault_io("cannot read", path, e) }
+        let .Some(e) = step else { break }
+        let n = buf.view_range(e.name_off, e.name_off + e.name_len)
+        if n[0] == '.' || std.bytes.ends_with(n, ".lock") { continue }
+        let name = dir.to_vec()
+        name.push_bytes(n)
+        let kind = e.dtype
+        if kind != 4 && kind != 8 {
+            // A link, or a file system that does not say.
+            let .Some(m) = bgit.stat(bgit.join(path, n)) else { if kind == 10 { out.push(name) }; continue }
+            kind = if m.mode & bgit.FMT == bgit.DIR { 4 } else if m.mode & bgit.FMT == bgit.REG { 8 } else { continue }
+        }
+        if kind == 4 { name.push('/') }
+        out.push(name)
+    }
+    if dir.eq(b"refs/") { for w in [b"refs/bisect/".to_vec(), b"refs/rewritten/".to_vec(), b"refs/worktree/".to_vec()] { if !out.contains(w) { out.push(w.clone()) } } }
+    out.sort_by({ (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) })
+    out
+}
+fn Refs.walk(mut r: Refs, dir: [u8], prefix: [u8], mut out: Vec<Ref>) needs { std.os.Libc } fails { bgit.Fault } {
+    for n in r.folder(dir)? {
+        if n[n.len() - 1] == '/' {
+            if bgit.starts(n, 0, prefix) || bgit.starts(prefix, 0, n) { r.walk(n, prefix, mut out)? }
+        } else if bgit.starts(n, 0, prefix) { let x = r.found(n)?; if x is .Some(v) { out.push(v.clone()) } }
+    }
+}
+/// The loose ref `name`, or `None` if it went away.
+fn Refs.found(mut r: Refs, name: [u8]) -> Option<Ref> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = Ref { name: name.to_vec(), id: ZERO, target: .None, peeled: .None, state: .Broken, packed: false }
+    if !valid_name(name, true, false) {
+        if !safe_name(name) { fail bgit.fault("loose refname is dangerous: ${bgit.text(name)}") }
+        v.state = .BadName
+        return .Some(v)
+    }
+    match loose(r.path(name))? {
+        .Missing(_) => { if bgit.config.link_target(r.path(name))?.is_none() { return .None } },
+        .Id { id, .. } => { v.id = id; if id != ZERO { v.state = .Good } },
+        .Symbolic(t) => {
+            v.target = .Some(t.clone())
+            let end = try r.resolve(name)
+            if end is .Ok(e) { v.target = .Some(e.name.clone()); if e.id is .Some(id) { v.id = id; if id != ZERO { v.state = .Good } } }
+        },
+        .Broken => {},
+    }
+    .Some(v)
+}
+
+/// All refs whose name starts with `prefix`, sorted by name; `HEAD` and the like are not among them.
+/// Whether the objects exist is not looked at.
+pub fn Refs.list(mut r: Refs, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fails { bgit.Fault } {
+    let own: Vec<Ref> = []
+    // The deepest folder that has them all. Loose refs come first: a ref that is being packed is then seen at least once.
+    let cut = match std.bytes.rfind_byte(prefix, '/') { .Some(i) => i + 1, .None => 0 }
+    if bgit.starts(b"refs/", 0, prefix) { r.walk(b"refs/", prefix, mut own)? } else if bgit.starts(prefix, 0, b"refs/") && (cut == 5 || safe_name(prefix[0..cut - 1])) { r.walk(prefix[0..cut], prefix, mut own)? }
+    r.refresh()?
+    let out: Vec<Ref> = []
+    let i: u64 = 0
+    let at = r.packed.seek(prefix)?
+    while at < r.packed.data.len() {
+        let w = r.packed.row(at)?
+        let n = r.packed.name(w)
+        if !bgit.starts(n, 0, prefix) { break }
+        at = w.next
+        while i < own.len() && std.bytes.cmp(own[i].name, n) is .Less { out.push(own[i].clone()); i += 1 }
+        if i < own.len() && std.bytes.eq(own[i].name, n) { continue }
+        let good = valid_name(n, true, false)
+        if !good && !safe_name(n) { fail bgit.fault("packed refname is dangerous: ${bgit.text(n)}") }
+        let id = r.packed.id(w)
+        out.push(Ref { name: n.to_vec(), id, target: .None, peeled: r.packed.peeled(w), state: if good { .Good } else { .BadName }, packed: true })
+    }
+    while i < own.len() { out.push(own[i].clone()); i += 1 }
+    out
+}
+
+/// What is behind the tag `id`, through any number of tags: `id` itself if it is another kind of object, `None` if it is missing.
+pub fn peel(mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, id: [u8; 20]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let at = id
+    loop {
+        let .Some(h) = o.find(f, at, 0) else { return .None }
+        let s = o.load_any(f, mut c, h, bgit.NOPIN)?
+        if c.kinds[s] != bgit.TAG { return .Some(at) }
+        let d = c.bytes(s)
+        if !bgit.starts(d, 0, b"object ") { fail bgit.fault("bad tag ${bgit.hex(at)}") }
+        at = bgit.parse_id(d, 7)?
+    }
+}

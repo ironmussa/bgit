@@ -1,0 +1,113 @@
+/// The tree of a notes ref. A note for an object is a file named after its id, with slashes after pairs of digits when there are many.
+namespace bgit.notes
+
+pub struct Note { pub about: [u8; 20], pub text: [u8; 20], mode: u32 }
+/// Sorted by the object they are about. `kept` has the digits of the folders in which nothing was looked up: git keeps those as they are. `rest` is what is in the tree besides notes, with full paths.
+pub struct Notes { pub all: Vec<Note>, rest: Vec<bgit.write.TreeEntry>, kept: Vec<Vec<u8>> }
+pub fn Notes.new() -> Notes { Notes { all: [], rest: [], kept: [] } }
+
+priv fn hex_only(n: [u8]) -> bool { for c in n { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }; true }
+
+pub fn Notes.read(mut s: bgit.write.Store, f: bgit.Files, tree: [u8; 20]) -> Notes needs { std.os.Libc } fails { bgit.Fault } {
+    let n = Notes.new()
+    level(mut n, mut s, f, tree, b"", b"")?
+    n.all.sort_unstable_by { (a: Note, b: Note) -> std.Ordering => std.bytes.cmp(a.about, b.about) }
+    n
+}
+/// `digits` is the part of the id that the folders so far give.
+priv fn level(mut n: Notes, mut s: bgit.write.Store, f: bgit.Files, tree: [u8; 20], digits: [u8], path: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    for e in bgit.write.parse_tree(s.read(f, tree, bgit.TREE)?)? {
+        let full = path.to_vec()
+        full.push_bytes(e.name)
+        let id = digits.to_vec()
+        id.push_bytes(e.name)
+        let folder = e.mode & bgit.FMT == bgit.DIR
+        if hex_only(e.name) && !folder && id.len() == 40 { n.all.push(Note { about: bgit.parse_id(id, 0)?, text: e.id, mode: e.mode }); continue }
+        if hex_only(e.name) && folder && e.name.len() == 2 && id.len() < 40 { full.push('/'); n.kept.push(id.clone()); level(mut n, mut s, f, e.id, id, full)?; continue }
+        n.rest.push(bgit.write.TreeEntry { mode: e.mode, name: full, id: e.id })
+    }
+}
+
+priv fn place(n: Notes, id: [u8; 20]) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = n.all.len()
+    while lo < hi { let m = (lo + hi) / 2; match std.bytes.cmp(n.all[m].about, id) { .Less => { lo = m + 1 }, .Greater => { hi = m }, .Equal => return (m, true) } }
+    (lo, false)
+}
+priv fn touch(mut n: Notes, id: [u8; 20]) { let h = std.bytes.of_str(bgit.hex(id)); n.kept.retain { x => !bgit.starts(h, 0, x) } }
+pub fn Notes.get(n: Notes, id: [u8; 20]) -> Option<[u8; 20]> { let p = place(n, id); if p.1 { .Some(n.all[p.0].text) } else { .None } }
+pub fn Notes.set(mut n: Notes, id: [u8; 20], text: [u8; 20]) {
+    touch(mut n, id)
+    let p = place(n, id)
+    if p.1 { n.all[p.0].text = text; return }
+    let tail: Vec<Note> = []
+    for i in p.0..n.all.len() { tail.push(n.all[i].clone()) }
+    n.all.truncate(p.0)
+    n.all.push(Note { about: id, text, mode: 0o100644 })
+    for x in move tail { n.all.push(x) }
+}
+pub fn Notes.remove(mut n: Notes, id: [u8; 20]) -> bool {
+    touch(mut n, id)
+    if n.get(id).is_none() { return false }
+    n.all.retain { x => !x.about.eq(id) }
+    true
+}
+
+/// The notes from `from` on that share its first `digits` hex digits end before the result.
+priv fn run_end(n: Notes, from: u64, to: u64, digits: u64) -> u64 {
+    let i = from
+    while i < to && nibble(n.all[i].about, digits - 1) == nibble(n.all[from].about, digits - 1) { i += 1 }
+    i
+}
+priv fn nibble(id: [u8; 20], k: u64) -> u8 { let b = id[k / 2]; if k % 2 == 0 { b >> 4 } else { b & 15 } }
+
+/// Gives the notes `from..to`, which agree in `depth` digits, their paths. git adds a folder level where all sixteen next digits have
+/// two notes or more, and it decides so only at the depth that the levels so far have used up.
+priv fn paths(n: Notes, from: u64, to: u64, depth: u64, folders: u64, mut out: Vec<bgit.write.TreeEntry>) {
+    let k = folders
+    if depth == 2 * folders && k < 19 {
+        let kinds: u64 = 0
+        let i = from
+        while i < to {
+            let e = run_end(n, i, to, depth + 1)
+            let h = std.bytes.of_str(bgit.hex(n.all[i].about))
+            let whole = false
+            for x in n.kept { if bgit.starts(x, 0, h[0..depth + 1]) { whole = true } }
+            if e - i >= 2 || whole { kinds += 1 }
+            i = e
+        }
+        if kinds == 16 { k += 1 }
+    }
+    let i = from
+    while i < to {
+        let e = run_end(n, i, to, depth + 1)
+        if e - i > 1 { paths(n, i, e, depth + 1, k, mut out); i = e; continue }
+        let h = std.bytes.of_str(bgit.hex(n.all[i].about))
+        let p: Vec<u8> = []
+        for j in 0..40 { if j > 0 && j % 2 == 0 && j <= 2 * k { p.push('/') }; p.push(h[j]) }
+        out.push(bgit.write.TreeEntry { mode: n.all[i].mode, name: p, id: n.all[i].text })
+        i = e
+    }
+}
+
+/// Writes the trees and returns the id of the top one.
+pub fn Notes.write(n: Notes, mut s: bgit.write.Store, f: bgit.Files) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let all: Vec<bgit.write.TreeEntry> = []
+    paths(n, 0, n.all.len(), 0, 0, mut all)
+    for r in n.rest { all.push(r.clone()) }
+    folder(all, mut s, f)?
+}
+priv fn folder(es: [bgit.write.TreeEntry], mut s: bgit.write.Store, f: bgit.Files) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let here: Vec<bgit.write.TreeEntry> = []
+    let below: Vec<(Vec<u8>, Vec<bgit.write.TreeEntry>)> = []
+    for e in es {
+        let k = std.bytes.find_byte(e.name, 0, e.name.len(), '/')
+        if k == e.name.len() { here.push(e.clone()); continue }
+        let i: u64 = 0
+        while i < below.len() && !below[i].0.view_of().eq(e.name[0..k]) { i += 1 }
+        if i == below.len() { below.push((e.name[0..k].to_vec(), [])) }
+        below[i].1.push(bgit.write.TreeEntry { mode: e.mode, name: e.name[k + 1..e.name.len()].to_vec(), id: e.id })
+    }
+    for b in below { let id = folder(b.1, mut s, f)?; here.push(bgit.write.TreeEntry { mode: bgit.DIR, name: b.0.clone(), id }) }
+    s.write(f, bgit.TREE, bgit.write.new_tree(move here)?)?
+}

@@ -1,0 +1,306 @@
+/// gix's blame walk (gix-blame/src/file/function.rs, gitoxide 5fde445). Twin of rust/src/blame.rs.
+namespace bgit.blame
+
+@derive(Copy)
+struct Due { time: i64, commit: u32 }
+
+/// `std::collections::BinaryHeap::push`, so that equal dates come out in the same order.
+@overflow(wrap)
+priv fn heap_push(mut h: Vec<Due>, it: Due) {
+    let pos = h.len()
+    h.push(it)
+    while pos > 0 {
+        let up = (pos - 1) / 2
+        if it.time <= h[up].time { break }
+        h[pos] = h[up]
+        pos = up
+    }
+    h[pos] = it
+}
+@overflow(wrap)
+priv fn heap_pop(mut h: Vec<Due>) -> u32 {
+    let last = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    let end = h.len()
+    if end == 0 { return last.commit }
+    let top = h[0].commit
+    let pos: u64 = 0
+    let child: u64 = 1
+    while child + 1 < end {
+        if h[child].time <= h[child + 1].time { child += 1 }
+        h[pos] = h[child]
+        pos = child
+        child = 2 * pos + 1
+    }
+    if child == end - 1 { h[pos] = h[child]; pos = child }
+    while pos > 0 {
+        let up = (pos - 1) / 2
+        if last.time <= h[up].time { break }
+        h[pos] = h[up]
+        pos = up
+    }
+    h[pos] = last
+    top
+}
+
+/// A version diffed lately, by object number.
+struct Recent { object: u32, v: bgit.diff.Version }
+/// The versions diffed lately, over one set of lines.
+struct Versions { lines: bgit.diff.Lines, recent: Vec<Recent>, next: u64 }
+fn Versions.new() -> Versions { Versions { lines: bgit.diff.Lines.new(), recent: [], next: 0 } }
+/// The place of the version of blob `h`, or `NO_VERSION`.
+@inline
+fn Versions.find(v: Versions, h: u32) -> u64 { for i in 0..v.recent.len() { if v.recent[i].object == h { return i } }; NO_VERSION }
+/// The place of the version of blob `h`, read relative to the version at `like` if that is not `NO_VERSION`.
+fn Versions.get(mut v: Versions, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, h: u32, like: u64) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let known = v.find(h)
+    if known != NO_VERSION { return known }
+    let near = bgit.NOPIN
+    if like != NO_VERSION { let x = v.recent[like].object; near = o.load(f, mut c, x, bgit.BLOB, bgit.NOPIN)? }
+    let slot = o.load(f, mut c, h, bgit.BLOB, near)?
+    let at = v.next
+    if at == like { at = (at + 1) % VERSIONS }
+    v.next = (at + 1) % VERSIONS
+    while v.recent.len() <= at { v.recent.push(Recent { object: NO_OBJECT, v: bgit.diff.Version.new() }) }
+    let x = std.mem.replace(mut v.recent[at].v, bgit.diff.Version.new())
+    if like == NO_VERSION { bgit.diff.tokenise(mut v.lines, c.bytes(slot), mut x) } else { bgit.diff.tokenise_like(mut v.lines, c.bytes(slot), mut x, c.bytes(near), v.recent[like].v) }
+    v.recent[at] = Recent { object: h, v: x }
+    at
+}
+const VERSIONS: u64 = 16
+const NO_VERSION: u64 = 0xffffffffffffffff
+const NO_OBJECT: u32 = 0xffffffff
+
+pub struct Blame {
+    odb: bgit.Odb, trees: Trees, commits: bgit.Commits, attrs: Attrs, file: Vec<u8>, vs: Versions, differ: bgit.diff.Differ, text: Set<u32>,
+    /// Whether binary files are blamed as well, line by line, as `git blame` does; gix refuses them.
+    any: bool,
+}
+/// The result: hunks in the order of the blamed file, with commit numbers (`NOT_COMMITTED` for the worktree).
+pub struct Outcome { text: Vec<u8>, hunks: Hunks }
+pub const NOT_COMMITTED: u32 = 0xffffffff
+
+pub fn Blame.new(move odb: bgit.Odb, move commits: bgit.Commits, move attrs: Attrs, file: [u8], any: bool) -> Blame {
+    let minimal = lower_all(get(attrs.cfg, "diff.algorithm") ?? []).eq(b"minimal")
+    Blame { odb, trees: Trees.new(file), commits, attrs, file: file.to_vec(), vs: Versions.new(), differ: bgit.diff.Differ.new(if minimal { .Minimal } else { .Myers }, .Gix), text: Set.new(), any }
+}
+
+priv fn need_text(mut b: Blame, f: bgit.Files, h: u32, slot: u64, name: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    if b.any || b.text.contains(h) { return }
+    let sniffed = sniff(b.trees.cache.bytes(slot))
+    let path = b.trees.names[name.to_u64()].clone()
+    let known = b.attrs.binary(mut b.odb, f, mut b.trees, path, .Diff)?
+    if known ?? sniffed { fail bgit.fault("Cannot blame ${std.text.from_utf8_lossy(path)}: a diff resource is binary") }
+    let _ = b.text.insert(h)
+}
+/// The place of the version of blob `h`, which must be text, read relative to the version at `like` if that is not `NO_VERSION`.
+priv fn version(mut b: Blame, f: bgit.Files, h: u32, name: u32, like: u64) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    if !b.any && b.vs.find(h) == NO_VERSION { let slot = b.odb.load(f, mut b.trees.cache, h, bgit.BLOB, bgit.NOPIN)?; need_text(mut b, f, h, slot, name)? }
+    b.vs.get(mut b.odb, f, mut b.trees.cache, h, like)?
+}
+/// Leaves the changes from blob `old` to `new` in `b.differ`.
+priv fn diff_blobs(mut b: Blame, f: bgit.Files, new: [u8; 20], new_name: u32, old: [u8; 20], old_name: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let hn = b.odb.need(f, new, 0)?
+    let ho = b.odb.need(f, old, 0)?
+    let n = version(mut b, f, hn, new_name, NO_VERSION)?
+    let o = version(mut b, f, ho, old_name, n)?
+    b.differ.diff(b.vs.lines, b.vs.recent[o].v.toks.view_of(), b.vs.recent[n].v.toks.view_of())
+}
+@inline
+priv fn time_of(mut b: Blame, f: bgit.Files, c: u32) -> i64 needs { std.os.Libc } fails { bgit.Fault } {
+    b.commits.load(mut b.odb, f, c)?
+    b.commits.all[c.to_u64()].time
+}
+priv fn entry_of(mut b: Blame, f: bgit.Files, c: u32, name: u32) -> Option<Found> needs { std.os.Libc } fails { bgit.Fault } {
+    b.commits.load(mut b.odb, f, c)?
+    let tree = b.commits.all[c.to_u64()].tree
+    b.trees.lookup(mut b.odb, f, tree, name)?
+}
+/// The worktree content in the form git would store, or `None` to blame the commit alone.
+priv fn worktree(mut b: Blame, f: bgit.Files, workdir: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let p = bgit.join(workdir, b.file)
+    let m = bgit.lstat(p)
+    let .Some(st) = m else { return .None }
+    if st.mode & bgit.FMT == bgit.LNK { return .Some(bgit.read_link_at(p) catch { e => fail bgit.fault_io("reading", p, e) }) }
+    let file = b.file.clone()
+    let binary = b.attrs.binary(mut b.odb, f, mut b.trees, file, .Worktree)?
+    if binary == Option.Some(true) && !b.any { return .None }
+    let raw = bgit.read_file(p) catch { e => fail bgit.fault_io("reading", p, e) }
+    let d = b.attrs.to_git(mut b.odb, f, mut b.trees, file, move raw)?
+    if !b.any && (binary ?? sniff(d)) { .None } else { .Some(d) }
+}
+
+pub fn Blame.run(mut b: Blame, f: bgit.Files, first: u32, workdir: Option<Vec<u8>>) -> Outcome needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let content: Option<Vec<u8>> = if workdir is .Some(w) { worktree(mut b, f, w)? } else { .None }
+    let found = entry_of(mut b, f, first, 0)?
+    let hunks = Hunks.new()
+    let buf = Hunks.new()
+    let out = Hunks.new()
+    let shifts: Vec<i64> = []
+    let h = NO_OBJECT
+    let blob: Vec<u8> = []
+    if found is .Some(x) {
+        h = b.odb.need(f, x.id, 0)?
+        let s = b.odb.load(f, mut b.trees.cache, h, bgit.BLOB, bgit.NOPIN)?
+        blob = b.trees.cache.bytes(s).to_vec()
+    } else if content.is_none() { fail bgit.fault("The file to blame at ${std.text.from_utf8_lossy(b.file)} wasn't found in the first commit") }
+    let same = true
+    let text: Vec<u8> = []
+    if content is .Some(c) { same = h != NO_OBJECT && c.eq(blob); text = c.clone() } else { text = move blob }
+    let count: u32 = 0
+    let at: u64 = 0
+    while at < text.len() { at = bgit.diff.next_line_end(text, at); count += 1 }
+    if count == 0 { return Outcome { text, hunks: out } }
+    let whole = Hunk { blamed: 0, src: 0, len: count, name: 0 }
+    if same { hunks.add(first, whole) } else if h == NO_OBJECT { out.add(NOT_COMMITTED, whole); return Outcome { text, hunks: out } } else {
+        // The content was never checked for being text, as gix does not either here.
+        let _ = b.text.insert(h)
+        let n = version(mut b, f, h, 0, NO_VERSION)?
+        let _ = b.text.remove(h)
+        let v = bgit.diff.Version.new()
+        bgit.diff.tokenise(mut b.vs.lines, text, mut v)
+        b.differ.diff(b.vs.lines, b.vs.recent[n].v.toks.view_of(), v.toks.view_of())
+        b.vs.recent[n].object = NO_OBJECT
+        hunks.add(NOT_COMMITTED, whole)
+        hunks.apply(mut buf, b.differ.changes, mut shifts, NOT_COMMITTED, first, ANY)
+        hunks.extract(mut out, NOT_COMMITTED, ANY)
+        if hunks.at.is_empty() { return Outcome { text, hunks: out } }
+    }
+    walk(mut b, f, first, mut hunks, mut buf, mut shifts, mut out)?
+    let order: Vec<u64> = []
+    for i in 0..out.at.len() { order.push((out.h[i].blamed.to_u64() << 32) | i) }
+    order.sort_u64()
+    let sorted = Hunks.new()
+    for x in order { let i = x & 0xffffffff; sorted.add(out.at[i], out.h[i]) }
+    Outcome { text, hunks: sorted }
+}
+
+priv fn walk(mut b: Blame, f: bgit.Files, first: u32, mut hunks: Hunks, mut buf: Hunks, mut shifts: Vec<i64>, mut out: Hunks) needs { std.os.Libc } fails { bgit.Fault } {
+    let queue: Vec<Due> = []
+    heap_push(mut queue, Due { time: time_of(mut b, f, first)?, commit: first })
+    let deferred = Hunks.new()
+    let paths_may_differ = false
+    // The entry of the blamed path in the commit that blame was passed to.
+    let known = false
+    let known_commit: u32 = 0
+    let known_name: u32 = 0
+    let known_entry = NOTHING
+    while queue.len() > 0 {
+        let suspect = heap_pop(mut queue)
+        for i in 0..deferred.at.len() { hunks.add(deferred.at[i], deferred.h[i]) }
+        deferred.at.clear()
+        deferred.h.clear()
+        if hunks.at.is_empty() { break }
+        let i = hunks.first(suspect)
+        if i == hunks.at.len() { continue }
+        let name = hunks.h[i].name
+        let time = time_of(mut b, f, suspect)?
+        if paths_may_differ {
+            // Two sides of a merge can reach the same commit through different files.
+            paths_may_differ = false
+            for h in hunks.h { if h.name != name { paths_may_differ = true } }
+            hunks.extract(mut deferred, suspect, name)
+            if !deferred.at.is_empty() { heap_push(mut queue, Due { time, commit: suspect }) }
+        }
+        let hit = known && known_commit == suspect && known_name == name
+        known = false
+        let start = b.commits.all[suspect.to_u64()].parents.to_u64()
+        let np = b.commits.all[suspect.to_u64()].nparents.to_u64()
+        if np == 0 {
+            hunks.extract(mut out, suspect, ANY)
+            if hunks.at.is_empty() && deferred.at.is_empty() { break }
+            continue
+        }
+        let ours = known_entry
+        if !hit { let .Some(x) = entry_of(mut b, f, suspect, name)? else { continue }; ours = x }
+        let passed = false
+        for k in 0..np {
+            let parent = b.commits.pool[start + k]
+            let .Some(theirs) = entry_of(mut b, f, parent, name)? else { continue }
+            let same = theirs.id.eq(ours.id)
+            if same || k == 0 { known = true; known_commit = parent; known_name = name; known_entry = theirs }
+            if same {
+                hunks.pass(suspect, parent)
+                heap_push(mut queue, Due { time: time_of(mut b, f, parent)?, commit: parent })
+                passed = true
+                break
+            }
+        }
+        if passed { continue }
+        if ours.mode == DIR { fail bgit.fault("the path is a directory in history") }
+        let finished = false
+        for k in 0..np {
+            let parent = b.commits.pool[start + k]
+            heap_push(mut queue, Due { time: time_of(mut b, f, parent)?, commit: parent })
+            let theirs = entry_of(mut b, f, parent, name)? ?? NOTHING
+            if theirs.mode != 0 && theirs.mode != DIR {
+                diff_blobs(mut b, f, ours.id, name, theirs.id, name)?
+                hunks.apply(mut buf, b.differ.changes, mut shifts, suspect, parent, ANY)
+                continue
+            }
+            let old = b.commits.all[parent.to_u64()].tree
+            let new = b.commits.all[suspect.to_u64()].tree
+            let path = b.trees.names[name.to_u64()].clone()
+            if rename_source(mut b.trees, mut b.odb, f, mut b.attrs, old, new, path)? is .Some(s) {
+                let from = b.trees.name(s.path)
+                diff_blobs(mut b, f, ours.id, name, s.id, from)?
+                hunks.apply(mut buf, b.differ.changes, mut shifts, suspect, parent, from)
+                paths_may_differ = true
+            } else if np == 1 {
+                hunks.extract(mut out, suspect, ANY)
+                if hunks.at.is_empty() && deferred.at.is_empty() { finished = true }
+            }
+        }
+        if finished { break }
+        // What went to no parent is from this commit.
+        hunks.extract(mut out, suspect, ANY)
+    }
+}
+
+/// Appends `n` in at least `width` columns.
+@overflow(wrap)
+priv fn number_to(mut out: std.bytes.Bytes, n: u32, width: u64) {
+    let digits: [u8; 12] = [' '; 12]
+    let x = n
+    let i: u64 = 12
+    while x > 0 { i -= 1; digits[i] = '0' + (x % 10).to_u8(); x /= 10 }
+    out.push_bytes(digits[std.num.min<u64>(i, 12 - width)..12])
+}
+/// Prints one line per line of the blamed file, as `gix blame` does.
+@overflow(wrap)
+pub fn Blame.print(b: Blame, o: Outcome) -> std.bytes.Bytes {
+    let n = o.hunks.h.len()
+    let total: u64 = if n == 0 { 0 } else { (o.hunks.h[n - 1].blamed + o.hunks.h[n - 1].len).to_u64() }
+    let width: u64 = 1
+    let x = total / 10
+    while x > 0 { width += 1; x /= 10 }
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < o.text.len() { starts.push(at); at = bgit.diff.next_line_end(o.text, at) }
+    starts.push(o.text.len())
+    // gix prints text and names with replacement characters for what is not UTF-8.
+    let valid = try { std.bytes.validate_utf8(o.text)?; true } catch { _ => false }
+    let names: Vec<Vec<u8>> = []
+    for p in b.trees.names { names.push(std.bytes.of_str(std.text.from_utf8_lossy(p))) }
+    let out = std.bytes.Bytes.with_capacity(o.text.len() + total * (12 + 2 * width + names[0].len()) + 64)
+    for i in 0..n {
+        let h = o.hunks.h[i]
+        let c = o.hunks.at[i]
+        let id = std.bytes.of_str(if c == NOT_COMMITTED { "00000000" } else { bgit.hex(b.commits.all[c.to_u64()].id[0..4]) })
+        let name: [u8] = names[h.name.to_u64()]
+        for k in 0u32..h.len {
+            out.push_bytes(id)
+            out.push_byte(' ')
+            number_to(mut out, h.blamed + k + 1, width)
+            out.push_byte(' ')
+            out.push_bytes(name)
+            out.push_byte(' ')
+            number_to(mut out, h.src + k + 1, width)
+            out.push_byte(' ')
+            let l = (h.blamed + k).to_u64()
+            let line = o.text[starts[l]..starts[l + 1]]
+            if valid { out.push_bytes(line) } else { out.push_str(std.text.from_utf8_lossy(line)) }
+        }
+    }
+    out
+}

@@ -1,0 +1,270 @@
+/// An open repository with everything the functions of this package need.
+namespace bgit.rev
+
+/// The mapped files are linear, so they travel beside the store: `f` in every function here is what `open` filled.
+pub struct Store {
+    pub repo: bgit.Repo, pub odb: bgit.Odb, pub commits: bgit.Commits, pub cache: bgit.Cache,
+    gens: Gens, paint: Paint,
+}
+
+/// Opens the repository that `path` is in. `use_graph` is whether to read the commit-graph (only the speed differs, and
+/// the order of commits that nothing but their equal dates relates).
+pub fn Store.open(path: [u8], mut f: bgit.Files, use_graph: bool) -> Store needs { std.os.Libc } fails { bgit.Fault } {
+    Store.of(bgit.Repo.discover(path)?, mut f, use_graph)?
+}
+pub fn Store.of(move repo: bgit.Repo, mut f: bgit.Files, use_graph: bool) -> Store needs { std.os.Libc } fails { bgit.Fault } {
+    refuse(repo)?
+    let odb = bgit.Odb.open(bgit.join(repo.common, "objects"), mut f)?
+    let commits = bgit.Commits.open(repo.common, odb, mut f, use_graph)?
+    let gens = Gens.open(commits, f)?
+    Store { repo, odb, commits, cache: bgit.Cache.new(10, 100663296), gens, paint: Paint.new() }
+}
+/// What would silently change the results.
+priv fn refuse(r: bgit.Repo) needs { std.os.Libc } fails { bgit.Fault } {
+    if bgit.exists(bgit.join(r.common, "info/grafts")) { fail bgit.fault("unsupported: info/grafts") }
+    if bgit.exists(bgit.join(r.common, "reftable")) { fail bgit.fault("unsupported: reftable") }
+    if refs(r, b"refs/replace/")?.len() > 0 { fail bgit.fault("unsupported: replacement objects") }
+}
+
+/// The slot in `cache` with the content of the object, of any type.
+pub fn Store.load(mut s: Store, f: bgit.Files, id: [u8; 20]) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let h = s.odb.need(f, id, 0)?
+    s.odb.load_any(f, mut s.cache, h, bgit.NOPIN)?
+}
+/// The type of an object: `bgit.COMMIT`, `TREE`, `BLOB` or `TAG`.
+pub fn Store.kind(mut s: Store, f: bgit.Files, id: [u8; 20]) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    let h = s.odb.need(f, id, 0)?
+    s.odb.kind(f, mut s.cache, h)?
+}
+
+/// The header of a tag object. `date` is 0 without a tagger line.
+pub struct Tag { pub target: [u8; 20], pub kind: u8, pub name: Vec<u8>, pub date: i64 }
+
+pub fn parse_tag(d: [u8]) -> Tag fails { bgit.Fault } {
+    if !bgit.starts(d, 0, b"object ") || d.len() < 48 || d[47] != '\n' || !bgit.starts(d, 48, b"type ") { fail bgit.fault("bad tag") }
+    let target = bgit.parse_id(d, 7)?
+    let a = std.bytes.find_byte(d, 53, d.len(), '\n')
+    let .Some(kind) = bgit.kind_of(d[53..a]) else { fail bgit.fault("bad tag") }
+    if !bgit.starts(d, a, b"\ntag ") { fail bgit.fault("bad tag") }
+    let b = std.bytes.find_byte(d, a + 5, d.len(), '\n')
+    if b == d.len() { fail bgit.fault("bad tag") }
+    let date: i64 = 0
+    if bgit.starts(d, b, b"\ntagger ") {
+        let end = std.bytes.find_byte(d, b + 1, d.len(), '\n')
+        let p = b
+        for i in b..end { if d[i] == '>' { p = i } }
+        if p + 2 < end && d[p + 1] == ' ' { date = number(d, p + 2, end).0.to_i64() }
+    }
+    Tag { target, kind, name: d[a + 5..b].to_vec(), date }
+}
+/// The decimal number at `d[at..]` (at most 18 digits of it) and where it ends.
+fn number(d: [u8], at: u64, end: u64) -> (u64, u64) {
+    let v: u64 = 0
+    let i = at
+    while i < end && d[i] >= '0' && d[i] <= '9' && i - at < 18 { v = v * 10 + (d[i] - '0').to_u64(); i += 1 }
+    (v, i)
+}
+
+/// Follows tags to what they stand for, and with `want` also a commit to its tree. `None` if `want` cannot be reached;
+/// `want` 0 takes the first object that is no tag.
+pub fn Store.peel(mut s: Store, f: bgit.Files, from: [u8; 20], want: u8) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let id = from
+    // Ids are hashes of the content, so tags cannot form a circle.
+    loop {
+        let i = s.load(f, id)?
+        let kind = s.cache.kinds[i]
+        if kind == want || (want == 0 && kind != bgit.TAG) { return .Some(id) }
+        if kind == bgit.TAG { id = parse_tag(s.cache.bytes(i))?.target } else if kind == bgit.COMMIT && want == bgit.TREE {
+            let d = s.cache.bytes(i)
+            if !bgit.starts(d, 0, b"tree ") { fail bgit.fault("bad commit") }
+            id = bgit.parse_id(d, 5)?
+        } else { return .None }
+    }
+}
+/// The number in `commits` of the commit that `id` is or that the tag `id` stands for, loaded.
+pub fn Store.commit(mut s: Store, f: bgit.Files, id: [u8; 20]) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(c) = s.peel(f, id, bgit.COMMIT)? else { fail bgit.fault("${bgit.hex(id)} is not a commit") }
+    let n = s.commits.find(mut s.odb, f, c, 0)?
+    s.commits.load(mut s.odb, f, n)?
+    n
+}
+pub fn Store.id_of(s: Store, n: u32) -> [u8; 20] { s.commits.all[n.to_u64()].id }
+/// The numbers of the parents of commit `n`, which must be loaded.
+@inline
+pub fn Store.parents(s: Store, n: u32) -> [u32] {
+    let c = s.commits.all[n.to_u64()]
+    s.commits.pool[c.parents.to_u64()..(c.parents + c.nparents).to_u64()]
+}
+@inline
+fn Store.parent_at(s: Store, n: u32, i: u64) -> u32 { s.commits.pool[s.commits.all[n.to_u64()].parents.to_u64() + i] }
+@inline
+fn Store.count_parents(s: Store, n: u32) -> u64 { s.commits.all[n.to_u64()].nparents.to_u64() }
+@inline
+fn Store.date(s: Store, n: u32) -> i64 { s.commits.all[n.to_u64()].time }
+@inline
+fn Store.parse(mut s: Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    if !s.commits.all[n.to_u64()].loaded { s.commits.load(mut s.odb, f, n)? }
+}
+
+/// A tree entry: the name is `d[name..end]`, the id starts at `end + 1` and the next entry at `end + 21`.
+@derive(Copy)
+pub struct Entry { pub mode: u32, pub name: u64, pub end: u64 }
+
+/// Reads the entry at `from`, with the mode as git normalises it.
+@overflow(wrap)
+pub fn entry(d: [u8], from: u64) -> Entry fails { bgit.Fault } {
+    let mode: u32 = 0
+    let p = from
+    while p < d.len() && d[p] != ' ' {
+        if d[p] < '0' || d[p] > '7' || p - from > 10 { fail bgit.fault("bad tree") }
+        mode = (mode << 3) | (d[p] - '0').to_u32()
+        p += 1
+    }
+    if p == from || p >= d.len() { fail bgit.fault("bad tree") }
+    let end = std.bytes.find_byte(d, p, d.len(), 0)
+    if end + 21 > d.len() || end == p + 1 { fail bgit.fault("bad tree") }
+    Entry { mode: normal_mode(mode), name: p + 1, end }
+}
+@inline
+pub fn normal_mode(m: u32) -> u32 {
+    let t = m & bgit.FMT
+    if t == bgit.REG { if m & 0o100 != 0 { 0o100755 } else { 0o100644 } } else if t == bgit.DIR || t == bgit.LNK { t } else { GITLINK }
+}
+pub const GITLINK: u32 = 0o160000
+
+/// The mode and id at `path` below the tree `root`, as `<tree>:<path>` finds it: an empty path is the tree itself (with
+/// mode 0), and a folder may have a slash after it.
+pub fn Store.at_path(mut s: Store, f: bgit.Files, root: [u8; 20], path: [u8]) -> Option<(u32, [u8; 20])> needs { std.os.Libc } fails { bgit.Fault } {
+    let id = root
+    let at: u64 = 0
+    if path.len() == 0 { return .Some((0, id)) }
+    loop {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let h = s.odb.need(f, id, 0)?
+        let i = s.odb.load(f, mut s.cache, h, bgit.TREE, bgit.NOPIN)?
+        let d = s.cache.bytes(i)
+        let p: u64 = 0
+        let mode: u32 = 0
+        while p < d.len() {
+            let e = entry(d, p)?
+            if d[e.name..e.end].eq(path[at..end]) { mode = e.mode; id = bgit.to_id(d, e.end + 1); break }
+            p = e.end + 21
+        }
+        if mode == 0 { return .None }
+        if end == path.len() { return .Some((mode, id)) }
+        if mode != bgit.DIR { return .None }
+        if end + 1 == path.len() { return .Some((mode, id)) }
+        at = end + 1
+    }
+}
+
+/// Generation numbers from the commit-graph, which core skips.
+struct Gens { on: bool, dates: bool, data: Vec<u64>, extra: Vec<u64>, extra_end: Vec<u64> }
+const FAR: u64 = 0xffffffffffffffff
+
+pub fn Gens.open(c: bgit.Commits, f: bgit.Files) -> Gens fails { bgit.Fault } {
+    let g = Gens { on: false, dates: c.layers.len() > 0, data: [], extra: [], extra_end: [] }
+    for k in 0..c.layers.len() {
+        let d = f.graph_of(k)
+        let l = c.layers[k]
+        let data: u64 = 0
+        let extra: u64 = 0
+        let extra_end: u64 = 0
+        for i in 0..d[6].to_u64() {
+            let at = 8 + i * 12
+            if at + 24 > d.len() { fail bgit.fault("bad commit-graph") }
+            let id = bgit.be32(d, at)
+            let from = bgit.be64(d, at + 4)
+            let to = bgit.be64(d, at + 16)
+            if id == 0x47444132 { data = from; if from >= d.len() || from + l.n * 4 > d.len() { fail bgit.fault("bad commit-graph") } }
+            if id == 0x47444f32 { extra = from; extra_end = to; if from > to || to > d.len() { fail bgit.fault("bad commit-graph") } }
+        }
+        if data == 0 { g.dates = false }
+        g.data.push(data)
+        g.extra.push(extra)
+        g.extra_end.push(extra_end)
+        // Like git, look at the first commit of the newest layer only.
+        if k + 1 == c.layers.len() { g.on = l.n > 0 && bgit.be32(d, l.data + 28) >> 2 != 0 }
+    }
+    g
+}
+/// The generation of a loaded commit: the corrected date if the graph has it, or the level; `FAR` outside the graph.
+fn Store.generation(s: Store, f: bgit.Files, n: u32) -> u64 fails { bgit.Fault } {
+    let c = s.commits.all[n.to_u64()]
+    if c.at & bgit.IN_GRAPH == 0 { return FAR }
+    let p = (c.at & 0x7fffffff).to_u64()
+    let k: u64 = 0
+    while p >= s.commits.layers[k].start + s.commits.layers[k].n { k += 1 }
+    let l = s.commits.layers[k]
+    let d = f.graph_of(k)
+    let i = p - l.start
+    let v = if !s.gens.dates { bgit.be32(d, l.data + i * 36 + 28) >> 2 } else {
+        let o = bgit.be32(d, s.gens.data[k] + i * 4)
+        if o & 0x80000000 != 0 {
+            let at = s.gens.extra[k] + (o & 0x7fffffff) * 8
+            if s.gens.extra[k] == 0 || at + 8 > s.gens.extra_end[k] { fail bgit.fault("bad commit-graph") }
+            o = bgit.be64(d, at)
+        }
+        c.time.to_u64().wrapping_add(o)
+    }
+    if v == 0 { FAR } else { v }
+}
+
+/// A queue that gives the entry with the highest `key`, then the highest `time`, then the one that came first.
+struct Queue { items: Vec<Item>, seq: u64 }
+@derive(Copy)
+struct Item { key: u64, time: i64, seq: u64, n: u32 }
+fn Queue.new() -> Queue { Queue { items: [], seq: 0 } }
+@inline
+fn Queue.len(q: Queue) -> u64 { q.items.len() }
+@inline
+priv fn before(a: Item, b: Item) -> bool { if a.key != b.key { a.key > b.key } else if a.time != b.time { a.time > b.time } else { a.seq < b.seq } }
+@overflow(wrap)
+fn Queue.push(mut q: Queue, key: u64, time: i64, n: u32) {
+    let it = Item { key, time, seq: q.seq, n }
+    q.seq += 1
+    let i = q.items.len()
+    q.items.push(it)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !before(it, q.items[up]) { break }
+        q.items[i] = q.items[up]
+        i = up
+    }
+    q.items[i] = it
+}
+/// The queue must not be empty.
+@overflow(wrap)
+fn Queue.pop(mut q: Queue) -> u32 {
+    let top = q.items[0].n
+    let last = q.items[q.items.len() - 1]
+    q.items.truncate(q.items.len() - 1)
+    let end = q.items.len()
+    if end == 0 { return top }
+    let i: u64 = 0
+    loop {
+        let c = 2 * i + 1
+        if c >= end { break }
+        if c + 1 < end && before(q.items[c + 1], q.items[c]) { c += 1 }
+        if !before(q.items[c], last) { break }
+        q.items[i] = q.items[c]
+        i = c
+    }
+    q.items[i] = last
+    top
+}
+
+fn widen(mut v: Vec<u32>, n: u64) { while v.len() < n { v.push(0) } }
+
+/// An id as a key of a map.
+@derive(Copy, Eq, Hash)
+struct Key { a: u64, b: u64, c: u32 }
+fn key(id: [u8; 20]) -> Key { Key { a: std.bytes.load_u64_le(id, 0), b: std.bytes.load_u64_le(id, 8), c: std.bytes.load_u32_le(id, 16) } }
+
+/// Adds a commit that is only in memory, for merges of merge bases: it has a tree and parents, the date 0 and no id.
+pub fn Store.virtual_commit(mut s: Store, tree: [u8; 20], parents: [u32]) -> u32 {
+    let first = s.commits.pool.len().to_u32()
+    for p in parents { s.commits.pool.push(p) }
+    s.commits.all.push(bgit.Commit { id: [0; 20], tree, time: 0, parents: first, nparents: parents.len().to_u32(), at: 0, loaded: true })
+    s.commits.all.len().to_u32() - 1
+}

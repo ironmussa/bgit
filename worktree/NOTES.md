@@ -1,0 +1,47 @@
+# bgit.worktree
+
+Files of the worktree, HEAD, branches and linked worktrees. Commands: `cli/worktree.blood` (checkout, switch, restore, reset), `cli/branches.blood` (branch,
+worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-files). A library function returns a value, a refusal or a Fault.
+
+## Files
+- `checkout.blood` writes entries of an index as files. `checkout` is what `net` uses for a clone. Conversions (ident, line ends, encoding) are those of bgit.attr;
+  attribute files come from the index first. `prepare` finds out what can't be done before the first file is written.
+  Filters run through a `bgit.attr.Converter`: one for each piece of work (`Site.filters`, `Site.close`), so that a `process` filter starts once. They get ref, treeish
+  and blob as from git. Their messages end up in `Site.w.notes`, which the caller shows.
+- `Site.hooks` runs post-index-change where git does; without it (the default) no hook runs and the caller has to refuse where there is one.
+- `update.blood` `plan` moves an index from tree A to tree B by the rules of `read-tree -m -u` (`Two`, `Force`, `One`), and gives a `Plan` or a `Refused` with
+  the paths; `apply` carries the plan out. For two trees only the paths that differ between them are looked at (`tree_changes`, equal folders stay closed), and the table of git-read-tree(1)
+  decides each (`two_trees`); for one tree the index is compared with it. Then comes what that means for the files.
+- `site.blood` `Site` is a repository with its worktree, refs and signature. `switch.blood` switch, reset, set_index. `paths.blood` restore.
+  `sparse.blood` sparse checkouts: patterns, cone mode, `Site.sparsify`; `Site.sparse` holds the patterns, and `plan_with` heeds them.
+  `branch.blood` upstream, rename, copy, delete. `linked.blood` linked worktrees. `changes.blood` differences as pairs for the printers of bgit.diff.
+- `move.blood` `git mv`: `plan_move` finds out and checks everything, `apply_moves` renames the files and gives the index its new names in one go; what the system refuses
+  half-way through is taken back. Submodules are tied to their git dirs again by the caller (`cli/mv.blood`), as this package does not know them.
+- Order of a switch: index lock, all checks, files, index, refs. A stop in between leaves files and index ahead of HEAD, never the other way round, and nothing lost.
+
+## Not as git
+- A staged file `g/h` where HEAD has a file `g`: git overwrites it silently on checkout if the target has another `g/h` or a file `g`; here the switch is refused.
+- `reset --keep` and `--merge` tell one reason; which one can be another than git's if there are several. No warnings "unable to unlink" for a folder in place of a file.
+- In a sparse checkout git overwrites an untracked file where a switch brings one, although it warns that it left it alone. bgit refuses the switch.
+- Where a filter fails the old file stays, git has deleted it by then. A `process` filter that dies is told with its reason.
+- `mv`: a folder together with something in it, a target in `.git`, behind a link or in a submodule is refused before anything moves; git stops half-way through, or
+  loses the entry. Sparse patterns that are no cone: git leaves entries without files there, or files without entries; here index and files agree afterwards.
+- No advice text for a detached HEAD, no warning about commits left behind.
+- Stat-dirty files with equal content are left out by diff-files and diff-index with `-p`, `--stat` or `-M`.
+- `branch -m` of a branch that HEAD is on is several steps (refs, HEAD, reflogs, config), as in git; a kill in between can leave both names.
+
+## Refused with "unsupported:"
+core.ignoreCase (but for `mv`, `add`, `rm`); sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
+`--pathspec-from-file`, `--no-overwrite-ignore`; pathspec magic; reset `-N`, `-p`; branch.autoSetupMerge inherit/simple, `--track=inherit`; `branch --sort/--format/--column`;
+`worktree add --orphan/--track/--guess-remote`, `worktree prune --expire` with a date; diff `-R`, `--relative`, `--diff-filter`, `--ignore-submodules`, `-0..-3`,
+`--find-copies-harder` with files, and patches of paths with conflicts (use `--name-status`).
+
+## For others
+- core: `Odb.give(id, kind, bytes)` has objects in memory. `Scratch` keeps up to 64 MiB of changed files that way for `diff`; what is more goes to loose objects below TMPDIR. `status -v -v` and
+  the search for renames in `status` still write files there (`x.store.write`), `diff --no-index` needs them for its repository.
+- write: public `modified`, `content_of`, `see`, `sub_head`, `is_real` would replace most of `extra.blood`.
+- refs: a message per edit, and moving a ref with its reflog in one step; `move_branch` writes some log lines itself.
+- config: copying a section (`copy_section` in `branch.blood`).
+- merge: `plan` knows no sparse patterns and refuses where the index has skip-worktree entries; `plan_with(.., k.t.sparse)` takes them, and `p.left.text()` is what to tell.
+- merge, stash with a sparse checkout: refused where they meet an entry without a file.
+- write: `Edit.save` checks racy files without filters and then marks them with size 0; the next refresh repairs that, only `diff-files` right after shows it.

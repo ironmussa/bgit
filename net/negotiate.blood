@@ -1,0 +1,149 @@
+/// Which commits to offer a server, so that it can tell what to leave out: `fetch.negotiationAlgorithm=consecutive`, newest first.
+/// This changes only how much is sent. Written from the documentation; NOTES.md has more.
+namespace bgit.net
+
+/// It is waiting in the queue, or was.
+const QUEUED: u8 = 1
+/// It has left the queue: its parents were met too.
+const PASSED: u8 = 2
+/// The server has it and we need not say so: not offered, and nothing behind it.
+const SHARED: u8 = 4
+/// A ref of the server: offered, but nothing behind it.
+const ENDS: u8 = 8
+const OFFERED: u8 = 16
+/// Reached from a ref of ours, so that all behind it is here.
+const OURS: u8 = 32
+
+@derive(Copy)
+pub struct Waiting { time: i64, turn: u64, idx: u32 }
+
+/// Newest first; among equals the one that came first.
+pub struct Queue { h: Vec<Waiting>, turn: u64 }
+priv fn before(a: Waiting, b: Waiting) -> bool { a.time > b.time || (a.time == b.time && a.turn < b.turn) }
+pub fn Queue.push(mut q: Queue, time: i64, idx: u32) {
+    let w = Waiting { time, turn: q.turn, idx }
+    q.turn += 1
+    let at = q.h.len()
+    q.h.push(w)
+    while at > 0 && before(w, q.h[(at - 1) / 2]) { q.h[at] = q.h[(at - 1) / 2]; at = (at - 1) / 2 }
+    q.h[at] = w
+}
+pub fn Queue.pop(mut q: Queue) -> Option<Waiting> {
+    let n = q.h.len()
+    if n == 0 { return .None }
+    let top = q.h[0]
+    let w = q.h[n - 1]
+    q.h.truncate(n - 1)
+    n -= 1
+    if n > 0 {
+        let at: u64 = 0
+        loop {
+            let k = at * 2 + 1
+            if k >= n { break }
+            if k + 1 < n && before(q.h[k + 1], q.h[k]) { k += 1 }
+            if !before(q.h[k], w) { break }
+            q.h[at] = q.h[k]
+            at = k
+        }
+        q.h[at] = w
+    }
+    .Some(top)
+}
+
+/// `open` counts the waiting commits that are not shared: without any there is nothing left to offer.
+pub struct Negotiator { cs: bgit.Commits, flags: Vec<u8>, q: Queue, open: u64 }
+
+pub fn Negotiator.new(move cs: bgit.Commits) -> Negotiator { Negotiator { cs, flags: [], q: Queue { h: [], turn: 0 }, open: 0 } }
+
+priv fn flag(mut n: Negotiator, c: u32) -> u8 {
+    while n.flags.len() < n.cs.all.len() { n.flags.push(0) }
+    n.flags[c.to_u64()]
+}
+priv fn set(mut n: Negotiator, c: u32, bits: u8) {
+    let v = flag(mut n, c) | bits
+    n.flags[c.to_u64()] = v
+}
+priv fn parents(n: Negotiator, c: u32) -> Vec<u32> {
+    let x = n.cs.all[c.to_u64()]
+    n.cs.pool[x.parents.to_u64()..(x.parents + x.nparents).to_u64()].to_vec()
+}
+
+/// Puts a commit into the queue unless it was there before.
+priv fn Negotiator.meet(mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, c: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let v = flag(mut n, c)
+    if v & QUEUED != 0 { return }
+    n.cs.load(mut o, f, c)?
+    set(mut n, c, QUEUED)
+    if v & SHARED == 0 { n.open += 1 }
+    n.q.push(n.cs.all[c.to_u64()].time, c)
+}
+
+/// The server has `c`, so it has all that is behind it. That is noted for what was met already; the rest learns it from the queue.
+priv fn Negotiator.share(mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, c: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let todo: Vec<u32> = [c]
+    while todo.len() > 0 {
+        let x = todo.pop() catch { _ => break }
+        let v = flag(mut n, x)
+        if v & SHARED != 0 { continue }
+        set(mut n, x, SHARED)
+        if v & PASSED != 0 { for p in parents(n, x) { todo.push(p) } } else if v & QUEUED != 0 { n.open -= 1 } else { n.meet(mut o, f, x)? }
+    }
+}
+
+/// The next commit to offer, or `None` if all that is left is known to the server.
+pub fn Negotiator.next(mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    while n.open > 0 {
+        let .Some(w) = n.q.pop() else { break }
+        let v = flag(mut n, w.idx)
+        let shared = v & SHARED != 0
+        set(mut n, w.idx, if shared { PASSED } else { PASSED | OFFERED })
+        for p in parents(n, w.idx) { if v & (SHARED | ENDS) != 0 { n.share(mut o, f, p)? } else { n.meet(mut o, f, p)? } }
+        if shared { continue }
+        n.open -= 1
+        return .Some(n.cs.all[w.idx.to_u64()].id)
+    }
+    .None
+}
+
+/// The server says that it has `id`. False if that was never offered.
+pub fn Negotiator.ack(mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, id: [u8; 20]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if o.find(f, id, 0).is_none() { return false }
+    let c = n.cs.find(mut o, f, id, 0)?
+    if flag(mut n, c) & OFFERED == 0 { return false }
+    n.share(mut o, f, c)?
+    true
+}
+
+/// Begins with the commits `tips` of our refs, and `theirs`, commits that refs of the server lead to and that are here as well.
+/// One of `theirs` counts only if a ref of ours reaches it: what is here by chance may lack its history. That is looked for as far back as
+/// the newest of them; an older one is offered like any other commit.
+pub fn Negotiator.start(mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, tips: [[u8; 20]], theirs: [[u8; 20]]) needs { std.os.Libc } fails { bgit.Fault } {
+    let ours: Vec<u32> = []
+    for id in tips {
+        let c = n.cs.find(mut o, f, id, 0)?
+        n.cs.load(mut o, f, c)?
+        set(mut n, c, OURS)
+        ours.push(c)
+    }
+    let known: Vec<u32> = []
+    let back: Option<i64> = .None
+    for id in theirs {
+        let c = n.cs.find(mut o, f, id, 0)?
+        n.cs.load(mut o, f, c)?
+        known.push(c)
+        if flag(mut n, c) & OURS != 0 { continue }
+        let t = n.cs.all[c.to_u64()].time
+        back = .Some(if back is .Some(b) { std.num.max<i64>(b, t) } else { t })
+    }
+    if back is .Some(limit) {
+        let todo = ours.clone()
+        while todo.len() > 0 {
+            let c = todo.pop() catch { _ => break }
+            n.cs.load(mut o, f, c)?
+            if n.cs.all[c.to_u64()].time < limit { continue }
+            for p in parents(n, c) { if flag(mut n, p) & OURS == 0 { set(mut n, p, OURS); todo.push(p) } }
+        }
+    }
+    for c in known { if flag(mut n, c) & OURS != 0 { set(mut n, c, ENDS); n.meet(mut o, f, c)? } }
+    for c in ours { n.meet(mut o, f, c)? }
+}

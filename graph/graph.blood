@@ -1,0 +1,172 @@
+/// The commit-graph file, version 1 with corrected commit dates ("generation version 2"), byte for byte as git 2.43 writes it.
+namespace bgit.graph
+
+const LEVEL_MAX: u64 = 0x3fffffff
+const NO_PARENT: u32 = 0x70000000
+const FAR: u32 = 0x80000000
+
+/// Every commit that `tips` lead to, with its facts, in the order of ids; `gen` and `level` belong to it.
+priv struct All { cs: bgit.Commits, by: Vec<u32>, pos: Vec<u32>, level: Vec<u32>, gen: Vec<u64> }
+
+priv fn gather(common: [u8], mut o: bgit.Odb, mut f: bgit.Files, tips: [[u8; 20]]) -> All needs { std.os.Libc } fails { bgit.Fault } {
+    let cs = bgit.Commits.open(common, o, mut f, false)?
+    for id in tips { let _ = cs.find(mut o, f, id, 0)? }
+    // Loading a commit numbers its parents, so the list grows until all are there.
+    let i: u64 = 0
+    while i < cs.all.len() { cs.load(mut o, f, i.to_u32())?; i += 1 }
+    let n = cs.all.len()
+    let by: Vec<u32> = Vec.with_capacity<u32>(n)
+    for k in 0..n { by.push(k.to_u32()) }
+    std.slice.sort_unstable_by(mut by.items.slice_mut(0, n), { (a: u32, b: u32) -> std.Ordering => std.bytes.cmp(cs.all[a.to_u64()].id, cs.all[b.to_u64()].id) })
+    let pos: Vec<u32> = Vec.filled<u32>(n, 0)
+    for k in 0..n { pos[by[k].to_u64()] = k.to_u32() }
+    let a = All { cs, by, pos, level: Vec.filled<u32>(n, 0), gen: Vec.filled<u64>(n, 0) }
+    generations(mut a)
+    a
+}
+
+/// `level` is one more than the largest of the parents; `gen` is the date, raised to be above that of every parent.
+priv fn generations(mut a: All) {
+    let todo: Vec<u32> = []
+    for k in 0..a.cs.all.len() {
+        if a.level[k] != 0 { continue }
+        todo.push(k.to_u32())
+        while todo.len() > 0 {
+            let c = todo[todo.len() - 1].to_u64()
+            if a.level[c] != 0 { todo.truncate(todo.len() - 1); continue }
+            let x = a.cs.all[c]
+            let level: u64 = 0
+            let gen: u64 = 0
+            let ready = true
+            for i in x.parents.to_u64()..(x.parents + x.nparents).to_u64() {
+                let p = a.cs.pool[i]
+                if a.level[p.to_u64()] == 0 { ready = false; todo.push(p) }
+                level = std.num.max<u64>(level, a.level[p.to_u64()].to_u64())
+                gen = std.num.max<u64>(gen, a.gen[p.to_u64()])
+            }
+            if !ready { continue }
+            a.level[c] = std.num.min<u64>(level + 1, LEVEL_MAX).to_u32()
+            a.gen[c] = std.num.max<u64>(gen + 1, date_of(x))
+            todo.truncate(todo.len() - 1)
+        }
+    }
+}
+priv fn date_of(x: bgit.Commit) -> u64 { if x.time < 0 { 0 } else { x.time.to_u64() } }
+
+priv fn put32(mut v: Vec<u8>, x: u32) { for s in [24u32, 16, 8, 0] { v.push(((x >> s) & 255).to_u8()) } }
+priv fn put64(mut v: Vec<u8>, x: u64) { put32(mut v, (x >> 32).to_u32()); put32(mut v, (x & 0xffffffff).to_u32()) }
+
+/// The file for the history of `tips`; `None` if that has no commit.
+pub fn build(common: [u8], mut o: bgit.Odb, mut f: bgit.Files, tips: [[u8; 20]]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let a = gather(common, mut o, mut f, tips)?
+    let n = a.by.len()
+    if n == 0 { return .None }
+    if n >= NO_PARENT.to_u64() { fail bgit.fault("unsupported: that many commits") }
+    let fan: Vec<u8> = []
+    let k: u64 = 0
+    for b in 0u64..256 { while k < n && a.cs.all[a.by[k].to_u64()].id[0].to_u64() <= b { k += 1 }; put32(mut fan, k.to_u32()) }
+    let ids: Vec<u8> = Vec.with_capacity<u8>(n * 20)
+    let data: Vec<u8> = Vec.with_capacity<u8>(n * 36)
+    let gens: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    let over: Vec<u8> = []
+    let edges: Vec<u8> = []
+    for c in a.by {
+        let x = a.cs.all[c.to_u64()]
+        ids.push_bytes(x.id)
+        data.push_bytes(x.tree)
+        let p = x.parents.to_u64()
+        put32(mut data, if x.nparents > 0 { a.pos[a.cs.pool[p].to_u64()] } else { NO_PARENT })
+        if x.nparents < 2 { put32(mut data, NO_PARENT) } else if x.nparents == 2 { put32(mut data, a.pos[a.cs.pool[p + 1].to_u64()]) } else {
+            put32(mut data, FAR | (edges.len() / 4).to_u32())
+            for i in p + 1..p + x.nparents.to_u64() { put32(mut edges, a.pos[a.cs.pool[i].to_u64()] | (if i + 1 == p + x.nparents.to_u64() { FAR } else { 0 })) }
+        }
+        let t = date_of(x)
+        put32(mut data, ((t >> 32) & 3).to_u32() | (a.level[c.to_u64()] << 2))
+        put32(mut data, (t & 0xffffffff).to_u32())
+        let off = a.gen[c.to_u64()] - t
+        if off > 0x7fffffff { put32(mut gens, FAR | (over.len() / 8).to_u32()); put64(mut over, off) } else { put32(mut gens, off.to_u32()) }
+    }
+    let chunks: Vec<(u32, Vec<u8>)> = [(0x4f494446, fan), (0x4f49444c, ids), (0x43444154, data), (0x47444132, gens)]
+    if over.len() > 0 { chunks.push((0x47444f32, over)) }
+    if edges.len() > 0 { chunks.push((0x45444745, edges)) }
+    let v: Vec<u8> = b"CGPH".to_vec()
+    v.push(1)
+    v.push(1)
+    v.push(chunks.len().to_u8())
+    v.push(0)
+    let at = 8 + (chunks.len() + 1) * 12
+    for c in chunks { put32(mut v, c.0); put64(mut v, at); at += c.1.len() }
+    put32(mut v, 0)
+    put64(mut v, at)
+    for c in chunks { v.push_bytes(c.1) }
+    v.push_bytes(bgit.sha1(v)?)
+    .Some(v)
+}
+
+/// Builds the graph and puts it in place; false if there is nothing to write. Like git, refuses nothing but skips a shallow history.
+pub fn write(common: [u8], mut o: bgit.Odb, mut f: bgit.Files, tips: [[u8; 20]]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if bgit.exists(bgit.join(common, "shallow")) { return false }
+    let .Some(v) = build(common, mut o, mut f, tips)? else { return false }
+    let to = bgit.join(common, "objects/info/commit-graph")
+    bgit.make_dirs(bgit.parent(to))?
+    let l = bgit.Lock.take(to)?
+    let r = try { bgit.write_final(to, v)? }
+    bgit.Lock.rollback(move l)
+    if r is .Err(e) { fail e.clone() }
+    true
+}
+
+/// What is wrong with the graph file `d`, compared with the objects: one line each, as `git commit-graph verify` words them.
+pub fn verify(d: [u8], common: [u8], mut o: bgit.Odb, mut f: bgit.Files) -> Vec<str> needs { std.os.Libc } fails { bgit.Fault } {
+    let bad: Vec<str> = []
+    let l = bgit.graph_layer(d)?
+    if !bgit.to_id(d, d.len() - 20).eq(bgit.sha1(d[0..d.len() - 20])?) { bad.push("the commit-graph file has incorrect checksum and is likely corrupt") }
+    for i in 1..l.n { if !(std.bytes.cmp(d[l.ids + i * 20 - 20..l.ids + i * 20], d[l.ids + i * 20..l.ids + i * 20 + 20]) is .Less) { bad.push("commit-graph has incorrect OID order: ${bgit.hex(d[l.ids + i * 20 - 20..l.ids + i * 20])} then ${bgit.hex(d[l.ids + i * 20..l.ids + i * 20 + 20])}") } }
+    if bad.len() > 0 { return bad }
+    let cs = bgit.Commits.open(common, o, mut f, false)?
+    let shift = l.data
+    for i in 0..l.n {
+        let at = l.ids + i * 20
+        let name = bgit.hex(d[at..at + 20])
+        let got = try { let c = cs.find(mut o, f, d, at)?; cs.load(mut o, f, c)?; cs.all[c.to_u64()] }
+        let .Ok(x) = got else { bad.push("failed to parse commit $name from object database for commit-graph"); continue }
+        let e = shift + i * 36
+        if !d[e..e + 20].eq(x.tree) { bad.push("root tree OID for commit $name in commit-graph is ${bgit.hex(d[e..e + 20])} != ${bgit.hex(x.tree)}") }
+        let ps = parents_in(d, l, i)?
+        let same = ps.len() == x.nparents.to_u64()
+        if ps.len() > x.nparents.to_u64() { bad.push("commit-graph parent list for commit $name is too long") } else if ps.len() < x.nparents.to_u64() { bad.push("commit-graph parent list for commit $name terminates early") }
+        let level: u64 = 0
+        for k in 0..ps.len() {
+            let q = ps[k].to_u64()
+            if q >= l.n { fail bgit.fault("bad commit-graph") }
+            level = std.num.max<u64>(level, bgit.be32(d, shift + q * 36 + 28) >> 2)
+            if same {
+                let want = cs.all[cs.pool[x.parents.to_u64() + k].to_u64()].id
+                let have = d[l.ids + q * 20..l.ids + q * 20 + 20]
+                if !have.eq(want) { bad.push("commit-graph parent for $name is ${bgit.hex(have)} != ${bgit.hex(want)}") }
+            }
+        }
+        let mine = bgit.be32(d, e + 28) >> 2
+        if mine < std.num.min<u64>(level + 1, LEVEL_MAX) { bad.push("commit-graph generation for commit $name is $mine < ${level + 1}") }
+        let date = ((bgit.be32(d, e + 28) & 3) << 32) | bgit.be32(d, e + 32)
+        if date != date_of(x) { bad.push("commit date for commit $name in commit-graph is $date != ${date_of(x)}") }
+    }
+    bad
+}
+
+priv fn parents_in(d: [u8], l: bgit.Layer, i: u64) -> Vec<u32> fails { bgit.Fault } {
+    let v: Vec<u32> = []
+    let e = l.data + i * 36
+    let p = bgit.be32(d, e + 20).to_u32()
+    let q = bgit.be32(d, e + 24).to_u32()
+    if p != NO_PARENT { v.push(p) }
+    if q & FAR == 0 { if q != NO_PARENT { v.push(q) }; return v }
+    let at = l.edges + (q & 0x7fffffff).to_u64() * 4
+    loop {
+        if l.edges == 0 || at + 4 > l.edges_end { fail bgit.fault("bad commit-graph") }
+        let x = bgit.be32(d, at).to_u32()
+        v.push(x & 0x7fffffff)
+        if x & FAR != 0 { return v }
+        at += 4
+    }
+}

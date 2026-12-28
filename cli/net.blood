@@ -1,0 +1,173 @@
+/// clone, fetch, push and ls-remote.
+namespace bgit.cli
+
+/// How to reach `url`, by the environment and the configuration; what would be ignored is refused.
+fn connect_of(c: bgit.config.Config, o: Opts, url: [u8]) -> bgit.net.Connect needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let v = bgit.net.with_http(bgit.net.Connect {}, c)?
+    if url.len() > 0 { bgit.net.check_protocol(c, url)? }
+    for x in c.vars {
+        let n: [u8] = x.name
+        if n.eq(b"protocol.version") { let k = x.int()?; if k == 0 { v.v2 = false } else if k == 2 { v.v2 = true } else { fail unsupported("protocol.version=$k") }; continue }
+        if bgit.starts(n, 0, b"protocol.") { continue }
+        if n.eq(b"clone.defaultremotename") { fail unsupported("the setting ${t(n)}") }
+        if (n.eq(b"fetch.fsckobjects") || n.eq(b"transfer.fsckobjects")) && x.bool()? { fail unsupported("${t(n)}=true") }
+    }
+    let s = env("GIT_SSH_COMMAND")
+    if s.len() == 0 { s = c.string(b"core.sshcommand")? ?? [] }
+    if s.len() == 0 { let p = env("GIT_SSH"); if p.len() > 0 { s = bgit.net.shell_quote(p) } }
+    if s.len() > 0 { v.ssh_command = .Some(s) }
+    let w = env("GIT_SSH_VARIANT")
+    if w.len() == 0 { w = c.string(b"ssh.variant")? ?? [] }
+    if w.len() > 0 { v.ssh_variant = t(w) }
+    if o.get("--upload-pack") is .Some(u) { v.upload_pack = t(u) }
+    v
+}
+priv fn configured(c: Cx) -> bgit.config.Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? } }
+
+/// A local path becomes absolute, as git stores it.
+priv fn address(c: Cx, u: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let p = c.path(u)
+    if bgit.exists(p) || bgit.net.is_local_path(u) { if bgit.exists(p) { bgit.config.real_path(p)? } else { bgit.config.absolute(p)? } } else { u.to_vec() }
+}
+
+/// Who signs the reflogs. Like git, this works without a configured name.
+priv fn signer(c: bgit.config.Config) -> Vec<u8> needs { std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    bgit.refs.committer(c) catch { e => {
+        if !e.msg.starts_with("no committer identity") { fail e }
+        let user = std.sys.Env.var("USER") ?? "unknown"
+        let v = std.bytes.of_str("$user <$user@localhost> ")
+        v.push_bytes(date_of([])?)
+        v
+    } }
+}
+
+/// ls-remote [--heads] [--tags] [--refs] [--symref] [--upload-pack=PROGRAM] [REMOTE]
+/// Names with numbers in them in the order of the numbers.
+priv fn by_version(a: [u8], b: [u8]) -> Ordering {
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() && j < b.len() {
+        let digit = a[i] >= '0' && a[i] <= '9' && b[j] >= '0' && b[j] <= '9'
+        if !digit { if a[i] != b[j] { return a[i].cmp(b[j]) }; i += 1; j += 1; continue }
+        let (x, y) = (i, j)
+        while x < a.len() && a[x] >= '0' && a[x] <= '9' { x += 1 }
+        while y < b.len() && b[y] >= '0' && b[y] <= '9' { y += 1 }
+        if x - i != y - j { return (x - i).cmp(y - j) }
+        let r = std.bytes.cmp(a[i..x], b[j..y])
+        if r != .Equal { return r }
+        i = x
+        j = y
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+fn ls_remote(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--heads|-h --tags|-t --refs --symref -q|--quiet --exit-code --upload-pack|--exec: --get-url --sort:")?
+    let order = o.get("--sort")
+    if order is .Some(k) { if !["refname", "-refname", "version:refname", "-version:refname", "v:refname", "-v:refname"].any({ y => y == t(k) }) { fail unsupported("ls-remote --sort=${t(k)}") } }
+    let cfg = configured(c)?
+    let name = if o.words.len() > 0 { o.words[0].clone() } else { b"origin".to_vec() }
+    let known = cfg.string(bgit.config.name_of(b"remote", name, b"url"))?
+    if known.is_none() && o.words.len() == 0 { fail bgit.fault("No remote configured to list refs from.") }
+    let url = bgit.net.rewritten(cfg, match known { .Some(u) => u.clone(), .None => address(c, name)? })?
+    if o.has("--get-url") { c.out.push_bytes(if known.is_some() { url } else { bgit.net.rewritten(cfg, name)? }); c.out.push_byte('\n'); return 0 }
+    if o.words.len() == 0 && !o.has("-q") { c.err.push_str("From ${t(known ?? [])}\n") }
+    let l = bgit.net.ls_remote(url, connect_of(cfg, o, url)?)?
+    let n: u64 = 0
+    let list: Vec<(Vec<u8>, str)> = []
+    for x in l.refs {
+        if o.has("--heads") || o.has("--tags") { if !((o.has("--heads") && bgit.starts(x.name, 0, b"refs/heads/")) || (o.has("--tags") && bgit.starts(x.name, 0, b"refs/tags/"))) { continue } }
+        if o.has("--refs") && !bgit.starts(x.name, 0, b"refs/") { continue }
+        // A pattern fits the end of a name behind a slash.
+        let hit = o.words.len() < 2
+        let tail = b"/".to_vec()
+        tail.push_bytes(x.name)
+        for i in 1..o.words.len() { let g = b"*/".to_vec(); g.push_bytes(o.words[i]); if loose_match(g, tail) { hit = true } }
+        // The peeled value of a tag is a name of its own here.
+        let peeled_hit = hit
+        if o.words.len() > 1 { let whole = tail.clone(); whole.push_bytes(b"^{}"); peeled_hit = false; for i in 1..o.words.len() { let g = b"*/".to_vec(); g.push_bytes(o.words[i]); if loose_match(g, whole) { peeled_hit = true } } }
+        if order.is_some() {
+            if hit { list.push((x.name.clone(), "${if x.symref is .Some(s) { if o.has("--symref") { "ref: ${t(s)}\t${t(x.name)}\n" } else { "" } } else { "" }}${bgit.hex(x.id)}\t")) }
+            if peeled_hit && !o.has("--refs") { if x.peeled is .Some(p) { let q = x.name.clone(); q.push_bytes(b"^{}"); list.push((q, "${bgit.hex(p)}\t")) } }
+            continue
+        }
+        if !hit && !(peeled_hit && x.peeled.is_some() && !o.has("--refs")) { continue }
+        n += 1
+        if !hit { if x.peeled is .Some(p) { c.out.push_str("${bgit.hex(p)}\t"); c.out.push_bytes(x.name); c.out.push_str("^{}\n") }; continue }
+        if o.has("--symref") { if x.symref is .Some(s) { c.out.push_str("ref: "); c.out.push_bytes(s); c.out.push_byte('\t'); c.out.push_bytes(x.name); c.out.push_byte('\n') } }
+        c.out.push_str("${bgit.hex(x.id)}\t")
+        c.out.push_bytes(x.name)
+        c.out.push_byte('\n')
+        if o.has("--refs") { continue }
+        if !peeled_hit { continue }
+        if x.peeled is .Some(p) { c.out.push_str("${bgit.hex(p)}\t"); c.out.push_bytes(x.name); c.out.push_str("^{}\n") }
+    }
+    if order is .Some(k) {
+        let down = k[0] == '-'
+        let numbers = !k.eq(b"refname") && !k.eq(b"-refname")
+        list.sort_by { (a: (Vec<u8>, str), b: (Vec<u8>, str)) -> Ordering => {
+            let r = if numbers { by_version(a.0, b.0) } else { std.bytes.cmp(a.0, b.0) }
+            if !down { r } else if r == .Less { .Greater } else if r == .Greater { .Less } else { r }
+        } }
+        for x in list { n += 1; c.out.push_str(x.1); c.out.push_bytes(x.0); c.out.push_byte('\n') }
+    }
+    if n == 0 && o.has("--exit-code") { 2 } else { 0 }
+}
+
+/// Which of two opposite options came last.
+fn last_word(o: Opts, yes: str, no: str) -> Option<bool> { let r: Option<bool> = .None; for g in o.got { if g.0 == yes { r = .Some(true) } else if g.0 == no { r = .Some(false) } }; r }
+/// --depth, --shallow-since and --shallow-exclude.
+fn depth_words(o: Opts) -> (Option<u64>, Option<i64>, Vec<Vec<u8>>) needs { std.sys.Clock } fails { bgit.Fault } {
+    let d: Option<u64> = .None
+    if o.get("--depth") is .Some(v) { let n = bgit.write.decimal(v) ?? 0; if n == 0 || n > 0x7fffffff { fail bgit.fault("depth ${t(v)} is not a positive number") }; d = .Some(n) }
+    let since: Option<i64> = .None
+    if o.get("--shallow-since") is .Some(v) { let .Some(x) = bgit.pretty.approxidate(v, seconds()) else { fail bgit.fault("bad date '${t(v)}'") }; since = .Some(x) }
+    (d, since, o.all("--shallow-exclude"))
+}
+/// clone [--bare|--mirror] [-n|--no-checkout] [--no-tags] [-o NAME] [-b BRANCH] [-q] [--upload-pack=PROGRAM] [--depth N] [--shallow-since=DATE]
+///     [--shallow-exclude=REF]... [--[no-]single-branch] [--[no-]reject-shallow] URL [FOLDER]
+fn clone(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--bare --mirror -n|--no-checkout --no-tags -o|--origin: -b|--branch: -q|--quiet --no-local --upload-pack|-u: --recurse-submodules|--recursive? --no-recurse-submodules --depth: --shallow-since: --shallow-exclude: --single-branch --no-single-branch --reject-shallow --no-reject-shallow --shallow-submodules --no-shallow-submodules")?
+    o.count(1, 2)?
+    if o.has("--shallow-submodules") { fail unsupported("the option --shallow-submodules") }
+    let cfg = bgit.config.Config.load_global()?
+    for x in cfg.vars { if bgit.starts(x.name, 0, b"clone.") || x.name.eq(b"init.templatedir") || x.name.eq(b"core.sharedrepository") { fail unsupported("the setting ${t(x.name)}") } }
+    if env("GIT_TEMPLATE_DIR").len() > 0 { fail unsupported("the environment variable GIT_TEMPLATE_DIR") }
+    let bare = o.has("--bare") || o.has("--mirror")
+    let url = bgit.net.rewritten(cfg, address(c, o.words[0])?)?
+    let to = c.path(if o.words.len() > 1 { o.words[1].clone() } else {
+        let w = o.words[0].clone()
+        if bgit.net.is_bundle(url) && std.bytes.ends_with(w, ".bundle") { w.truncate(w.len() - 7) }
+        bgit.net.clone_dir(w, bare)?
+    })
+    let k = bgit.worktree.CheckoutOptions.of(cfg)?
+    let opt = bgit.net.CloneOptions { bare: o.has("--bare"), mirror: o.has("--mirror"), no_checkout: o.has("-n"), no_tags: o.has("--no-tags"), branch: o.get("-b"), connect: connect_of(cfg, o, url)?, checkout: k }
+    if o.get("-o") is .Some(n) { opt.origin = n }
+    let cut = depth_words(o)?
+    opt.reject_shallow = last_word(o, "--reject-shallow", "--no-reject-shallow") ?? false
+    // As in git, a path is copied whole; `file://` or --no-local goes through the protocol.
+    let near = bgit.net.is_local_path(url) && !o.has("--no-local") && !bgit.net.is_bundle(url)
+    if near { for n in ["--depth", "--shallow-since", "--shallow-exclude"] { if o.has(n) { c.err.push_str("warning: $n is ignored in local clones; use file:// instead.\n") } } } else { opt.depth = cut.0; opt.shallow_since = cut.1; opt.shallow_exclude = cut.2 }
+    opt.single = last_word(o, "--single-branch", "--no-single-branch") ?? (o.has("--depth") || o.has("--shallow-since") || o.has("--shallow-exclude"))
+    if cfg.string(b"init.defaultbranch")? is .Some(b) { opt.default_branch = b }
+    if !o.has("-q") { c.err.push_str(if bare { "Cloning into bare repository '${t(to)}'...\n" } else { "Cloning into '${t(to)}'...\n" }) }
+    let r = bgit.net.clone(url, to, signer(cfg)?, opt)?
+    c.tell(mut r.notes)
+    for w in o.all("--recurse-submodules") { if !bare { bgit.config.add(bgit.join(r.git_dir, "config"), b"submodule.active", if w.len() == 0 { b".".to_vec() } else { w.clone() })? } }
+    // The new repository has no hooks, but the user may have some for all of them.
+    if r.commit.is_some() && !bare && !o.has("-n") {
+        let repo = bgit.Repo { git_dir: r.git_dir.clone(), common: r.git_dir.clone(), workdir: .Some(to.clone()) }
+        let h = bgit.hooks.Hooks.of(repo, cfg, [])?
+        h.env = [("GIT_DIR", bgit.config.real_path(r.git_dir)?)]
+        let _ = c.hook(mut h, "post-index-change", [b"1".to_vec(), b"0".to_vec()], [])?
+        let code = c.checked_out(mut h, .None, r.commit, true, true)?
+        if code != 0 || !o.has("--recurse-submodules") { return code }
+        let k = Cx { dir: to.clone(), args: [b"update".to_vec(), b"--require-init".to_vec(), b"--recursive".to_vec()], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+        if o.has("-q") { k.args.push(b"-q".to_vec()) }
+        c.say()?
+        let done = try submodule_command(mut k)
+        c.out.push_bytes(k.out.view_of())
+        c.err.push_bytes(k.err.view_of())
+        return done?
+    }
+    if r.empty { c.err.push_str("warning: You appear to have cloned an empty repository.\n") }
+    0
+}

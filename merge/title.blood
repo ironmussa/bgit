@@ -1,0 +1,204 @@
+/// The message of a merge: git's `fmt-merge-msg`.
+namespace bgit.merge
+
+pub struct TitleOptions {
+    /// Whether there is a first line that names what is merged, and the branch it says the merge goes into if not the current one.
+    pub title: bool = true, pub into: Option<Vec<u8>> = .None,
+    /// The most commits to list for each head, and whether to name who made them.
+    pub log: u64 = 0, pub credit: bool = false,
+    /// Text that stands before all this.
+    pub before: Vec<u8> = [],
+}
+
+@derive(Copy, Eq)
+priv enum Naming { Whole, Branch, Remote, Tag, Other }
+
+/// One line of the list. `given` may be a tag of the commit `tip`; `whose` is the repository, and the whole text if it names none.
+priv struct Entry { given: [u8; 20], tip: u32, kind: Naming, name: Vec<u8>, whose: Vec<u8> }
+
+/// Without the quotes around it.
+priv fn bare_name(n: [u8]) -> [u8] { if n.len() > 1 && n[0] == '\'' && n[n.len() - 1] == '\'' { n[1..n.len() - 1] } else { n[0..n.len()] } }
+
+/// Takes a text such as `branch 'x' of <repository>` apart.
+priv fn Entry.of(given: [u8; 20], tip: u32, text: [u8]) -> Entry {
+    let of = b" of "
+    let at = std.bytes.find(text, 0, text.len(), of)
+    if at >= text.len() { return Entry { given, tip, kind: .Whole, name: [], whose: text.to_vec() } }
+    let what = text[0..at]
+    let whose = text[at + of.len()..text.len()].to_vec()
+    for x in [("branch ", Naming.Branch), ("remote-tracking branch ", Naming.Remote), ("tag ", Naming.Tag)] {
+        if bgit.starts(what, 0, std.bytes.of_str(x.0)) { return Entry { given, tip, kind: x.1, name: what[x.0.len()..at].to_vec(), whose } }
+    }
+    Entry { given, tip, kind: .Other, name: what.to_vec(), whose }
+}
+priv fn Entry.here(e: Entry) -> bool { e.whose.view_of().eq(b".") }
+/// What stands above its commits and above the message of its tag.
+priv fn Entry.label(e: Entry) -> Vec<u8> {
+    let v = match e.kind {
+        .Whole | .Other => return e.whose.clone(),
+        .Tag => say("tag ").b(e.name).v,
+        .Branch | .Remote => if e.here() { bare_name(e.name).to_vec() } else { e.name.clone() },
+    }
+    if e.here() { v } else { (Say { v }).t(" of ").b(e.whose).v }
+}
+
+/// Reads lines as FETCH_HEAD has them: an id, a tab, nothing or `not-for-merge`, a tab, and what it is. What leads to no commit is left out.
+priv fn Work.entries(mut k: Work, data: [u8]) -> Vec<Entry> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<Entry> = []
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < data.len() {
+        let e = std.bytes.find_byte(data, at, data.len(), '\n')
+        let line = data[at..e]
+        at = e + 1
+        number += 1
+        let id: Option<[u8; 20]> = if line.len() > 41 && line[40] == '\t' { (try bgit.parse_id(line, 0)).ok() } else { .None }
+        let .Some(given) = id else { fail bgit.fault("error in line $number: ${bgit.text(line)}") }
+        if bgit.starts(line, 41, b"not-for-merge") { continue }
+        if line[41] != '\t' || line.len() == 42 { fail bgit.fault("error in line $number: ${bgit.text(line)}") }
+        let r = try k.g.peel(k.f, given, bgit.COMMIT)
+        if r is .Ok(x) { if x is .Some(c) { v.push(Entry.of(given, k.g.commit(k.f, c)?, line[42..line.len()])) } }
+    }
+    v
+}
+
+/// Adds the names of one kind: `branch 'a'`, `branches 'a' and 'b'`, `branches 'a', 'b' and 'c'`.
+priv fn enumerate(mut v: Vec<u8>, one: str, many: str, names: Vec<Vec<u8>>) {
+    if names.len() == 0 { return }
+    v.push_bytes(std.bytes.of_str(if names.len() == 1 { one } else { many }))
+    for i in 0..names.len() {
+        if i > 0 { v.push_bytes(std.bytes.of_str(if i + 1 == names.len() { " and " } else { ", " })) }
+        v.push_bytes(names[i])
+    }
+}
+/// What is merged from `whose`, as the first line names it.
+priv fn put_group(mut v: Vec<u8>, all: Vec<Entry>, whose: [u8]) {
+    let mine = [e.clone() for e in all if e.whose.view_of().eq(whose)]
+    if !mine.any({ e => e.kind != .Whole }) { v.push_bytes(whose); return }
+    let begin = v.len()
+    if mine.any({ e => e.kind == .Whole }) { v.push_bytes(b"HEAD") }
+    for x in [(Naming.Branch, "branch ", "branches "), (Naming.Remote, "remote-tracking branch ", "remote-tracking branches "), (Naming.Tag, "tag ", "tags "), (Naming.Other, "commit ", "commits ")] {
+        let names = [e.name.clone() for e in mine if e.kind == x.0]
+        if names.len() > 0 && v.len() > begin { v.push_bytes(b", ") }
+        enumerate(mut v, x.1, x.2, names)
+    }
+    if !whose.eq(b".") { v.push_bytes(b" of "); v.push_bytes(whose) }
+}
+
+/// A person and how many commits are theirs.
+priv struct Share { name: Vec<u8>, count: u64 }
+/// The name in a line of a commit; empty if it is damaged.
+priv fn person_of(line: [u8]) -> Vec<u8> { match bgit.write.Signature.parse(line) { .Some(s) => s.name.clone(), .None => [] } }
+priv fn count_in(mut all: Map<Vec<u8>, u64>, move name: Vec<u8>) { let n = all.lookup(name) ?? 0; all.insert(move name, n + 1) }
+/// `# By A (3) and B (2)`; nothing if it is only the user.
+priv fn put_people(mut v: Vec<u8>, word: str, all: Map<Vec<u8>, u64>, me: [u8]) {
+    let list = [Share { name: n.clone(), count: all.lookup(n) ?? 0 } for n in all.keys_view()]
+    if list.len() == 0 || (list.len() == 1 && list[0].name.view_of().eq(me)) { return }
+    list.sort_by({ a, b => if a.count != b.count { if a.count > b.count { Ordering.Less } else { Ordering.Greater } } else { std.bytes.cmp(a.name, b.name) } })
+    let s = say("# $word ").b(list[0].name)
+    if list.len() > 1 { s = (move s).t(" (${list[0].count})") }
+    if list.len() == 2 { s = (move s).t(" and ").b(list[1].name).t(" (${list[1].count})") }
+    if list.len() > 2 { s = (move s).t(" and others") }
+    v.push_bytes((move s).t("\n").v)
+}
+
+/// What `e` brings that `head` does not have: who made it, `branch.<name>.description`, and up to `o.log` titles. Merges are not counted.
+priv fn Work.put_news(mut k: Work, mut v: Vec<u8>, e: Entry, head: [u8; 20], o: TitleOptions) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let titles: Vec<Vec<u8>> = []
+    let count: u64 = 0
+    let makers: Map<Vec<u8>, u64> = Map.new()
+    let carriers: Map<Vec<u8>, u64> = Map.new()
+    let ends = [std.bytes.of_str("^${bgit.hex(head)}"), std.bytes.of_str(bgit.hex(k.g.id_of(e.tip)))].to_vec()
+    let w = k.g.walk_specs(k.f, ends, bgit.rev.WalkOptions {})?
+    while w.next(mut k.g, k.f)? is .Some(n) {
+        let merge = k.g.parents(n).len() > 1
+        // Past the last title only the names count.
+        let wanted = count < o.log
+        if !merge { count += 1 }
+        if !o.credit && (merge || !wanted) { continue }
+        let c = bgit.pretty.Commit.load(mut k.g, k.f, k.g.id_of(n), [])?
+        if o.credit {
+            if !merge { count_in(mut makers, person_of(c.author_line())) }
+            // As in git: who made the merges, and who committed the newest of the others.
+            if merge || count == 1 { count_in(mut carriers, person_of(c.committer_line())) }
+        }
+        if merge || !wanted { continue }
+        let t: Vec<u8> = []
+        let _ = bgit.pretty.subject(mut t, c.message(), " ")
+        let from: u64 = 0
+        while from < t.len() && bgit.write.is_space(t[from]) { from += 1 }
+        titles.push(if from < t.len() { t[from..t.len()].to_vec() } else { std.bytes.of_str(bgit.hex(c.id)) })
+    }
+    v.push('\n')
+    if o.credit {
+        put_people(mut v, "By", makers, person_of(k.author))
+        let us: Vec<u8> = bgit.refs.committer(k.t.cfg) catch { _ => Vec.new<u8>() }
+        put_people(mut v, "Via", carriers, person_of(us))
+    }
+    v.push_bytes(b"* ")
+    v.push_bytes(e.label())
+    v.push(':')
+    if count > o.log { v.push_bytes(std.bytes.of_str(" ($count commits)")) }
+    v.push('\n')
+    if e.kind == .Branch && e.here() && (k.t.cfg.bool(b"merge.branchdesc")? ?? false) {
+        let d = k.t.cfg.string(bgit.config.name_of(b"branch", bare_name(e.name), b"description"))? ?? []
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            v.push_bytes(b"  : ")
+            v.push_bytes(d[at..end])
+            v.push('\n')
+            at = end + 1
+        }
+    }
+    for t in titles { v.push_bytes(b"  "); v.push_bytes(t); v.push('\n') }
+    if count > o.log { v.push_bytes(b"  ...\n") }
+}
+
+/// The message for a merge of what `data` lists in the form of FETCH_HEAD.
+pub fn Work.title(mut k: Work, data: [u8], o: TitleOptions) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let at = k.t.head()?
+    let .Some(head) = at.id else { fail bgit.fault("No current branch") }
+    let found = k.entries(data)?
+    // What HEAD or another of them has behind it brings nothing.
+    let ends = [k.g.commit(k.f, head)?].to_vec()
+    for e in found { if !ends.contains(e.tip) { ends.push(e.tip) } }
+    let kept = k.g.independent(k.f, ends)?
+    let all = [e.clone() for e in found if kept.contains(e.tip)]
+
+    let v = o.before.clone()
+    if o.title && all.len() > 0 {
+        v.push_bytes(b"Merge ")
+        let sources: Vec<Vec<u8>> = []
+        for e in all {
+            if sources.contains(e.whose) { continue }
+            if sources.len() > 0 { v.push_bytes(b"; ") }
+            put_group(mut v, all, e.whose)
+            sources.push(e.whose.clone())
+        }
+        let into = o.into.clone() ?? (match at.branch { .Some(b) => bgit.worktree.short_branch(b), .None => b"HEAD".to_vec() })
+        if !k.hides_target(into)? { v.push_bytes(b" into "); v.push_bytes(into) }
+        v.push('\n')
+    }
+
+    let tags: Vec<(Vec<u8>, Vec<u8>)> = []
+    for e in all { if k.g.kind(k.f, e.given)? == bgit.TAG { tags.push((e.label(), k.tag_text(e.given)?)) } }
+    if tags.len() == 1 && tags[0].1.len() > 0 { v.push('\n'); v.push_bytes(tags[0].1) }
+    if tags.len() > 1 {
+        v.push('\n')
+        for t in tags { v.push_bytes(b"\n# "); v.push_bytes(t.0); v.push('\n'); v.push_bytes(t.1) }
+    }
+    if v.len() > 0 && v[v.len() - 1] != '\n' { v.push('\n') }
+    if o.log > 0 { for e in all { k.put_news(mut v, e, head, o)? } }
+    v
+}
+
+/// The most commits to list, from `merge.log`; 0 for none.
+pub fn log_length(c: bgit.config.Config) -> u64 fails { bgit.Fault } {
+    let n: i64 = 0
+    for name in [b"merge.log".to_vec(), b"merge.summary".to_vec()] {
+        if c.string(name)? is .Some(v) { n = if bgit.config.parse_bool(v) is .Some(b) && !(v.len() > 0 && v[0] >= '0' && v[0] <= '9') { if b { 20 } else { 0 } } else { c.int(name)? ?? 0 } } else if c.has(name) { n = 20 }
+    }
+    if n < 0 { fail bgit.fault("merge.log: negative length $n") }
+    n.to_u64()
+}

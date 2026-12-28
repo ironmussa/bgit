@@ -1,0 +1,192 @@
+/// Gathering what differs between HEAD, the index and the files.
+namespace bgit.report
+
+/// A path that differs. `x` is how the index differs from HEAD and `y` how the file differs from the index, as the letters of git or 0;
+/// `stages` has the bits 1, 2, 4 for the sides of a conflict. `from` is the old name of a file that was moved (`how` `R`) or copied
+/// (`C`) with `score` percent of the content; `moved_here` if that happened in the worktree. The modes and ids are only there if asked for.
+pub struct Item {
+    pub path: Vec<u8>, pub x: u8 = 0, pub y: u8 = 0, pub stages: u8 = 0
+    pub commits: bool = false, pub modified: bool = false, pub untracked: bool = false
+    pub from: Option<Vec<u8>> = .None, pub how: u8 = 0, pub score: u32 = 0
+    pub head: Known = NOTHING, pub index: Known = NOTHING, pub work: u32 = 0
+    pub sides: [Known; 3] = [Known { mode: 0, id: [0; 20] }; 3]
+}
+@derive(Copy)
+pub struct Known { pub mode: u32, pub id: [u8; 20] }
+const NOTHING: Known = Known { mode: 0, id: [0; 20] }
+
+@derive(Copy, Eq)
+pub enum Ignored { No, Traditional, Matching }
+
+/// `untracked` is a mode of `bgit.status`. `base` replaces HEAD and `index` the file of the index.
+/// `details` fills in modes and ids. `tmp` is a folder for temporary files.
+pub struct Options {
+    pub untracked: u8 = 0, pub ignored: Ignored = .No, pub specs: Option<bgit.attr.Specs> = .None, pub ignore_submodules: Option<Vec<u8>> = .None
+    pub renames: Option<bgit.diff.RenameOptions> = .None, pub base: Option<Option<[u8; 20]>> = .None, pub index: Option<Vec<u8>> = .None
+    pub details: bool = false, pub threads: u64 = 1, pub tmp: Vec<u8> = []
+}
+
+/// `commit` is what the index was compared with; there is none before the first one. `listed` is false if untracked files were not looked for.
+pub struct Report { pub items: Vec<Item>, pub untracked: Vec<Vec<u8>>, pub ignored: Vec<Vec<u8>>, pub commit: Option<[u8; 20]>, pub listed: bool, pub notes: Vec<str> }
+
+/// Whether a commit would record something.
+pub fn Report.staged(r: Report) -> bool { r.items.any({ i => i.x != 0 && i.stages == 0 }) }
+pub fn Report.unmerged(r: Report) -> bool { r.items.any({ i => i.stages != 0 }) }
+/// The same with a merge in progress, which can always be concluded once nothing is in conflict.
+pub fn Report.committable(r: Report, merging: bool) -> bool { r.staged() || (r.commit.is_none() && r.unmerged()) || (merging && !r.unmerged()) }
+/// Whether files differ from the index.
+pub fn Report.dirty(r: Report) -> bool { r.items.any({ i => i.y != 0 || i.stages != 0 }) }
+
+priv fn stages_of(x: u8, y: u8) -> u8 {
+    let xs: [u8] = b"DAUUDAU"
+    let ys: [u8] = b"DUDAUAU"
+    for k in 0..7 { if xs[k] == x && ys[k] == y { return (k + 1).to_u8() } }
+    0
+}
+priv fn read(p: [u8]) -> bgit.write.Index needs { std.os.Libc } fails { bgit.Fault } { if bgit.read_optional(p)? is .Some(d) { bgit.write.Index.parse(d)? } else { bgit.write.Index.new(2) } }
+
+/// Everything about the worktree of `w`. `s` and `g` are stores of the repository.
+pub fn collect(repo: bgit.Repo, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, o: Options) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let whole = match o.specs { .Some(p) => p.is_empty(), .None => true }
+    let r = bgit.status.status_with(w.top, o.threads, bgit.status.Ask { untracked: .Some(o.untracked), base: o.base, index: o.index.clone(), ignore: o.ignore_submodules.clone(), git_dir: .Some(repo.git_dir.clone()) }, 0)?
+    let commit: Option<[u8; 20]> = match o.base { .Some(b) => b, .None => bgit.status.head(repo.git_dir, repo.common)? }
+    let out = Report { items: [], untracked: [], ignored: [], commit, listed: true, notes: r.notes.clone() }
+    let d = r.text.view_of()
+    let at: u64 = 0
+    // git leaves out staged changes of submodules only if all of them are to be ignored.
+    let no_modules = o.ignore_submodules == .Some(b"all".to_vec())
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), 0)
+        let (x, y) = (d[at], d[at + 1])
+        let path = d[at + 3..e].to_vec()
+        at = e + 1
+        if x == '?' { if whole && o.ignored == .No { out.untracked.push(path) }; continue }
+        if !whole { if !in_specs(o.specs, path) { continue } }
+        let i = Item { path }
+        i.stages = stages_of(x, y)
+        i.x = if x == ' ' { 0 } else { x }
+        i.y = if y == ' ' { 0 } else { y }
+        for q in r.subs { if std.bytes.eq(q.path, i.path) { i.commits = q.commits; i.modified = q.modified; i.untracked = q.untracked } }
+        out.items.push(i)
+    }
+    out.listed = o.untracked != bgit.status.NO
+    let file = o.index.clone() ?? bgit.join(repo.git_dir, "index")
+    let moves = o.renames.is_some() && (likely(out.items, true, o.renames) || likely(out.items, false, o.renames))
+    let walk = out.listed && (!whole || o.ignored != .No)
+    if !moves && !walk && !o.details && !no_modules { return out }
+
+    let ix = read(file)?
+    let tree: Option<[u8; 20]> = if commit is .Some(c) { .Some(bgit.write.Commit.parse(s.read(f, c, bgit.COMMIT)?)?.tree()?) } else { .None }
+    if no_modules {
+        for i in mut out.items { if i.x != 0 && i.stages == 0 { if side(ix, i.path).mode == bgit.write.GITLINK || old_side(tree, mut s, f, i.path)?.mode == bgit.write.GITLINK { i.x = 0 } } }
+        out.items.retain { i => i.x != 0 || i.y != 0 || i.stages != 0 }
+    }
+    if walk {
+        let q = bgit.write.WalkOptions { folders: o.untracked != bgit.status.ALL, hide_empty: o.untracked != bgit.status.ALL, ignored: o.ignored != .No, matching: o.ignored == .Matching }
+        let specs = match o.specs { .Some(p) => p.clone(), .None => bgit.attr.Specs.parse([], [], [], false)? }
+        let v = bgit.write.Walk.run(mut w, ix, mut s, f, q, bgit.write.rules_of(w)?, specs)?
+        out.untracked = v.found.clone()
+        out.ignored = v.ignored.clone()
+    }
+    if o.renames is .Some(how) {
+        if likely(out.items, true, o.renames) { find_staged(mut out.items, ix, tree, mut s, mut g, f, how)? }
+        if likely(out.items, false, o.renames) { find_unstaged(mut out.items, mut w, ix, mut s, mut g, f, how, o.tmp)? }
+    }
+    if o.details { for i in mut out.items { fill(mut i, w, ix, tree, mut s, f)? } }
+    out
+}
+priv fn in_specs(p: Option<bgit.attr.Specs>, path: [u8]) -> bool { let .Some(q) = p else { return true }; let x = q.clone(); x.matches(path, false, .None) }
+
+/// Whether there can be a move among the changes in the index (`staged`) or in the files.
+priv fn likely(v: [Item], staged: bool, o: Option<bgit.diff.RenameOptions>) -> bool {
+    let copies = match o { .Some(r) => r.copies, .None => false }
+    let (new, old) = (false, false)
+    for i in v {
+        if i.stages != 0 { continue }
+        let c = if staged { i.x } else { i.y }
+        if c == 'A' { new = true } else if c == 'D' || (copies && c != 0) { old = true }
+    }
+    new && old
+}
+priv fn side(ix: bgit.write.Index, path: [u8]) -> Known { let (k, there) = ix.find(path, 0); if there && !ix.entries[k].ita { Known { mode: ix.entries[k].mode, id: ix.entries[k].id } } else { NOTHING } }
+priv fn old_side(tree: Option<[u8; 20]>, mut s: bgit.write.Store, f: bgit.Files, path: [u8]) -> Known needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(t) = tree else { return NOTHING }
+    match bgit.write.tree_lookup(mut s, f, t, path)? { .Some(x) => Known { mode: x.0, id: x.1 }, .None => NOTHING }
+}
+priv fn pair(path: [u8], a: Known, b: Known) -> bgit.diff.Pair { bgit.diff.Pair { old: bgit.diff.Side { mode: a.mode, id: a.id, path: path.to_vec() }, new: bgit.diff.Side { mode: b.mode, id: b.id, path: path.to_vec() }, status: 0, score: 0 } }
+
+/// Puts the moves among `pairs` into the list; `staged` tells which column they belong to.
+priv fn enter(mut items: Vec<Item>, pairs: [bgit.diff.Pair], staged: bool) {
+    let gone: Set<Vec<u8>> = Set.new()
+    for p in pairs { if p.new.mode == 0 { let _ = gone.insert(p.old.path.clone()) } }
+    for i in mut items {
+        let c = if staged { i.x } else { i.y }
+        if i.stages == 0 && c == 'D' && !gone.contains(i.path) { if staged { i.x = 0 } else { i.y = 0 } }
+        if c != 'A' || i.stages != 0 { continue }
+        for p in pairs {
+            if (p.status != 'R' && p.status != 'C') || !std.bytes.eq(p.new.path, i.path) { continue }
+            if staged { i.x = p.status } else { i.y = p.status }
+            i.how = p.status
+            i.from = .Some(p.old.path.clone())
+            i.score = p.score * 100 / bgit.diff.MAX_SCORE
+        }
+    }
+    items.retain { i => i.x != 0 || i.y != 0 || i.stages != 0 }
+}
+priv fn find_staged(mut items: Vec<Item>, ix: bgit.write.Index, tree: Option<[u8; 20]>, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, how: bgit.diff.RenameOptions) needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<bgit.diff.Pair> = []
+    for i in items { if i.x != 0 && i.stages == 0 { v.push(pair(i.path, if i.x == 'A' { NOTHING } else { old_side(tree, mut s, f, i.path)? }, if i.x == 'D' { NOTHING } else { side(ix, i.path) })) } }
+    let _ = bgit.diff.find_renames(mut g, f, mut v, how)?
+    enter(mut items, v, true)
+}
+/// In the worktree only files that were added with their name alone (`add -N`) are new.
+priv fn find_unstaged(mut items: Vec<Item>, mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, how: bgit.diff.RenameOptions, tmp: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let x = bgit.worktree.Scratch.open(tmp)?
+    let k = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try {
+        let v: Vec<bgit.diff.Pair> = []
+        for i in items {
+            if i.y == 0 || i.stages != 0 { continue }
+            let old = side(ix, i.path)
+            let new = NOTHING
+            if i.y != 'D' {
+                if bgit.write.look(bgit.join(w.top, i.path))? is .Some(l) {
+                    new.mode = if l.mode & bgit.FMT == bgit.DIR { bgit.write.GITLINK } else { bgit.write.tidy_mode(l.mode) }
+                    if new.mode != bgit.write.GITLINK { new.id = x.store.write(x.f, bgit.BLOB, bgit.worktree.content_of(mut w, ix, mut s, f, mut k, i.path, l.mode)?)? }
+                }
+            }
+            v.push(pair(i.path, old, new))
+        }
+        x.join(mut g.odb)
+        let _ = bgit.diff.find_renames(mut g, f, mut v, how)?
+        enter(mut items, v, false)
+    }
+    bgit.attr.Converter.close(move k)
+    bgit.worktree.Scratch.close(move x)
+    if r is .Err(e) { fail e.clone() }
+}
+
+/// The modes and ids of an item, as `--porcelain=v2` shows them.
+priv fn fill(mut i: Item, w: bgit.write.Worktree, ix: bgit.write.Index, tree: Option<[u8; 20]>, mut s: bgit.write.Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let here = Known { mode: 0, id: [0; 20] }
+    let (k, there) = ix.find(i.path, 0)
+    if bgit.worktree.real_folder(w, i.path) { if bgit.write.look(bgit.join(w.top, i.path))? is .Some(l) {
+        let c = l.mode & bgit.FMT
+        if c == bgit.DIR { here.mode = bgit.write.GITLINK } else if there { here.mode = bgit.worktree.index_mode(w, ix.entries[k], l.mode) } else { here.mode = bgit.write.tidy_mode(l.mode) }
+    } }
+    if i.stages != 0 {
+        for n in 0..3 { let (q, y) = ix.find(i.path, (n + 1).to_u8()); if y { i.sides[n] = Known { mode: ix.entries[q].mode, id: ix.entries[q].id } } }
+        i.work = here.mode
+        return
+    }
+    let source = i.from.clone() ?? i.path.clone()
+    if i.x == 'R' || i.x == 'C' { i.head = old_side(tree, mut s, f, source)?; i.index = side(ix, i.path) }
+    else {
+        if i.x != 0 && i.x != 'A' { i.head = old_side(tree, mut s, f, i.path)? }
+        i.index = if i.x == 'D' { NOTHING } else if i.y == 'R' || i.y == 'C' { side(ix, source) } else { side(ix, i.path) }
+        if i.x == 0 { i.head = i.index }
+    }
+    i.work = if i.y == 'D' { 0 } else if i.y == 0 { i.index.mode } else { here.mode }
+}
+/// Whether files differ from the index, besides conflicts.
+pub fn Report.changed_later(r: Report) -> bool { r.items.any({ i => i.y != 0 && i.stages == 0 }) }

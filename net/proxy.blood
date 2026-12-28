@@ -1,0 +1,144 @@
+/// Http proxies: which one is for a URL, and how to get through it. For https the proxy only passes bytes on (`CONNECT`), and TLS goes up to the server itself.
+namespace bgit.net
+
+/// `login` is for the proxy and never for the server.
+struct Proxy { host: str, port: u16, login: Option<str> }
+
+/// `127.0.0.0/8` and the like in `no_proxy`.
+priv fn in_range(range: [u8], host: [u8]) -> bool {
+    let k = index_of(range, 0, '/')
+    if k == range.len() { return false }
+    let bits = std.num.parse_u64(bgit.text(range[k + 1..range.len()])) catch { _ => return false }
+    let a = std.sys.Ipv4Addr.parse_bytes(range[0..k]) catch { _ => return false }
+    let b = std.sys.Ipv4Addr.parse_bytes(host) catch { _ => return false }
+    if bits > 32 { return false }
+    if bits == 0 { return true }
+    let n = (32 - bits).to_u32()
+    (a.bits() >> n) == (b.bits() >> n)
+}
+/// Whether `no_proxy` has the host, a domain that it is in, or a range of addresses.
+priv fn beside_proxy(list: [u8], host: [u8]) -> bool {
+    let h = bgit.config.lower(host)
+    let at: u64 = 0
+    while at < list.len() {
+        let e = at
+        while e < list.len() && list[e] != ',' && list[e] != ' ' { e += 1 }
+        let w = bgit.config.lower(list[at..e])
+        at = e + 1
+        if w.eq(b"*") || in_range(w, h) { return true }
+        if w.len() > 0 && w[0] == '.' { w = w[1..w.len()].to_vec() }
+        if w.len() > 1 && w[0] == '[' && w[w.len() - 1] == ']' { w = w[1..w.len() - 1].to_vec() }
+        if w.len() == 0 || w.len() > h.len() { continue }
+        if h[h.len() - w.len()..h.len()].eq(w) && (h.len() == w.len() || h[h.len() - w.len() - 1] == '.') { return true }
+    }
+    false
+}
+
+/// Reads `[http://][user[:password]@]host[:port]`.
+fn Proxy.parse(d: [u8]) -> Proxy fails { bgit.Fault } {
+    let v = d.to_vec()
+    if scheme_end(d) is .Some(k) {
+        if !bgit.config.lower(d[0..k]).eq(b"http") { fail bgit.fault("unsupported: a proxy of the kind '${quoted(d[0..k])}'") }
+        v = b"http".to_vec()
+        v.push_bytes(d[k..d.len()])
+    } else { v = b"http://".to_vec(); v.push_bytes(d) }
+    let u = Url.parse(v) catch { _ => fail bgit.fault("Unsupported proxy syntax in '${quoted(anonymous(v))}'") }
+    if u.host.len() == 0 { fail bgit.fault("Unsupported proxy syntax in '${quoted(anonymous(v))}'") }
+    let login: Option<str> = .None
+    if u.user is .Some(n) { login = .Some(basic(n, u.pass.clone() ?? [])) }
+    // As curl has it.
+    Proxy { host: bgit.text(u.host), port: (if u.port > 0 { u.port } else { 1080 }).to_u16(), login }
+}
+
+/// The proxy for `u`: from `http.proxy`, where an empty one means none, or from the environment.
+fn proxy_for(how: Connect, u: Url) -> Option<Proxy> fails { bgit.Fault } {
+    let named: Option<Vec<u8>> = .None
+    for v in http_values(how, u, "proxy") { let x: Vec<u8> = v.value.clone() ?? []; named = .Some(x) }
+    let d: Vec<u8> = named ?? (if u.scheme is .Https { how.proxies.1.clone() } else { how.proxies.0.clone() })
+    if d.len() == 0 || beside_proxy(how.proxies.2, u.host) { return .None }
+    for v in http_values(how, u, "proxyauthmethod") { if v.value is .Some(w) { if !w.view_of().eq(b"basic") && !w.view_of().eq(b"anyauth") { fail bgit.fault("unsupported: http.proxyAuthMethod=${quoted(w)}") } } }
+    .Some(Proxy.parse(d)?)
+}
+
+/// Connects to the proxy.
+fn Proxy.dial(p: Proxy, ms: u64) -> std.os.Fd from {} needs { http.HostLookup, std.sys.Net } fails { bgit.Fault } {
+    let to = http.HostLookup.resolve(p.host) catch { _ => fail bgit.fault("Could not resolve proxy: ${quoted(std.bytes.of_str(p.host))}") }
+    for a in to {
+        let ip = std.sys.IpAddr.parse(a) catch { _ => continue }
+        let wait = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: 0 }
+        return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, p.port), .Some(wait)) catch { _ => continue }
+    }
+    fail bgit.fault("Failed to connect to the proxy ${quoted(std.bytes.of_str(p.host))} port ${p.port}")
+}
+
+/// The most that a proxy may say before the connection stands.
+const PROXY_HEAD: u64 = 65536
+
+/// Has the proxy connect to the server of `u`. Behind the answer nothing may come: the server speaks second in TLS.
+fn Proxy.tunnel(p: Proxy, fd: std.os.Fd, u: Url, agent: str, ms: u64) needs { std.sys.Net, std.os.Libc } fails { bgit.Fault } {
+    let host = bgit.text(u.host)
+    if host.contains(":") { host = "[$host]" }
+    let to = "$host:${port_or(u)}"
+    for c in std.bytes.of_str("$to$agent") { if c < ' ' || c == 127 { fail bgit.fault("http: bad host name or user agent") } }
+    let ask = "CONNECT $to HTTP/1.1\r\nHost: $to\r\nUser-Agent: $agent\r\nProxy-Connection: Keep-Alive\r\n"
+    if p.login is .Some(l) { ask.push("Proxy-Authorization: $l\r\n") }
+    ask.push("\r\n")
+    std.sys.Net.send(fd, std.bytes.of_str(ask)) catch { _ => fail bgit.fault("the proxy hung up") }
+    let got = std.bytes.Bytes.new()
+    loop {
+        let all = got.view_of()
+        let end = std.bytes.find(all, 0, all.len(), b"\r\n\r\n")
+        if end < all.len() {
+            if end + 4 != all.len() { fail bgit.fault("the proxy sent more than its answer to CONNECT") }
+            break
+        }
+        if all.len() > PROXY_HEAD { fail bgit.fault("the answer of the proxy to CONNECT does not end") }
+        let w = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+        if (std.os.Libc.poll(mut w, std.ffi.CNfds.from_u64(1), std.num.min<u64>(ms, 2000000000).to_i32()) catch { _ => 1 }) == 0 { fail bgit.fault("Proxy CONNECT aborted due to timeout") }
+        let n = std.sys.Net.recv_upto(fd, mut got, 4096) catch { e => { if e.kind is .WouldBlock { continue }; fail bgit.fault("the proxy hung up") } }
+        if n == 0 { fail bgit.fault("Proxy CONNECT aborted") }
+    }
+    let d = got.view_of()
+    // `HTTP/1.1 200 ...`
+    let code = if bgit.starts(d, 0, b"HTTP/1.") && d.len() > 12 && d[8] == ' ' { std.num.parse_u64(bgit.text(d[9..12])) catch { _ => 0 } } else { 0 }
+    if code == 0 { fail bgit.fault("the proxy's answer to CONNECT is no http") }
+    if code / 100 != 2 { fail bgit.fault("CONNECT tunnel failed, response $code") }
+}
+
+/// Puts scheme and server before the path of a request, as a proxy wants it. A request comes as one piece, and what follows it never starts like one.
+layer WholeTarget(base: str): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let d = tx.view_of()
+        let n: u64 = if from > 0 { 0 } else if bgit.starts(d, 0, b"GET /") { 4 } else if bgit.starts(d, 0, b"POST /") { 5 } else { 0 }
+        if n == 0 { return std.sys.Net.send_from(fd, tx, from)? }
+        let v = d[0..n].to_vec()
+        v.push_bytes(std.bytes.of_str(base))
+        std.sys.Net.send(fd, v)?
+        n
+    }
+    ..
+}
+
+/// Opens an exchange through the proxy.
+fn Proxy.open(p: Proxy, u: Url, q: http.ClientRequest, cfg: http.StreamConfig, agent: str, how: Connect) -> http.HttpStream from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { bgit.Fault } {
+    let shown = quoted(std.bytes.of_str(url_base(q.url)))
+    let fd = p.dial(60000) catch { e => fail bgit.fault("unable to access '$shown': ${e.msg}") }
+    if !(u.scheme is .Https) {
+        let host = bgit.text(u.host)
+        if host.contains(":") { host = "[$host]" }
+        let base = "http://$host"
+        if u.port > 0 && u.port != 80 { base.push(":${u.port}") }
+        provide { WholeTarget(base) } { return http.HttpStream.open_fd(move fd, q, cfg) catch { e => fail http_fault(e, shown) } }
+    }
+    let r = try p.tunnel(fd, u, agent, how.idle_ms)
+    if r is .Err(e) { std.sys.Net.close_quiet(move fd); fail bgit.fault("unable to access '$shown': ${e.msg}") }
+    let raw = std.os.into_raw(move fd)
+    let s = http.Tls.connect_start(raw.to_u64(), http.TlsConnectConfig { server_name: bgit.text(u.host), alpn_h2: false, timeout_ms: 60000 }) catch { e => { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail http_fault(e, shown) } }
+    let h = try http.Tls.handshake_within(s, .Some(60000000000))
+    match h {
+        .Ok(.Some(_)) => {},
+        .Ok(.None) => { http.Tls.close(move s); fail bgit.fault("unable to access '$shown': the TLS handshake takes too long") },
+        .Err(e) => { http.Tls.close(move s); fail http_fault(e, shown) },
+    }
+    http.HttpStream.open_tls(move s, q, cfg) catch { e => fail http_fault(e, shown) }
+}

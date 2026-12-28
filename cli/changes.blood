@@ -1,0 +1,166 @@
+/// `diff` with the index or the worktree, `diff-index`, `diff-files`.
+namespace bgit.cli
+
+priv const LOCAL_SPEC: str = "--cached|--staged --merge-base -p|-u|--patch --raw --name-status --name-only --stat --numstat --shortstat --summary --patch-with-stat --patch-with-raw -s|--no-patch -r -t -z -m -M|--find-renames? -C|--find-copies? --find-copies-harder --no-renames -l: --abbrev? --exit-code -q|--quiet --ignore-submodules? -0|--base -1 -2|--ours -3|--theirs -R --relative? --diff-filter:"
+
+/// Whether `diff` compares two revisions, which `diff` in history.blood does.
+priv fn two_revisions(c: Cx) -> bool needs { std.os.Libc, std.sys.Env } {
+    if (try Place.open(c)) is .Ok(p) { if p.repo.workdir.is_none() { return true } }
+    let o = Opts.parse(c.args, "$LOCAL_SPEC$LOOKS") catch { _ => return true }
+    if o.has("--cached") { return false }
+    let n = o.dash ?? o.words.len()
+    if n >= 1 && std.bytes.find(o.words[0], 0, o.words[0].len(), b"..") < o.words[0].len() && bgit.lstat(c.path(o.words[0])).is_none() { return true }
+    if n < 2 { return false }
+    if o.dash.is_some() { return true }
+    bgit.lstat(c.path(o.words[1])).is_none()
+}
+
+/// diff [OPTIONS] [--] [PATH...] | diff [OPTIONS] --cached [COMMIT] [--] [PATH...] | diff [OPTIONS] COMMIT [--] [PATH...] | (two revisions)
+fn any_diff(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    if compares_paths(c) { return compare(mut c)? }
+    if two_revisions(c) { return diff(mut c, false)? }
+    local_diff(mut c, "diff")?
+}
+
+/// `cmd` is `diff`, `diff-index [--cached] TREE [PATH...]` or `diff-files [PATH...]`.
+fn local_diff(mut c: Cx, cmd: str) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "$LOCAL_SPEC$LOOKS")?
+    refuse(o, ["--merge-base", "-m", "-0", "-1", "-2", "-3", "-R", "--relative", "--diff-filter", "--ignore-submodules"])?
+    let plumbing = cmd != "diff"
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let p = Place.open(c)?
+    if !plumbing { known_settings(p.cfg)? }
+    let _ = p.top()?
+    let b = Bench.open(c, mut f)?
+    // Words: a tree for `diff-index`, perhaps one for `diff`, then paths.
+    let words = o.words.clone()
+    let tree: Option<Vec<u8>> = .None
+    let cached = o.has("--cached")
+    if words.len() > 0 && cmd != "diff-files" {
+        let is_rev = if o.dash is .Some(k) { k > 0 } else {
+            let known = (try b.g.resolve(f, b.unfold(words[0])?)).is_ok()
+            let file = bgit.lstat(c.path(words[0])).is_some()
+            if known && file { fail bgit.fault("ambiguous argument '${t(words[0])}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+            if !known && !file { fail bgit.fault("ambiguous argument '${t(words[0])}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+            known
+        }
+        if is_rev { tree = .Some(words[0].clone()); let _ = words.remove(0) catch { _ => [] } }
+    }
+    if cmd == "diff-index" && tree.is_none() { fail bad_usage("diff-index needs a tree") }
+    let paths = b.paths(words)?
+    let base: Option<[u8; 20]> = .None
+    if tree is .Some(w) {
+        let id = b.g.resolve(f, b.unfold(w)?)?
+        let .Some(x) = b.g.peel(f, id, bgit.TREE)? else { fail bgit.fault("bad tree: ${t(w)}") }
+        base = .Some(x)
+    } else if cached { if b.t.head()?.id is .Some(id) { base = .Some(bgit.worktree.tree_of(mut b.s, f, id)?) } }
+    let against_tree = tree.is_some() || cached
+
+    // Options of the output, as `diff` of two revisions has them.
+    let text = patch_options(p.cfg, o, plumbing)?
+    if !plumbing { mnemonic(mut text, p.cfg, o, if cached || tree.is_some() { "c/" } else { "i/" }, if cached { "i/" } else { "w/" })? }
+    let renames = false
+    let how = bgit.diff.RenameOptions { copies: false }
+    if !plumbing {
+        renames = true
+        if p.cfg.var(b"diff.renames") is .Some(v) {
+            let w = bgit.config.lower(v.value ?? b"true".to_vec())
+            if w.eq(b"copies") || w.eq(b"copy") { how.copies = true } else { renames = v.bool()? }
+        }
+    }
+    if p.cfg.int(b"diff.renamelimit")? is .Some(n) { how.limit = std.num.max<i64>(n, 0).to_u64() }
+    let forms = forms_of(o, if plumbing { "--raw" } else { "-p" })?
+    for g in o.got {
+        if g.0 == "-M" || g.0 == "-C" {
+            renames = true
+            if g.0 == "-C" { if o.all("-C").len() > 1 { how.harder = true }; how.copies = true }
+            if g.1.len() > 0 { let .Some(n) = bgit.diff.parse_score(g.1) else { fail bad_usage("invalid argument to find-renames") }; how.least = n }
+        }
+        if g.0 == "--find-copies-harder" { how.harder = true; how.copies = true; renames = true }
+        if g.0 == "--no-renames" { renames = false }
+    }
+    if how.harder { fail unsupported("--find-copies-harder with the index or the worktree") }
+    if o.number("-l")? is .Some(n) { how.limit = n }
+    let raw = bgit.diff.RawOptions { nul: o.has("-z"), high: text.high }
+    if o.get("--abbrev") is .Some(v) { if v.len() == 0 { fail unsupported("--abbrev without a number") }; text.abbrev = .Some(natural(v)?); raw.abbrev = text.abbrev } else if !plumbing { raw.abbrev = .Some(b.g.default_abbrev()) }
+    let deep = looks_inside(forms) || (forms[0] == "-q" && (text.ignore != .Nothing || text.ignore_blank_lines))
+
+    let ix = bgit.write.read_index(p.repo.git_dir, b.t.w.set.index_version)?
+    // The plumbing believes the stat data; `diff` looks inside, as git does after bringing the index up to date.
+    if b.t.sparse.is_some() { bgit.worktree.show_present(b.t.w, mut ix) }
+    let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    defer bgit.attr.Converter.close(move v)
+    if !plumbing { ix.refresh_with(mut b.t.w, mut b.s, f, mut v)? } else { b.t.note_fresh(mut ix, mut b.s, f, mut v)? }
+    // As git: what only had old time stamps is noted, if nobody else is at the index.
+    if !plumbing && !cached && ix.changed && (p.cfg.bool(b"diff.autorefreshindex")? ?? true) { note_times(mut b, f, mut v, p) }
+    let content = !cached && (deep || renames)
+    let tmp = env("TMPDIR")
+    if tmp.len() == 0 { tmp = b"/tmp".to_vec() }
+    let scratch: Option<bgit.worktree.Scratch> = if content { .Some(bgit.worktree.Scratch.open(tmp)?) } else { .None }
+    let r = try b.show(f, mut v, mut c, p, ix, base, against_tree, cached, paths, mut scratch, Look { forms, deep, renames, how, text, raw, plumbing, status: o.has("--exit-code") || o.has("-q") })
+    if move scratch is .Some(x) { bgit.worktree.Scratch.close(move x) }
+    match r { .Ok(code) => code, .Err(e) => fail e.clone() }
+}
+priv fn note_times(mut b: Bench, f: bgit.Files, mut v: bgit.attr.Converter, p: Place) needs { std.os.Libc, std.sys.Process } {
+    let _ = try {
+        let e = bgit.write.Edit.open(p.repo.git_dir, b.t.w.set.index_version)?
+        if (try e.ix.refresh_with(mut b.t.w, mut b.s, f, mut v)) is .Err(x) { bgit.write.Edit.abort(move e); fail x.clone() }
+        bgit.write.Edit.save(move e, .Some(b.t.w.clone()), b.t.w.set.skip_hash, mut b.s, f)?
+    }
+}
+/// Leaves out ignored submodules and puts in those that are only dirty, in the order of paths.
+fn with_dirt(v: Vec<bgit.worktree.Changed>, ix: bgit.write.Index, dirt: Dirt) -> Vec<bgit.worktree.Changed> {
+    if dirt.dirty.len() == 0 && dirt.ignored.len() == 0 { return v.clone() }
+    let out: Vec<bgit.worktree.Changed> = []
+    let seen: Set<Vec<u8>> = Set.new()
+    for x in v {
+        let p = x.pair.new.path.clone()
+        let link = x.pair.new.mode == bgit.write.GITLINK || x.pair.old.mode == bgit.write.GITLINK
+        if link && dirt.ignored.contains(p) { continue }
+        let _ = seen.insert(p)
+        out.push(x.clone())
+    }
+    for e in ix.entries {
+        let p = ix.path(e).to_vec()
+        if !dirt.dirty.contains(p) || seen.contains(p) { continue }
+        let s = bgit.diff.Side { mode: e.mode, id: e.id, path: p }
+        out.push(bgit.worktree.Changed { pair: bgit.diff.Pair { old: s.clone(), new: s, status: 'M', score: 0 }, dirty: false, unmerged: false })
+    }
+    out.sort_by { (a: bgit.worktree.Changed, b: bgit.worktree.Changed) -> Ordering => std.bytes.cmp(a.pair.new.path, b.pair.new.path) }
+    out
+}
+priv struct Look { forms: Vec<str>, deep: bool, renames: bool, how: bgit.diff.RenameOptions, text: bgit.diff.PatchOptions, raw: bgit.diff.RawOptions, plumbing: bool, status: bool }
+
+fn Bench.show(mut b: Bench, f: bgit.Files, mut kit: bgit.attr.Converter, mut c: Cx, p: Place, ix: bgit.write.Index, base: Option<[u8; 20]>, against_tree: bool, cached: bool, paths: [Vec<u8>], mut scratch: Option<bgit.worktree.Scratch>, k: Look) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let v = if against_tree { b.t.tree_to_index(base, ix, mut b.s, f, mut kit, cached, !k.plumbing, paths, mut scratch)? } else { b.t.index_to_files(ix, mut b.s, f, mut kit, paths, mut scratch)? }
+    if scratch is .Some(x) { x.join(mut b.g.odb) }
+    let dirt = b.dirt(f, ix, paths, cached, false)?
+    v = with_dirt(v, ix, dirt)
+    if !k.deep && (k.forms[0] == "-q" || k.forms[0] == "-s") { return if k.status && v.len() > 0 { 1 } else { 0 } }
+    if k.deep && v.any({ x => x.unmerged }) { fail unsupported("a diff of paths with conflicts, use --name-status") }
+    let pairs: Vec<bgit.diff.Pair> = []
+    let dirty: Set<Vec<u8>> = Set.new()
+    for x in v { pairs.push(x.pair.clone()); if x.dirty { let _ = dirty.insert(x.pair.new.path.clone()) } }
+    if k.renames {
+        // Paths with conflicts and dirty submodules take no part.
+        let part: Vec<bgit.diff.Pair> = []
+        let rest: Vec<bgit.diff.Pair> = []
+        for x in pairs { if x.status == 'U' || (x.new.mode == bgit.write.GITLINK && x.old.mode == x.new.mode && x.old.id == x.new.id) { rest.push(x.clone()) } else { part.push(x.clone()) } }
+        // Where there is something to compare, git computes the ids of the new files, and shows them.
+        if part.any({ x => !x.new.exists() || (k.how.copies && x.old.exists()) }) { for x in part { if !x.old.exists() { let _ = dirty.remove(x.new.path) } } }
+        let _ = bgit.diff.find_renames(mut b.g, f, mut part, k.how)?
+        pairs.clear()
+        let i: u64 = 0
+        for x in part {
+            let n = if x.new.exists() { x.new.path.clone() } else { x.old.path.clone() }
+            while i < rest.len() && !(std.bytes.cmp(rest[i].new.path, n) is .Greater) { pairs.push(rest[i].clone()); i += 1 }
+            pairs.push(x.clone())
+        }
+        while i < rest.len() { pairs.push(rest[i].clone()); i += 1 }
+    }
+    // Ids that git has not computed are shown as zeros. They are no objects, so only the forms without content get them.
+    let named = pairs.clone()
+    for x in mut named { if x.new.mode != 0 && dirty.contains(x.new.path) { x.new.id = bgit.worktree.NULL } }
+    show_pairs(mut c, p, mut b.g, f, pairs, named, k.forms, k.raw, k.text.clone(), k.status, true, dirt.dirty)?
+}

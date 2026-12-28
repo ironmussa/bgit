@@ -1,0 +1,155 @@
+/// tag
+namespace bgit.cli
+
+/// Has the user edit `text` in the file `name` of the git dir, and reads it back.
+fn Cx.written(mut c: Cx, p: Place, name: str, text: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let file = bgit.join(p.repo.git_dir, name)
+    put_file(file, text)?
+    c.edit(p, bgit.editor.command(p.cfg)?, file, [])?
+    bgit.read_optional(file)? ?? []
+}
+/// The message of the tag `id`; nothing for other objects.
+priv fn old_text(mut g: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if g.kind(f, id)? != bgit.TAG { return [] }
+    let i = g.load(f, id)?
+    let d = g.cache.bytes(i).to_vec()
+    let k = std.bytes.find(d, 0, d.len(), b"\n\n")
+    if k + 2 > d.len() { return [] }
+    d[k + 2..std.num.max<u64>(bgit.sign.tag_end(d), k + 2)].to_vec()
+}
+/// tag | tag -l [PATTERN...] | tag [-a | -s | -u KEY] [-f] [-e] [-m TEXT... | -F FILE] [--cleanup=MODE] NAME [OBJECT] | tag -d NAME... | tag -v NAME...
+fn tag(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-l|--list -a|--annotate -m|--message: -F|--file: -e|--edit -f|--force -d|--delete --cleanup: -s|--sign --no-sign -u|--local-user: -v|--verify --create-reflog")?
+    let own = o.has("-a") || o.has("-s") || o.has("-u") || o.has("-m") || o.has("-F")
+    if (o.has("-l") || o.has("-d") || o.has("-v")) && own { fail bad_usage("tag: options that do not go together") }
+    let p = Place.open(c)?
+    let r = p.refs()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    if o.has("-l") || o.words.len() == 0 && !o.has("-d") && !o.has("-v") && !own {
+        if p.cfg.has(b"tag.sort") { fail unsupported("tag.sort") }
+        for x in r.list(b"refs/tags/")? {
+            let n = x.name[10..x.name.len()].to_vec()
+            if o.words.len() == 0 || o.words.any({ w => bgit.config.wildmatch(w, n, false) }) { c.out.push_bytes(n); c.out.push_byte('\n') }
+        }
+        return 0
+    }
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    if o.has("-d") {
+        let code: u8 = 0
+        for w in o.words {
+            let n = b"refs/tags/".to_vec()
+            n.push_bytes(w)
+            let found: Option<[u8; 20]> = if bgit.refs.valid_name(n, false, false) { r.id(n)? } else { .None }
+            let .Some(id) = found else { c.err.push_str("error: tag '${t(w)}' not found.\n"); code = 1; continue }
+            c.change(p, mut r, [bgit.refs.Edit.delete(n, bgit.refs.Expect.Is { id })], bgit.refs.Note { who: bgit.refs.committer(p.cfg)? }, mut g.odb, f, mut g.cache)?
+            c.line("Deleted tag '${t(w)}' (was ${g.short(f, id, .None)?})")
+        }
+        return code
+    }
+    if o.has("-v") {
+        let code: u8 = 0
+        let k = bgit.sign.Tool.of(p.repo, p.cfg)?
+        for w in o.words {
+            let n = b"refs/tags/".to_vec()
+            n.push_bytes(w)
+            let found: Option<[u8; 20]> = if bgit.refs.valid_name(n, false, false) { r.id(n)? } else { .None }
+            let .Some(id) = found else { c.err.push_str("error: tag '${t(w)}' not found.\n"); code = 1; continue }
+            if !c.verify_one(mut k, mut g, f, id, w, true, true, false)? { code = 1 }
+        }
+        return code
+    }
+    o.count(1, 2)?
+    if o.has("-m") && o.has("-F") { fail bgit.fault("options '-F' and '-m' cannot be used together") }
+    let message = c.message(o, true)?
+    if o.has("-m") {
+        // `tag` puts an empty line between the texts and nothing at the end.
+        let v: Vec<u8> = []
+        for x in o.all("-m") { if v.len() > 0 { v.push_bytes(b"\n\n") }; v.push_bytes(x) }
+        message = .Some(v)
+    }
+    // -u asks for a signature by itself; of all three the last one counts, but tag.forceSignAnnotated counts more than --no-sign.
+    let sign = p.cfg.bool(b"tag.gpgsign")? ?? false
+    let key: Option<Vec<u8>> = .None
+    for x in o.got { if x.0 == "-s" { sign = true } else if x.0 == "--no-sign" { sign = false } }
+    if o.get("-u") is .Some(x) { sign = true; key = .Some(x) }
+    if message.is_some() && !o.has("-a") && (p.cfg.bool(b"tag.forcesignannotated")? ?? false) { sign = true }
+    let annotated = o.has("-a") || message.is_some() || sign
+    let name = o.words[0].clone()
+    let full = b"refs/tags/".to_vec()
+    full.push_bytes(name)
+    if name[0] == '-' || !bgit.refs.valid_name(full, false, false) { fail bgit.fault("'${t(name)}' is not a valid tag name.") }
+    let what = if o.words.len() > 1 { o.words[1].clone() } else { b"HEAD".to_vec() }
+    let id = g.resolve(f, what) catch { _ => fail bgit.fault("Failed to resolve '${t(what)}' as a valid ref.") }
+    let old = r.id(full)?
+    if old.is_some() && !o.has("-f") { fail bgit.fault("tag '${t(name)}' already exists") }
+    let how: bgit.editor.Cleanup = match o.get("--cleanup") { .None => .Strip, .Some(w) => if w.eq(b"strip") || w.eq(b"verbatim") || w.eq(b"whitespace") { bgit.editor.Cleanup.of(.Some(w), true)? } else { fail bgit.fault("Invalid cleanup mode ${t(w)}") } }
+    let draft: Option<Vec<u8>> = .None
+    if annotated {
+        p.writable()?
+        let kind = g.kind(f, id)?
+        if kind == bgit.TAG && (p.cfg.bool(b"advice.nestedtag")? ?? true) {
+            for l in ["You have created a nested tag. The object referred to by your new tag is", "already a tag. If you meant to tag the object that it points to, use:", "", "\tgit tag -f ${t(name)} ${t(what)}^{}", "Disable this message with \"git config advice.nestedTag false\""] { c.err.push_str("hint: $l\n") }
+        }
+        let who = p.person(false)?
+        let comment = bgit.editor.comment_char(p.cfg, [])?
+        let given = message.is_some()
+        let m = message ?? []
+        if !given || o.has("-e") {
+            if !given {
+                if old is .Some(x) { m = old_text(mut g, f, x)? } else {
+                    m = b"\n".to_vec()
+                    for l in ["", "Write a message for tag:", "  ${t(name)}", "Lines starting with '${t([comment])}' will be ${if how == .Strip { "ignored." } else { "kept; you may remove them yourself if you want to." }}"] { m.push(comment); if l.len() > 0 { m.push(' '); m.push_bytes(std.bytes.of_str(l)) }; m.push('\n') }
+                }
+            }
+            let r = try c.written(p, "TAG_EDITMSG", m)
+            match r {
+                .Ok(v) => { m = v }
+                .Err(x) => { c.err.push_str("error: ${x.msg}\nPlease supply the message using either -m or -F option.\n"); return 1 }
+            }
+            draft = .Some(bgit.join(p.repo.git_dir, "TAG_EDITMSG"))
+        }
+        m = bgit.editor.clean(m, how, comment, false)
+        if !given && m.len() == 0 { fail bgit.fault("no tag message?") }
+        let h = bgit.Files.new()
+        defer bgit.Files.close(move h)
+        let s = p.store(mut h)?
+        let d = bgit.write.new_tag(id, kind, name, who, m)?
+        if sign {
+            let k = bgit.sign.Tool.of(p.repo, p.cfg)?
+            let r = try k.sign_tag(d, key)
+            c.err.push_bytes(k.told)
+            let .Some(x) = r? else {
+                c.err.push_str("error: unable to sign the tag\nThe tag message has been left in ${t(if p.repo.git_dir.len() > 2 && bgit.starts(p.repo.git_dir, 0, b"./") { bgit.join(p.repo.git_dir[2..p.repo.git_dir.len()], "TAG_EDITMSG") } else { bgit.join(p.repo.git_dir, "TAG_EDITMSG") })}\n")
+                return 128
+            }
+            d = x
+        }
+        id = s.write(h, bgit.TAG, d)?
+    }
+    let expect: bgit.refs.Expect = match old { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing }
+    c.change(p, mut r, [bgit.refs.Edit.set(full, id, expect)], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: .Some(tag_note(mut g, f, id, what)?), force: o.has("--create-reflog") }, mut g.odb, f, mut g.cache)?
+    if draft is .Some(x) { bgit.remove(x) catch { _ => {} } }
+    if old is .Some(x) { if x != id { c.line("Updated tag '${t(name)}' (was ${g.short(f, x, .None)?})") } }
+    0
+}
+/// The reflog message, for those who keep reflogs of tags: only `core.logAllRefUpdates=always` or `--create-reflog` does.
+priv fn tag_note(mut g: bgit.rev.Store, f: bgit.Files, id: [u8; 20], what: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let v = env("GIT_REFLOG_ACTION")
+    if v.len() == 0 { v = b"tag: tagging ".to_vec(); bgit.write.push_text(mut v, g.short(f, id, .None)?) }
+    let _ = what
+    v.push_bytes(b" (")
+    let k = g.kind(f, id)?
+    let i = g.load(f, id)?
+    let d = g.cache.bytes(i).to_vec()
+    if k == bgit.COMMIT {
+        let x = bgit.write.Commit.parse(d)?
+        let m = x.message()
+        let from: u64 = 0
+        while from < m.len() && bgit.write.is_space(m[from]) { from += 1 }
+        v.push_bytes(m[from..std.bytes.find_byte(m, from, m.len(), '\n')])
+        if x.committer() is .Some(w) { bgit.write.push_text(mut v, ", ${day(w)}") }
+    } else if k == bgit.TREE { v.push_bytes(b"tree object") } else if k == bgit.BLOB { v.push_bytes(b"blob object") } else { v.push_bytes(b"other tag object") }
+    v.push(')')
+    v
+}

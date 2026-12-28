@@ -1,0 +1,207 @@
+/// What renames mean for the paths: files follow folders that the other side renamed, and all versions of a renamed file come together at its new
+/// path. Follows gitoxide's `gix-merge/src/tree/function/normalize.rs`.
+namespace bgit.merge
+
+/// The records with something to say, by path.
+fn Merger.by_path(m: Merger, want: Rec -> bool) -> Vec<u64> {
+    let keys: Vec<(Vec<u8>, u64)> = []
+    for i in 0..m.recs.len() { if want(m.recs[i]) { keys.push((m.full(m.recs[i].path), i)) } }
+    keys.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    [k.1 for k in keys]
+}
+
+/// Where the folders went that have a clear winner; it is a conflict if there is none.
+priv fn Merger.winners(mut m: Merger, v: Votes) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    let split: Vec<(Vec<u8>, u32)> = []
+    for k in v.of.keys_view() {
+        let .Some(x) = v.of.lookup(k) else { continue }
+        let (_, n, to) = most(x)
+        if n == 1 { out.insert(k, to) } else { split.push((m.full(k), k)) }
+    }
+    split.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    for x in split {
+        m.clean = false
+        m.tell(.DirRenameSplit, x.1, [], say("CONFLICT (directory rename split): Unclear where to rename ").b(x.0).t(" to; it was renamed to multiple other directories, with no destination getting a majority of the files."))
+    }
+    out
+}
+
+/// A file that would follow a folder: its record, the folder and where that went, and the new path.
+@derive(Copy)
+priv struct Follow { rec: u64, side: u64, dir: u32, dir_to: u32, to: u32 }
+
+/// Moves what one side added to folders that the other side renamed.
+fn Merger.follow_folders(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, votes: [Votes; 2]) needs { std.os.Libc } fails { bgit.Fault } {
+    if !m.follows() || (votes[0].of.len() == 0 && votes[1].of.len() == 0) { return }
+    let went = [m.winners(votes[0]), m.winners(votes[1])]
+    if went[0].len() == 0 && went[1].len() == 0 { return }
+    let plans: Vec<Follow> = []
+    // Where files of a side would have come to.
+    let aims: Vec<(u64, u32)> = []
+    let new = m.by_path({ r => !r.held && !is_file(r.was[0]) && (is_file(r.was[1]) || is_file(r.was[2])) })
+    for side in 1u64..3 {
+        for i in new {
+            let r = m.recs[i]
+            if !is_file(r.was[side]) { continue }
+            let p = r.path
+            while p != TOP {
+                p = m.names.folder(p)
+                let .Some(to) = went[2 - side].lookup(p) else { continue }
+                if went[side - 1].contains(p) { break }
+                aims.push((side, m.names.moved(r.path, p, to)))
+                if went[side - 1].contains(to) {
+                    m.tell(.DirRenameSkipped, p, [r.path, to], say("WARNING: Avoiding applying ").b(m.full(p)).t(" -> ").b(m.full(to)).t(" rename to ").b(m.full(r.path)).t(", because ").b(m.full(to)).t(" itself was renamed."))
+                    break
+                }
+                plans.push(Follow { rec: i, side, dir: p, dir_to: to, to: m.names.moved(r.path, p, to) })
+                break
+            }
+        }
+    }
+    let told: Set<u32> = Set.new()
+    for i in 0..plans.len() {
+        let x = plans[i]
+        // A file stays if one of the other side comes to its path, or would if its folder were not left alone.
+        let here = m.recs[x.rec].path
+        if aims.any({ y => y.0 != x.side && y.1 == here }) { continue }
+        let same = [y for y in plans if y.side == x.side && y.to == x.to]
+        let there = m.at(mut s, f, x.to, x.side)?
+        // A folder that only this side has deleted is still in the way, unless it had to be looked at for renames.
+        let blocked = there.mode != 0 || (m.is_closed(x.to) && is_dir(m.at(mut s, f, x.to, 0)?))
+        if blocked || same.len() > 1 {
+            if !told.insert(x.to) { continue }
+            let list: Vec<u8> = []
+            for y in same { if list.len() > 0 { list.push_bytes(b", ") }; list.push_bytes(m.full(m.recs[y.rec].path)) }
+            let paths = [m.recs[y.rec].path for y in same]
+            m.clean = false
+            if blocked {
+                m.tell(.DirRenameFileInWay, x.to, paths, say("CONFLICT (implicit dir rename): Existing file/dir at ").b(m.full(x.to)).t(" in the way of implicit directory rename(s) putting the following path(s) there: ").b(list).t("."))
+            } else {
+                m.tell(.DirRenameCollision, x.to, paths, say("CONFLICT (implicit dir rename): Cannot map more than one path to ").b(m.full(x.to)).t("; implicit directory renames tried to put these paths there: ").b(list))
+            }
+            continue
+        }
+        m.move_file(mut s, f, x)?
+    }
+}
+
+/// Whether `path` is a folder that was not looked at, or in one.
+fn Merger.is_closed(m: Merger, path: u32) -> bool {
+    let p = path
+    while p != TOP { if m.find(p) is .Some(i) { return m.recs[i].held }; p = m.names.folder(p) }
+    false
+}
+/// The record of `path`, made if there is none.
+fn Merger.need_rec(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, path: u32) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    if m.find(path) is .Some(i) { return i }
+    let was = [m.at(mut s, f, path, 0)?, m.at(mut s, f, path, 1)?, m.at(mut s, f, path, 2)?]
+    m.rec(path, was, [leaf(was[0]), leaf(was[1]), leaf(was[2])])
+}
+
+priv fn Merger.move_file(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, x: Follow) needs { std.os.Libc } fails { bgit.Fault } {
+    let j = m.need_rec(mut s, f, x.to)?
+    let r = m.recs[x.rec]
+    let k = x.side
+    let source = r.origin[k]
+    m.recs[j].now[k] = r.now[k]
+    m.recs[j].from[k] = r.path
+    // git does this to files of our side only.
+    if k == 1 && (is_dir(r.was[0]) || is_dir(r.was[1]) || is_dir(r.was[2])) { m.recs[j].now[k] = Ver { mode: GHOST, id: [0; 20] } }
+    m.recs[j].origin[k] = source
+    m.recs[x.rec].now[k] = NOTHING
+    m.recs[x.rec].origin[k] = NO_REC
+    if source != NO_REC { m.recs[source.to_u64()].to[k] = j.to_u32() }
+    let p = x.to
+    while p != TOP { set_flag(mut m.mixed, p); p = m.names.folder(p) }
+    let what = say(if m.o.dir_renames == .On { "Path updated: " } else { "CONFLICT (file location): " })
+    let others: Vec<u32> = [r.path]
+    if source != NO_REC {
+        let old = m.recs[source.to_u64()].path
+        what = what.b(m.full(old)).t(" renamed to ").b(m.full(r.path)).t(" in ").b(m.branch[k]).t(", inside a directory that was renamed in ").b(m.branch[3 - k])
+    } else { what = what.b(m.full(r.path)).t(" added in ").b(m.branch[k]).t(" inside a directory that was renamed in ").b(m.branch[3 - k]) }
+    if m.o.dir_renames == .On {
+        m.tell(.DirRenameApplied, x.to, others, what.t("; moving it to ").b(m.full(x.to)).t("."))
+    } else {
+        m.recs[j].clash = true
+        m.tell(.DirRenameSuggested, x.to, others, what.t(", suggesting it should perhaps be moved to ").b(m.full(x.to)).t("."))
+    }
+}
+
+/// Renames that contradict each other in a way on which git 2.43 stops with a failed assertion.
+fn tangled(path: str) -> bgit.Fault { bgit.fault("unsupported: the renames around '$path' contradict each other") }
+
+/// Brings the versions of each renamed file together.
+fn Merger.join_moves(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for i in m.by_path({ r => r.to[1] != NO_REC || r.to[2] != NO_REC }) {
+        let r = m.recs[i]
+        if r.to[1] != NO_REC && r.to[2] != NO_REC { m.both_moved(mut s, f, mut w, i, r.to[1].to_u64(), r.to[2].to_u64())? } else { let side: u64 = if r.to[1] != NO_REC { 1 } else { 2 }; m.one_moved(mut s, f, mut w, i, r.to[side].to_u64(), side)? }
+    }
+}
+priv fn Merger.both_moved(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, i: u64, j: u64, k: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let src = m.recs[i].path
+    let base = m.recs[i].now[0]
+    if j == k {
+        m.recs[i].now[0] = NOTHING
+        // Where it was before is not told in markers then, so `from` stays.
+        m.recs[j].now[0] = base
+        return
+    }
+    let a = m.recs[j].now[1]
+    let b = m.recs[k].now[2]
+    let (x, y) = (m.recs[j].path, m.recs[k].path)
+    if kind(a.mode) != kind(b.mode) { fail tangled(m.text(src)) }
+    let r = m.blend(mut s, f, mut w, src, base, a, b, [src, x, y], 1)?
+    // Where one version was taken as it is, both keep their own.
+    if !r.side_taken || r.v != a { m.recs[j].now[1] = r.v; m.recs[k].now[2] = r.v }
+    m.recs[j].clash = true
+    m.recs[k].clash = true
+    m.recs[i].clash = true
+    m.clean = false
+    m.tell(.RenameRename, src, [x, y], say("CONFLICT (rename/rename): ").b(m.full(src)).t(" renamed to ").b(m.full(x)).t(" in ").b(m.branch[1]).t(" and to ").b(m.full(y)).t(" in ").b(m.branch[2]).t("."))
+}
+/// File `i` was renamed to `j` by `side` only.
+priv fn Merger.one_moved(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, i: u64, j: u64, side: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let other = 3 - side
+    let src = m.recs[i].path
+    let dst = m.recs[j].path
+    let base = m.recs[i].now[0]
+    let left = m.recs[i].now[other]
+    let moved = m.recs[j].now[side]
+    let deleted = left.mode == 0
+    let changed_type = !deleted && regular(left.mode) != regular(moved.mode)
+    let met = m.recs[j].now[other].mode != 0
+    // The file went away, but with a folder it came back, or another one came to its place.
+    if left == base && moved.mode == GHOST { fail tangled(m.text(src)) }
+    if deleted && m.recs[i].now[side].mode != 0 { fail tangled(m.text(src)) }
+    if met && !changed_type && !deleted {
+        if kind(left.mode) != kind(moved.mode) { fail tangled(m.text(src)) }
+        let v: [Ver; 3] = [base; 3]
+        v[side] = moved
+        v[other] = left
+        let names: [u32; 3] = [src; 3]
+        names[side] = dst
+        let r = m.blend(mut s, f, mut w, src, v[0], v[1], v[2], names, 1)?
+        // For git it only is a conflict of the result if the path keeps versions that conflict.
+        if !r.clean {
+            m.tell(.RenameCollides, dst, [src], say("CONFLICT (rename involved in collision): rename of ").b(m.full(src)).t(" -> ").b(m.full(dst)).t(" has content conflicts AND collides with another path; this may result in nested conflict markers."))
+        }
+        m.recs[j].now[side] = r.v
+    } else if (!met || changed_type) && (left != base || m.recs[j].clash) {
+        m.recs[j].now[0] = base
+        m.recs[j].from[0] = src
+        if !changed_type { m.recs[j].now[other] = left; m.recs[j].from[other] = src }
+        // A link and a submodule.
+        if !changed_type && !deleted && kind(left.mode) != kind(moved.mode) { m.recs[j].clash = true }
+    }
+    m.recs[i].now[0] = NOTHING
+    if !changed_type { m.recs[i].now[other] = NOTHING }
+    // If with a folder it came back to its path, or another one came to its place, nothing is left of that. That is how git has it, though it loses the file.
+    if !changed_type { m.recs[i].now[side] = NOTHING }
+    // A version of another type is told of as a deletion of this one.
+    if changed_type { m.recs[j].lost = true }
+    if !deleted { return }
+    m.recs[j].clash = true
+    m.clean = false
+    m.tell(.RenameDelete, dst, [src], say("CONFLICT (rename/delete): ").b(m.full(src)).t(" renamed to ").b(m.full(dst)).t(" in ").b(m.branch[side]).t(", but deleted in ").b(m.branch[other]).t("."))
+}

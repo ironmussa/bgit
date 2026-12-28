@@ -1,0 +1,344 @@
+/// Reading dates as people write them: `parse_date` for exact ones, `approxidate` for `yesterday`, `3 weeks ago` and the like.
+///
+/// Both split the text into tokens first (`tokens`), and then give each a meaning. The names of zones are those of gix-date
+/// (gix-date/src/parse/scan.rs, MIT/Apache-2.0).
+namespace bgit.pretty
+
+priv fn alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn at_of(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+priv fn large(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+
+/// The number at `i`, at most one with 18 digits, and where it ends.
+priv fn number_at(d: [u8], i: u64) -> (i64, u64) {
+    let n: i64 = 0
+    let k = i
+    while k < d.len() && digit(d[k]) { n = if n < 100000000000000000 { n * 10 + (d[k] - '0').to_i64() } else { 999999999999999999 }; k += 1 }
+    (n, k)
+}
+
+/// Seconds since 1970 in the zone of `p`; `None` where git gives up.
+priv fn seconds(p: Parts) -> Option<i64> {
+    if p.year < 1970 || p.year > 2099 || p.mon < 0 || p.mon > 11 || p.hour < 0 || p.min < 0 || p.sec < 0 { return .None }
+    .Some(days_from(p.year, p.mon, 1) * 86400 + (p.day - 1) * 86400 + p.hour * 3600 + p.min * 60 + p.sec)
+}
+/// The time at which the user's clock shows `p`, whose parts may be out of range.
+priv fn from_local(p: Parts) -> i64 needs { std.sys.Clock } {
+    let y = p.year + (if p.mon >= 0 { p.mon } else { p.mon - 11 }) / 12
+    let m = ((p.mon % 12) + 12) % 12
+    let t = days_from(y, m, 1) * 86400 + (p.day - 1) * 86400 + p.hour * 3600 + p.min * 60 + p.sec
+    let r = t - east_at(t)
+    let q = t - east_at(r)
+    // A time that the change to summer time leaves out is counted from before the change.
+    if east_at(q) == east_at(r) { q } else { std.num.max<i64>(q, r) }
+}
+/// How much summer time is in effect at `t`, in seconds. The clock tells only the whole difference, so this looks at other times of the year.
+priv fn summer_at(t: i64) -> i64 needs { std.sys.Clock } {
+    let e = east_at(t)
+    let least = e
+    for days in [-183i64, -92, 92, 183] { least = std.num.min<i64>(least, east_at(t + days * 86400)) }
+    e - least
+}
+priv fn to_local(t: i64) -> Parts needs { std.sys.Clock } { parts(t + east_at(t)) }
+
+
+/// Several numbers with the same sign between them, such as `2005-04-07` or `15:13:13`, or one alone (`sign` 0); a word; or a sign.
+@derive(Copy)
+priv struct Piece { kind: u8, from: u64, to: u64, sign: u8, count: u64, n: [i64; 3], digits: u64 }
+priv const NUMBER: u8 = 0
+priv const WORD: u8 = 1
+priv const SIGN: u8 = 2
+
+priv fn tokens(d: [u8]) -> Vec<Piece> {
+    let v: Vec<Piece> = []
+    let i: u64 = 0
+    while i < d.len() && d[i] != 0 && d[i] != '\n' {
+        let p = Piece { kind: SIGN, from: i, to: i + 1, sign: d[i], count: 0, n: [0; 3], digits: 0 }
+        if alpha(d[i]) {
+            while alpha(at_of(d, p.to)) { p.to += 1 }
+            p.kind = WORD
+        } else if digit(d[i]) {
+            let (n, e) = number_at(d, i)
+            p.kind = NUMBER
+            p.n[0] = n
+            p.count = 1
+            p.digits = e - i
+            p.to = e
+            p.sign = 0
+            let c = at_of(d, e)
+            if (c == ':' || c == '-' || c == '/' || c == '.') && digit(at_of(d, e + 1)) {
+                p.sign = c
+                while p.count < 3 && at_of(d, p.to) == c && digit(at_of(d, p.to + 1)) {
+                    let (m, z) = number_at(d, p.to + 1)
+                    // `5.15:30` is a number and a time.
+                    if c != ':' && at_of(d, z) == ':' { break }
+                    p.n[p.count] = m
+                    p.count += 1
+                    p.to = z
+                }
+                if p.count == 1 { p.sign = 0 }
+            }
+        }
+        i = p.to
+        v.push(p)
+    }
+    v
+}
+
+/// Whether the word is `name` or the beginning of it, three letters at least.
+priv fn means(w: [u8], name: str) -> bool {
+    if w.len() < 3 || w.len() > name.len() { return false }
+    let b = std.bytes.of_str(name)
+    for i in 0..w.len() { if large(w[i]) != large(b[i]) { return false } }
+    true
+}
+priv fn is_word(w: [u8], name: str) -> bool { w.len() == name.len() && (w.len() < 3 && large(w[0]) == large(name.byte(0)) && (w.len() < 2 || large(w[1]) == large(name.byte(1))) || means(w, name)) }
+priv fn index_in(w: [u8], names: [str]) -> Option<i64> { for i in 0..names.len() { if means(w, names[i]) { return .Some(i.to_i64()) } }; .None }
+
+/// Hours east of Greenwich by the name of a zone; those of summer time count the hour already.
+priv const ZONES: [(str, i64); 45] = [
+    ("IDLW", -12), ("NT", -11), ("CAT", -10), ("HST", -10), ("HDT", -9), ("YST", -9), ("YDT", -8), ("PST", -8), ("PDT", -7), ("MST", -7), ("MDT", -6), ("CST", -6), ("CDT", -5), ("EST", -5), ("EDT", -4),
+    ("AST", -3), ("ADT", -2), ("WAT", -1), ("GMT", 0), ("UTC", 0), ("UT", 0), ("Z", 0), ("WET", 0), ("BST", 1), ("CET", 1), ("MET", 1), ("MEWT", 1), ("MEST", 2), ("CEST", 2), ("MESZ", 2), ("FWT", 1), ("FST", 2),
+    ("EET", 2), ("EEST", 3), ("WAST", 7), ("WADT", 8), ("CCT", 8), ("JST", 9), ("EAST", 10), ("EADT", 11), ("GST", 10), ("NZT", 12), ("NZST", 12), ("NZDT", 13), ("IDLE", 12)]
+priv fn zone_named(w: [u8]) -> Option<i64> { for z in ZONES { if is_word(w, z.0) { return .Some(z.1 * 60) } }; .None }
+
+/// Two digits for a year, or four.
+priv fn whole_year(n: i64, digits: u64) -> Option<i64> {
+    if n >= 1970 && n < 2100 { return .Some(n) }
+    if digits > 2 && n > 99 { return .None }
+    if n > 69 && n < 100 { .Some(1900 + n) } else if n < 38 { .Some(2000 + n) } else { .None }
+}
+priv const NOTHING: Parts = Parts { year: -1, mon: -1, day: -1, hour: -1, min: -1, sec: -1, week: 0 }
+priv fn days_in(year: i64, mon: i64) -> i64 { days_from(if mon == 11 { year + 1 } else { year }, (mon + 1) % 12, 1) - days_from(year, mon, 1) }
+
+/// Puts year, month and day into `p` if they are a date, but none that lies more than ten days ahead where `strict`.
+priv fn take_day(mut p: Parts, year: Option<i64>, mon: i64, day: i64, now: i64, strict: bool) -> bool {
+    if mon < 1 || mon > 12 || day < 1 || day > 31 { return false }
+    let this = parts(now)
+    let y = year ?? this.year
+    if y < 1970 || y > 2099 { return false }
+    if strict && days_from(y, mon - 1, day) * 86400 > now + 10 * 86400 { return false }
+    p.mon = mon - 1
+    p.day = day
+    if year.is_some() { p.year = y } else if strict { p.year = this.year }
+    true
+}
+/// Reads two or three numbers with `-`, `/` or `.` between them.
+priv fn day_of(mut p: Parts, t: Piece, now: i64) -> bool {
+    let (a, b, c) = (t.n[0], t.n[1], t.n[2])
+    let three = t.count == 3
+    let year: Option<i64> = if three { whole_year(c, if c > 99 { 4 } else { 2 }) } else { .None }
+    if three && a > 70 {
+        // The year comes first; then the month, or in a pinch the day.
+        let y = whole_year(a, 4) ?? return false
+        return take_day(mut p, .Some(y), b, c, now, false) || take_day(mut p, .Some(y), c, b, now, false)
+    }
+    if three && year.is_none() { return false }
+    let american = t.sign != '.'
+    let (m1, d1, m2, d2) = if american { (a, b, b, a) } else { (b, a, a, b) }
+    if take_day(mut p, year, m1, d1, now, true) || take_day(mut p, year, m2, d2, now, true) { return true }
+    // Better a date ahead than none.
+    take_day(mut p, year, m1, d1, now, false) || take_day(mut p, year, m2, d2, now, false)
+}
+priv fn clock_of(mut p: Parts, t: Piece) -> bool {
+    let s = if t.count == 3 { t.n[2] } else { 0 }
+    if t.n[0] > 24 || t.n[1] > 59 || s > 60 { return false }
+    p.hour = t.n[0]
+    p.min = t.n[1]
+    p.sec = s
+    true
+}
+/// The same, but where the first of three numbers can be no hour, the time begins behind it.
+priv fn clock_near(mut p: Parts, t: Piece) -> bool {
+    if clock_of(mut p, t) { return true }
+    if t.count < 3 { return false }
+    let u = t
+    u.count = 2
+    u.n = [t.n[1], t.n[2], 0]
+    clock_of(mut p, u)
+}
+/// `0200`, `02` or `02:00` behind a sign, in minutes.
+priv fn offset_of(t: Piece) -> Option<i64> {
+    let (h, m): (i64, i64) = if t.sign == ':' && t.count == 2 { (t.n[0], t.n[1]) } else if t.sign != 0 { return .None } else if t.digits >= 3 { (t.n[0] / 100, t.n[0] % 100) } else { (t.n[0], 0i64) }
+    if m >= 60 || h >= 24 || t.digits > 4 { return .None }
+    .Some(h * 60 + m)
+}
+
+/// Reads a full date: seconds since 1970, and minutes east of Greenwich. `None` if it is none. Without a zone it is in the user's.
+pub fn parse_date(given: [u8], now: i64) -> Option<(i64, i64)> needs { std.sys.Clock } {
+    let i: u64 = 0
+    while i < given.len() && (given[i] == ' ' || given[i] == '\t') { i += 1 }
+    let d = given[i..given.len()]
+    let v = tokens(d)
+    if v.len() == 5 || v.len() == 4 {
+        // Git's own form, with nothing around it.
+        if v[0].sign == '@' && v[0].kind == SIGN && v[1].kind == NUMBER && v[1].sign == 0 && at_of(d, v[1].to) == ' ' && v.len() == 5 && (v[3].sign == '+' || v[3].sign == '-') && v[4].kind == NUMBER && v[4].sign == 0 && v[4].digits == 4 {
+            let z = v[4].n[0] / 100 * 60 + v[4].n[0] % 100
+            return .Some((v[1].n[0], if v[3].sign == '-' { 0 - z } else { z }))
+        }
+    }
+    let p = NOTHING
+    let zone: Option<i64> = .None
+    let stamp: Option<i64> = .None
+    for k in 0..v.len() {
+        let t = v[k]
+        let w = d[t.from..t.to]
+        if t.kind == WORD {
+            if index_in(w, MONTHS) is .Some(m) { p.mon = m } else if index_in(w, DAYS).is_some() {} else if is_word(w, "AM") || is_word(w, "PM") {
+                if p.hour >= 1 && p.hour <= 12 { p.hour = p.hour % 12 + (if is_word(w, "PM") { 12 } else { 0 }) }
+            } else if zone_named(w) is .Some(z) { if zone.is_none() { zone = .Some(z) } }
+            continue
+        }
+        if t.kind == SIGN { continue }
+        let before = if t.from > 0 { d[t.from - 1] } else { 0 }
+        let whole = t.sign == 0 || (t.sign == '.' && t.count < 3)
+        // A zone needs a time before it.
+        if (before == '+' || before == '-') && (p.hour >= 0 || stamp.is_some()) {
+            let z = offset_of(t) ?? continue
+            if t.digits < 2 && t.count == 1 { continue }
+            zone = .Some((if before == '-' { 0 - z } else { z }))
+            continue
+        }
+        if t.from > 0 && (before == '+' || before == '-') { continue }
+        if t.sign == ':' { let _ = clock_near(mut p, t); continue }
+        if t.count > 1 && !(t.sign == '.' && t.count == 2 && t.digits > 4) { if day_of(mut p, t, now) { continue } }
+        if t.count == 3 || (t.count == 2 && !whole) { continue }
+        let n = t.n[0]
+        let after_t = before == 'T' && t.from >= 2 && digit(d[t.from - 2])
+        if t.digits >= 9 && t.digits <= 18 && p.year < 0 && p.hour < 0 && p.day < 0 && p.mon < 0 { stamp = .Some(n); continue }
+        if t.digits == 8 && p.year < 0 { let y = n / 10000; if take_day(mut p, .Some(y), n / 100 % 100, n % 100, now, false) { continue } }
+        if t.digits == 6 && p.hour < 0 { if n / 10000 <= 24 && n / 100 % 100 < 60 && n % 100 <= 60 { p.hour = n / 10000; p.min = n / 100 % 100; p.sec = n % 100; continue } }
+        if after_t && p.hour < 0 {
+            if t.digits == 4 && n / 100 <= 24 && n % 100 < 60 { p.hour = n / 100; p.min = n % 100; p.sec = 0; continue }
+            if t.digits == 2 && n <= 24 { p.hour = n; p.min = 0; p.sec = 0; continue }
+        }
+        if t.digits == 4 { if p.year < 0 && n >= 1970 && n < 2100 { p.year = n }; continue }
+        if t.digits > 2 { continue }
+        if p.day < 0 && n > 0 && n < 32 { p.day = n; continue }
+        if p.year < 0 { if whole_year(n, 2) is .Some(y) { if n > 31 || p.mon >= 0 { p.year = y; continue } } }
+        if p.mon < 0 && n > 0 && n < 13 { p.mon = n - 1 }
+    }
+    if stamp is .Some(t) { return .Some((t, zone ?? east_at(t) / 60)) }
+    if p.year < 0 || p.mon < 0 || p.day < 0 || p.hour < 0 { return .None }
+    if p.min < 0 { p.min = 0 }
+    if p.sec < 0 { p.sec = 0 }
+    let t = seconds(p) ?? return .None
+    if zone is .Some(z) { return .Some((t - z * 60, z)) }
+    let u = from_local(p)
+    .Some((u, (t - u) / 60))
+}
+
+// ---- roughly ----
+
+/// What is known so far. `p` has -1 for the parts of the day that nobody named; `n` is a number that still waits for its meaning.
+///
+/// `summer` is how much summer time the clock had when `p` was last taken from it. git counts with that, so a time in the other
+/// half of the year comes out an hour off, and so does ours.
+priv struct Guess { p: Parts, now: Parts, n: i64, touched: bool, summer: i64 }
+
+/// Takes year, month and day from the present where they were not said.
+priv fn Guess.fill(mut g: Guess) {
+    if g.p.day < 0 { g.p.day = g.now.day }
+    if g.p.mon < 0 { g.p.mon = g.now.mon }
+    if g.p.year < 0 { g.p.year = g.now.year - (if g.p.mon > g.now.mon { 1 } else { 0 }) }
+}
+priv fn Guess.time(g: Guess) -> i64 needs { std.sys.Clock } { let t = from_local(g.p); t + summer_at(t) - g.summer }
+priv fn Guess.go_to(mut g: Guess, t: i64) needs { std.sys.Clock } { g.p = to_local(t); g.summer = summer_at(t) }
+priv fn Guess.back(mut g: Guess, secs: i64) needs { std.sys.Clock } { g.fill(); g.go_to(g.time() - secs) }
+/// The number that waits is a day, a month or a year.
+priv fn Guess.settle(mut g: Guess) {
+    let n = g.n
+    g.n = 0
+    if n <= 0 { return }
+    if g.p.day < 0 && n < 32 { g.p.day = n } else if g.p.mon < 0 && n < 13 { g.p.mon = n - 1 } else if g.p.year < 0 {
+        if n > 1969 && n < 2100 { g.p.year = n } else if n > 69 && n < 100 { g.p.year = 1900 + n } else if n < 38 { g.p.year = 2000 + n }
+    }
+}
+/// `noon` and the like; an hour that has not come yet today was yesterday's.
+priv fn Guess.at_hour(mut g: Guess, h: i64) needs { std.sys.Clock } {
+    if g.p.hour < h { g.back(86400) }
+    g.p.hour = h
+    g.p.min = 0
+    g.p.sec = 0
+}
+priv const COUNTS: [str; 11] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+priv const UNITS: [(str, i64); 5] = [("seconds", 1), ("minutes", 60), ("hours", 3600), ("days", 86400), ("weeks", 604800)]
+/// Whether the word is one of the plural `name` or its singular.
+priv fn counts(w: [u8], name: str) -> bool { is_word(w, name) || is_word(w, name[0..name.len() - 1]) }
+
+priv fn day_named(w: [u8]) -> Option<i64> { for i in 0..DAYS.len() { if means(w, DAYS[i]) || is_word(w, "${DAYS[i]}s") { return .Some(i.to_i64()) } }; .None }
+
+/// Gives a word its meaning. Says whether it has one.
+priv fn Guess.word(mut g: Guess, w: [u8]) -> bool needs { std.sys.Clock } {
+    if index_in(w, MONTHS) is .Some(m) { g.p.mon = m; return true }
+    if is_word(w, "now") { g.n = 0; g.fill(); return true }
+    if is_word(w, "today") { return true }
+    if is_word(w, "yesterday") { g.n = 0; g.back(86400); return true }
+    if is_word(w, "noon") { g.settle(); g.at_hour(12); return true }
+    if is_word(w, "midnight") { g.settle(); g.at_hour(0); return true }
+    if is_word(w, "tea") { g.settle(); g.at_hour(17); return true }
+    if is_word(w, "never") { g.go_to(0); g.n = 0; return true }
+    if is_word(w, "AM") || is_word(w, "PM") {
+        let h = g.p.hour
+        let n = g.n
+        g.n = 0
+        if n > 0 { h = n; g.p.min = 0; g.p.sec = 0 }
+        g.p.hour = h % 12 + (if is_word(w, "PM") { 12 } else { 0 })
+        return true
+    }
+    if is_word(w, "last") { if g.n == 0 { g.n = 1 }; return true }
+    for i in 1..COUNTS.len() { if is_word(w, COUNTS[i]) { if g.n == 0 { g.n = i.to_i64() }; return true } }
+    for u in UNITS { if counts(w, u.0) { let n = g.n; g.n = 0; if n > 0 { g.back(n * u.1) }; return true } }
+    if day_named(w) is .Some(k) {
+        // `last friday`, or so many weeks before that. A day alone says nothing.
+        if g.n == 0 { return true }
+        let n = g.n - 1
+        g.n = 0
+        g.fill()
+        let gap = (g.p.week - k + 6) % 7 + 1
+        g.back((gap + 7 * n) * 86400)
+        return true
+    }
+    if counts(w, "months") {
+        let n = g.n
+        g.n = 0
+        if n == 0 { return true }
+        g.fill()
+        let m = g.p.year * 12 + g.p.mon - n
+        g.p.year = m / 12
+        g.p.mon = m % 12
+        // The 31st of a month with 30 days is the 1st of the next.
+        g.p = to_local(from_local(g.p))
+        return true
+    }
+    if counts(w, "years") { let n = g.n; g.n = 0; if n > 0 && (if g.p.year < 0 { g.now.year } else { g.p.year }) - 1900 > n { g.fill(); g.p.year -= n; g.p = to_local(from_local(g.p)) }; return true }
+    false
+}
+
+/// Reads a date that may be vague, counted from `now`. `None` if nothing in it was understood.
+pub fn approxidate(d: [u8], now: i64) -> Option<i64> needs { std.sys.Clock } {
+    if parse_date(d, now) is .Some(x) { return .Some(x.0) }
+    let here = to_local(now)
+    let g = Guess { p: here, now: here, n: 0, touched: false, summer: summer_at(now) }
+    g.p.year = -1
+    g.p.mon = -1
+    g.p.day = -1
+    for t in tokens(d) {
+        let w = d[t.from..t.to]
+        if t.kind == WORD { if g.word(w) { g.touched = true }; continue }
+        if t.kind == SIGN { continue }
+        g.touched = true
+        g.settle()
+        if t.sign == ':' {
+            let _ = clock_near(mut g.p, t)
+            continue
+        }
+        if t.count == 3 || (t.count == 2 && t.sign != '.') { if day_of(mut g.p, t, now) { continue } }
+        // Numbers apart by dots are single ones, as dots are spaces.
+        for k in 0..t.count { g.settle(); g.n = if k == 0 && (t.digits > 4 || (t.digits > 2 && w[0] == '0')) { 0 } else { t.n[k] } }
+    }
+    if !g.touched { return .None }
+    g.settle()
+    g.fill()
+    .Some(g.time())
+}

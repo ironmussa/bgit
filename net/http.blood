@@ -1,0 +1,279 @@
+/// Git over http and https: requests, redirects, compression, and settings that depend on the URL.
+namespace bgit.net
+
+priv fn http_fault(e: http.ClientError, url: str) -> bgit.Fault { bgit.fault("unable to access '${quoted(std.bytes.of_str(url))}': ${quoted(std.bytes.of_str(e.describe()))}") }
+
+/// The URL as given, but for a name and password, ending in a slash.
+priv fn http_base(u: Url) -> str fails { bgit.Fault } {
+    let s = std.bytes.to_str(u.raw) catch { _ => fail bgit.fault("unsupported: an http URL that is not UTF-8") }
+    for c in u.path { if c == '?' || c == '#' { fail bgit.fault("unsupported: '?' or '#' in an http URL") } }
+    if !s.ends_with("/") { s.push("/") }
+    s
+}
+priv fn port_or(x: Url) -> u64 { if x.port > 0 { x.port } else if x.scheme is .Https { 443 } else { 80 } }
+/// Scheme, host and port: what a name and password belong to.
+priv fn origin_of(url: str) -> str fails { bgit.Fault } {
+    let u = Url.parse(url)?
+    "${if u.scheme is .Https { "https" } else { "http" }}://${bgit.text(bgit.config.lower(u.host))}:${port_or(u)}"
+}
+
+/// How well the URL in `http.<url>.*` or `credential.<url>.*` fits: length of the host, of the path, and whether the name was in it.
+@derive(Copy, Eq, Ord)
+struct Fit { host: u64, path: u64, user: bool }
+/// Git's rules for such URLs: the scheme and port must be the same, a label of the host may be `*`, and the path may be a part of it
+/// that ends at a slash.
+priv fn fit(pattern: [u8], u: Url) -> Option<Fit> {
+    let r = try Url.parse(pattern)
+    let .Ok(p) = r else { return .None }
+    if p.scheme != u.scheme { return .None }
+    if port_or(p) != port_or(u) { return .None }
+    if p.user.is_some() && p.user != u.user { return .None }
+    let a = bgit.config.lower(p.host)
+    let b = bgit.config.lower(u.host)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i <= a.len() && j <= b.len() {
+        let e = index_of(a, i, '.')
+        let g = index_of(b, j, '.')
+        if !a[i..e].eq(b"*") && !a[i..e].eq(b[j..g]) { return .None }
+        i = e + 1
+        j = g + 1
+    }
+    if i <= a.len() || j <= b.len() { return .None }
+    let n = p.path.len()
+    while n > 0 && p.path[n - 1] == '/' { n -= 1 }
+    if !bgit.starts(u.path, 0, p.path[0..n]) || (u.path.len() > n && u.path[n] != '/') { return .None }
+    .Some(Fit { host: a.len(), path: n, user: p.user.is_some() })
+}
+
+/// The values of `http.<key>` and `http.<url>.<key>` that count for `u`: one for a less fitting URL doesn't, once a better one was seen.
+priv fn http_values(how: Connect, u: Url, key: str) -> Vec<bgit.config.Var> {
+    let out: Vec<bgit.config.Var> = []
+    let .Some(cfg) = how.config else { return out }
+    let best = Fit { host: 0, path: 0, user: false }
+    for v in cfg.vars {
+        if !v.section().eq(b"http") || !v.key().eq(std.bytes.of_str(key)) { continue }
+        let f = if v.sub() is .Some(p) { match fit(p, u) { .Some(x) => x, .None => continue } } else { Fit { host: 0, path: 0, user: false } }
+        if f < best { continue }
+        best = f
+        out.push(v.clone())
+    }
+    out
+}
+
+/// The settings that are understood; others are refused where they count, not ignored.
+const KNOWN: [str; 10] = ["proxy", "proxyauthmethod", "extraheader", "useragent", "followredirects", "sslcainfo", "sslverify", "postbuffer", "emptyauth", "maxrequests"]
+/// Fails for a setting that would have to change something and can't.
+priv fn check_http(how: Connect, u: Url) fails { bgit.Fault } {
+    let .Some(cfg) = how.config else { return }
+    for v in cfg.vars {
+        if !v.section().eq(b"http") { continue }
+        if v.sub() is .Some(p) { if fit(p, u).is_none() { continue } }
+        let known = false
+        for k in KNOWN { if v.key().eq(std.bytes.of_str(k)) { known = true } }
+        if !known { fail bgit.fault("unsupported: the setting ${quoted(v.name)}") }
+        if v.key().eq(b"sslcainfo") && v.sub().is_some() { fail bgit.fault("unsupported: http.sslCAInfo for one URL only") }
+    }
+    for v in http_values(how, u, "sslverify") { if !v.bool()? && u.scheme is .Https { fail bgit.fault("unsupported: http.sslVerify=false; certificates are always checked") } }
+}
+
+priv fn http_config(u: Url, how: Connect) -> http.StreamConfig fails { bgit.Fault } {
+    if u.scheme is .Https && !how.unaudited_tls {
+        fail bgit.fault("unsupported: https, because nobody has audited the TLS of the language that bgit is written in. To use it all the same, set bgit.unauditedTls=true or the environment variable BGIT_UNAUDITED_TLS=1")
+    }
+    if u.scheme is .Https && how.tls_fault.len() > 0 { fail bgit.fault(how.tls_fault) }
+    check_http(how, u)?
+    http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65536 }
+}
+
+/// Undoes gzip if the answer has it.
+priv fn unpacker(s: http.HttpStream) -> Option<std.compress.gzip.Decoder> {
+    if s.header("Content-Encoding") is .Some(e) { if e.eq_ignore_ascii_case("gzip") { return .Some(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })) } }
+    .None
+}
+/// Appends the next bytes of the body, or returns 0 at its end.
+priv fn pull(mut s: http.HttpStream, mut z: Option<std.compress.gzip.Decoder>, mut into: std.bytes.Bytes) -> u64 needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { bgit.Fault } {
+    loop {
+        let r = try s.next_chunk()
+        let d: Option<Vec<u8>> = match move r { .Ok(x) => x, .Err(e) => fail http_fault(e, s.url()) }
+        match std.mem.replace(mut z, .None) {
+            .None => { let .Some(x) = d else { return 0 }; into.push_bytes(x); if x.len() > 0 { return x.len() } },
+            .Some(g) => {
+                let out: Vec<u8> = []
+                let bad = false
+                // What is held back comes out in steps, so that a small answer can't fill the memory at once.
+                let r = try { let (_, n) = g.push_bounded(d ?? [], 1048576, mut out)?; if n == 0 && d.is_none() && !g.is_finished() { let _ = g.finish_bounded(1048576, mut out)? } }
+                if r is .Err(_) { bad = true }
+                z = .Some(move g)
+                if bad { fail bgit.fault("http: damaged gzip data") }
+                into.push_bytes(out)
+                if out.len() > 0 { return out.len() }
+                if d.is_none() { return 0 }
+            },
+        }
+    }
+}
+
+/// One request, a POST if there is a body, with the login of its origin if there is one. An answer 401 gets a login and a second try.
+priv fn ask(url: str, body: Option<Vec<u8>>, how: Connect, first: str, mut login: Login) -> http.HttpStream from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { bgit.Fault } {
+    let u = Url.parse(url)?
+    let cfg = http_config(u, how)?
+    let origin = origin_of(url)?
+    let proxy = proxy_for(how, u)?
+    let agent: str = "git/bgit-0.1"
+    for v in http_values(how, u, "useragent") { agent = bgit.text(v.value ?? []) }
+    loop {
+        let sent = login.fits(origin)
+        let r = try {
+            let q = if body.is_some() { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
+            q = http.ClientRequest.with_header(move q, "User-Agent", agent)?
+            q = http.ClientRequest.with_header(move q, "Accept-Encoding", "gzip")?
+            if how.v2 { q = http.ClientRequest.with_header(move q, "Git-Protocol", "version=2")? }
+            if body is .Some(b) {
+                q = http.ClientRequest.with_header(move q, "Content-Type", "application/x-${how.service()}-request")?
+                q = http.ClientRequest.with_header(move q, "Accept", "application/x-${how.service()}-result")?
+                // As git: what is asked is often long and repeats itself, what is given is compressed already.
+                if b.len() > 1024 && !how.push {
+                    q = http.ClientRequest.with_header(move q, "Content-Encoding", "gzip")?
+                    q = http.ClientRequest.with_bytes_body(move q, std.compress.gzip.compress(b))
+                } else { q = http.ClientRequest.with_bytes_body(move q, b.clone()) }
+            }
+            // Headers of the configuration may hold secrets: they stay with the server that the user named.
+            if origin == first { for h in extra_headers(how, u) { q = http.ClientRequest.with_added_header(move q, h.0, h.1)? } }
+            if sent { q = http.ClientRequest.with_header(move q, "Authorization", login.header())? }
+            // For https it goes with CONNECT, or the server would see it.
+            if proxy is .Some(p) { if p.login is .Some(l) { if !(u.scheme is .Https) { q = http.ClientRequest.with_header(move q, "Proxy-Authorization", l)? } } }
+            http.ClientRequest.with_timeout(move q, http.ClientTimeout { connect_ms: 60000, headers_ms: how.idle_ms, total_ms: 0, idle_ms: how.idle_ms })
+        }
+        let q = match move r { .Ok(x) => x, .Err(_) => fail bgit.fault("http: a header cannot be sent: check http.extraHeader and http.userAgent") }
+        let s = if proxy is .Some(p) { p.open(u, q, cfg, agent, how)? } else { http.HttpStream.open(q, cfg) catch { e => fail http_fault(e, url) } }
+        if s.status() != 401 {
+            if sent && s.is_ok() { login.approve(how) }
+            return s
+        }
+        let schemes = s.headers().get_all("WWW-Authenticate")
+        http.HttpStream.close(move s)
+        if sent {
+            login.reject(how, schemes)
+            fail bgit.fault("Authentication failed for '${quoted(std.bytes.of_str(url_base(url)))}'")
+        }
+        let basic = false
+        for x in schemes { if x.len() >= 5 && std.bytes.eq_ignore_ascii_case(x, 0, 5, "basic") { basic = true } }
+        if !basic { fail bgit.fault("unsupported: the server wants a login other than http basic") }
+        login.get(how, u, origin, schemes)?
+    }
+}
+/// The repository's URL again.
+priv fn url_base(url: str) -> str {
+    for w in ["info/refs?", "git-upload-pack", "git-receive-pack"] { if url.contains(w) { let i = url.find(w) catch { _ => url.len() }; return url[0..i].clone() } }
+    url.clone()
+}
+/// `http.extraHeader`: an empty value takes back the ones before it.
+priv fn extra_headers(how: Connect, u: Url) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for v in http_values(how, u, "extraheader") {
+        let d: Vec<u8> = v.value ?? []
+        if d.len() == 0 { out.clear(); continue }
+        let c = index_of(d, 0, ':')
+        out.push((bgit.text(d[0..c]), bgit.text(std.bytes.trim_ascii(d[std.num.min<u64>(c + 1, d.len())..d.len()]))))
+    }
+    out
+}
+
+/// Checks status, encoding and content type of an answer.
+priv fn accept_reply(s: http.HttpStream, url: str, want: str) fails { bgit.Fault } {
+    let code = s.status()
+    let shown = quoted(std.bytes.of_str(url_base(url)))
+    if code == 404 { fail bgit.fault("repository '$shown' not found") }
+    if code != 200 { fail bgit.fault("unable to access '$shown': The requested URL returned error: $code") }
+    if s.header("Content-Encoding") is .Some(e) { if !e.eq_ignore_ascii_case("identity") && !e.eq_ignore_ascii_case("gzip") { fail bgit.fault("unsupported: http content encoding '${quoted(std.bytes.of_str(e))}'") } }
+    let t = s.header("Content-Type") ?? ""
+    if t != want {
+        if want.ends_with("-advertisement") { fail bgit.fault("unsupported: not a smart http git server (content type '${quoted(std.bytes.of_str(t))}')") }
+        fail bgit.fault("http: unexpected content type '${quoted(std.bytes.of_str(t))}'")
+    }
+}
+/// Asks for the advertisement. Only here are redirects followed, and they move the base for what comes next. Neither the login nor
+/// headers of the configuration go along to another server.
+priv fn discover(base0: str, how: Connect, mut login: Login) -> (str, http.HttpStream) from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { bgit.Fault } {
+    let refs = "info/refs?service=${how.service()}"
+    let url = base0.clone()
+    url.push(refs)
+    let first = origin_of(base0)?
+    for _ in 0..20 {
+        let s = ask(url, .None, how, first, mut login)?
+        errdefer http.HttpStream.close(move s)
+        if s.is_redirect() {
+            for v in http_values(how, Url.parse(base0)?, "followredirects") { if v.value is .Some(w) { if bgit.config.parse_bool(w) == .Some(false) { fail bgit.fault("unable to access '${quoted(std.bytes.of_str(base0))}': The requested URL returned error: ${s.status()}") } } }
+            let loc = s.header("Location") ?? ""
+            let from = http.parse_url(url) catch { _ => fail bgit.fault("http: bad URL") }
+            let to = http.resolve_location(from, loc) catch { _ => fail bgit.fault("http: bad redirect") }
+            let next = http.url_text(to)
+            if url.starts_with("https:") && !next.starts_with("https:") { fail bgit.fault("http: refused a redirect from https to http") }
+            if !next.ends_with("/$refs") { fail bgit.fault("http: a redirect does not lead to a git server") }
+            // A name and password in the new address would be the server's, not the user's.
+            if Url.parse(next)?.user.is_some() { fail bgit.fault("http: a redirect with a user name in it") }
+            url = next
+            http.HttpStream.close(move s)
+            continue
+        }
+        accept_reply(s, url, "application/x-${how.service()}-advertisement")?
+        return (url[0..url.len() - refs.len()].clone(), move s)
+    }
+    fail bgit.fault("http: too many redirects")
+}
+priv fn post(base: str, body: [u8], how: Connect, mut login: Login) -> http.HttpStream from {} needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { bgit.Fault } {
+    let url = base.clone()
+    url.push(how.service())
+    // Headers of the configuration follow only if this is still the server they were meant for.
+    let home = login.home.clone()
+    let s = ask(url, .Some(body.to_vec()), how, home, mut login)?
+    errdefer http.HttpStream.close(move s)
+    accept_reply(s, url, "application/x-${how.service()}-result")?
+    s
+}
+
+/// Where certificates of authorities are on usual systems, as curl's builds have it.
+const BUNDLES: [str; 7] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem", "/usr/local/share/certs/ca-root-nss.crt"]
+
+/// The authorities that https trusts: those in `file` and no others, or the system's.
+pub layer CaFile(file: Option<Vec<u8>>): std.sys.TlsRoots needs { std.os.Libc } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let paths: Vec<Vec<u8>> = if file is .Some(p) { [p.clone()] } else { [std.bytes.of_str(b) for b in BUNDLES] }
+        for p in paths {
+            let r = try bgit.read_file(p)
+            if r is .Ok(d) { return .Pem { bytes: std.bytes.Bytes.from_vec(d.clone()) } }
+        }
+        fail std.sys.IoError { kind: .NotFound, path: bgit.text(paths[0]) }
+    }
+}
+/// The file for `CaFile`: GIT_SSL_CAINFO or `http.sslCAInfo`. Fails where the user asks for less than full checks.
+pub fn ca_file(cfg: bgit.config.Config) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if std.sys.Env.var_bytes("GIT_SSL_NO_VERIFY").is_some() { fail bgit.fault("unsupported: GIT_SSL_NO_VERIFY; certificates are always checked") }
+    for n in ["GIT_SSL_CAPATH", "GIT_SSL_CERT", "GIT_SSL_KEY", "GIT_SSL_VERSION", "GIT_SSL_CIPHER_LIST", "GIT_PROXY_SSL_CAINFO"] { if std.sys.Env.var_bytes(n).is_some() { fail bgit.fault("unsupported: the environment variable $n") } }
+    if std.sys.Env.var_bytes("GIT_SSL_CAINFO") is .Some(p) { if p.len() > 0 { return .Some(p.view_of().to_vec()) } }
+    cfg.path(b"http.sslcainfo")?
+}
+/// Whether the user opted into TLS that nobody audited: `bgit.unauditedTls` or BGIT_UNAUDITED_TLS.
+pub fn tls_allowed(cfg: bgit.config.Config) -> bool needs { std.sys.Env } fails { bgit.Fault } {
+    if std.sys.Env.var_bytes("BGIT_UNAUDITED_TLS") is .Some(v) { return bgit.config.parse_bool(v.view_of()) == .Some(true) }
+    cfg.bool(b"bgit.unauditedtls")? ?? false
+}
+/// The proxies of the environment, as curl reads it: `http_proxy` counts in lower case only.
+pub fn proxies_of() -> (Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Env } {
+    let any = first_env(["all_proxy", "ALL_PROXY"])
+    let a = first_env(["http_proxy"])
+    let b = first_env(["https_proxy", "HTTPS_PROXY"])
+    (if a.len() > 0 { a } else { any.clone() }, if b.len() > 0 { b } else { any }, first_env(["no_proxy", "NO_PROXY"]))
+}
+priv fn first_env(names: [str]) -> Vec<u8> needs { std.sys.Env } {
+    for n in names { if std.sys.Env.var_bytes(n) is .Some(v) { if v.len() > 0 { return v.view_of().to_vec() } } }
+    []
+}
+/// GIT_ASKPASS, `core.askPass` or SSH_ASKPASS.
+pub fn askpass_of(cfg: bgit.config.Config) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if std.sys.Env.var_bytes("GIT_ASKPASS") is .Some(p) { if p.len() > 0 { return .Some(p.view_of().to_vec()) } }
+    if cfg.path(b"core.askpass")? is .Some(p) { if p.len() > 0 { return .Some(p.clone()) } }
+    if std.sys.Env.var_bytes("SSH_ASKPASS") is .Some(p) { if p.len() > 0 { return .Some(p.view_of().to_vec()) } }
+    .None
+}

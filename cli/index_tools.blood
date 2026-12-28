@@ -1,0 +1,236 @@
+/// Commands of scripts that work on the index: checkout-index, merge-index, merge-one-file.
+namespace bgit.cli
+
+/// checkout-index [-u] [-q] [-a] [-f] [-n] [--prefix=TEXT] [--stage=(1|2|3)] [--temp] [--stdin [-z]] [FILE...]
+fn checkout_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-a|--all --ignore-skip-worktree-bits -f|--force -q|--quiet -n|--no-create -z --stdin --temp --no-temp -u|--index --prefix: --stage:")?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    let top = b.p.top()?
+    let stage: u8 = 0
+    if o.get("--stage") is .Some(x) { if x.eq(b"all") { fail unsupported("checkout-index --stage=all") }; if !x.eq(b"1") && !x.eq(b"2") && !x.eq(b"3") { fail bad_usage("stage should be between 1 and 3 or all") }; stage = x[0] - '0' }
+    let temp = last_of(o, "--temp", "--no-temp")
+    let prefix = o.get("--prefix") ?? []
+    if o.has("-a") && o.words.len() > 0 { fail bgit.fault("git checkout-index: don't mix '--all' and explicit filenames") }
+    if o.has("--stdin") && o.words.len() > 0 { fail bgit.fault("git checkout-index: don't mix '--stdin' and explicit filenames") }
+    let update = o.has("-u") && prefix.len() == 0 && !temp
+    let e = bgit.write.Edit.open(b.p.repo.git_dir, b.t.w.set.index_version)?
+    let r = try checked_out_files(mut c, mut b, o, mut e.ix, f, top, prefix, stage, temp)
+    match r {
+        .Ok(code) => { if update { c.save_index(b.p, move e, .Some(b.t.w.clone()), b.t.w.set.skip_hash, mut b.s, f)? } else { bgit.write.Edit.abort(move e) }; c.tell(mut b.t.w.notes); code },
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
+    }
+}
+priv fn checked_out_files(mut c: Cx, mut b: Bench, o: Opts, mut ix: bgit.write.Index, f: bgit.Files, top: [u8], prefix: [u8], stage: u8, temp: bool) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let (quiet, force) = (o.has("-q"), o.has("-f"))
+    let which: Vec<u64> = []
+    let bad = false
+    let zero = o.has("-z")
+    if o.has("-a") {
+        for i in 0..ix.entries.len() { let e = ix.entries[i]; if e.stage == stage && (!e.skip || o.has("--ignore-skip-worktree-bits")) { which.push(i) } }
+    } else {
+        let words = o.words.clone()
+        if o.has("--stdin") { for l in lines_of(stdin()?, if zero { 0 } else { '\n' }) { words.push(if zero { l.clone() } else { unquoted(l)? }) } }
+        for w in words {
+            let q = b.p.lexical(w)?
+            let (i, hit) = ix.find(q, stage)
+            if hit { which.push(i); continue }
+            bad = true
+            if quiet { continue }
+            c.err.push_str("git checkout-index: ")
+            c.err.push_bytes(q)
+            c.err.push_str(if !ix.at_path(i, q) && ix.any_stage(q).is_none() { " is not in the cache\n" } else if stage > 0 { " does not exist at stage $stage\n" } else { " is unmerged\n" })
+        }
+    }
+    let rules = bgit.worktree.Rules.open(b.t.opt, b.t.w.common, top)
+    let conv = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    defer bgit.attr.Converter.close(move conv)
+    if temp {
+        for i in which {
+            let e = ix.entries[i]
+            let q = ix.path(e).to_vec()
+            let name = temp_of(mut b, f, e.id, .Some((q.clone(), rules.of(ix, q, mut b.s.odb, f, mut b.s.cache)?)), mut conv, top)?
+            c.out.push_bytes(name)
+            c.out.push_byte('\t')
+            if zero { c.out.push_bytes(relative(b.p.prefix, q)); c.out.push_byte(0) } else { put_name(mut c.out, relative(b.p.prefix, q), true); c.out.push_byte('\n') }
+        }
+        return if bad { 1 } else { 0 }
+    }
+    if prefix.len() > 0 {
+        // A copy of the files beside the worktree, or in a folder of it. The index does not know of them.
+        let copy = bgit.write.Index.new(2)
+        for i in which {
+            let e = ix.entries[i]
+            let q = prefix.to_vec()
+            if bgit.starts(q, 0, b"/") { fail unsupported("checkout-index with an absolute --prefix") }
+            q.push_bytes(ix.path(e))
+            let at = bgit.join(top, q)
+            if bgit.lstat(at).is_some() && !force { if !quiet { c.err.push_str("${t(q)} already exists, no checkout\n") }; bad = true; continue }
+            if o.has("-n") && bgit.lstat(at).is_none() { continue }
+            let n = bgit.write.Entry.new(e.mode, e.id, bgit.write.NO_STAT)
+            if !(copy.put(q, n, true, true) is .Done) { fail bgit.fault("invalid path '${t(q)}'") }
+        }
+        let all: Vec<u64> = [i for i in 0..copy.entries.len()]
+        // Attributes are those of the paths in the index.
+        let how: Vec<bgit.attr.Conv> = []
+        for i in all { let q = copy.path(copy.entries[i]); how.push(rules.of(ix, q[prefix.len()..q.len()], mut b.s.odb, f, mut b.s.cache)?) }
+        let failed = bgit.worktree.write_entries(top, mut copy, all, how, force, mut b.s.odb, f, mut b.s.cache, mut conv, bgit.attr.Origin {})?
+        b.t.w.notes.append_move(std.mem.take(mut conv.notes))
+        return if bad || failed > 0 { 1 } else { 0 }
+    }
+    // Files that are as the index says stay; others only go with `-f`.
+    let write: Vec<u64> = []
+    for i in which {
+        let e = ix.entries[i]
+        let q = ix.path(e).to_vec()
+        let there = bgit.lstat(bgit.join(top, q))
+        if there.is_none() { if !o.has("-n") { write.push(i) }; continue }
+        if stage == 0 { if ix.differs_now(mut b.t.w, mut b.s, f, mut conv, i)? == .Some(false) { if o.has("-u") { if bgit.write.look(bgit.join(top, q))? is .Some(m) { if ix.entries[i].st != m.st { ix.entries[i].st = m.st; ix.changed = true } } }; continue } }
+        if !force { if !quiet { c.err.push_str("${t(q)} already exists, no checkout\n") }; bad = true; continue }
+        write.push(i)
+    }
+    let how = bgit.worktree.prepare(ix, write, mut rules, mut b.s.odb, f, mut b.s.cache)?
+    let failed = bgit.worktree.write_entries(top, mut ix, write, how, force, mut b.s.odb, f, mut b.s.cache, mut conv, bgit.attr.Origin {})?
+    if write.len() > 0 { ix.changed = true }
+    b.t.w.notes.append_move(std.mem.take(mut conv.notes))
+    if bad || failed > 0 { 1 } else { 0 }
+}
+/// Writes a blob to a new file `.merge_file_XXXXXX` in the folder `dir`, and gives its name.
+priv fn temp_of(mut b: Bench, f: bgit.Files, id: [u8; 20], file: Option<(Vec<u8>, bgit.attr.Conv)>, mut conv: bgit.attr.Converter, dir: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let d = b.s.read(f, id, bgit.BLOB)?
+    if file is .Some(x) { d = conv.to_worktree(x.1, x.0, move d, bgit.attr.Origin {})? }
+    let letters: [u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let seed = (std.perf.now_ns() ^ (std.os.current_pid().to_u64() << 32)).wrapping_mul(0x9E3779B97F4A7C15)
+    for _ in 0..100 {
+        let name = b".merge_file_".to_vec()
+        for _ in 0..6 { name.push(letters[seed % 62]); seed = (seed / 62) ^ (seed << 7) }
+        let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(bgit.join(dir, name), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?) } catch { x => .Err(x.code) }
+        match move r {
+            .Ok(fd) => { let w = try bgit.write_fd(fd, d); std.os.close_quiet(move fd); if w is .Err(x) { fail bgit.fault_io("cannot write", name, x) }; return name },
+            .Err(code) => if code != std.os.EEXIST { fail bgit.fault("unable to create temporary file: errno $code") },
+        }
+    }
+    fail bgit.fault("unable to create temporary file")
+}
+
+/// merge-index [-o] [-q] PROGRAM (-a | [--] FILE...): runs a program for each path in conflict, with ids, path and modes of its three sides.
+fn merge_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let i: u64 = 0
+    let (once, quiet) = (false, false)
+    if i < c.args.len() && c.args[i].eq(b"-o") { once = true; i += 1 }
+    if i < c.args.len() && c.args[i].eq(b"-q") { quiet = true; i += 1 }
+    if i + 1 >= c.args.len() { fail bad_usage("merge-index [-o] [-q] PROGRAM (-a | [--] [FILE...])") }
+    let program = c.args[i].clone()
+    let p = Place.open(c)?
+    let top = p.top()?
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    let paths: Vec<Vec<u8>> = []
+    let plain = false
+    for w in c.args[i + 1..c.args.len()] {
+        if !plain && w.eq(b"--") { plain = true; continue }
+        if !plain && w.eq(b"-a") { for e in ix.entries { let q = ix.path(e).to_vec(); if e.stage != 0 && (paths.len() == 0 || !paths[paths.len() - 1].eq(q)) { paths.push(q) } }; continue }
+        if !plain && w.len() > 0 && w[0] == '-' { fail bgit.fault("git merge-index: unknown option ${t(w)}") }
+        let q = p.lexical(w)?
+        if ix.any_stage(q).is_none() { fail bgit.fault("git merge-index: ${t(q)} not in the cache") }
+        if !ix.find(q, 0).1 { paths.push(q) }
+    }
+    let bad: u64 = 0
+    for q in paths {
+        let words: Vec<Vec<u8>> = [[], [], [], q.clone(), [], [], []]
+        let (k, _) = ix.find(q, 0)
+        while ix.at_path(k, q) { let e = ix.entries[k]; words[(e.stage - 1).to_u64()] = std.bytes.of_str(bgit.hex(e.id)); words[(e.stage + 3).to_u64()] = std.bytes.of_str(six(e.mode)); k += 1 }
+        c.say()?
+        // Ours of that name is not in the path of the shell.
+        let own = program.eq(b"git-merge-one-file") || program.eq(b"merge-one-file")
+        let code: i32 = if own {
+            let k = c.with(words)
+            let r = try merge_one_file(mut k)
+            c.out.push_bytes(k.out)
+            c.err.push_bytes(k.err)
+            match r { .Ok(n) => n.to_i32(), .Err(e) => { c.err.push_str("${e.msg}\n"); 1 } }
+        } else { bgit.hooks.shell(bgit.net.shell_quote(program), words, top, [])? }
+        if code == 0 { continue }
+        if code == 127 && !quiet { c.err.push_str("error: cannot run ${t(program)}: No such file or directory\n") }
+        if once { bad += 1; continue }
+        if quiet { return 1 }
+        fail bgit.fault("merge program failed")
+    }
+    if bad > 0 { if quiet { return (bad & 255).to_u8() }; fail bgit.fault("merge program failed") }
+    0
+}
+
+/// merge-one-file BASE OURS THEIRS PATH BASE-MODE OUR-MODE THEIR-MODE: resolves the simple conflicts, and merges the content of the others.
+fn merge_one_file(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if c.args.len() != 7 { let use_ = "usage: git merge-one-file <orig blob> <our blob> <their blob> <path> <orig mode> <our mode> <their mode>\n\n"; c.out.push_str(use_); c.out.push_str("${use_}Blob ids and modes should be empty for missing files.\n"); return 1 }
+    let (base, ours, theirs, path) = (c.args[0].clone(), c.args[1].clone(), c.args[2].clone(), c.args[3].clone())
+    let (our_mode, their_mode) = (c.args[5].clone(), c.args[6].clone())
+    let shown = t(path)
+    // Everything counts from the top.
+    let q = c.with([])
+    q.dir = Place.open(c)?.top()?
+    if c.git_dir is .Some(g) { q.git_dir = .Some(bgit.config.absolute(c.path(g))?) }
+    if c.work_tree is .Some(w) { q.work_tree = .Some(bgit.config.absolute(c.path(w))?) }
+    let file = bgit.join(q.dir, path)
+    let there = bgit.lstat(file).is_some()
+    if (theirs.len() == 0 && (ours.len() == 0 || ours.eq(base))) || (ours.len() == 0 && theirs.eq(base)) {
+        // Gone on one side, and as it was on the other.
+        if ours.len() > 0 {
+            if !c.args[4].eq(our_mode) { c.err.push_str("ERROR: File $shown deleted on one branch but had its\nERROR: permissions changed on the other.\n"); return 1 }
+            c.line("Removing $shown")
+        }
+        if there && ours.len() > 0 { std.os.unlink_bytes(file) catch { e => fail bgit.fault_io("cannot remove", path, e) }; let up = bgit.worktree.folder_of(path).to_vec(); while up.len() > 0 { std.os.rmdir_bytes(bgit.join(q.dir, up)) catch { _ => break }; up = bgit.worktree.folder_of(up).to_vec() } }
+        let k = q.with([b"--force-remove".to_vec(), path])
+        return update_index(mut k)?
+    }
+    let line = (if ours.len() > 0 { our_mode.clone() } else { their_mode.clone() })
+    line.push(',')
+    line.push_bytes(if ours.len() > 0 { ours.clone() } else { theirs.clone() })
+    line.push(',')
+    line.push_bytes(path)
+    let k = q.with([b"--add".to_vec(), b"--cacheinfo".to_vec(), line])
+    if base.len() == 0 && theirs.len() == 0 { return update_index(mut k)? }
+    if base.len() == 0 && (ours.len() == 0 || ours.eq(theirs)) {
+        if ours.len() > 0 && !our_mode.eq(their_mode) { c.err.push_str("ERROR: File $shown added identically in both branches,\nERROR: but permissions conflict ${t(our_mode)}->${t(their_mode)}.\n"); return 1 }
+        c.line("Adding $shown")
+        if ours.len() == 0 && there { c.err.push_str("ERROR: untracked $shown is overwritten by the merge.\n"); return 1 }
+        let code = update_index(mut k)?
+        if code != 0 { return code }
+        let x = q.with([b"-u".to_vec(), b"-f".to_vec(), b"--".to_vec(), path.clone()])
+        return checkout_index(mut x)?
+    }
+    if ours.len() == 0 || theirs.len() == 0 { c.err.push_str("ERROR: $shown: Not handling case ${t(base)} -> ${t(ours)} -> ${t(theirs)}\n"); return 1 }
+    if our_mode.eq(b"120000") || their_mode.eq(b"120000") { c.err.push_str("ERROR: $shown: Not merging symbolic link changes.\n"); return 1 }
+    if our_mode.eq(b"160000") || their_mode.eq(b"160000") { c.err.push_str("ERROR: $shown: Not merging conflicting submodule changes.\n"); return 1 }
+    c.line(if base.len() == 0 { "Added $shown in both, but differently." } else { "Auto-merging $shown" })
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(q, mut f)?
+    let old: Vec<u8> = if base.len() == 0 { [] } else { b.s.read(f, bgit.parse_id(base, 0)?, bgit.BLOB)? }
+    let one = b.s.read(f, bgit.parse_id(ours, 0)?, bgit.BLOB)?
+    let two = b.s.read(f, bgit.parse_id(theirs, 0)?, bgit.BLOB)?
+    let out: Vec<u8> = []
+    let bad = false
+    if bgit.diff.is_binary(old) || bgit.diff.is_binary(one) || bgit.diff.is_binary(two) { out = one; bad = true; c.err.push_str("error: Cannot merge binary files: $shown\n") } else {
+        let m = bgit.merge.FileMerger.new(.Myers)
+        bad = m.merge(old, one, two, bgit.merge.FileOptions { names: [b"ours".to_vec(), b"base".to_vec(), b"theirs".to_vec()], style: bgit.merge.style_of(b.p.cfg)? }, mut out)? > 0
+    }
+    // Through our side in the worktree, for its mode and folder.
+    let x = q.with([b"-f".to_vec(), b"--stage=2".to_vec(), b"--".to_vec(), path.clone()])
+    if checkout_index(mut x)? != 0 { return 1 }
+    let rules = bgit.worktree.Rules.open(b.t.opt, b.t.w.common, q.dir)
+    let ix = bgit.write.read_index(b.p.repo.git_dir, 2)?
+    let how = rules.of(ix, path, mut b.s.odb, f, mut b.s.cache)?
+    let conv = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    let r = try conv.to_worktree(how, path, move out, bgit.attr.Origin {})
+    bgit.attr.Converter.close(move conv)
+    let text = r?
+    let fd = std.os.open_bytes(file, std.os.O_WRONLY | std.os.O_TRUNC, 0) catch { e => fail bgit.fault_io("cannot open", path, e) }
+    let w = try bgit.write_fd(fd, text)
+    std.os.close_quiet(move fd)
+    if w is .Err(e) { fail bgit.fault_io("cannot write", path, e) }
+    if !our_mode.eq(their_mode) { c.err.push_str("ERROR: permissions conflict: ${t(c.args[4])}->${t(our_mode)},${t(their_mode)} in $shown\n"); bad = true }
+    if bad || base.len() == 0 { c.err.push_str("ERROR: content conflict in $shown\n"); return 1 }
+    let y = q.with([b"--".to_vec(), path])
+    update_index(mut y)?
+}

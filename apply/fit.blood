@@ -1,0 +1,204 @@
+/// Putting the hunks of a patch into a text.
+namespace bgit.apply
+
+pub struct Fit {
+    /// Lines of context that must agree; fewer only if the hunk fits nowhere with all of them.
+    pub context: u64 = std.u64.MAX
+    /// The patch was made without context, so its lack says nothing about the ends of the file.
+    pub zero: bool = false
+    pub overlap: bool = false, pub no_add: bool = false
+    /// The patch comes from a program that is wrong about the line feed at the end of a file.
+    pub odd_end: bool = false
+    /// Errors in white space are mended in added lines, and don't keep a hunk from fitting. `loose`: any amount of white space is as good as
+    /// another.
+    pub mend: bool = false, pub loose: bool = false
+    /// Tell where a hunk went and what was looked for.
+    pub chatty: bool = false, pub reverse: bool = false
+}
+/// `lost` are the hunks that fit nowhere. `ends`: rows of the patch where blank lines at the end of the file begin.
+pub struct Fitted { pub text: Vec<u8>, pub lost: Vec<u64>, pub mended: u64, pub ends: Vec<u64> }
+
+/// A line of the text as it is now; `of` says where it stands: 0 the text, 1 the patch, 2 what was mended. `fresh`: a hunk has put it there.
+@derive(Copy)
+struct Row { of: u8, from: u64, to: u64, hash: u64, fresh: bool }
+/// A line that a hunk wants to find or to leave: `kept` is context.
+@derive(Copy)
+priv struct Want { row: Row, kept: bool }
+priv fn hash_of(d: [u8]) -> u64 { let h: u64 = 14695981039346656037; for c in d { h = std.u64.wrapping_mul(h ^ c.to_u64(), 1099511628211) }; h }
+
+struct Sheet { text: [u8], d: [u8], made: Vec<u8>, img: Vec<Row>, rule: bgit.diff.Spaces, o: Fit, mended: u64, ends: Vec<u64> }
+priv fn Sheet.bytes(s: Sheet, r: Row) -> [u8] { if r.of == 0 { s.text[r.from..r.to] } else if r.of == 1 { s.d[r.from..r.to] } else { s.made[r.from..r.to] } }
+
+/// Puts all hunks into `text`. Without `all` it stops at the first that fits nowhere. `notes` gets git's remarks.
+pub fn fit(text: [u8], d: [u8], p: Patch, o: Fit, name: str, all: bool, mut notes: Vec<str>) -> Fitted {
+    let s = Sheet { text, d, made: [], img: [], rule: p.spaces, o: o.clone(), mended: 0, ends: [] }
+    let at: u64 = 0
+    while at < text.len() { let e = line_end(text, at); s.img.push(Row { of: 0, from: at, to: e, hash: hash_of(text[at..e]), fresh: false }); at = e }
+    let lost: Vec<u64> = []
+    for i in 0..p.hunks.len() {
+        if s.hunk(p.hunks[i], i + 1, false, mut notes) { continue }
+        if o.odd_end { if s.hunk(p.hunks[i], i + 1, true, mut notes) { continue } }
+        if o.chatty {
+            let v = std.bytes.of_str("error: while searching for:\n")
+            for l in p.hunks[i].lines { if l.kind != '+' { v.push_bytes(d[l.from..l.to]) } }
+            notes.push(bgit.text(v))
+        }
+        notes.push("error: patch failed: $name:${p.hunks[i].old_at}")
+        lost.push(i)
+        if !all { break }
+    }
+    let out: Vec<u8> = []
+    for r in s.img { out.push_bytes(s.bytes(r)) }
+    Fitted { text: out, lost, mended: s.mended, ends: s.ends.clone() }
+}
+
+/// What a hunk needs of a place. `first` and `last`: the place must be at the beginning or the end of the text.
+@derive(Copy)
+priv struct Where { at: u64, first: bool, last: bool }
+
+/// Puts one hunk where it fits; false if that is nowhere. `cut`: its last line has a line feed that it should not have.
+priv fn Sheet.hunk(mut s: Sheet, h: Hunk, nr: u64, cut: bool, mut notes: Vec<str>) -> bool {
+    let old: Vec<Want> = []
+    let new: Vec<Want> = []
+    let mended: u64 = 0
+    // New blank lines that nothing but blank ones follow, and the row of the first.
+    let blanks: u64 = 0
+    let blank_at: u64 = 0
+    for l in h.lines {
+        let x = Row { of: 1, from: l.from, to: l.to, hash: hash_of(s.d[l.from..l.to]), fresh: true }
+        if l.kind != '+' { old.push(Want { row: x, kept: l.kind == ' ' }) }
+        if l.kind == ' ' { new.push(Want { row: x, kept: true }); if !is_blank(s.d[l.from..l.to]) { blanks = 0 }; continue }
+        if l.kind == '-' || s.o.no_add { continue }
+        if is_blank(s.d[l.from..l.to]) { if blanks == 0 { blank_at = l.row }; blanks += 1 } else { blanks = 0 }
+        if s.o.mend {
+            let from = s.made.len()
+            let v = std.mem.take(mut s.made)
+            if mend(mut v, s.d[l.from..l.to], s.rule) { mended += 1 }
+            s.made = move v
+            x = Row { of: 2, from, to: s.made.len(), hash: hash_of(s.made[from..s.made.len()]), fresh: true }
+        }
+        new.push(Want { row: x, kept: false })
+    }
+    if cut { s.cut(mut old); s.cut(mut new) }
+    let limit = s.o.context
+    let lead = h.lead
+    let trail = h.trail
+    let w = Where { at: if h.new_at > 0 { h.new_at - 1 } else { 0 }, first: h.old_at <= 1 && !s.o.zero && !(s.o.overlap && trail == 0), last: trail == 0 && !s.o.zero }
+    // Lines of context that are given up at either end.
+    let a: u64 = 0
+    let b: u64 = 0
+    let at: u64 = 0
+    loop {
+        if s.find(old.view_of()[a..old.len() - b], w) is .Some(k) { at = k; break }
+        if lead <= limit && trail <= limit { return false }
+        if w.first || w.last { w.first = false; w.last = false; continue }
+        let front = lead >= trail
+        if trail >= lead { trail -= 1; b += 1 }
+        if front { lead -= 1; a += 1; if w.at > 0 { w.at -= 1 } }
+    }
+    if s.o.chatty && at != w.at {
+        let off = at.to_i64() - w.at.to_i64()
+        if s.o.reverse { off = 0 - off }
+        notes.push("Hunk #$nr succeeded at ${at + 1} (offset $off line${if off == 1 { "" } else { "s" }}).")
+    }
+    if a + b > 0 { notes.push("Context reduced to ($lead/$trail) to apply fragment at ${at + 1}") }
+    let n = old.len() - a - b
+    let count = s.img.len()
+    let rows: Vec<Row> = []
+    // Context stays as the text has it, where it has it.
+    let k = at
+    let i = a
+    for x in new.view_of()[a..new.len() - b] {
+        if x.kept {
+            while i < old.len() && !old[i].kept { i += 1; k += 1 }
+            let y = if k < count { s.img[k] } else { x.row }
+            y.fresh = true
+            rows.push(y)
+            i += 1
+            k += 1
+        } else { rows.push(x.row) }
+    }
+    if blanks > 0 && s.rule.at_eof && b == 0 && at + n >= count {
+        s.ends.push(blank_at)
+        if s.o.mend { rows.truncate(rows.len() - blanks) }
+    }
+    s.mended += mended
+    if rows.len() == n && at + n <= count { for i in 0..n { s.img[at + i] = rows[i] }; return true }
+    let after = if at + n < count { s.img.slice(at + n, count) } else { [] }
+    s.img.truncate(at)
+    s.img.append_copy(rows)
+    s.img.append_copy(after)
+    true
+}
+/// Takes the line feed from the last line.
+priv fn Sheet.cut(s: Sheet, mut v: Vec<Want>) {
+    if v.len() == 0 { return }
+    let k = v.len() - 1
+    let x = v[k].row
+    if x.to > x.from && s.bytes(x)[x.to - x.from - 1] == '\n' { x.to -= 1; x.hash = hash_of(s.bytes(x)); v[k].row = x }
+}
+
+/// The nearest place where lines `want` stand, of two that are as near the later one.
+priv fn Sheet.find(s: Sheet, want: [Want], w: Where) -> Option<u64> {
+    let count = s.img.len()
+    let start = std.num.min<u64>(if w.first { 0 } else if w.last { if count > want.len() { count - want.len() } else { 0 } } else { w.at }, count)
+    for off in 0..std.num.max<u64>(start, count - start) + 1 {
+        if start + off <= count { if s.stands(want, start + off, w) { return .Some(start + off) } }
+        if off > 0 && off <= start { if s.stands(want, start - off, w) { return .Some(start - off) } }
+    }
+    .None
+}
+priv fn Sheet.stands(s: Sheet, want: [Want], at: u64, w: Where) -> bool {
+    if w.first && at > 0 { return false }
+    let count = s.img.len()
+    if w.last && at + want.len() < count { return false }
+    if at + want.len() > count && !(s.o.mend && s.rule.at_eof && at < count) { return false }
+    for i in 0..want.len() {
+        let y = want[i]
+        // The text may have fewer blank lines at its end than there were.
+        if at + i >= count { if !y.kept || !is_blank(s.bytes(y.row)) { return false }; continue }
+        let x = s.img[at + i]
+        if x.fresh && !s.o.overlap { return false }
+        if x.hash == y.row.hash { if s.bytes(x).eq(s.bytes(y.row)) { continue } }
+        if !s.agree(s.bytes(x), s.bytes(y.row)) { return false }
+    }
+    true
+}
+/// Whether lines that differ are as good as equal.
+priv fn Sheet.agree(s: Sheet, a: [u8], b: [u8]) -> bool {
+    if s.o.loose { if loosely_same(a, b) { return true } }
+    if !s.o.mend { return false }
+    // Mending changes the two ends of a line only.
+    if !std.bytes.eq(core(a), core(b)) { return false }
+    let v: Vec<u8> = []
+    let w: Vec<u8> = []
+    let _ = mend(mut v, a, s.rule)
+    let _ = mend(mut w, b, s.rule)
+    v.eq(w)
+}
+
+/// The new content of a binary file. `have` is what the repository has under the new id, if it has it.
+pub fn fit_binary(old: [u8], p: Patch, name: str, have: Option<Vec<u8>>) -> Vec<u8> fails { bgit.Fault } {
+    let zero = "0000000000000000000000000000000000000000"
+    if p.old_id.len() != 40 || p.new_id.len() != 40 { fail bgit.fault("cannot apply binary patch to '$name' without full index line") }
+    if p.old_name.is_some() {
+        let id = bgit.hex(bgit.object_id(bgit.BLOB, old)?)
+        if !std.bytes.of_str(id).eq(p.old_id) { fail bgit.fault("the patch applies to '$name' ($id), which does not match the current contents.") }
+    } else if old.len() > 0 { fail bgit.fault("the patch applies to an empty '$name' but it is not empty") }
+    let to = bgit.text(p.new_id)
+    if to == zero { return [] }
+    if have is .Some(d) { return d.clone() }
+    let .Some(b) = p.forward else { fail bgit.fault(if p.backward.is_some() { "cannot reverse-apply a binary patch without the reverse hunk to '$name'\nbinary patch does not apply to '$name'" } else { "missing binary patch data for '$name'\nbinary patch does not apply to '$name'" }) }
+    let d: Vec<u8> = []
+    if !b.delta { d = b.data.clone() } else {
+        let bad = bgit.fault("binary patch does not apply to '$name'")
+        let (n, k) = bgit.delta_size(b.data, 0) catch { _ => fail bad }
+        let (m, e) = bgit.delta_size(b.data, k) catch { _ => fail bad }
+        if n != old.len() || m > 0x80000000 { fail bad }
+        d = Vec.filled<u8>(m, 0)
+        bgit.delta_apply(old, mut d.items.slice_mut(0, m), b.data, e) catch { _ => fail bad }
+    }
+    let id = bgit.hex(bgit.object_id(bgit.BLOB, d)?)
+    if id != to { fail bgit.fault("binary patch to '$name' creates incorrect result (expecting $to, got $id)") }
+    d
+}

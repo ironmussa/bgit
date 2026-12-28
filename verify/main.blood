@@ -1,0 +1,351 @@
+/// `gix free pack verify`: pack and index checksums, then CRC-32, SHA-1 and collision checks of every object.
+namespace bgit.verify
+
+@derive(Copy, Eq, Show)
+pub enum VerifyError { BadIndex, BadPack, BadEntry { at: u64 }, Crc { at: u64 }, Hash { at: u64 }, Collision, PackChecksum, IndexChecksum, Unreachable }
+
+const NONE: u32 = 0xffffffff
+const PRE: u64 = 32
+const STREAM: u64 = 0xffffffffffffffff
+
+/// One pack entry, in pack order.
+@derive(Copy)
+pub struct Entry { off: u64, data: u64, size: u64, pos: u32, child: u32, next: u32, kind: u8 }
+
+pub struct Meta { es: Vec<Entry>, roots: Vec<u32>, n: u64, end: u64 }
+
+@derive(Copy, Eq, Ord)
+priv struct Key { off: u64, pos: u32 }
+
+/// Entry number at pack offset `off`, by interpolation-free binary search.
+priv fn at_offset(ks: [Key], off: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = ks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ks[mid].off < off { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ks.len() && ks[lo].off == off { .Some(lo) } else { .None }
+}
+
+priv fn find_id(idx: [u8], n: u64, id: [u8]) -> Option<u64> {
+    let hi32 = bgit.be32(id, 0)
+    let b = hi32 >> 24
+    let lo = if b == 0 { 0 } else { bgit.be32(idx, 8 + (b - 1) * 4) }
+    let hi = std.num.min<u64>(bgit.be32(idx, 8 + b * 4), n)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let p = 1032 + mid * 20
+        match std.bytes.cmp(idx[p..p + 20], id) { .Less => { lo = mid + 1 }, .Equal => return .Some(mid), .Greater => { hi = mid } }
+    }
+    .None
+}
+
+pub fn prepare(pack: [u8], idx: [u8]) -> Meta fails { VerifyError } {
+    if idx.len() < 1072 || bgit.be32(idx, 0) != 0xff744f63 || bgit.be32(idx, 4) != 2 { fail .BadIndex }
+    let n = bgit.be32(idx, 8 + 255 * 4)
+    for i in 1..256 { if bgit.be32(idx, 8 + i * 4) < bgit.be32(idx, 4 + i * 4) { fail .BadIndex } }
+    if n >= 0xffffffff || idx.len() < 1032 + n * 28 + 40 { fail .BadIndex }
+    if pack.len() < 32 || bgit.be32(pack, 0) != 0x5041434b || bgit.be32(pack, 8) != n { fail .BadPack }
+    let end = pack.len() - 20
+    let offs = 1032 + n * 24
+    let ks: Vec<Key> = Vec.with_capacity<Key>(n)
+    for i in 0..n {
+        let o = bgit.be32(idx, offs + i * 4)
+        if o & 0x80000000 != 0 {
+            let b = 1032 + n * 28 + (o & 0x7fffffff) * 8
+            if b + 48 > idx.len() { fail .BadIndex }
+            o = (bgit.be32(idx, b) << 32) | bgit.be32(idx, b + 4)
+        }
+        ks.push(Key { off: o, pos: i.to_u32() })
+    }
+    ks.sort_unstable()
+    let es: Vec<Entry> = Vec.with_capacity<Entry>(n)
+    let bases: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        let off = ks[i].off
+        let stop = if i + 1 < n { ks[i + 1].off } else { end }
+        if off < 12 || stop > end || stop <= off { fail .BadEntry { at: off } }
+        let at = off
+        let c = pack[at]
+        at += 1
+        let kind = (c >> 4) & 7
+        let size = (c & 15).to_u64()
+        let sh: u64 = 4
+        while c & 0x80 != 0 {
+            if sh > 56 || at >= stop { fail .BadEntry { at: off } }
+            c = pack[at]
+            at += 1
+            size |= (c & 0x7f).to_u64() << sh
+            sh += 7
+        }
+        let base = NONE
+        if kind == 6 {
+            if at >= stop { fail .BadEntry { at: off } }
+            c = pack[at]
+            at += 1
+            let v = (c & 0x7f).to_u64()
+            while c & 0x80 != 0 {
+                if at >= stop || v > 0xffffffffffff { fail .BadEntry { at: off } }
+                c = pack[at]
+                at += 1
+                v = ((v + 1) << 7) | (c & 0x7f).to_u64()
+            }
+            if v == 0 || v > off { fail .BadEntry { at: off } }
+            let .Some(b) = at_offset(ks[0..i], off - v) else { fail .BadEntry { at: off } }
+            base = b.to_u32()
+        } else if kind == 7 {
+            if at + 20 > stop { fail .BadEntry { at: off } }
+            let .Some(p) = find_id(idx, n, pack[at..at + 20]) else { fail .BadEntry { at: off } }
+            let o = bgit.be32(idx, offs + p * 4)
+            if o & 0x80000000 != 0 { let b = 1032 + n * 28 + (o & 0x7fffffff) * 8; o = (bgit.be32(idx, b) << 32) | bgit.be32(idx, b + 4) }
+            let .Some(b) = at_offset(ks, o) else { fail .BadEntry { at: off } }
+            base = b.to_u32()
+            at += 20
+        } else if kind == 0 || kind == 5 {
+            fail .BadEntry { at: off }
+        }
+        if size > 0x7fffffff { fail .BadEntry { at: off } }
+        es.push(Entry { off, data: at, size, pos: ks[i].pos, child: NONE, next: NONE, kind })
+        bases.push(base)
+    }
+    let roots: Vec<u32> = []
+    let i = n
+    while i > 0 {
+        i -= 1
+        if bases[i] == NONE { roots.push(i.to_u32()) } else {
+            let b = bases[i].to_u64()
+            es[i].next = es[b].child
+            es[b].child = i.to_u32()
+        }
+    }
+    Meta { es, roots, n, end }
+}
+
+/// Eight messages in flight. Lane 7 first carries the pack and index checksums when `stage < 4`.
+pub struct Lanes {
+    st: [u32; 40]
+    bufs: Vec<Vec<u8>>
+    at: [u64; 8]
+    left: [u64; 8]
+    tags: [u64; 8]
+    stage: u64
+    pool: Vec<Vec<u8>>
+    q: bgit.Queue
+    done: u64
+}
+
+const IV: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+
+priv fn reset(mut l: Lanes, i: u64) { for w in 0..5 { l.st[w * 8 + i] = IV[w] } }
+
+/// Appends SHA-1 padding for a message of `total` bytes whose tail is `v[from..]`.
+priv fn pad(mut v: Vec<u8>, from: u64, total: u64) {
+    v.push(0x80)
+    while (v.len() - from) % 64 != 56 { v.push(0) }
+    v.push_u64_be(total * 8)
+}
+
+/// Loads the next piece of the checksum streams into lane 7.
+priv fn stream(mut l: Lanes, pack: [u8], idx: [u8]) {
+    let whole = if l.stage < 2 { pack[0..pack.len() - 20] } else { idx[0..idx.len() - 20] }
+    let body = whole.len() & ~63u64
+    l.at[7] = 0
+    l.tags[7] = STREAM
+    if l.stage & 1 == 0 {
+        reset(mut l, 7)
+        l.left[7] = body / 64
+        if body == 0 { l.stage += 1; stream(mut l, pack, idx) }
+    } else {
+        let v: Vec<u8> = whole[body..whole.len()].to_vec()
+        pad(mut v, 0, whole.len())
+        l.left[7] = v.len() / 64
+        l.bufs[7] = move v
+    }
+}
+
+pub fn Lanes.new(streams: bool, pack: [u8], idx: [u8]) -> Lanes {
+    let bufs: Vec<Vec<u8>> = []
+    for _ in 0..8 { bufs.push([]) }
+    let l = Lanes { st: [0; 40], bufs, at: [0; 8], left: [0; 8], tags: [0; 8], stage: if streams { 0 } else { 4 }, pool: [], q: bgit.Queue.new(), done: 0 }
+    if streams { stream(mut l, pack, idx) }
+    l
+}
+
+priv fn digest_is(l: Lanes, i: u64, want: [u8]) -> bool {
+    let bad: u32 = 0
+    for w in 0..5 { bad |= l.st[w * 8 + i] ^ std.bytes.load_u32_le(want, w * 4).swap_bytes() }
+    bad == 0
+}
+
+/// Advances every busy lane by the shortest remaining run, and retires what ends.
+priv fn step(mut l: Lanes, pack: [u8], idx: [u8], es: [Entry]) fails { VerifyError } {
+    let k: u64 = std.u64.MAX
+    let some: u64 = 0
+    for i in 0..8 { if l.left[i] > 0 && l.left[i] < k { k = l.left[i]; some = i } }
+    let n = k * 64
+    // An idle lane repeats a busy one; its result is ignored.
+    let s: [u64; 8] = [some; 8]
+    for i in 0..8 { if l.left[i] > 0 { s[i] = i } }
+    let v7: [u8] = if l.stage == 0 { pack } else if l.stage == 2 { idx } else { l.bufs[7] }
+    let f: [u64; 8] = [0; 8]
+    for i in 0..8 { f[i] = l.at[s[i]] }
+    let m0: [u8] = if s[0] == 7 { v7 } else { l.bufs[s[0]] }
+    let m1: [u8] = if s[1] == 7 { v7 } else { l.bufs[s[1]] }
+    let m2: [u8] = if s[2] == 7 { v7 } else { l.bufs[s[2]] }
+    let m3: [u8] = if s[3] == 7 { v7 } else { l.bufs[s[3]] }
+    let m4: [u8] = if s[4] == 7 { v7 } else { l.bufs[s[4]] }
+    let m5: [u8] = if s[5] == 7 { v7 } else { l.bufs[s[5]] }
+    let m6: [u8] = if s[6] == 7 { v7 } else { l.bufs[s[6]] }
+    let m7: [u8] = if s[7] == 7 { v7 } else { l.bufs[s[7]] }
+    bgit.compress8(mut l.st, m0[f[0]..f[0] + n], m1[f[1]..f[1] + n], m2[f[2]..f[2] + n], m3[f[3]..f[3] + n], m4[f[4]..f[4] + n], m5[f[5]..f[5] + n], m6[f[6]..f[6] + n], m7[f[7]..f[7] + n], k, l.tags, mut l.q)
+    if l.q.hits.len() > 0 { fail .Collision }
+    for i in 0..8 {
+        if l.left[i] == 0 { continue }
+        l.at[i] += n
+        l.left[i] -= k
+        if l.left[i] > 0 { continue }
+        if i == 7 && l.stage < 4 {
+            if l.stage == 1 && !digest_is(l, 7, pack[pack.len() - 20..pack.len()]) { fail .PackChecksum }
+            if l.stage == 3 && !digest_is(l, 7, idx[idx.len() - 20..idx.len()]) { fail .IndexChecksum }
+            l.stage += 1
+            if l.stage < 4 { stream(mut l, pack, idx) }
+            continue
+        }
+        let e = es[l.tags[i]]
+        let p = 1032 + e.pos.to_u64() * 20
+        if !digest_is(l, i, idx[p..p + 20]) { fail .Hash { at: e.off } }
+        l.done += 1
+        l.pool.push(std.mem.take(mut l.bufs[i]))
+    }
+}
+
+/// Frames the object in `buf[32..32 + size]` as a Git message and gives it a lane.
+priv fn submit(mut l: Lanes, move buf: Vec<u8>, size: u64, kind: u8, tag: u64, pack: [u8], idx: [u8], es: [Entry]) fails { VerifyError } {
+    let at = PRE - 1
+    buf[at] = 0
+    let v = size
+    loop {
+        at -= 1
+        buf[at] = '0' + (v % 10).to_u8()
+        v /= 10
+        if v == 0 { break }
+    }
+    let name: [u8] = if kind == 1 { b"commit " } else if kind == 2 { b"tree " } else if kind == 3 { b"blob " } else { b"tag " }
+    at -= name.len()
+    for i in 0..name.len() { buf[at + i] = name[i] }
+    let total = PRE - at + size
+    let blocks = (total + 72) / 64
+    // Padding is written in place: the buffer always has 72 bytes of room.
+    let e = PRE + size
+    let last = at + blocks * 64
+    buf[e] = 0x80
+    for i in e + 1..last - 8 { buf[i] = 0 }
+    std.bytes.store_u64_le_slice(mut buf, last - 8, (total * 8).swap_bytes())
+    let i: u64 = 0
+    while l.left[i] > 0 { i += 1 }
+    reset(mut l, i)
+    l.at[i] = at
+    l.left[i] = blocks
+    l.tags[i] = tag
+    l.bufs[i] = move buf
+    // A checksum stream may refill its own lane, so step until one is really free.
+    loop {
+        for j in 0..8 { if l.left[j] == 0 { return } }
+        step(mut l, pack, idx, es)?
+    }
+}
+
+struct Frame { buf: Vec<u8>, size: u64, next: u32, tag: u32 }
+
+/// Verifies whole delta trees, taking roots from the shared counter.
+pub fn worker(pack: [u8], idx: [u8], m: Meta, turn: std.sync.Atomic<u64>, first: bool) -> u64 fails { VerifyError } {
+    let es: [Entry] = m.es
+    let l = Lanes.new(first, pack, idx)
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let delta: Vec<u8> = []
+    let stack: Vec<Frame> = []
+    let nr = m.roots.len()
+    loop {
+        let from = turn.fetch_add(64, std.sync.Ordering.Relaxed)
+        if from >= nr { break }
+        for r in from..std.num.min<u64>(from + 64, nr) {
+            // Roots were collected from the end of the pack; go forward through it.
+            let root = m.roots[nr - 1 - r]
+            let e = es[root.to_u64()]
+            let kind = e.kind
+            let buf = l.pool.pop() ?? []
+            buf.clear()
+            buf.reserve_u8(PRE + e.size + 400)
+            buf.resize_u8(PRE, 0)
+            inflate_entry(pack, idx, m, root.to_u64(), mut scratch, mut buf)?
+            buf.resize_u8(PRE + e.size + 72, 0)
+            if e.child == NONE { submit(mut l, move buf, e.size, kind, root.to_u64(), pack, idx, es)?; continue }
+            stack.push(Frame { buf, size: e.size, next: e.child, tag: root })
+            while stack.len() > 0 {
+                let top = stack.len() - 1
+                let ci = stack[top].next
+                if ci == NONE {
+                    let f = stack.pop() catch { _ => break }
+                    let size = f.size
+                    let tag = f.tag.to_u64()
+                    submit(mut l, move f.buf, size, kind, tag, pack, idx, es)?
+                    continue
+                }
+                let c = es[ci.to_u64()]
+                stack[top].next = c.next
+                delta.clear()
+                delta.reserve_u8(c.size + 400)
+                inflate_entry(pack, idx, m, ci.to_u64(), mut scratch, mut delta)?
+                let (bs, i) = bgit.delta_size(delta, 0) catch { _ => fail .BadEntry { at: c.off } }
+                let (rs, j) = bgit.delta_size(delta, i) catch { _ => fail .BadEntry { at: c.off } }
+                if bs != stack[top].size || rs > 0x7fffffff { fail .BadEntry { at: c.off } }
+                let out = l.pool.pop() ?? []
+                if out.len() < PRE + rs + 72 { out.resize_u8(PRE + rs + 72, 0) }
+                try { bgit.delta_apply(stack[top].buf[PRE..PRE + bs], mut out.items.slice_mut(PRE, PRE + rs), delta, j)? } catch { _ => fail .BadEntry { at: c.off } }
+                if c.child == NONE { submit(mut l, move out, rs, kind, ci.to_u64(), pack, idx, es)? } else { stack.push(Frame { buf: out, size: rs, next: c.child, tag: ci }) }
+            }
+        }
+    }
+    loop {
+        let busy = false
+        for i in 0..8 { if l.left[i] > 0 { busy = true } }
+        if !busy { break }
+        step(mut l, pack, idx, es)?
+    }
+    l.q.finish()
+    if l.q.hits.len() > 0 { fail .Collision }
+    l.done
+}
+
+/// Checks the entry's CRC-32 and appends its inflated bytes to `out`.
+priv fn inflate_entry(pack: [u8], idx: [u8], m: Meta, i: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) fails { VerifyError } {
+    let e = m.es[i]
+    let stop = if i + 1 < m.n { m.es[i + 1].off } else { m.end }
+    if std.hash.crc32(pack[e.off..stop]).to_u64() != bgit.be32(idx, 1032 + m.n * 20 + e.pos.to_u64() * 4) { fail .Crc { at: e.off } }
+    let r = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(pack[e.data..stop], std.compress.deflate.Options { max_out: e.size, max_blocks: std.u64.MAX, size_hint: e.size }, mut scratch, mut out) catch { _ => fail .BadEntry { at: e.off } }
+    if r.written != e.size || r.consumed != stop - e.data { fail .BadEntry { at: e.off } }
+}
+
+/// Checks a pack against its index: every checksum, every object.
+pub fn verify_pack(pack: [u8], idx: [u8], threads: u64) needs { std.tasks.Tasks } fails { VerifyError } {
+    let m = prepare(pack, idx)?
+    let turn = std.sync.Atomic.new(0u64)
+    let done = if threads < 2 { worker(pack, idx, m, turn, true)? } else {
+        let (a, b) = all { worker(pack, idx, m, turn, true)?, worker(pack, idx, m, turn, false)? }
+        a + b
+    }
+    if done != m.n { fail .Unreachable }
+}
+
+/// usage: bverify PACK_WITHOUT_EXTENSION [THREADS: 1 or 2]
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    let a = std.os.args()
+    let im = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${a[0]}.idx"))?
+    defer std.ReadMap.close(move im)?
+    let pm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${a[0]}.pack"))?
+    defer std.ReadMap.close(move pm)?
+    provide { std.tasks.PoolTasks } {
+        try { verify_pack(pm.view_of(), im.view_of(), if a.len() > 1 && a[1] == "2" { 2 } else { 1 })?; 0 } catch { e => { std.sys.Stdio.eprintln("error: $e"); 1 } }
+    }
+}

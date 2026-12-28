@@ -1,0 +1,318 @@
+/// Ways to reach a server, behind one service.
+namespace bgit.net
+
+priv fn no_proxies() -> (Vec<u8>, Vec<u8>, Vec<u8>) { ([], [], []) }
+/// How to connect.
+pub struct Connect {
+    /// What runs ssh, as in GIT_SSH_COMMAND (a shell command line). `None` runs `ssh`.
+    pub ssh_command: Option<Vec<u8>> = .None
+    /// As GIT_SSH_VARIANT: `ssh`, `simple`, `plink`, `putty`, `tortoiseplink` or `auto`.
+    pub ssh_variant: str = "auto"
+    pub upload_pack: str = "git-upload-pack"
+    /// The program at the other end when `push` is set.
+    pub receive_pack: str = "git-receive-pack"
+    /// To give, not to get.
+    pub push: bool = false
+    /// Lets https through to the `http.Tls` layer that the program provides. Blood's own TLS is unaudited.
+    pub unaudited_tls: bool = false
+    /// Why https can't be used although it is allowed.
+    pub tls_fault: str = ""
+    /// Where the settings for http and for credentials come from; `None` uses the defaults and no credential helper.
+    pub config: Option<bgit.config.Config> = .None
+    /// `http_proxy`, `https_proxy` and `no_proxy` of the environment; `http.proxy` in the configuration comes before the first two.
+    pub proxies: (Vec<u8>, Vec<u8>, Vec<u8>) = no_proxies()
+    /// The program that asks for user names and passwords, as GIT_ASKPASS. Nothing is ever asked on the terminal.
+    pub askpass: Option<Vec<u8>> = .None
+    /// How long to wait for the next bytes of a silent server, in milliseconds.
+    pub idle_ms: u64 = 600000
+    /// Ask for protocol version 2.
+    pub v2: bool = true
+}
+
+fn Connect.program(c: Connect) -> str { if c.push { c.receive_pack.clone() } else { c.upload_pack.clone() } }
+/// The name that http knows the program by.
+fn Connect.service(c: Connect) -> str { if c.push { "git-receive-pack" } else { "git-upload-pack" } }
+
+/// Holds linear values, so it must be consumed.
+priv enum Pipe {
+    Idle,
+    Child { c: std.sys.IoChild },
+    Stream { s: http.HttpStream, z: Option<std.compress.gzip.Decoder> },
+    /// The pack of a bundle, from `at` on.
+    Pack { map: std.ReadMap, at: u64, begun: bool },
+}
+
+/// One conversation with a server. Over http every request is a connection of its own (`stateless`).
+pub linear struct Conn { pub stateless: bool, priv pipe: Pipe, priv base: str, priv login: Login, priv how: Connect, priv script: Vec<u8>, priv at: u64, pub sent: Vec<u8>,
+    /// The commits that a bundle builds on.
+    pub needs_: Vec<([u8; 20], Vec<u8>)> }
+
+/// The bytes to and from `git-upload-pack` or `git-receive-pack`.
+pub service Wire {
+    /// Connects; the server's advertisement can be read next.
+    fn open(u: Url, how: Connect) -> Conn from {} fails { bgit.Fault }
+    /// Sends one whole request; its answer can be read next. Where the connection is kept, a request may also come in pieces.
+    fn send(mut c: Conn, body: [u8]) fails { bgit.Fault }
+    /// Appends some bytes, or returns 0 at the end.
+    fn read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 fails { bgit.Fault }
+    /// What the other side had to say outside the protocol, after it hung up.
+    fn complaint(mut c: Conn) -> Vec<u8> from {}
+    fn close(move c: Conn)
+}
+
+/// A server that says `script` whatever it is told, and then hangs up. For tests.
+pub fn Conn.scripted(script: [u8]) -> Conn { Conn { stateless: false, pipe: .Idle, base: "", login: Login.none(), how: Connect {}, script: script.to_vec(), at: 0, sent: [], needs_: [] } }
+
+/// Ends whatever is open. A child gets five seconds to finish by itself.
+priv fn hang_up(move p: Pipe) needs { std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll } {
+    match move p {
+        .Idle => {},
+        .Child { c } => {
+            c.close_stdin()
+            let _ = c.wait_within(5000000000) catch { _ => .None }
+            std.sys.IoChild.abort(move c)
+        },
+        .Stream { s, .. } => http.HttpStream.close(move s),
+        .Pack { map, .. } => { std.ReadMap.close(move map) catch { _ => {} } },
+    }
+}
+
+priv fn put_back(mut c: Conn, move p: Pipe) needs { std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll } { hang_up(std.mem.replace(mut c.pipe, move p)) }
+
+/// Every connection is `Conn.scripted(script)`, read `most` bytes at a time.
+pub layer Wire.Scripted(script: Vec<u8>, most: u64): Wire needs { std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll } {
+    fn open(_u: Url, _how: Connect) -> Conn fails { bgit.Fault } { Conn.scripted(script) }
+    fn send(mut c: Conn, body: [u8]) fails { bgit.Fault } { c.sent.push_bytes(body) }
+    fn read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 fails { bgit.Fault } {
+        let n = std.num.min<u64>(c.script.len() - c.at, most)
+        into.push_bytes(c.script[c.at..c.at + n])
+        c.at += n
+        n
+    }
+    fn complaint(mut _c: Conn) -> Vec<u8> { [] }
+    fn close(move c: Conn) {
+        let Conn { pipe, .. } = move c
+        hang_up(move pipe)
+    }
+}
+
+/// Real servers: a child process for paths and ssh, `http` for http.
+pub layer Wire.Live: Wire needs { std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    fn open(u: Url, how: Connect) -> Conn fails { bgit.Fault } {
+        match u.scheme {
+            .Local | .File => {
+                if is_bundle(u.path) { return open_bundle(u.path, how)? }
+                // A path is never an option.
+                let path = if u.path.len() > 0 && u.path[0] == '-' { bgit.join(b"./", u.path) } else { u.path.clone() }
+                let words = program_words(std.bytes.of_str(how.program()))
+                words.push(path)
+                Conn { stateless: false, pipe: .Child { c: start(words, how.v2, true)? }, base: "", login: Login.none(), how: how.clone(), script: [], at: 0, sent: [], needs_: [] }
+            },
+            .Ssh => {
+                let words = ssh_words(u, how, ssh_kind(u, how)?)?
+                Conn { stateless: false, pipe: .Child { c: start(words, how.v2, false)? }, base: "", login: Login.none(), how: how.clone(), script: [], at: 0, sent: [], needs_: [] }
+            },
+            .Git => fail bgit.fault("unsupported: git:// URLs"),
+            .Http | .Https => {
+                let login = Login.given(u)?
+                let (base, s) = discover(http_base(u)?, how, mut login)?
+                let z = unpacker(s)
+                Conn { stateless: true, pipe: .Stream { s: move s, z }, base, login, how: how.clone(), script: [], at: 0, sent: [], needs_: [] }
+            },
+        }
+    }
+    fn send(mut c: Conn, body: [u8]) fails { bgit.Fault } {
+        if c.stateless {
+            hang_up(std.mem.replace(mut c.pipe, .Idle))
+            let s = post(c.base, body, c.how, mut c.login)?
+            let z = unpacker(s)
+            hang_up(std.mem.replace(mut c.pipe, .Stream { s: move s, z }))
+            return
+        }
+        match std.mem.replace(mut c.pipe, .Idle) {
+            .Child { c: child } => {
+                let r = try child.write_all(body)
+                put_back(mut c, .Child { c: move child })
+                // A server that hung up may have left a reason: reading finds it.
+                if r is .Err(e) { if !(e.kind is .BrokenPipe) { fail bgit.fault("cannot write to the server: ${e.kind}") } }
+            },
+            .Stream { s, z } => put_back(mut c, .Stream { s: move s, z: move z }),
+            // Only a request with a want starts the pack.
+            .Pack { map, at, begun } => put_back(mut c, .Pack { map: move map, at, begun: begun || bgit.starts(body, 4, b"want ") }),
+            .Idle => {},
+        }
+    }
+    fn read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 fails { bgit.Fault } {
+        match std.mem.replace(mut c.pipe, .Idle) {
+            .Idle => 0,
+            .Pack { map, at, begun } => {
+                // First the refs, then an answer to the request in side band 1.
+                let n: u64 = 0
+                let next = at
+                if c.at < c.script.len() { n = c.script.len() - c.at; into.push_bytes(c.script[c.at..c.script.len()]); c.at = c.script.len() } else if begun {
+                    let d = map.view_of()
+                    n = std.num.min<u64>(d.len() - at, 65515)
+                    let v: Vec<u8> = []
+                    if n == 0 { put_flush(mut v) } else { let l: Vec<u8> = Vec.with_capacity_u8(n + 1); l.push(1); l.push_bytes(d[at..at + n]); let _ = try put(mut v, l) }
+                    into.push_bytes(v)
+                    next = at + n
+                    n = v.len()
+                }
+                put_back(mut c, .Pack { map: move map, at: next, begun })
+                n
+            },
+            .Child { c: child } => {
+                let r = try child.read_stdout_within(mut into, c.how.idle_ms * 1000000)
+                put_back(mut c, .Child { c: move child })
+                match r { .Ok(n) => n, .Err(e) => fail bgit.fault("cannot read from the server: ${e.kind}") }
+            },
+            .Stream { s, z } => {
+                let r = try pull(mut s, mut z, mut into)
+                put_back(mut c, .Stream { s: move s, z: move z })
+                match move r { .Ok(n) => n, .Err(e) => fail e }
+            },
+        }
+    }
+    fn complaint(mut c: Conn) -> Vec<u8> {
+        let out = std.bytes.Bytes.new()
+        match std.mem.replace(mut c.pipe, .Idle) {
+            .Child { c: child } => {
+                for _ in 0..64 { if (child.read_stderr_within(mut out, 1000000000) catch { _ => 0 }) == 0 { break } }
+                put_back(mut c, .Child { c: move child })
+            },
+            .Stream { s, z } => put_back(mut c, .Stream { s: move s, z: move z }),
+            .Pack { map, at, begun } => put_back(mut c, .Pack { map: move map, at, begun }),
+            .Idle => {},
+        }
+        let v = std.bytes.Bytes.into_vec(move out)
+        while v.len() > 0 && v[v.len() - 1] <= ' ' { v.truncate(v.len() - 1) }
+        v
+    }
+    fn close(move c: Conn) {
+        let Conn { pipe, .. } = move c
+        hang_up(move pipe)
+    }
+}
+
+/// A bundle talks like a server of version 0 that has only one answer.
+priv fn open_bundle(path: [u8], how: Connect) -> Conn needs { std.os.Libc } fails { bgit.Fault } {
+    if how.push { fail bgit.fault("cannot push to the bundle ${quoted(path)}") }
+    let b = Bundle.read(path)?
+    let map = std.os.mmap_ro_bytes(path) catch { e => fail bgit.fault_io("could not open", path, e) }
+    let v: Vec<u8> = []
+    let r = try {
+        let caps = b"\0side-band-64k ofs-delta include-tag".to_vec()
+        if b.refs.len() == 0 { let l = std.bytes.of_str("${bgit.hex([0u8; 20])} capabilities^{}"); l.push_bytes(caps); put(mut v, l)? }
+        // Git lists them from the last to the first.
+        b.refs.reverse()
+        for i in 0..b.refs.len() {
+            let l = std.bytes.of_str("${bgit.hex(b.refs[i].0)} ")
+            l.push_bytes(b.refs[i].1)
+            if i == 0 { l.push_bytes(caps) }
+            put(mut v, l)?
+        }
+        put_flush(mut v)
+        put_str(mut v, "NAK\n")?
+    }
+    if r is .Err(e) { std.ReadMap.close(move map) catch { _ => {} }; fail e.clone() }
+    Conn { stateless: false, pipe: .Pack { map: move map, at: b.at, begun: false }, base: "", login: Login.none(), how: how.clone(), script: v, at: 0, sent: [], needs_: b.needs.clone() }
+}
+
+/// Variables that tie git to one repository; git takes them out for the other side too.
+const LOCAL_ENV: [str; 15] = ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]
+
+/// Runs `words` through `env`, which sets the protocol version. std passes text only, so words that aren't UTF-8 go through
+/// a shell that rebuilds them from octal numbers.
+priv fn start(words: Vec<Vec<u8>>, v2: bool, own_group: bool) -> std.sys.IoChild needs { std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command("env")
+    for v in LOCAL_ENV { cmd.args.push("-u"); cmd.args.push(v.clone()) }
+    if v2 { cmd.args.push("GIT_PROTOCOL=version=2") } else { cmd.args.push("-u"); cmd.args.push("GIT_PROTOCOL") }
+    let plain = true
+    for w in words { if !std.bytes.is_valid_utf8(w) { plain = false } }
+    if plain { for w in words { cmd.args.push(bgit.text(w)) } } else {
+        let s = "set --;"
+        for w in words {
+            s.push(" w=$$(printf '")
+            for b in w { s.push("\\${(b >> 6)}${((b >> 3) & 7)}${(b & 7)}") }
+            s.push("x'); set -- \"$$@\" \"$${w%x}\";")
+        }
+        s.push(" exec \"$$@\"")
+        cmd.args.push("sh")
+        cmd.args.push("-c")
+        cmd.args.push(s)
+    }
+    let o = std.sys.SpawnOptions.piped()
+    // ssh may have to ask for a password on the terminal, which only the group in front may do.
+    o.own_group = own_group
+    std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run ${quoted(words[0])}: ${e.kind}") }
+}
+
+priv fn base_name(p: [u8]) -> [u8] from { p } {
+    let k = p.len()
+    while k > 0 && p[k - 1] != '/' { k -= 1 }
+    p[k..p.len()]
+}
+/// A program that the user named, which may be a line for the shell, as git takes it.
+priv fn program_words(move line: Vec<u8>) -> Vec<Vec<u8>> {
+    let plain = true
+    for c in line { for x in b"|&;<>()$`\\\"' \t\n*?[#~=%" { if c == x { plain = false } } }
+    if plain { return [line] }
+    let l = line.clone()
+    l.push_bytes(b" \"$@\"")
+    [b"sh".to_vec(), b"-c".to_vec(), l, line]
+}
+priv fn ssh_program(how: Connect) -> Vec<Vec<u8>> {
+    if how.ssh_command is .Some(c) {
+        // As git's run-command does for a command that is shell text.
+        let line = c.clone()
+        line.push_bytes(b" \"$@\"")
+        [b"sh".to_vec(), b"-c".to_vec(), line, c.clone()]
+    } else { [b"ssh".to_vec()] }
+}
+/// Which options the ssh program takes: by its name, or by asking it, as git does.
+priv fn ssh_kind(u: Url, how: Connect) -> str needs { std.sys.Process } fails { bgit.Fault } {
+    if how.ssh_variant != "auto" { return how.ssh_variant.clone() }
+    let .Some(c) = how.ssh_command else { return "ssh" }
+    // Refuses strange names before anything runs.
+    let probe = ssh_options(u, "ssh", how)?
+    let line: [u8] = c
+    let a: u64 = 0
+    while a < line.len() && line[a] <= ' ' { a += 1 }
+    let b = a
+    while b < line.len() && line[b] > ' ' { b += 1 }
+    let name = bgit.text(base_name(line[a..b]))
+    for k in ["ssh", "plink", "tortoiseplink"] { if name == k { return k.clone() } }
+    // `-G` prints the configuration and only OpenSSH knows it.
+    let words = ssh_program(how)
+    words.push(b"-G".to_vec())
+    for w in probe { words.push(w.clone()) }
+    let p = start(words, how.v2, false)?
+    p.close_stdin()
+    let end = std.sys.IoChild.wait(move p) catch { _ => .Unknown }
+    if end is .Code { code: 0 } { "ssh" } else { "simple" }
+}
+/// Options and host.
+priv fn ssh_options(u: Url, kind: str, how: Connect) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let w: Vec<Vec<u8>> = []
+    if u.host.len() == 0 { fail bgit.fault("no host in URL ${quoted(u.raw)}") }
+    if u.path.len() == 0 || u.path[0] == '-' { fail bgit.fault("strange pathname '${quoted(u.path)}' blocked") }
+    if u.host[0] == '-' { fail bgit.fault("strange hostname '${quoted(u.host)}' blocked") }
+    if kind == "ssh" && how.v2 { w.push(b"-o".to_vec()); w.push(b"SendEnv=GIT_PROTOCOL".to_vec()) }
+    if kind == "tortoiseplink" { w.push(b"-batch".to_vec()) }
+    if u.port > 0 {
+        if kind == "simple" { fail bgit.fault("ssh variant 'simple' does not support setting a port") }
+        w.push(if kind == "ssh" { b"-p".to_vec() } else { b"-P".to_vec() })
+        w.push(std.bytes.of_str("${u.port}"))
+    }
+    w.push(u.host.clone())
+    w
+}
+priv fn ssh_words(u: Url, how: Connect, kind: str) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let w = ssh_program(how)
+    for x in ssh_options(u, kind, how)? { w.push(x.clone()) }
+    let cmd = std.bytes.of_str(how.program())
+    cmd.push(' ')
+    cmd.push_bytes(shell_quote(u.path))
+    w.push(cmd)
+    w
+}

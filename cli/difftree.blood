@@ -1,0 +1,159 @@
+/// `diff-tree` of commits, and `whatchanged`.
+namespace bgit.cli
+
+/// whatchanged: `log` of the commits that changed something, with what they changed.
+fn whatchanged(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(words_of(c.args), "$TIPS$LIMITS$SHOWS$CHANGES$LOOKS")?
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let b = tips_and_paths(c, p, mut s, f, o)?
+    let h = limits(p, o, b)?
+    h.forget = true
+    let r = printer(p, o, mut s, mut f, colored(p.cfg, o, "color.diff")?, mut h)?
+    // Raw lines unless another form is asked for.
+    if !o.got.any({ g => ["-p", "--raw", "--name-only", "--name-status", "--numstat", "--shortstat", "--summary", "--patch-with-stat", "--patch-with-raw", "--stat", "-s", "-U", "--binary", "-c", "--cc"].any({ y => y == g.0 }) }) { o.got.push(("--raw", [])) }
+    r.changes = changes(p, o, mut s, f, b, false, mut h)?
+    let mute = false
+    for g in o.got { if g.0 == "-s" { mute = true } else if FORM_NAMES.any({ y => y == g.0 }) { mute = false } }
+    if mute {
+        // What changed something counts, without a word about what.
+        let q = Opts { got: [g.clone() for g in o.got if g.0 != "-s"], words: [], order: [], dash: .None }
+        q.got.push(("--raw", []))
+        r.changes = changes(p, q, mut s, f, b, false, mut h)?
+        if r.changes is .Some(x) { let y = x.clone(); y.forms = bgit.history.Forms {}; r.changes = .Some(y) }
+    }
+    if h.words is .Some(m) { let q = m.clone(); if r.look.mapped { q.map = r.look.map.clone() }; if r.notes is .Some(n) { q.notes = n.clone() }; h.words = .Some(q) }
+    r.always = false
+    run(mut c, mut s, f, b, move h, move r, o.has("--no-walk"))?
+}
+
+priv const TREE_ONLY: str = " --stdin --root --no-commit-id -v --always --merge-base -R --exit-code --quiet"
+/// diff-tree [OPTIONS] TREE TREE [PATH...] | diff-tree [--root] [-m | -c | --cc] [-v | --pretty[=FORMAT]] [--no-commit-id] [-s] (COMMIT | --stdin) [PATH...]
+fn diff_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(words_of(c.args), "$TREE_ONLY$SHOWS$CHANGES$LOOKS")?
+    refuse(o, ["-R"])?
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    // Up to two trees or commits stand before the paths.
+    let ids: Vec<[u8; 20]> = []
+    let n: u64 = 0
+    while !o.has("--stdin") && n < (o.dash ?? o.words.len()) && ids.len() < 2 {
+        let r = try s.expand(f, o.words[n])
+        match r {
+            .Ok(v) => { if v.len() == 2 && ids.len() == 0 { ids = [v[1].id, v[0].id] } else if v.len() == 1 { ids.push(v[0].id) } else { fail bad_usage("diff-tree takes one or two trees") } },
+            .Err(e) => { if o.dash.is_some() || ids.len() == 0 || !e.msg.starts_with("unknown revision") { fail bgit.fault(if e.msg.starts_with("unknown revision") { "ambiguous argument '${t(o.words[n])}': unknown revision or path not in the working tree." } else { e.msg.clone() }) }; break },
+        }
+        n += 1
+    }
+    if ids.len() == 0 && !o.has("--stdin") { fail bad_usage("diff-tree needs a tree or a commit") }
+    let paths = o.words[n..o.words.len()].to_vec()
+    if o.dash.is_none() && !o.has("--stdin") { for x in paths { if !path_like(c, x) { fail bgit.fault("${t(x)}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.") } } }
+    let b = Begin { tips: [], lefts: [], paths: paths.clone(), words: [], given: true }
+    let h = bgit.history.Options {}
+    // Without a form for the message, the id alone stands above the differences.
+    let pretty = o.has("--format") || o.has("--oneline")
+    // `-s` takes back the forms before it, and those after it take back `-s`. With `-s` the differences are still looked for.
+    let mute = false
+    let got: Vec<(str, Vec<u8>)> = []
+    for g in o.got {
+        let form = FORM_NAMES.any({ y => y == g.0 })
+        if g.0 == "-s" { mute = true; got.retain { x => !FORM_NAMES.any({ y => y == x.0 }) }; continue }
+        if form && mute && (g.0 == "--name-only" || g.0 == "--name-status") { fail bgit.fault(NOT_TOGETHER) }
+        if form { mute = false }
+        got.push(g.clone())
+    }
+    let look = Opts { got: move got, words: [], order: [], dash: .None }
+    if o.has("-v") && !pretty { look.got.push(("--format", b"medium".to_vec())); pretty = true }
+    if !pretty { look.got.push(("--format", b"tformat:%H".to_vec())) }
+    if !o.has("--abbrev-commit") { look.got.push(("--no-abbrev-commit", [])) }
+    if !o.has("--notes") && !o.has("--show-notes") { look.got.push(("--no-notes", [])) }
+    let shape = forms_of_got(look)
+    if !shape { look.got.push(("--raw", [])) }
+    if !o.has("--abbrev") { look.got.push(("--no-abbrev", [])) }
+    if !["-M", "-C", "--find-copies-harder"].any({ y => o.has(y) }) { look.got.push(("--no-renames", [])) }
+    let r = printer(p, look, mut s, mut f, colored(p.cfg, o, "")?, mut h)?
+    if paths.len() > 0 { h.paths = .Some(p.specs(paths, true)?) }
+    r.changes = changes_by(p, look, mut s, f, b, false, true, mut h)?
+    let lines = !look.has("--name-only") && !look.has("--name-status") && ["-p", "-U", "--stat", "--numstat", "--shortstat", "--summary", "--patch-with-stat", "--patch-with-raw", "--binary"].any({ y => look.has(y) }) || (!look.has("--name-only") && !look.has("--name-status") && dense_of(look))
+    if r.changes is .Some(x) { let y = x.clone(); y.recursive = o.has("-r") || o.has("-t") || lines; if !o.has("--abbrev") && !o.has("--full-index") { y.patcher.o.abbrev = .None }; if mute { y.forms = bgit.history.Forms {} }; r.changes = .Some(y) }
+    r.roots = o.has("--root")
+    r.always = o.has("--always")
+    let (status, silent) = (o.has("--exit-code") || o.has("--quiet"), o.has("--quiet"))
+    let bare = !pretty && o.has("--no-commit-id")
+    let zero = o.has("-z")
+    if ids.len() == 2 {
+        if o.has("--merge-base") { let (x, y) = (s.resolve_commit(f, o.words[0])?, s.resolve_commit(f, o.words[1])?); let m = s.merge_bases(f, x, [y])?; if m.len() == 0 { fail bgit.fault("no merge base found") }; if m.len() > 1 { fail bgit.fault("multiple merge bases found") }; ids[0] = s.id_of(m[0]) }
+        let found = two_trees(mut c, mut s, f, mut r, ids[0], ids[1])?
+        if silent { c.out.clear() }
+        return if found && status { 1 } else { 0 }
+    }
+    let found = false
+    if ids.len() == 1 { found = one_commit(mut c, mut s, f, mut r, ids[0], bare, pretty, zero)?; if silent { c.out.clear() }; return if found && status { 1 } else { 0 } }
+    for l in lines_of(stdin()?, '\n') {
+        let k = l.len()
+        while k > 0 && bgit.write.is_space(l[k - 1]) { k -= 1 }
+        let w = l[0..k]
+        let id: Option<[u8; 20]> = if k >= 40 && (k == 40 || w[40] == ' ') { (try bgit.parse_id(w, 0)).ok() } else { .None }
+        let kind: u8 = if id is .Some(x) { s.kind(f, x) catch { _ => 0 } } else { 0 }
+        if kind == bgit.COMMIT { if id is .Some(x) { if k > 40 { fail unsupported("diff-tree --stdin with parents behind a commit") }; found = one_commit(mut c, mut s, f, mut r, x, bare, pretty, zero)? || found } }
+        else if kind == bgit.TREE && k == 81 {
+            let a = bgit.parse_id(w, 0)?
+            let z = bgit.parse_id(w, 41)?
+            c.out.push_bytes(w)
+            c.out.push_byte('\n')
+            found = two_trees(mut c, mut s, f, mut r, a, z)? || found
+        } else { c.out.push_bytes(l); c.out.push_byte('\n') }
+        if c.out.len() > 1048576 { flush(mut c)? }
+    }
+    if silent { c.out.clear() }
+    if found && status { 1 } else { 0 }
+}
+priv const FORM_NAMES: [str; 12] = ["-p", "--raw", "--name-only", "--name-status", "--numstat", "--shortstat", "--summary", "--patch-with-stat", "--patch-with-raw", "--stat", "-U", "--binary"]
+/// Whether a form of output is asked for.
+priv fn forms_of_got(o: Opts) -> bool { dense_of(o) || FORM_NAMES.any({ y => o.has(y) }) }
+/// Whether `--cc` is asked for, which shows patches; `-c` after it takes it back.
+priv fn dense_of(o: Opts) -> bool {
+    let dense = false
+    for g in o.got { if g.0 == "-c" || g.0 == "--cc" { dense = g.0 == "--cc" } }
+    dense
+}
+
+priv fn two_trees(mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, mut r: bgit.history.Printer, a: [u8; 20], b: [u8; 20]) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let k = std.mem.replace(mut r.changes, .None) ?? bgit.history.Changes.new(bgit.diff.PatchOptions {})
+    let (x, y) = (s.peel(f, a, bgit.TREE)?, s.peel(f, b, bgit.TREE)?)
+    if x.is_none() || y.is_none() { fail bgit.fault("not a tree") }
+    let v = k.between(mut s, f, x, y ?? a)?
+    if v.len() > 0 { k.write(mut s, f, v, 0, mut c.out)? }
+    r.changes = .Some(move k)
+    v.len() > 0
+}
+priv fn one_commit(mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, mut r: bgit.history.Printer, id: [u8; 20], bare: bool, pretty: bool, zero: bool) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let .Some(top) = s.peel(f, id, bgit.COMMIT)? else { fail bgit.fault("object ${bgit.hex(id)} is not a commit") }
+    let n = s.commit(f, top)?
+    let w = bgit.history.History.just(s, [n], bgit.history.Options {})?
+    let _ = w.next(mut s, f)?
+    if pretty { return r.commit(mut c.out, mut s, f, mut w, n, .None)? }
+    // Each head is the id, an empty line and the differences; the empty line has no place here.
+    let out = std.bytes.Bytes.new()
+    r.shown = false
+    let done = r.commit(mut out, mut s, f, mut w, n, .None)?
+    let d = out.view_of()
+    let id_line = std.bytes.of_str("${bgit.hex(top)}\n")
+    let at: u64 = 0
+    while at < d.len() {
+        if bgit.starts(d, at, id_line[0..40]) && at + 40 < d.len() && (d[at + 40] == '\n' || d[at + 40] == 0) && (at == 0 || d[at - 1] == '\n' || d[at - 1] == 0) {
+            if !bare { c.out.push_bytes(id_line[0..40]); c.out.push_byte(if zero { 0 } else { '\n' }) }
+            at += 41
+            while at < d.len() && (d[at] == '\n' || d[at] == 0) { at += 1 }
+            continue
+        }
+        let e = std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+        c.out.push_bytes(d[at..e])
+        at = e
+    }
+    done
+}

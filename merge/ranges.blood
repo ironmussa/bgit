@@ -1,0 +1,264 @@
+/// `git range-diff`: which commits of one series became which of another, and what changed in them.
+namespace bgit.merge
+
+/// A commit of a series: what it says and changes, in the form that is compared. The changes start at `from`.
+struct Patch { id: [u8; 20], text: Vec<u8>, from: u64, size: u64, twin: Option<u64> }
+/// A line of the result: a commit of the first series, one of the second, or one that became another, with the difference between the two as
+/// hunks. Commits come with their number in the series, from 1.
+pub struct Pairing { pub left: Option<(u64, [u8; 20])>, pub right: Option<(u64, [u8; 20])>, pub equal: bool, pub changes: Vec<u8> }
+pub struct RangeOptions {
+    /// How dear it is, in percent, to take a commit as new instead of as a changed one.
+    pub creation: u64 = 60, pub left_only: bool = false, pub right_only: bool = false, pub patch: bool = true
+    pub look: bgit.diff.PatchOptions = bgit.diff.PatchOptions {}
+}
+
+priv fn trimmed(l: [u8]) -> [u8] { let n = l.len(); while n > 0 && bgit.write.is_space(l[n - 1]) { n -= 1 }; l[0..n] }
+/// A name in a patch, perhaps in quotes, up to a tab.
+priv fn name_in(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if d.len() > 0 && d[0] == '"' { if bgit.attr.unquote(d, 0, mut v) is .Some(_) { return v } }
+    d[0..std.bytes.find_byte(d, 0, d.len(), '\t')].to_vec()
+}
+/// The one name in `diff --git NAME NAME`.
+priv fn both_names(d: [u8]) -> Vec<u8> {
+    if d.len() > 0 && d[0] == '"' { return name_in(d) }
+    if d.len() < 3 { return [] }
+    d[0..(d.len() - 1) / 2].to_vec()
+}
+
+/// The number that starts `d`, and what follows it.
+priv fn count_at(d: [u8], at: u64) -> (u64, u64) { let n: u64 = 0; let i = at; while i < d.len() && d[i] >= '0' && d[i] <= '9' && i - at < 18 { n = n * 10 + (d[i] - '0').to_u64(); i += 1 }; (n, i) }
+/// How many old and new lines a hunk has, by its head `@@ -1,2 +3,4 @@`, and where the head ends.
+priv fn hunk_head(l: [u8]) -> Option<(u64, u64, u64)> {
+    let at: u64 = 3
+    let n: [u64; 2] = [1; 2]
+    for k in 0u64..2 {
+        if at >= l.len() || l[at] != (if k == 0 { '-' } else { '+' }) { return .None }
+        let (_, i) = count_at(l, at + 1)
+        at = i
+        if at < l.len() && l[at] == ',' { let (x, j) = count_at(l, at + 1); n[k] = x; at = j }
+        at += 1
+    }
+    if !bgit.starts(l, at, b"@@") { return .None }
+    .Some((n[0], n[1], at + 2))
+}
+
+/// What the head of a file in a patch says.
+priv struct FileHead { old: Vec<u8>, new: Vec<u8>, from_mode: Vec<u8>, to_mode: Vec<u8>, state: str }
+priv fn FileHead.read(mut h: FileHead, l: [u8]) {
+    for w in ["rename from ", "copy from "] { if bgit.starts(l, 0, std.bytes.of_str(w)) { h.old = name_in(l[w.len()..l.len()]) } }
+    for w in ["rename to ", "copy to "] { if bgit.starts(l, 0, std.bytes.of_str(w)) { h.new = name_in(l[w.len()..l.len()]) } }
+    if bgit.starts(l, 0, b"new file mode ") { h.state = " (new)" }
+    if bgit.starts(l, 0, b"deleted file mode ") { h.state = " (deleted)" }
+    if bgit.starts(l, 0, b"old mode ") { h.from_mode = l[9..l.len()].to_vec() }
+    if bgit.starts(l, 0, b"new mode ") { h.to_mode = l[9..l.len()].to_vec() }
+}
+priv fn FileHead.put(h: FileHead, mut out: Vec<u8>) {
+    out.push_bytes(b" ## ")
+    if !std.bytes.eq(h.old, h.new) { out.push_bytes(h.old); out.push_bytes(b" => ") }
+    out.push_bytes(h.new)
+    out.push_bytes(std.bytes.of_str(h.state))
+    if h.from_mode.len() > 0 { out.push_bytes(b" (mode change "); out.push_bytes(h.from_mode); out.push_bytes(b" => "); out.push_bytes(h.to_mode); out.push(')') }
+    out.push_bytes(b" ##\n")
+}
+
+/// Reads what `git log -p` prints. Of the changes, only what does not depend on their place is kept.
+fn read_patches(d: [u8]) -> Vec<Patch> fails { bgit.Fault } {
+    let out: Vec<Patch> = []
+    let at: u64 = 0
+    while at < d.len() {
+        if !bgit.starts(d, at, b"commit ") || at + 47 > d.len() { fail bgit.fault("could not parse the log") }
+        let p = Patch { id: bgit.parse_id(d, at + 7)?, text: [], from: 0, size: 0, twin: .None }
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+        read_message(d, mut at, mut p.text)
+        while bgit.starts(d, at, b"diff --git ") {
+            p.text.push('\n')
+            if p.from == 0 { p.from = p.text.len() }
+            let n = p.text.len()
+            read_file_patch(d, mut at, mut p.text)
+            p.size += lines_in(p.text[n..p.text.len()])
+        }
+        // Without changes the message is what is compared, and the size is 0.
+        if p.from == 0 { out.push(p); while at < d.len() && d[at] == '\n' { at += 1 }; continue }
+        while at < d.len() && d[at] == '\n' { at += 1 }
+        out.push(p)
+    }
+    out
+}
+/// The part of a commit before its changes: author, message and notes.
+priv fn read_message(d: [u8], mut at: u64, mut text: Vec<u8>) {
+    let inside = false
+    while at < d.len() && !bgit.starts(d, at, b"commit ") && !bgit.starts(d, at, b"diff --git ") {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e]
+        at = std.num.min<u64>(e + 1, d.len())
+        if bgit.starts(l, 0, b"Author: ") {
+            text.push_bytes(b" ## Metadata ##\n")
+            text.push_bytes(l)
+            text.push_bytes(b"\n\n ## Commit message ##\n")
+        } else if bgit.starts(l, 0, b"Date: ") { if at < d.len() && d[at] == '\n' { at += 1 }; inside = true } else if !inside { } else if bgit.starts(l, 0, b"Notes") && l[l.len() - 1] == ':' {
+            text.push_bytes(b"\n ## ")
+            text.push_bytes(l[0..l.len() - 1])
+            text.push_bytes(b" ##\n")
+        } else { text.push_bytes(trimmed(l)); text.push('\n') }
+    }
+    // The last empty line is that before the changes or the next commit.
+    if text.len() > 1 && text[text.len() - 1] == '\n' && text[text.len() - 2] == '\n' { text.truncate(text.len() - 1) }
+}
+priv fn read_file_patch(d: [u8], mut at: u64, mut text: Vec<u8>) {
+    let e = std.bytes.find_byte(d, at, d.len(), '\n')
+    let name = both_names(d[at + 11..e])
+    let h = FileHead { old: name.clone(), new: name, from_mode: [], to_mode: [], state: "" }
+    at = std.num.min<u64>(e + 1, d.len())
+    let told = false
+    while at < d.len() && d[at] != '\n' && !bgit.starts(d, at, b"diff --git ") && !bgit.starts(d, at, b"commit ") {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..end]
+        at = std.num.min<u64>(end + 1, d.len())
+        if bgit.starts(l, 0, b"@@ ") {
+            if !told { h.put(mut text); told = true }
+            let .Some(n) = hunk_head(l) else { continue }
+            text.push_bytes(b"@@")
+            if n.2 < l.len() { text.push(' '); text.push_bytes(h.new); text.push(':'); text.push_bytes(l[n.2..l.len()]) }
+            text.push('\n')
+            let (old, new) = (n.0, n.1)
+            while at < d.len() && (old > 0 || new > 0 || d[at] == '\\') {
+                let k = std.bytes.find_byte(d, at, d.len(), '\n')
+                if d[at] == '\\' { text.push(' ') } else {
+                    if d[at] != '+' && old > 0 { old -= 1 }
+                    if d[at] != '-' && new > 0 { new -= 1 }
+                }
+                text.push_bytes(d[at..k])
+                text.push('\n')
+                at = std.num.min<u64>(k + 1, d.len())
+            }
+        } else if bgit.starts(l, 0, b"Binary files ") {
+            if !told { h.put(mut text); told = true }
+            text.push(' ')
+            text.push_bytes(l)
+            text.push('\n')
+        } else if !told { h.read(l) }
+    }
+    if !told { h.put(mut text) }
+}
+
+/// Finds for each commit of `a` the one of `b` that it became. The same changes belong together; for the rest the sum of the costs is least, where a pair
+/// costs the length of the difference between the two, and a commit alone `creation` percent of its own length.
+fn pair_up(mut a: Vec<Patch>, mut b: Vec<Patch>, creation: u64) fails { bgit.Fault } {
+    let same: Map<Vec<u8>, Vec<u64>> = Map.new()
+    for i in 0..a.len() { let k = a[i].text[a[i].from..a[i].text.len()].to_vec(); let v = same.remove(k) ?? []; v.push(i); same.insert(k, v) }
+    for j in 0..b.len() {
+        let k = b[j].text[b[j].from..b[j].text.len()].to_vec()
+        let v = same.remove(k) ?? []
+        if (try v.pop()).ok() is .Some(x) { a[x].twin = .Some(j); b[j].twin = .Some(x) }
+        same.insert(k, v)
+    }
+    let xs = [i for i in 0..a.len() if a[i].twin.is_none()]
+    let ys = [j for j in 0..b.len() if b[j].twin.is_none()]
+    if xs.len() == 0 || ys.len() == 0 { return }
+    // Each commit can also go with one of the places for those that stay alone. If that costs the same, a pair is better.
+    let n = xs.len() + ys.len()
+    let unit = (n + 1).to_i64()
+    let cost = Vec.filled<i64>(n * n, 0)
+    let p = bgit.diff.Patcher.new(bgit.diff.PatchOptions { indent: false })
+    for i in 0..n {
+        for j in 0..n {
+            cost[i * n + j] = if i < xs.len() && j < ys.len() {
+                let (x, y) = (xs[i], ys[j])
+                let d = std.bytes.Bytes.new()
+                p.hunks(a[x].text[a[x].from..a[x].text.len()], b[y].text[b[y].from..b[y].text.len()], mut d)?
+                lines_in(d.view_of()).to_i64() * unit
+            } else if i < xs.len() { (a[xs[i]].size * creation / 100).to_i64() * unit + 1 } else if j < ys.len() { (b[ys[j]].size * creation / 100).to_i64() * unit + 1 } else { 0 }
+        }
+    }
+    let to = assign(n, cost)
+    for i in 0..xs.len() { if to[i] < ys.len() { a[xs[i]].twin = .Some(ys[to[i]]); b[ys[to[i]]].twin = .Some(xs[i]) } }
+}
+priv fn lines_in(d: [u8]) -> u64 { let n: u64 = 0; for c in d { if c == '\n' { n += 1 } }; n }
+
+/// The assignment problem: for each of `n` rows its column, each column once, so that the sum of `cost[row * n + column]` is least. Rows are added one
+/// by one, each along the shortest path to a free column in terms of the costs reduced by the prices found so far (the Hungarian method).
+fn assign(n: u64, cost: Vec<i64>) -> Vec<u64> {
+    let far: i64 = 4611686018427387904
+    let row_price = Vec.filled<i64>(n, 0)
+    let col_price = Vec.filled<i64>(n, 0)
+    let owner = Vec.filled<u64>(n, n)
+    for start in 0..n {
+        let away = Vec.filled<i64>(n, far)
+        let from = Vec.filled<u64>(n, n)
+        let done = Vec.filled<bool>(n, false)
+        let row = start
+        let last = n
+        let end: u64 = 0
+        loop {
+            // The nearest column that is not settled, by way of `row`.
+            let best = n
+            let base = if last == n { 0 } else { away[last] }
+            for j in 0..n {
+                if done[j] { continue }
+                let c = base + cost[row * n + j] - row_price[row] - col_price[j]
+                if c < away[j] { away[j] = c; from[j] = last }
+                if best == n || away[j] < away[best] { best = j }
+            }
+            done[best] = true
+            if owner[best] == n { end = best; break }
+            last = best
+            row = owner[best]
+        }
+        let total = away[end]
+        row_price[start] += total
+        for j in 0..n { if done[j] && j != end { row_price[owner[j]] += total - away[j]; col_price[j] -= total - away[j] } }
+        let j = end
+        loop { let k = from[j]; if k == n { owner[j] = start; break }; owner[j] = owner[k]; j = k }
+    }
+    let out = Vec.filled<u64>(n, 0)
+    for j in 0..n { out[owner[j]] = j }
+    out
+}
+
+/// Compares two series, given as `git log -p --no-prefix --no-merges --reverse --date-order --pretty=medium` prints them.
+pub fn range_diff(first: [u8], second: [u8], o: RangeOptions) -> Vec<Pairing> fails { bgit.Fault } {
+    let a = read_patches(first)?
+    let b = read_patches(second)?
+    pair_up(mut a, mut b, o.creation)?
+    let p = bgit.diff.Patcher.titled(o.look.clone(), bgit.diff.Heading.new(b"^ ## (.*) ##$\n^.?@@ (.*)$", bgit.rev.RegexOptions {})?)
+    let out: Vec<Pairing> = []
+    let shown = Vec.filled<bool>(a.len(), false)
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() || j < b.len() {
+        while i < a.len() && shown[i] { i += 1 }
+        // What is gone stands where its forerunners have been shown.
+        if i < a.len() && a[i].twin.is_none() {
+            if !o.right_only { out.push(Pairing { left: .Some((i + 1, a[i].id)), right: .None, equal: false, changes: [] }) }
+            i += 1
+            continue
+        }
+        while j < b.len() && b[j].twin.is_none() {
+            if !o.left_only { out.push(Pairing { left: .None, right: .Some((j + 1, b[j].id)), equal: false, changes: [] }) }
+            j += 1
+        }
+        if j >= b.len() { continue }
+        let k = b[j].twin ?? 0
+        let equal = std.bytes.eq(a[k].text, b[j].text)
+        let changes: Vec<u8> = []
+        if o.patch && !equal {
+            let d = std.bytes.Bytes.new()
+            p.hunks(a[k].text, b[j].text, mut d)?
+            let v = d.view_of()
+            let at: u64 = 0
+            while at < v.len() {
+                let e = std.bytes.find_byte(v, at, v.len(), '\n')
+                let l = v[at..e]
+                at = e + 1
+                changes.push_bytes(b"    ")
+                // Line numbers would mean nothing.
+                if bgit.starts(l, 0, b"@@ ") { changes.push_bytes(b"@@"); changes.push_bytes(l[std.num.min<u64>(l.len(), std.bytes.find(l, 3, l.len(), b"@@") + 2)..l.len()]) } else { changes.push_bytes(l) }
+                changes.push('\n')
+            }
+        }
+        out.push(Pairing { left: .Some((k + 1, a[k].id)), right: .Some((j + 1, b[j].id)), equal, changes })
+        shown[k] = true
+        j += 1
+    }
+    out
+}

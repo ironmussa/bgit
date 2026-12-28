@@ -1,0 +1,259 @@
+/// gc, repack, prune, prune-packed, count-objects, unpack-objects, unpack-file, update-server-info, reflog expire, reflog delete, multi-pack-index.
+namespace bgit.cli
+
+fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+/// gc [-q] [--auto] [--aggressive] [--force] [--prune[=DATE] | --no-prune] [--[no-]cruft] [--keep-largest-pack]
+fn gc(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-q|--quiet --auto --aggressive --force --prune? --no-prune --cruft --no-cruft --keep-largest-pack --detach --no-detach --max-cruft-size:")?
+    if o.has("--max-cruft-size") { fail unsupported("--max-cruft-size") }
+    o.count(0, 0)?
+    let p = Place.open(c)?
+    p.writable()?
+    let now = seconds()
+    let g = bgit.gc.GcOptions { auto: o.has("--auto"), aggressive: o.has("--aggressive"), force: o.has("--force"), keep_largest: o.has("--keep-largest-pack") }
+    for x in o.got {
+        if x.0 == "--no-prune" { g.no_prune = true; g.prune = .None } else if x.0 == "--prune" { g.no_prune = false; g.prune = if x.1.len() == 0 { .None } else { .Some(bgit.gc.expiry(x.1, now)?) } }
+        else if x.0 == "--cruft" { g.cruft = .Some(true) } else if x.0 == "--no-cruft" { g.cruft = .Some(false) }
+    }
+    if g.auto {
+        if !bgit.gc.needed(p.repo, p.cfg)?.0 { return 0 }
+        p.no_hook("pre-auto-gc")?
+        if !o.has("-q") { c.err.push_str("Auto packing the repository for optimum performance.\nSee \"git help gc\" for manual housekeeping.\n") }
+    }
+    let trees = p.cfg.string(b"gc.worktreepruneexpire")?
+    let old = match trees { .Some(v) => bgit.gc.expiry(v, now)?, .None => now - 91 * 86400 }
+    let r = bgit.gc.gc(p.repo, p.cfg, g, now)?
+    if old != bgit.gc.NEVER && r.done { forget_trees(p.repo.common, old, false, false, mut c)? }
+    c.tell(mut r.notes)
+    0
+}
+/// Removes what is left of linked worktrees that are gone since `old`.
+fn forget_trees(common: [u8], old: i64, dry: bool, say: bool, mut c: Cx) needs { std.os.Libc } fails { bgit.Fault } {
+    for id in bgit.list_names(bgit.join(common, "worktrees")) catch { _ => [] } {
+        let (why, used) = bgit.worktree.useless(common, id)?
+        let .Some(text) = why else { continue }
+        if used > old { continue }
+        if dry || say { c.err.push_str("Removing worktrees/${t(id)}: $text\n") }
+        if !dry { bgit.gc.remove_folder(bgit.join(bgit.join(common, "worktrees"), id)) }
+    }
+    if !dry { std.os.rmdir_bytes(bgit.join(common, "worktrees")) catch { _ => {} } }
+}
+
+/// repack [-a|-A] [-d] [-f|-F] [-l] [-n] [-q] [-k] [--unpack-unreachable=DATE] [--cruft [--cruft-expiration=DATE]] [--keep-pack=NAME]...
+///     [--pack-kept-objects] [-g N|--geometric=N] [--window=N] [--depth=N] [--threads=N]
+fn repack(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-a -A -d -f -F -l|--local -n -q|--quiet -k|--keep-unreachable --unpack-unreachable: --cruft --cruft-expiration: --keep-pack: --pack-kept-objects --no-pack-kept-objects -g|--geometric: --window: --depth: --threads: -b|--write-bitmap-index --no-write-bitmap-index --window-memory: --max-pack-size: --max-cruft-size: -m|--write-midx --filter: --filter-to: --expire-to:")?
+    o.count(0, 0)?
+    refuse(o, ["-b", "--window-memory", "--max-pack-size", "--max-cruft-size", "--filter", "--filter-to", "--expire-to"])?
+    let p = Place.open(c)?
+    p.writable()?
+    let now = seconds()
+    let pack = bgit.gc.pack_options(p.cfg)?
+    if o.number("--window")? is .Some(n) { pack.window = n }
+    if o.number("--depth")? is .Some(n) { pack.depth = std.num.min<u64>(n, 4095) }
+    if o.number("--threads")? is .Some(n) { if n > 0 { pack.threads = n } }
+    if o.has("-f") { pack.reuse_delta = false }
+    if o.has("-F") { pack.reuse_delta = false; pack.reuse_object = false }
+    let r = bgit.gc.RepackOptions {
+        all: o.has("-a") || o.has("-A") || o.has("--cruft"), delete: o.has("-d"), local: o.has("-l"), keep: o.all("--keep-pack"), geometric: o.number("-g")?, pack,
+        pack_kept: (p.cfg.bool(b"repack.packkeptobjects")? ?? false), server_info: !o.has("-n") && (p.cfg.bool(b"repack.updateserverinfo")? ?? true), rev: p.cfg.bool(b"pack.writereverseindex")? ?? true,
+    }
+    for x in o.got { if x.0 == "--pack-kept-objects" { r.pack_kept = true } else if x.0 == "--no-pack-kept-objects" { r.pack_kept = false } }
+    if o.has("-A") && o.has("-k") { fail bgit.fault("options '--keep-unreachable' and '-A' cannot be used together") }
+    if r.geometric is .Some(n) { if r.all { fail bgit.fault("options '--geometric' and '-A/-a' cannot be used together") }; if n < 2 { fail unsupported("--geometric below 2") } }
+    if o.has("--cruft") && (o.has("-A") || o.has("-k")) { fail bgit.fault("options '--cruft' and '${if o.has("-A") { "-A" } else { "-k" }}' cannot be used together") }
+    if p.cfg.bool(b"repack.writebitmaps")? ?? false { fail unsupported("repack.writeBitmaps") }
+    let date = if o.get("--unpack-unreachable") is .Some(v) { bgit.gc.expiry(v, now)? } else { bgit.gc.NEVER }
+    if o.has("--cruft") { r.rest = bgit.gc.Rest.Cruft { limit: if o.get("--cruft-expiration") is .Some(v) { bgit.gc.expiry(v, now)? } else { bgit.gc.NEVER } } }
+    else if o.has("-A") || o.has("--unpack-unreachable") { r.rest = bgit.gc.Rest.Loosen { limit: date }; r.all = true } else if o.has("-k") { r.rest = .Keep }
+    let done = bgit.gc.repack(p.repo, p.cfg, r)?
+    if done.packs.len() == 0 && !o.has("-q") { c.line("Nothing new to pack.") }
+    0
+}
+
+/// A path below the folder of the process, as git writes it.
+priv fn shown(p: [u8]) -> str { t(if bgit.starts(p, 0, b"./") { p[2..p.len()] } else { p[0..p.len()] }) }
+/// prune [-n] [-v] [--expire DATE] [--] [HEAD...]
+fn prune(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-n|--dry-run -v|--verbose --progress --no-progress --expire:")?
+    let p = Place.open(c)?
+    p.writable()?
+    let q = bgit.gc.PruneOptions { dry: o.has("-n") }
+    if o.get("--expire") is .Some(v) { q.limit = bgit.gc.expiry(v, seconds())? }
+    if o.words.len() > 0 {
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+        for w in o.words { q.keep.push(s.resolve(f, w) catch { _ => fail bgit.fault("unrecognized argument: ${t(w)}") }) }
+    }
+    let say = q.dry || o.has("-v")
+    for g in bgit.gc.prune(p.repo, p.cfg, q)? {
+        match g {
+            .Object { id, kind } => { if say { c.line("${bgit.hex(id)} ${if kind == 0 { "unknown" } else { t(bgit.kind_name(kind)) }}") } },
+            .Temporary { path, folder } => { if say { c.line("Removing stale temporary ${if folder { "directory" } else { "file" }} ${shown(path)}") } },
+            .Packed { path } => { if q.dry { c.line("rm -f ${shown(path)}") } },
+        }
+    }
+    0
+}
+
+/// prune-packed [-n] [-q]
+fn prune_packed(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-n|--dry-run -q|--quiet")?
+    o.count(0, 0)?
+    let p = Place.open(c)?
+    for x in bgit.gc.prune_packed(p.objects(), o.has("-n"))? { if o.has("-n") { c.line("rm -f ${shown(x)}") } }
+    0
+}
+
+/// A number of bytes in the largest unit that it fills, with two digits behind the point.
+priv fn human(n: u64) -> str {
+    if n <= 1024 { return if n == 1 { "1 byte" } else { "$n bytes" } }
+    let unit: u64 = 1024
+    let k: u64 = 0
+    while k < 2 && n > unit * 1024 { unit *= 1024; k += 1 }
+    // As in git, only up to MiB the last digit is rounded.
+    let parts = (n / unit) * 100 + ((n % unit) * 100 + (if k == 2 { 0 } else { unit / 2 })) / unit
+    "${parts / 100}.${parts / 10 % 10}${parts % 10} ${["KiB", "MiB", "GiB"][k]}"
+}
+/// count-objects [-v] [-H]
+fn count_objects(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-v|--verbose -H|--human-readable")?
+    o.count(0, 0)?
+    let p = Place.open(c)?
+    let n = bgit.gc.count_objects(p.objects())?
+    let h = o.has("-H")
+    if !o.has("-v") { c.line("${n.loose} objects, ${if h { human(n.size) } else { "${n.size / 1024} kilobytes" }}"); return 0 }
+    for w in n.warnings { c.err.push_str("warning: $w\n") }
+    c.line("count: ${n.loose}")
+    c.line("size: ${if h { human(n.size) } else { "${n.size / 1024}" }}")
+    c.line("in-pack: ${n.packed}")
+    c.line("packs: ${n.packs}")
+    c.line("size-pack: ${if h { human(n.pack_size) } else { "${n.pack_size / 1024}" }}")
+    c.line("prune-packable: ${n.double}")
+    c.line("garbage: ${n.garbage}")
+    c.line("size-garbage: ${if h { human(n.garbage_size) } else { "${n.garbage_size / 1024}" }}")
+    for a in n.alternates { c.line("alternate: ${t(a)}") }
+    0
+}
+
+/// unpack-objects [-n] [-q] [-r] < PACK
+fn unpack_objects(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-n -q -r --strict --max-input-size:")?
+    o.count(0, 0)?
+    refuse(o, ["--strict", "--max-input-size"])?
+    let p = Place.open(c)?
+    p.writable()?
+    let d = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { _ => fail bgit.fault("cannot read the input") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    if bgit.gc.unpack_objects(mut s, f, d.view_of(), o.has("-n"), o.has("-r"))?.1 { 1 } else { 0 }
+}
+
+/// unpack-file BLOB
+fn unpack_file(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "")?
+    o.count(1, 1)?
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let r = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let id = r.resolve(f, o.words[0]) catch { _ => fail bgit.fault("Not a valid object name ${t(o.words[0])}") }
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let s = p.store(mut g)?
+    c.line(bgit.gc.unpack_file(mut s, g, id, p.repo.workdir ?? p.repo.git_dir)?)
+    0
+}
+
+/// update-server-info
+fn update_server_info(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-f|--force")?
+    o.count(0, 0)?
+    let p = Place.open(c)?
+    p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let db = bgit.Odb.open(p.objects(), mut f)?
+    let k = bgit.Cache.new(6, 16777216)
+    bgit.gc.server_info(p.repo, p.cfg, mut db, f, mut k)?
+    0
+}
+
+/// reflog expire [--expire=DATE] [--expire-unreachable=DATE] [--rewrite] [--updateref] [--dry-run] (--all | REF...)
+/// | reflog delete [--rewrite] [--updateref] [--dry-run] REF@{N}...
+fn reflog_expire(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--expire: --expire-unreachable: --rewrite --updateref --stale-fix --all --single-worktree --dry-run -v|--verbose")?
+    refuse(o, ["--stale-fix", "-v", "--single-worktree"])?
+    let p = Place.open(c)?
+    p.writable()?
+    let now = seconds()
+    let e = bgit.gc.ExpireOptions { rewrite: o.has("--rewrite"), update_ref: o.has("--updateref"), dry: o.has("--dry-run") }
+    if o.get("--expire") is .Some(v) { e.total = .Some(bgit.gc.expiry(v, now)?) }
+    if o.get("--expire-unreachable") is .Some(v) { e.unreachable = .Some(bgit.gc.expiry(v, now)?) }
+    let code: u8 = 0
+    if o.words[0].eq(b"expire") && o.has("--all") {
+        let notes: Vec<str> = []
+        bgit.gc.expire_all(p.repo, p.cfg, e, now, mut notes)?
+        if notes.len() > 0 { code = 1 }
+        c.tell(mut notes)
+    }
+    let r = p.refs()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let db = bgit.Odb.open(p.objects(), mut f)?
+    let k = bgit.Cache.new(9, 67108864)
+    for i in 1..o.words.len() {
+        let w: [u8] = o.words[i]
+        let at = std.bytes.find(w, 0, w.len(), b"@{")
+        let n: Option<u64> = .None
+        if o.words[0].eq(b"delete") {
+            if at == w.len() || w[w.len() - 1] != '}' { c.err.push_str("error: not a reflog: ${t(w)}\n"); code = 1; continue }
+            n = .Some(natural(w[at + 2..w.len() - 1])?)
+        } else { at = w.len() }
+        let name: Option<Vec<u8>> = .None
+        for x in RULES {
+            let q = std.bytes.of_str(x.0)
+            if at == 0 { q.push_bytes(b"HEAD") } else { q.push_bytes(w[0..at]) }
+            q.push_bytes(std.bytes.of_str(x.1))
+            if name.is_none() && bgit.refs.valid_name(q, true, false) { if r.reflog(q)?.is_some() { name = .Some(q) } }
+        }
+        let .Some(full) = name else { c.err.push_str("error: ${if n.is_some() { "no reflog for" } else { "reflog could not be found:" }} '${t(w)}'\n"); code = 1; continue }
+        if n is .Some(x) { bgit.gc.delete_entry(p.repo, p.repo.git_dir, full, x, o.has("--rewrite"), o.has("--updateref"), o.has("--dry-run"))? } else { let _ = bgit.gc.expire(p.repo, p.cfg, p.repo.git_dir, full, e, now, mut db, f, mut k)? }
+    }
+    code
+}
+
+/// multi-pack-index [--[no-]progress] write [--preferred-pack=NAME] [--stdin-packs] | verify | expire | repack [--batch-size=N]
+fn multi_pack_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Threads } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "--object-dir: --progress --no-progress --preferred-pack: --bitmap --no-bitmap --stdin-packs --refs-snapshot: --batch-size:")?
+    refuse(o, ["--object-dir", "--bitmap", "--refs-snapshot"])?
+    if o.words.len() != 1 { fail bad_usage("multi-pack-index write | verify | expire | repack") }
+    let p = Place.open(c)?
+    let notes: Vec<str> = []
+    let code: u8 = 0
+    let w = t(o.words[0])
+    if w == "verify" {
+        for x in bgit.gc.verify_midx(p.objects())? { c.err.push_str("error: $x\n"); code = 1 }
+        return code
+    }
+    p.writable()?
+    if w == "write" {
+        let m = bgit.gc.MidxOptions { preferred: o.get("--preferred-pack") }
+        if o.has("--stdin-packs") {
+            let d = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { _ => fail bgit.fault("cannot read the input") }
+            let v: Vec<Vec<u8>> = []
+            let b = d.view_of()
+            let at: u64 = 0
+            while at < b.len() { let from = at; let end = std.bytes.next_line(b, mut at); v.push(b[from..end].to_vec()) }
+            m.only = .Some(v)
+        }
+        if !bgit.gc.write_midx(p.objects(), m, mut notes)? { notes.push("error: no pack files to index."); code = 1 }
+    } else if w == "expire" { let _ = bgit.gc.expire_midx(p.objects(), mut notes)? }
+    else if w == "repack" { let _ = bgit.gc.repack_midx(p.repo, p.cfg, o.number("--batch-size")? ?? 0, mut notes)? }
+    else { fail bad_usage("unknown subcommand: `$w'") }
+    c.tell(mut notes)
+    code
+}

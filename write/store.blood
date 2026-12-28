@@ -1,0 +1,110 @@
+/// Writing loose objects, and one place to read them back.
+namespace bgit.write
+
+pub const EMPTY_TREE: [u8; 20] = [0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60, 0xe5, 0x4b, 0xf8, 0xd6, 0x92, 0x88, 0xfb, 0xee, 0x49, 0x04]
+pub const EMPTY_BLOB: [u8; 20] = [0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2, 0xe4, 0x8c, 0x53, 0x91]
+const MOST: u64 = 536870912
+
+/// An open object store that can grow. The mapped files stay with the caller, as in core.
+/// `level` is the compression of loose objects (see `loose_level`); `sync` flushes each to disk before it gets its name.
+pub struct Store { pub dir: Vec<u8>, pub odb: bgit.Odb, pub cache: bgit.Cache, pub level: u8, pub sync: bool, scratch: std.compress.deflate.CompressScratch, buf: Vec<u8>, out: Vec<u8>, count: u64, pub written: u64 }
+
+/// Opens `<common dir>/objects`.
+pub fn Store.open(objects: [u8], mut f: bgit.Files, level: u8) -> Store needs { std.os.Libc } fails { bgit.Fault } {
+    Store { dir: objects.to_vec(), odb: bgit.Odb.open(objects, mut f)?, cache: bgit.Cache.new(8, 67108864), level, sync: false, scratch: std.compress.deflate.CompressScratch.new(), buf: [], out: [], count: 0, written: 0 }
+}
+
+/// The level git uses for loose objects, from `core.compression` and `core.looseCompression`.
+pub fn loose_level(compression: Option<i64>, loose: Option<i64>) -> u8 fails { bgit.Fault } {
+    let v: i64 = match loose { .Some(x) => x, .None => match compression { .Some(x) => x, .None => 1 } }
+    if v < -1 || v > 9 { fail oops("bad zlib compression level $v") }
+    if v < 0 { 6 } else { v.to_u8() }
+}
+
+pub fn Store.has(mut s: Store, f: bgit.Files, id: [u8]) -> bool needs { std.os.Libc } { s.odb.find(f, id, 0).is_some() }
+
+/// The type of an object.
+pub fn Store.kind(mut s: Store, f: bgit.Files, id: [u8; 20]) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    if id == EMPTY_TREE { return bgit.TREE }
+    let h = s.odb.need(f, id, 0)?
+    let k = s.odb.load_any(f, mut s.cache, h, bgit.NOPIN)?
+    s.cache.kinds[k]
+}
+
+/// The content of an object, which must be a `kind`.
+pub fn Store.read(mut s: Store, f: bgit.Files, id: [u8; 20], kind: u8) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if kind == bgit.TREE && id == EMPTY_TREE { return [] }
+    let h = s.odb.need(f, id, 0)?
+    let k = s.odb.load(f, mut s.cache, h, kind, bgit.NOPIN) catch { e => fail oops("${bgit.hex(id)}: ${e.msg}") }
+    s.cache.bytes(k).to_vec()
+}
+
+/// Stores an object unless it is there already, and returns its id.
+pub fn Store.write(mut s: Store, f: bgit.Files, kind: u8, content: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    if content.len() > MOST { fail oops("unsupported: object above 512 MiB") }
+    s.buf.clear()
+    s.buf.resize_u8(bgit.PRE, 0)
+    let at = bgit.header(mut s.buf.view_of_mut(), kind, content.len())
+    s.buf.push_bytes(content)
+    let id = bgit.sha1(s.buf[at..s.buf.len()])?
+    if s.has(f, id) { freshen(s, id); return id }
+    s.out.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(s.buf[at..s.buf.len()], s.level, mut s.scratch, mut s.out)
+    put_loose(mut s, id)?
+    s.written += 1
+    if s.buf.cap() > 16777216 { s.buf = [] }
+    if s.out.cap() > 16777216 { s.out = [] }
+    id
+}
+
+/// Gives an existing loose object the time of now, so that a `git gc` that runs meanwhile does not take it for garbage.
+priv fn freshen(s: Store, id: [u8; 20]) needs { std.os.Libc } {
+    // This value of nsec is UTIME_NOW.
+    let now = std.os.Timespec { sec: 0, nsec: 0x3fffffff }
+    for d in s.odb.dirs {
+        let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(bgit.loose_path(d, id), std.os.O_RDONLY, 0)?) } catch { e => .Err(e.code) }
+        if move r is .Ok(fd) {
+            std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: now, modified: now }) catch { _ => {} }
+            std.os.close_quiet(move fd)
+            return
+        }
+    }
+}
+
+priv const LETTERS: [u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab"
+
+priv fn create_new(p: [u8]) -> Result<std.os.Fd, i32> needs { std.os.Libc } { try { .Ok(std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o444)?) } catch { e => .Err(e.code) } }
+
+/// Creates a file named like git's temporary ones, which `git gc` clears away if this process dies.
+priv fn temp_file(mut s: Store, dir: [u8]) -> (std.os.Fd, Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
+    // How often the folder was made: a `gc` that runs meanwhile takes empty ones away again.
+    let made: u64 = 0
+    for _ in 0..1000 {
+        s.count += 1
+        let x = (std.perf.now_ns() ^ (s.count << 40)).wrapping_mul(0x9E3779B97F4A7C15)
+        let p = bgit.join(dir, "tmp_obj_")
+        for _ in 0..6 { p.push(LETTERS[x >> 58]); x = x << 6 }
+        match create_new(p) {
+            .Ok(fd) => return (move fd, p),
+            .Err(code) => {
+                if code == std.os.EEXIST { continue }
+                if code != std.os.ENOENT || made == 5 { fail oops("cannot create ${bgit.text(p)}: errno $code") }
+                made += 1
+                bgit.make_dirs(dir)?
+            },
+        }
+    }
+    fail oops("cannot create a temporary file in ${bgit.text(dir)}")
+}
+
+priv fn put_loose(mut s: Store, id: [u8; 20]) needs { std.os.Libc } fails { bgit.Fault } {
+    let to = bgit.loose_path(s.dir, id)
+    let (fd, tmp) = temp_file(mut s, bgit.parent(to))?
+    let code: i32 = try { bgit.write_fd(fd, s.out)?; if s.sync { std.os.sync(fd)? }; 0 } catch { e => e.code }
+    std.os.close_quiet(move fd)
+    if code != 0 { remove_quiet(tmp); fail oops("cannot write ${bgit.text(tmp)}: errno $code") }
+    let linked: i32 = try { std.os.link_bytes(tmp, to)?; 0 } catch { e => e.code }
+    if linked == 0 || linked == std.os.EEXIST { remove_quiet(tmp); return }
+    // Some file systems have no hard links.
+    bgit.rename(tmp, to) catch { e => { remove_quiet(tmp); fail bgit.fault_io("cannot rename to", to, e) } }
+}

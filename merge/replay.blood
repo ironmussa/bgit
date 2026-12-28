@@ -1,0 +1,161 @@
+/// The steps `label`, `reset` and `merge` of a todo list.
+namespace bgit.merge
+
+priv const TO_DELETE: str = "rebase-merge/refs-to-delete"
+
+/// `label`: a name for HEAD, for as long as the rebase goes on.
+fn Work.set_label(mut k: Work, name: [u8]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(h) = k.id(b"HEAD")? else { k.err("error: could not read HEAD\n"); return -1 }
+    let full = say("refs/rewritten/").b(name).v
+    let r = try k.apply([bgit.refs.Edit { name: full.clone(), change: .Set { id: h }, expect: .Any, deref: false }], say("${k.action("rebase")} (label) '").b(name).t("'").v)
+    if r is .Err(e) { k.err("error: ${e.msg}\n"); return -1 }
+    full.push('\n')
+    k.append(TO_DELETE, full)?
+    0
+}
+/// Removes the names again, when a rebase ends.
+fn Work.drop_labels(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let d = k.read(TO_DELETE)? ?? []
+    let done: Set<Vec<u8>> = Set.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let n = d[at..e].to_vec()
+        at = e + 1
+        if !bgit.starts(n, 0, b"refs/rewritten/") || done.contains(n) { continue }
+        let _ = done.insert(n.clone())
+        if k.id(n)?.is_none() { continue }
+        let r = try k.apply([bgit.refs.Edit { name: n.clone(), change: .Delete, expect: .Any, deref: false }], b"(rebase) cleanup")
+        if r is .Err(_) { k.put(true, say("warning: could not delete '").b(n).t("'\n").v.clone()) }
+    }
+}
+priv fn Work.find_label(mut k: Work, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let full = b"refs/rewritten/".to_vec()
+    full.push_bytes(name)
+    if bgit.refs.valid_name(full, false, false) { if k.id(full)? is .Some(id) { return .Some(id) } }
+    let r = try k.g.resolve_commit(k.f, name)
+    if r is .Ok(n) { return .Some(k.g.id_of(n)) }
+    k.put(true, say("error: could not resolve '").b(name).t("'\n").v.clone())
+    .None
+}
+
+/// `reset`: goes on from a label, another commit, or from nothing at all.
+fn Work.reset_to(mut k: Work, arg: [u8], mut o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(head) = k.id(b"HEAD")? else { k.err("error: could not read HEAD\n"); return -1 }
+    let name: Vec<u8> = []
+    let to = head
+    if bgit.starts(arg, 0, NEW_ROOT) {
+        name = NEW_ROOT.to_vec()
+        if o.squash_onto is .Some(x) { to = x } else {
+            // An empty commit stands for the beginning; what is made on it has no parent.
+            let t = k.w.s.write(k.w.f, bgit.TREE, b"")?
+            to = k.make(t, [], k.author.clone(), [], b"", .None)?
+            o.squash_onto = .Some(to)
+            k.write("rebase-merge/squash-onto", std.bytes.of_str("${bgit.hex(to)}\n"))?
+        }
+    } else {
+        name = arg[0..std.bytes.find_byte(arg, 0, arg.len(), ' ')].to_vec()
+        let .Some(x) = k.find_label(name)? else { return -1 }
+        to = x
+    }
+    if !k.go(.Some(k.tree(.Some(head))?), k.tree(.Some(to))?, "reset")? { return -1 }
+    // A merge that comes next is noted by these words, but only if a commit was made before.
+    let note = "${k.action("rebase")} (reset): '${bgit.text(name)}'"
+    if o.note.len() > 0 { o.note = note.clone() }
+    if to != head { k.move_head(.Some(head), to, note, b"")? }
+    0
+}
+priv const NEW_ROOT: [u8; 10] = [91, 110, 101, 119, 32, 114, 111, 111, 116, 93]
+
+/// `merge`: makes a merge again, with message and author of the commit `t.id` if there is one.
+fn Work.merge_again(mut k: Work, t: Todo, mut o: PickOptions, mut reread: bool) -> Fate needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(head) = k.id(b"HEAD")? else { k.err("error: cannot merge without a current revision\n"); return .Refused }
+    // Labels, and a title behind `#`.
+    let names: Vec<Vec<u8>> = []
+    let subject: Vec<u8> = []
+    let at: u64 = 0
+    while at < t.arg.len() {
+        let e = std.bytes.find_byte(t.arg, at, t.arg.len(), ' ')
+        if t.arg[at] == '#' { let i = at + 1; while i < t.arg.len() && bgit.write.is_space(t.arg[i]) { i += 1 }; subject = t.arg[i..t.arg.len()].to_vec(); break }
+        if e > at { names.push(t.arg[at..e].to_vec()) }
+        at = e + 1
+    }
+    let heads: Vec<[u8; 20]> = []
+    let shown: Vec<Vec<u8>> = []
+    for n in names {
+        let .Some(id) = k.find_label(n)? else { k.put(true, say("error: unable to parse '").b(n).t("'\n").v.clone()); return .Refused }
+        let full = say("refs/rewritten/").b(n).v
+        heads.push(id)
+        shown.push(if bgit.refs.valid_name(full, false, false) && k.id(full)?.is_some() { full } else { n.clone() })
+    }
+    if heads.len() == 0 { k.put(true, say("error: nothing to merge: '").b(t.arg).t("'\n").v.clone()); return .Refused }
+    let old: Option<Item> = if t.id is .Some(id) { .Some(k.load(id)?) } else { .None }
+    if o.squash_onto == .Some(head) {
+        if heads.len() > 1 { k.err("error: octopus merge cannot be executed on top of a [new root]\n"); return .Refused }
+        return if k.forward(head, heads[0])? == 0 { .Done } else { .Refused }
+    }
+    let edit = t.edit || old.is_none()
+    if old is .Some(c) {
+        let same = heads.clone()
+        same.insert(0, head) catch { _ => {} }
+        if o.allow_ff && c.parents.eq(same) {
+            if k.forward(head, c.id)? != 0 { return .Refused }
+            return if t.edit { k.reword_merge(o, mut reread)? } else { .Done }
+        }
+    }
+    let text = if old is .Some(c) { c.message.clone() } else if subject.len() > 0 { subject } else {
+        let s = say("Merge branch${if names.len() > 1 { "es" } else { "" }} ")
+        for i in 0..names.len() { s = (move s).t(if i == 0 { "'" } else { ", '" }).b(names[i]).t("'") }
+        s.v
+    }
+    // For the time when the user has resolved the conflicts.
+    if old is .Some(c) { k.write_author(c)? } else { k.write_author_line(k.author, "the merge")? }
+    k.write("MERGE_MSG", text)?
+    if heads.len() > 1 || o.xopts.len() > 0 { return k.octopus_again(t, old, heads, text, o)? }
+    let ours = k.g.commit(k.f, head)?
+    let theirs = k.g.commit(k.f, heads[0])?
+    let bases = k.g.merge_bases(k.f, ours, [theirs])?
+    if bases.contains(theirs) { return .Done }
+    bases.reverse()
+    k.m.trees = .None
+    let tree = k.tree(.Some(head))?
+    let r = k.m.merge_on(mut k.g, k.f, mut k.w, bases, ours, theirs, b"HEAD", shown[0])?
+    if !k.land(r, tree, !r.clean)? { return .Refused }
+    if r.clean { k.rerere(o.rerere)? }
+    if !r.clean {
+        k.write("MERGE_HEAD", std.bytes.of_str(bgit.hex(heads[0])))?
+        k.write("MERGE_MODE", b"no-ff")?
+        k.rerere(o.rerere)?
+        return .Conflict
+    }
+    let note = if o.note.len() == 0 { k.action("rebase") } else { o.note.clone() }
+    let author: Option<Vec<u8>> = if old is .Some(c) { c.author.clone() } else { .None }
+    let n = k.git_commit(Committing {
+        message: .Some(text), edit: false, cleanup: o.cleanup ?? (if o.sign_off { .Whitespace } else { .Verbatim }), sign: o.sign.clone(), allow_empty: true, allow_empty_message: true, author, note: .Some(note), source: "message", inner: true, quiet: true, parents: .Some([head, heads[0]]),
+    })?
+    if n != 0 { return if n == NOT_MADE { .Refused } else { .Stopped { code: n } } }
+    k.drop("MERGE_MSG")
+    k.drop("AUTO_MERGE")
+    if edit { k.reword_merge(o, mut reread)? } else { .Done }
+}
+/// Lets the user change the message of the merge that was just made.
+priv fn Work.reword_merge(mut k: Work, o: PickOptions, mut reread: bool) -> Fate needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(h) = k.id(b"HEAD")? else { return .Refused }
+    reread = true
+    let n = k.git_commit(Committing { message: .Some(k.load(h)?.message), edit: true, cleanup: o.cleanup ?? .Strip, sign: o.sign.clone(), amend: true, allow_empty: true, allow_empty_message: true, note: .Some(if o.note.len() == 0 { k.action("rebase") } else { o.note.clone() }), verify: true, source: "commit HEAD" })?
+    if n == 0 { .Done } else { .Stopped { code: n } }
+}
+/// A merge of several heads, or with options for the strategy, as `git merge` makes it, in the name of the old author.
+priv fn Work.octopus_again(mut k: Work, t: Todo, old: Option<Item>, heads: Vec<[u8; 20]>, text: [u8], o: PickOptions) -> Fate needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let me = k.author.clone()
+    if old is .Some(c) { if c.author is .Some(a) { k.author = a.clone() } }
+    let names: Vec<Vec<u8>> = [std.bytes.of_str(bgit.hex(h)) for h in heads]
+    let r = try k.join(names, JoinOptions { ff: .Never, message: .Some(text.to_vec()), edit: t.edit || old.is_none(), cleanup: o.cleanup, stat: false, strategy: if heads.len() > 1 { .Some(b"octopus".to_vec()) } else { o.strategy.clone() }, xopts: o.xopts.clone(), sign: o.sign.clone(), rerere: o.rerere, verify: false })
+    k.author = me
+    match r? { 0 => .Done, 1 => .Conflict, _ => .Refused }
+}
+priv fn Work.forward(mut k: Work, head: [u8; 20], to: [u8; 20]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.go(.Some(k.tree(.Some(head))?), k.tree(.Some(to))?, "merge")? { return -1 }
+    k.move_head(.Some(head), to, "rebase: fast-forward", b"")?
+    0
+}

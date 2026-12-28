@@ -1,0 +1,706 @@
+/// `submodule`. Each level of a recursion is a repository of its own, opened like the first one.
+namespace bgit.cli
+
+/// A repository with submodules. `over` stands before the paths that are shown: the way from the first repository to this one.
+struct Host { p: Place, top: Vec<u8>, real: Vec<u8>, ix: bgit.write.Index, mods: bgit.submodule.Modules, over: Vec<u8> }
+/// A submodule in the index. `split` is a conflict.
+struct Link { path: Vec<u8>, id: [u8; 20], split: bool }
+
+fn Host.open(mut c: Cx, dir: [u8], over: [u8]) -> Host needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let first = over.len() == 0 && dir.eq(c.dir)
+    let p = Place.open(Cx { dir: dir.to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), git_dir: if first { c.git_dir.clone() } else { .None }, work_tree: if first { c.work_tree.clone() } else { .None } })?
+    let top = p.top()?
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let mods = bgit.submodule.Modules.load(top, ix, mut s, f)?
+    c.tell(mut mods.notes)
+    Host { real: bgit.config.real_path(top)?, top, ix, mods, over: over.to_vec(), p }
+}
+/// The path as the user would write it.
+fn Host.shown(h: Host, path: [u8]) -> Vec<u8> {
+    if h.over.len() > 0 { let v = h.over.clone(); v.push_bytes(path); return v }
+    if h.p.prefix.len() == 0 { path.to_vec() } else { bgit.submodule.path_from(h.p.prefix, path) }
+}
+fn Host.below(h: Host, path: [u8]) -> Vec<u8> { let v = h.shown(path); v.push('/'); v }
+fn Host.config(h: Host) -> Vec<u8> { bgit.join(h.p.repo.common, "config") }
+fn Host.reload(mut h: Host) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { h.p.cfg = bgit.config.Config.load(h.p.repo)? }
+fn Host.module(h: Host, path: [u8]) -> bgit.submodule.Module fails { bgit.Fault } {
+    let .Some(m) = h.mods.at(path) else { fail bgit.fault("no submodule mapping found in .gitmodules for path '${t(path)}'") }
+    m
+}
+/// The submodules that the words mean, all without words. `None` after telling which word met nothing.
+fn Host.links(h: Host, mut c: Cx, words: [Vec<u8>]) -> Option<Vec<Link>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let specs = h.p.specs(words, true)?
+    if specs.wants_attributes() { fail unsupported("attributes in a pathspec for submodules") }
+    let out: Vec<Link> = []
+    for e in h.ix.entries {
+        let q = h.ix.path(e).to_vec()
+        if !specs.matches(q, e.mode == bgit.write.GITLINK, .None) || e.mode != bgit.write.GITLINK { continue }
+        if out.len() > 0 && std.bytes.eq(out[out.len() - 1].path, q) { continue }
+        out.push(Link { path: q, id: e.id, split: e.stage != 0 })
+    }
+    let bad = false
+    for i in 0..specs.list.len() { if specs.seen[i] == 0 { bad = true; c.err.push_str("error: pathspec '${t(specs.list[i].given)}' did not match any file(s) known to git\n") } }
+    if bad { .None } else { .Some(out) }
+}
+/// Without words, `submodule.active` says which ones count.
+fn Host.wanted(h: Host, move v: Vec<Link>, words: [Vec<u8>]) -> Vec<Link> fails { bgit.Fault } {
+    if words.len() > 0 || !h.p.cfg.has(b"submodule.active") { return v }
+    [l.clone() for l in v if (if h.mods.at(l.path) is .Some(m) { bgit.submodule.is_active(h.p.cfg, m, l.path)? } else { false })]
+}
+
+// ---- status ----
+
+priv fn sub_status(mut c: Cx, dir: [u8], over: [u8], words: [Vec<u8>], cached: bool, deep: bool, quiet: bool) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let h = Host.open(mut c, dir, over)?
+    let .Some(links) = h.links(mut c, words)? else { return 1 }
+    for l in links {
+        let m = h.module(l.path)?
+        let shown = t(h.shown(l.path))
+        if l.split { if !quiet { c.line("U${bgit.hex(bgit.refs.ZERO)} $shown") }; continue }
+        let r = bgit.submodule.open(h.top, l.path)
+        let here: Option<bgit.Repo> = if bgit.submodule.is_active(h.p.cfg, m, l.path)? { r } else { .None }
+        let .Some(sub) = here else { if !quiet { c.line("-${bgit.hex(l.id)} $shown") }; continue }
+        let now = bgit.submodule.head_of(sub)
+        let same = now == .Some(l.id) || now.is_none()
+        let id = if same || cached { l.id } else { now ?? l.id }
+        if !quiet {
+            let name = bgit.submodule.name_of_commit(sub, bgit.config.Config.load(sub)?, id)
+            c.line("${if same { " " } else { "+" }}${bgit.hex(id)} $shown${if name is .Some(n) { " (${t(n)})" } else { "" }}")
+        }
+        if deep { let code = sub_status(mut c, bgit.join(h.top, l.path), h.below(l.path), [], cached, deep, quiet)?; if code != 0 { return code } }
+    }
+    0
+}
+
+// ---- init, sync, deinit ----
+
+fn Host.init(mut h: Host, mut c: Cx, l: Link, quiet: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let shown = t(h.shown(l.path))
+    let .Some(m) = h.mods.at(l.path) else { fail bgit.fault("No url found for submodule path '$shown' in .gitmodules") }
+    if !bgit.submodule.is_active(h.p.cfg, m, l.path)? { bgit.config.set(h.config(), bgit.submodule.key(m.name, "active"), b"true")? }
+    if !h.p.cfg.has(bgit.submodule.key(m.name, "url")) {
+        let .Some(u) = m.url else { fail bgit.fault("No url found for submodule path '$shown' in .gitmodules") }
+        let notes: Vec<str> = []
+        let url = bgit.submodule.resolved(h.p.repo, h.p.cfg, h.top, u, [], mut notes, false)?
+        c.tell(mut notes)
+        bgit.config.set(h.config(), bgit.submodule.key(m.name, "url"), url)?
+        if !quiet { c.err.push_str("Submodule '${t(m.name)}' (${t(url)}) registered for path '$shown'\n") }
+    }
+    if !h.p.cfg.has(bgit.submodule.key(m.name, "update")) { if m.update is .Some(u) { bgit.config.set(h.config(), bgit.submodule.key(m.name, "update"), std.bytes.of_str(u.word()))? } }
+    h.reload()?
+}
+
+priv fn sub_sync(mut c: Cx, dir: [u8], over: [u8], words: [Vec<u8>], deep: bool, quiet: bool) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let h = Host.open(mut c, dir, over)?
+    let .Some(links) = h.links(mut c, words)? else { return 1 }
+    for l in links {
+        let m = h.module(l.path)?
+        if !bgit.submodule.is_active(h.p.cfg, m, l.path)? { continue }
+        let mine: Vec<u8> = []
+        let theirs: Vec<u8> = []
+        if m.url is .Some(u) {
+            let notes: Vec<str> = []
+            mine = bgit.submodule.resolved(h.p.repo, h.p.cfg, h.top, u, [], mut notes, true)?
+            theirs = bgit.submodule.resolved(h.p.repo, h.p.cfg, h.top, u, bgit.submodule.up_from(l.path), mut notes, true)?
+        }
+        if !quiet { c.line("Synchronizing submodule url for '${t(h.shown(l.path))}'") }
+        bgit.config.set(h.config(), bgit.submodule.key(m.name, "url"), mine)?
+        h.reload()?
+        let .Some(sub) = bgit.submodule.open(h.top, l.path) else { continue }
+        let k = bgit.config.Config.load(sub)?
+        bgit.config.set(bgit.join(sub.common, "config"), bgit.config.name_of(b"remote", bgit.submodule.default_remote(sub, k)?, b"url"), theirs)?
+        if deep { let code = sub_sync(mut c, bgit.join(h.top, l.path), h.below(l.path), [], deep, quiet)?; if code != 0 { return code } }
+    }
+    0
+}
+
+/// Whether the worktree of a submodule holds nothing that would be lost: at the commit of the index, no changes, no untracked files.
+priv fn untouched(h: Host, l: Link) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let .Some(sub) = bgit.submodule.open(h.top, l.path) else { return (bgit.list_names(bgit.join(h.top, l.path)) catch { _ => [] }).len() == 0 }
+    if bgit.submodule.head_of(sub) != .Some(l.id) { return false }
+    bgit.status.status_of(bgit.join(h.top, l.path), 1, .Some(bgit.status.ALL), 0)?.text.is_empty()
+}
+/// Whether the index has the submodule as HEAD does.
+fn Host.staged(h: Host, l: Link) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = h.p.refs()?
+    let .Some(id) = r.id(b"HEAD")? else { return true }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(h.p.repo.clone(), mut f, false)?
+    let .Some(tree) = g.peel(f, id, bgit.TREE)? else { return true }
+    if g.at_path(f, tree, l.path)? is .Some(x) { return x.1 != l.id }
+    true
+}
+/// Removes what is in the folder `d`, never through links; the folder stays.
+fn empty_folder(d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let fd = std.os.DirFd.open_dir_bytes(d) catch { e => fail bgit.fault_io("cannot open", d, e) }
+    defer std.os.DirFd.close_quiet(move fd)
+    for n in bgit.list_names(d) catch { e => fail bgit.fault_io("cannot list", d, e) } {
+        let is_dir = if bgit.lstat(bgit.join(d, n)) is .Some(m) { m.mode & bgit.FMT == bgit.DIR } else { false }
+        let r = try { if is_dir { fd.borrow_dir().remove_tree_at_bytes(n)? } else { fd.unlink_at_bytes(n, 0)? } }
+        if r is .Err(e) { fail bgit.fault_io("cannot remove", bgit.join(d, n), e) }
+    }
+}
+priv fn sub_deinit(mut c: Cx, words: [Vec<u8>], all: bool, force: bool, quiet: bool) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let h = Host.open(mut c, c.dir, [])?
+    if all && words.len() > 0 { fail bad_usage("pathspec and --all are incompatible") }
+    if words.len() == 0 && !all { fail bgit.fault("Use '--all' if you really want to deinitialize all submodules") }
+    let .Some(links) = h.links(mut c, words)? else { return 1 }
+    for l in links {
+        let .Some(m) = h.mods.at(l.path) else { continue }
+        let shown = t(h.shown(l.path))
+        let at = bgit.join(h.top, l.path)
+        bgit.submodule.check_place(h.top, l.path)?
+        if (if bgit.lstat(at) is .Some(x) { x.mode & bgit.FMT == bgit.DIR } else { false }) {
+            if bgit.lstat(bgit.join(at, ".git")) is .Some(x) { if x.mode & bgit.FMT == bgit.DIR {
+                c.err.push_str("warning: Submodule work tree '$shown' contains a .git directory. This will be replaced with a .git file by using absorbgitdirs.\n")
+                if !sub_absorb(mut c, h, l, quiet)? { return 1 }
+            } }
+            if !force { if h.staged(l)? || !untouched(h, l)? { fail bgit.fault("Submodule work tree '$shown' contains local modifications; use '-f' to discard them") } }
+            empty_folder(at)?
+            if !quiet { c.line("Cleared directory '$shown'") }
+        } else { bgit.make_dirs(at)? }
+        let name = b"submodule.".to_vec()
+        name.push_bytes(m.name)
+        if bgit.config.remove_section(h.config(), name)? { if !quiet { c.line("Submodule '${t(m.name)}' (${t(m.url ?? [])}) unregistered for path '$shown'") } }
+        h.reload()?
+    }
+    0
+}
+fn sub_absorb(mut c: Cx, h: Host, l: Link, quiet: bool) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(m) = h.mods.at(l.path) else { fail bgit.fault("could not lookup name for submodule '${t(l.path)}'") }
+    bgit.submodule.check_place(h.top, l.path)?
+    if bgit.submodule.absorb(h.top, h.p.repo.common, l.path, m.name)? is .Some(x) { if !quiet { c.err.push_str("Migrating git directory of '${t(h.shown(l.path))}' from\n'${t(x.0)}' to\n'${t(x.1)}'\n") } }
+    if bgit.submodule.open(h.top, l.path).is_none() { return true }
+    let k = Host.open(mut c, bgit.join(h.top, l.path), h.below(l.path))?
+    for x in k.links(mut c, [])? ?? [] { if !sub_absorb(mut c, k, x, quiet)? { return false } }
+    true
+}
+
+// ---- update, add ----
+
+priv struct Updating { init: bool, deep: bool, quiet: bool, force: bool, no_fetch: bool, remote: bool, mode: Option<bgit.submodule.Mode>, strict: bool, cut: Cut, advised: Option<bool> }
+/// How much of the history of a new submodule is wanted: its last `depth` commits, and with `single` only one branch.
+priv struct Cut { depth: Option<u64> = .None, single: Option<bool> = .None }
+
+/// Runs one of our commands in the submodule at `dir`. Its messages come out unless `silent`.
+priv fn fetch_there(mut c: Cx, dir: [u8], words: [Vec<u8>]) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let k = Cx { dir: dir.to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    k.args.push(b"-q".to_vec())
+    for x in words { k.args.push(x.clone()) }
+    let r = try fetch(mut k)
+    c.err.push_bytes(k.err.view_of())
+    match r { .Ok(n) => n == 0, .Err(e) => { c.err.push_str("fatal: ${e.msg}\n"); false } }
+}
+priv fn checkout_there(mut c: Cx, dir: [u8], words: [Vec<u8>]) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let k = Cx { dir: dir.to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    for x in words { k.args.push(x.clone()) }
+    c.say()?
+    let r = try checkout(mut k)
+    c.err.push_bytes(k.err.view_of())
+    match r { .Ok(n) => n == 0, .Err(e) => { c.err.push_str("fatal: ${e.msg}\n"); false } }
+}
+priv fn depth_of(o: Opts) -> Option<u64> fails { bgit.Fault } {
+    let .Some(v) = o.get("--depth") else { return .None }
+    let .Some(n) = bgit.write.decimal(v) else { fail bad_usage("option `depth' expects a numerical value") }
+    if n == 0 || n > 0x7fffffff { fail bgit.fault("depth ${t(v)} is not a positive number") }
+    .Some(n)
+}
+/// Whether the commit is there and some ref leads to it.
+priv fn has_commit(sub: bgit.Repo, id: [u8; 20]) -> bool needs { std.os.Libc, std.sys.Env } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let r = try {
+        let g = bgit.rev.Store.of(sub.clone(), mut f, true)?
+        let n = g.commit(f, id)?
+        let refs = bgit.refs.Refs.open(sub, bgit.config.Config.load(sub)?)?
+        let tips: Vec<[u8; 20]> = []
+        if refs.id(b"HEAD")? is .Some(x) { tips.push(x) }
+        for x in refs.list(b"refs/")? { tips.push(x.id) }
+        let hit = false
+        for x in tips { if g.peel(f, x, bgit.COMMIT)? is .Some(y) { let k = g.commit(f, y)?; if k == n || g.is_ancestor(f, n, k)? { hit = true; break } } }
+        hit
+    }
+    r is .Ok(true)
+}
+
+/// Makes the git dir of a submodule, or takes the one that is left, and ties it to its folder. The worktree stays empty.
+fn Host.make(h: Host, mut c: Cx, path: [u8], name: [u8], url: [u8], quiet: bool, strict: bool, cut: Cut) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    bgit.submodule.check_place(h.top, path)?
+    let gd = bgit.submodule.module_dir(h.p.repo.common, name)?
+    let at = bgit.join(h.top, path)
+    let full = bgit.join(h.real, path)
+    let names = bgit.list_names(at) catch { _ => [] }
+    if names.len() > 0 && (strict || !bgit.exists(gd)) { fail bgit.fault(if strict { "submodule folder '${t(path)}' is not empty" } else { "destination path '${t(full)}' already exists and is not an empty directory." }) }
+    if bgit.is_git_dir(gd) {
+        bgit.make_dirs(at)?
+        std.os.unlink_bytes_quiet(bgit.join(gd, "index"))
+    } else {
+        if url.len() == 0 || url[0] == '-' || !bgit.fsck.good_url(url) { fail bgit.fault("bad submodule url '${t(url)}'") }
+        if !quiet { c.err.push_str("Cloning into '${t(full)}'...\n") }
+        c.say()?
+        let real = bgit.net.rewritten(h.p.cfg, url)?
+        let cfg = bgit.config.Config.load_global()?
+        let opt = bgit.net.CloneOptions { git_dir: .Some(gd.clone()), no_checkout: true, connect: connect_of(cfg, Opts.parse([], "--upload-pack:")?, real)? }
+        if cfg.string(b"init.defaultbranch")? is .Some(b) { opt.default_branch = b }
+        // As in `clone`, a path is copied whole.
+        if cut.depth.is_some() { if bgit.net.is_local_path(real) { c.err.push_str("warning: --depth is ignored in local clones; use file:// instead.\n") } else { opt.depth = cut.depth } }
+        opt.single = cut.single ?? cut.depth.is_some()
+        bgit.make_dirs(bgit.parent(gd))?
+        let r = try bgit.net.clone(real, full, signer(h.p.cfg)?, opt)
+        if r is .Err(e) { fail bgit.fault("${e.msg}\nfatal: clone of '${t(url)}' into submodule path '${t(full)}' failed") }
+    }
+    bgit.submodule.connect(at, gd)?
+}
+
+priv fn sub_update(mut c: Cx, dir: [u8], over: [u8], words: [Vec<u8>], u: Updating) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let h = Host.open(mut c, dir, over)?
+    let .Some(links) = h.links(mut c, words)? else { return 1 }
+    if u.init { for l in h.wanted(links.clone(), words)? { h.init(mut c, l, u.quiet)? } }
+    // First all clones, then the rest, as git does it.
+    let todo: Vec<(Link, bgit.submodule.Module, bool)> = []
+    let code: u8 = 0
+    for l in links {
+        let shown = t(h.shown(l.path))
+        if l.split { c.err.push_str("Skipping unmerged submodule $shown\n"); continue }
+        let .Some(m) = h.mods.at(l.path) else { if words.len() > 0 { c.err.push_str("Submodule path '$shown' not initialized\nMaybe you want to use 'update --init'?\n") }; continue }
+        let how = h.mode_of(m, l.path, u, false)?
+        if how is .None { c.err.push_str("Skipping submodule '$shown'\n"); continue }
+        let url = h.p.cfg.string(bgit.submodule.key(m.name, "url"))?
+        if !bgit.submodule.is_active(h.p.cfg, m, l.path)? { if words.len() > 0 { c.err.push_str("Submodule path '$shown' not initialized\nMaybe you want to use 'update --init'?\n") }; continue }
+        if url.is_none() { if m.url is .Some(x) { let notes: Vec<str> = []; url = .Some(bgit.submodule.resolved(h.p.repo, h.p.cfg, h.top, x, [], mut notes, false)?); c.tell(mut notes) } }
+        let new = !bgit.exists(bgit.join(bgit.join(h.top, l.path), ".git"))
+        if new {
+            let cut = u.cut.clone()
+            // `.gitmodules` may say that the last commit is enough.
+            if m.shallow == .Some(true) && (u.advised ?? cut.depth.is_none()) { cut.depth = .Some(1) }
+            let r = try h.make(mut c, l.path, m.name, url ?? [], u.quiet, u.strict, cut)
+            if r is .Err(e) { c.err.push_str("fatal: ${e.msg}\nFailed to clone '$shown'\n"); return 1 }
+        }
+        todo.push((l.clone(), m, new))
+    }
+    for x in todo {
+        let k = h.update_one(mut c, x.0, x.1, x.2, u)?
+        if k == 128 { return 128 }
+        if k != 0 { code = k; continue }
+        if u.deep {
+            // The mode that was asked for goes down, but not the one that the configuration has.
+            let r = try sub_update(mut c, bgit.join(h.top, x.0.path), h.below(x.0.path), [], u)
+            let n: u8 = match r { .Ok(n) => n, .Err(e) => { c.err.push_str("fatal: ${e.msg}\n"); 128 } }
+            if n != 0 { c.err.push_str("fatal: Failed to recurse into submodule path '${t(h.shown(x.0.path))}'\n"); code = n; if n == 128 { return n } }
+        }
+    }
+    code
+}
+fn Host.mode_of(h: Host, m: bgit.submodule.Module, path: [u8], u: Updating, new: bool) -> bgit.submodule.Mode fails { bgit.Fault } {
+    let how: Option<bgit.submodule.Mode> = u.mode.clone()
+    if how.is_none() {
+        if h.p.cfg.string(bgit.submodule.key(m.name, "update"))? is .Some(v) {
+            how = bgit.submodule.Mode.parse(v)
+            if how.is_none() { fail bgit.fault("Invalid update mode '${t(v)}' configured for submodule path '${t(path)}'") }
+        } else { how = m.update.clone() }
+    }
+    let x = how ?? bgit.submodule.Mode.Checkout
+    if new && (x is .Merge | .Rebase | .None) { .Checkout } else { x }
+}
+fn Host.update_one(h: Host, mut c: Cx, l: Link, m: bgit.submodule.Module, new: bool, u: Updating) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let shown = t(h.shown(l.path))
+    let at = bgit.join(h.top, l.path)
+    let .Some(sub) = bgit.submodule.open(h.top, l.path) else { fail bgit.fault("Unable to find current revision in submodule path '$shown'") }
+    let now: Option<[u8; 20]> = if new { .None } else { bgit.submodule.head_of(sub) }
+    if !new && now.is_none() { fail bgit.fault("Unable to find current revision in submodule path '$shown'") }
+    let how = h.mode_of(m, l.path, u, new)?
+    let id = l.id
+    if u.remote {
+        let branch = h.p.cfg.string(bgit.submodule.key(m.name, "branch"))? ?? (m.branch ?? b"HEAD".to_vec())
+        if branch.eq(b".") {
+            let r = h.p.refs()?
+            let x = r.resolve(b"HEAD")?
+            if !x.symbolic { fail bgit.fault("Submodule (${t(m.name)}) branch configured to inherit branch from superproject, but the superproject is not on any branch") }
+            branch = bgit.worktree.short_branch(x.name)
+        }
+        if !u.no_fetch { if !fetch_there(mut c, at, [])? { fail bgit.fault("Unable to fetch in submodule path '${t(l.path)}'") } }
+        let full = bgit.join(bgit.join(b"refs/remotes", bgit.submodule.default_remote(sub, bgit.config.Config.load(sub)?)?), branch)
+        let r = bgit.refs.Refs.open(sub, bgit.config.Config.load(sub)?)?
+        let .Some(x) = r.id(full)? else { fail bgit.fault("Unable to find ${t(full)} revision in submodule path '${t(l.path)}'") }
+        id = x
+    }
+    if now == .Some(id) && !u.force { return 0 }
+    let force = new || u.force
+    if !u.no_fetch {
+        let more: Vec<Vec<u8>> = if u.cut.depth is .Some(n) { [std.bytes.of_str("--depth=$n")] } else { [] }
+        if !has_commit(sub, id) && !fetch_there(mut c, at, more)? { c.err.push_str("Unable to fetch in submodule path '$shown'; trying to directly fetch ${bgit.hex(id)}:\n") }
+        if !has_commit(sub, id) { if !fetch_there(mut c, at, [bgit.submodule.default_remote(sub, bgit.config.Config.load(sub)?)?, std.bytes.of_str(bgit.hex(id))])? { fail bgit.fault("Fetched in submodule path '$shown', but it did not contain ${bgit.hex(id)}. Direct fetching of that commit failed.") } }
+    }
+    let word = std.bytes.of_str(bgit.hex(id))
+    match how {
+        .Checkout => {
+            let words: Vec<Vec<u8>> = [b"-q".to_vec()]
+            if force { words.push(b"-f".to_vec()) }
+            words.push(word)
+            if !checkout_there(mut c, at, words)? { c.err.push_str("fatal: Unable to checkout '${bgit.hex(id)}' in submodule path '$shown'\n"); return 1 }
+            if !u.quiet { c.line("Submodule path '$shown': checked out '${bgit.hex(id)}'") }
+        },
+        .Merge | .Rebase => {
+            let k = Cx { dir: at, args: [word], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+            c.say()?
+            let merging = how is .Merge
+            let r = if merging { try merge(mut k) } else { try rebase(mut k) }
+            c.out.push_bytes(k.out.view_of())
+            c.err.push_bytes(k.err.view_of())
+            if r is .Err(e) { c.err.push_str("fatal: ${e.msg}\n") }
+            if !(r is .Ok(0)) { c.err.push_str("fatal: Unable to ${if merging { "merge" } else { "rebase" }} '${bgit.hex(id)}' in submodule path '$shown'\n"); return 128 }
+            if !u.quiet { c.line("Submodule path '$shown': ${if merging { "merged in" } else { "rebased into" }} '${bgit.hex(id)}'") }
+        },
+        .Command(line) => {
+            c.say()?
+            let code = bgit.hooks.shell(line, [word], at, [])?
+            if code != 0 { c.err.push_str("fatal: Execution of '${t(line)} ${bgit.hex(id)}' failed in submodule path '$shown'\n"); return 128 }
+            if !u.quiet { c.line("Submodule path '$shown': '${t(line)} ${bgit.hex(id)}'") }
+        },
+        .None => {},
+    }
+    0
+}
+
+/// submodule add [-b BRANCH] [-f] [--name NAME] [-q] [--] URL [PATH]
+priv fn sub_add(mut c: Cx, a: [Vec<u8>], silent: bool) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse(a, "-b|--branch: -f|--force -q|--quiet --progress --reference: --dissociate --name: --depth:")?
+    refuse(o, ["--reference", "--dissociate"])?
+    let quiet = silent || o.has("-q")
+    if o.words.len() < 1 || o.words.len() > 2 || o.words[0].len() == 0 { fail bad_usage("submodule add [-b BRANCH] [-f] [--name NAME] URL [PATH]") }
+    let h = Host.open(mut c, c.dir, [])?
+    h.p.writable()?
+    let url = o.words[0].clone()
+    let path = if o.words.len() > 1 { o.words[1].clone() } else { bgit.net.clone_dir(url, false)? }
+    path = h.p.lexical(path)?
+    if path.len() == 0 { fail bgit.fault("the submodule needs a folder of its own") }
+    let real: Vec<u8> = url.clone()
+    if bgit.submodule.is_relative(url) {
+        if h.p.prefix.len() > 0 { fail bgit.fault("Relative path can only be used from the toplevel of the working tree") }
+        let notes: Vec<str> = []
+        real = bgit.submodule.resolved(h.p.repo, h.p.cfg, h.top, url, [], mut notes, true)?
+    } else if url[0] != '/' && std.bytes.find_byte(url, 0, url.len(), ':') == url.len() { fail bgit.fault("repo URL: '${t(url)}' must be absolute or begin with ./|../") }
+    let shown = t(path)
+    if h.ix.any_stage(path).is_some() || h.ix.below(h.ix.first_below(path), path) {
+        if !o.has("-f") { fail bgit.fault("'$shown' already exists in the index") }
+        if !(if h.ix.any_stage(path) is .Some(e) { e.mode == bgit.write.GITLINK } else { false }) { fail bgit.fault("'$shown' already exists in the index and is not a submodule") }
+    }
+    bgit.submodule.check_place(h.top, path)?
+    if !bgit.write.path_ok(path, bgit.write.GITLINK) { fail bgit.fault("invalid path '$shown'") }
+    let at = bgit.join(h.top, path)
+    if bgit.submodule.open(h.top, path) is .Some(r) { if bgit.submodule.head_of(r).is_none() { fail bgit.fault("'$shown' does not have a commit checked out") } }
+    if !o.has("-f") {
+        let w = h.p.worktree()?
+        if bgit.write.is_ignored(mut w, path, true)? {
+            c.err.push_str("The following paths are ignored by one of your .gitignore files:\n$shown\nhint: Use -f if you really want to add them.\nhint: Turn this message off by running\nhint: \"git config advice.addIgnoredFile false\"\n")
+            return 1
+        }
+    }
+    let name = o.get("--name") ?? path.clone()
+    if !bgit.fsck.good_module_name(name) || name[0] == '/' { fail bgit.fault("'${t(name)}' is not a valid submodule name") }
+    let there = if bgit.lstat(at) is .Some(m) { m.mode & bgit.FMT == bgit.DIR } else { false }
+    if there && (bgit.list_names(at) catch { _ => [] }).len() > 0 {
+        if bgit.submodule.open(h.top, path).is_none() { fail bgit.fault("'$shown' already exists and is not a valid git repo") }
+        c.line("Adding existing repo at '$shown' to the index")
+    } else {
+        let gd = bgit.submodule.module_dir(h.p.repo.common, name)?
+        if bgit.is_git_dir(gd) {
+            if !o.has("-f") {
+                let k = bgit.config.Config.load(bgit.Repo { git_dir: gd.clone(), common: gd.clone(), workdir: .None })?
+                c.err.push_str("A git directory for '${t(name)}' is found locally with remote(s):\n")
+                for r in k.subsections(b"remote") { c.err.push_str("  ${t(r)}\t${t(k.string(bgit.config.name_of(b"remote", r, b"url"))? ?? [])}\n") }
+                fail bgit.fault("If you want to reuse this local git directory instead of cloning again from\n  ${t(real)}\nuse the '--force' option. If the local git directory is not the correct repo\nor you are unsure what this means choose another name with the '--name' option.\n")
+            }
+            c.line("Reactivating local git directory for submodule '${t(name)}'")
+        }
+        h.make(mut c, path, name, real, quiet, false, Cut { depth: depth_of(o)? })?
+        let words: Vec<Vec<u8>> = [b"-f".to_vec(), b"-q".to_vec()]
+        if o.get("-b") is .Some(b) { words.push(b"-B".to_vec()); words.push(b.clone()); words.push(bgit.join(b"origin", b)) }
+        if !checkout_there(mut c, at, words)? { fail bgit.fault("unable to checkout submodule '$shown'") }
+    }
+    bgit.config.set(h.config(), bgit.submodule.key(name, "url"), real)?
+    if !add_there(mut c, h.top, path)? { fail bgit.fault("Failed to add submodule '$shown'") }
+    let file = bgit.join(h.top, bgit.submodule.FILE)
+    bgit.config.set(file, bgit.submodule.key(name, "path"), path)?
+    bgit.config.set(file, bgit.submodule.key(name, "url"), url)?
+    if o.get("-b") is .Some(b) { bgit.config.set(file, bgit.submodule.key(name, "branch"), b)? }
+    if !add_there(mut c, h.top, std.bytes.of_str(bgit.submodule.FILE))? { fail bgit.fault("Failed to register submodule '$shown'") }
+    h.reload()?
+    if !h.p.cfg.has(b"submodule.active") || !bgit.submodule.is_active(h.p.cfg, bgit.submodule.Module { name: name.clone() }, path)? { bgit.config.set(h.config(), bgit.submodule.key(name, "active"), b"true")? }
+    0
+}
+/// Adds one path to the index, whatever the ignore rules say.
+priv fn add_there(mut c: Cx, top: [u8], path: [u8]) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let p = Place.open(Cx { dir: top.to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })?
+    let w = p.files()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let e = bgit.write.Edit.open(p.repo.git_dir, w.set.index_version)?
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let r = try bgit.write.update_path(mut w, mut e.ix, mut s, f, mut v, path, true, true, true)
+    bgit.attr.Converter.close(move v)
+    c.tell(mut w.notes)
+    if r is .Err(x) { bgit.write.Edit.abort(move e); c.err.push_str("error: ${x.msg}\n"); return false }
+    c.save_index(p, move e, .Some(w.clone()), w.set.skip_hash, mut s, f)?
+    true
+}
+
+// ---- what diff sees ----
+
+/// Submodules with changes of their own, which git calls dirty, and those that the settings say to ignore. Only untracked files do not count
+/// unless `submodule.<name>.ignore` is `none`, or with `untracked`.
+struct Dirt { dirty: Set<Vec<u8>>, ignored: Set<Vec<u8>> }
+fn Bench.dirt(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, paths: [Vec<u8>], cached: bool, untracked: bool) -> Dirt needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let r = Dirt { dirty: Set.new(), ignored: Set.new() }
+    let links = [ix.path(e).to_vec() for e in ix.entries if e.mode == bgit.write.GITLINK && e.stage == 0]
+    if links.len() == 0 { return r }
+    let top = b.p.top()?
+    let mods = bgit.submodule.Modules.load(top, ix, mut b.s, f) catch { _ => bgit.submodule.Modules { list: [], notes: [] } }
+    for x in links {
+        if paths.len() > 0 && !bgit.worktree.covers(paths, x) { continue }
+        let how: Vec<u8> = []
+        if mods.at(x) is .Some(m) { how = b.p.cfg.string(bgit.submodule.key(m.name, "ignore"))? ?? (m.ignore ?? []) }
+        if how.eq(b"all") { let _ = r.ignored.insert(x.clone()); continue }
+        if cached || how.eq(b"dirty") || bgit.submodule.open(top, x).is_none() { continue }
+        let s = bgit.status.status_of(bgit.join(top, x), 1, .Some(if how.eq(b"none") || (untracked && how.len() == 0) { bgit.status.NORMAL } else { bgit.status.NO }), 0)?
+        if !s.text.is_empty() { let _ = r.dirty.insert(x.clone()) }
+    }
+    r
+}
+/// The change of a submodule as a patch; one that is dirty says so.
+fn link_patch(mut s: bgit.rev.Store, f: bgit.Files, mut q: bgit.diff.Patcher, x: bgit.diff.Pair, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.old.id == x.new.id && x.old.exists() {
+        out.push_str("diff --git ")
+        bgit.diff.quote(mut out, b"a/", x.old.path)
+        out.push_byte(' ')
+        bgit.diff.quote(mut out, b"b/", x.new.path)
+        out.push_str("\n--- ")
+        bgit.diff.quote(mut out, b"a/", x.old.path)
+        out.push_str("\n+++ ")
+        bgit.diff.quote(mut out, b"b/", x.new.path)
+        out.push_str("\n@@ -1 +1 @@\n-Subproject commit ${bgit.hex(x.old.id)}\n+Subproject commit ${bgit.hex(x.new.id)}-dirty\n")
+        return
+    }
+    let v = std.bytes.Bytes.new()
+    q.pair(mut s, f, x, mut v)?
+    let d = v.view_of()
+    out.push_bytes(d[0..std.num.max<u64>(d.len(), 1) - 1])
+    out.push_str("-dirty\n")
+}
+
+// ---- checkout, switch and reset with --recurse-submodules ----
+
+/// A submodule that has to move with the repository around it: from one commit to another, or to come or go. `live` is one that is checked out.
+struct Turn { path: Vec<u8>, name: Vec<u8>, old: Option<[u8; 20]>, new: Option<[u8; 20]>, live: bool }
+
+/// Whether submodules move along: by the options, else by `submodule.recurse`.
+fn recursing(o: Opts, cfg: bgit.config.Config) -> bool fails { bgit.Fault } {
+    let v = cfg.bool(b"submodule.recurse")? ?? false
+    for g in o.got { if g.0 == "--no-recurse-submodules" { v = false } else if g.0 == "--recurse-submodules" { if g.1.len() == 0 { v = true } else { let .Some(b) = bgit.config.parse_bool(g.1) else { fail bgit.fault("bad --recurse-submodules argument: ${t(g.1)}") }; v = b } } }
+    v
+}
+priv fn links_of(mut b: Bench, f: bgit.Files, commit: Option<[u8; 20]>) -> Vec<(Vec<u8>, [u8; 20])> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(id) = commit else { return [] }
+    let y = bgit.write.read_tree(mut b.s, f, bgit.worktree.tree_of(mut b.s, f, id)?, 2)?
+    [(y.path(e).to_vec(), e.id) for e in y.entries if e.mode == bgit.write.GITLINK]
+}
+/// Which submodules move when the repository at `dir` goes from commit `old` to `new`, with `force` all of them. Fails, after telling why, with an
+/// empty Fault if one of them can't.
+fn subs_before(mut c: Cx, dir: [u8], over: [u8], old: Option<[u8; 20]>, new: Option<[u8; 20]>, force: bool) -> Vec<Turn> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    if c.told_where() { fail unsupported("submodules that move along, with GIT_DIR or GIT_WORK_TREE") }
+    let b = Bench.open(Cx { dir: dir.to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }, mut f)?
+    let x = links_of(mut b, f, old)?
+    let y = links_of(mut b, f, new)?
+    let out: Vec<Turn> = []
+    if x.len() == 0 && y.len() == 0 { return out }
+    let h = Host.open(mut c, dir, over)?
+    let paths: Vec<Vec<u8>> = [k.0.clone() for k in x]
+    for k in y { if !paths.any({ p => std.bytes.eq(p, k.0) }) { paths.push(k.0.clone()) } }
+    let bad: Vec<Vec<u8>> = []
+    for q in paths {
+        let a: Option<[u8; 20]> = .None
+        let z: Option<[u8; 20]> = .None
+        for k in x { if std.bytes.eq(k.0, q) { a = .Some(k.1) } }
+        for k in y { if std.bytes.eq(k.0, q) { z = .Some(k.1) } }
+        if a == z && !force { continue }
+        let turn = Turn { path: q.clone(), name: [], old: a, new: z, live: false }
+        if h.mods.at(q) is .Some(m) {
+            turn.name = m.name.clone()
+            turn.live = bgit.submodule.is_active(h.p.cfg, m, q)? && bgit.submodule.open(h.top, q).is_some()
+        }
+        if turn.live { if !can_move(mut c, bgit.join(h.top, q), h.shown(q), h.below(q), z, force)? { bad.push(h.shown(q)) } }
+        out.push(turn)
+    }
+    if bad.len() > 0 {
+        for q in bad { c.err.push_str("error: Submodule '${t(q)}' could not be updated.\n") }
+        c.err.push_str("error: Cannot update submodule:\n")
+        for q in bad { c.err.push_str("\t${t(q)}\n") }
+        c.err.push_str("\nAborting\n")
+        fail bgit.fault("")
+    }
+    out
+}
+priv fn can_move(mut c: Cx, dir: [u8], shown: [u8], over: [u8], to: Option<[u8; 20]>, force: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(Cx { dir: dir.to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }, mut f)?
+    let head = b.t.head()?.id
+    let goal: Option<[u8; 20]> = .None
+    if to is .Some(id) { if (try bgit.worktree.tree_of(mut b.s, f, id)) is .Ok(x) { goal = .Some(x) } else { c.err.push_str("error: the commit ${bgit.hex(id)} is not in submodule '${t(shown)}'\n"); return false } }
+    if !force {
+        let from: Option<[u8; 20]> = if head is .Some(id) { .Some(bgit.worktree.tree_of(mut b.s, f, id)?) } else { .None }
+        if b.t.check(mut b.s, f, from, goal, .Two)? is .Some(x) {
+            if x is .Loss(why) { c.err.push_str("error: ${why.first()}\n") } else { c.err.push_str("error: you need to resolve the index of submodule '${t(shown)}' first\n") }
+            return false
+        }
+    }
+    let r = try subs_before(mut c, dir, over, head, to, force)
+    if r is .Err(e) { if e.msg.is_empty() { return false }; fail e.clone() }
+    true
+}
+/// Moves them, after the repository around them has moved.
+fn subs_after(mut c: Cx, dir: [u8], over: [u8], turns: [Turn], force: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if turns.len() == 0 { return }
+    let h = Host.open(mut c, dir, over)?
+    for x in turns {
+        let at = bgit.join(h.top, x.path)
+        if x.live {
+            // Without a git dir of its own in `modules/` the files could not go.
+            let _ = bgit.submodule.absorb(h.top, h.p.repo.common, x.path, x.name)?
+            move_sub(mut c, at, h.below(x.path), x.new, force, false)?
+            if x.new.is_none() {
+                if bgit.submodule.open(h.top, x.path) is .Some(r) { let _ = bgit.config.unset(bgit.join(r.common, "config"), b"core.worktree", .Any, false)? }
+                std.os.unlink_bytes_quiet(bgit.join(at, ".git"))
+                std.os.rmdir_bytes(at) catch { _ => { c.err.push_str("warning: unable to rmdir '${t(h.shown(x.path))}': Directory not empty\n"); continue } }
+                let up = bgit.worktree.folder_of(x.path).to_vec()
+                while up.len() > 0 { std.os.rmdir_bytes(bgit.join(h.top, up)) catch { _ => break }; up = bgit.worktree.folder_of(up).to_vec() }
+            }
+            continue
+        }
+        if x.old.is_some() || x.new.is_none() { continue }
+        // One that comes back: its git dir may still be there. If it was never cloned, the folder stays empty.
+        let .Some(m) = h.mods.at(x.path) else { continue }
+        if !bgit.submodule.is_active(h.p.cfg, m, x.path)? { continue }
+        bgit.submodule.check_place(h.top, x.path)?
+        let gd = bgit.submodule.module_dir(h.p.repo.common, m.name)?
+        if !bgit.is_git_dir(gd) { continue }
+        bgit.make_dirs(at)?
+        bgit.submodule.connect(at, gd)?
+        std.os.unlink_bytes_quiet(bgit.join(gd, "index"))
+        move_sub(mut c, at, h.below(x.path), x.new, true, true)?
+    }
+}
+priv fn move_sub(mut c: Cx, dir: [u8], over: [u8], to: Option<[u8; 20]>, force: bool, fresh: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(Cx { dir: dir.to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }, mut f)?
+    let head = b.t.head()?.id
+    // Nothing is there yet in one that comes back, whatever its HEAD says.
+    let inner = subs_before(mut c, dir, over, if fresh { .None } else { head }, to, force)?
+    let from: Option<[u8; 20]> = if head is .Some(id) { .Some(bgit.worktree.tree_of(mut b.s, f, id)?) } else { .None }
+    let goal: Option<[u8; 20]> = if to is .Some(id) { .Some(bgit.worktree.tree_of(mut b.s, f, id)?) } else { .None }
+    let r = b.t.update(mut b.s, f, if force { .None } else { from }, goal, if force { .Force } else { .Two })?
+    c.tell(mut b.t.w.notes)
+    if r.is_some() { fail bgit.fault("Submodule '${t(over)}' could not be updated.") }
+    if to is .Some(id) { if head != to || b.t.head()?.branch.is_some() { b.t.change([bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id }, expect: .Any, deref: false }], b"", false, mut b.s, f)? } }
+    subs_after(mut c, dir, over, inner, force)?
+}
+
+// ---- the rest ----
+
+priv fn sub_foreach(mut c: Cx, dir: [u8], over: [u8], words: [Vec<u8>], deep: bool, quiet: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let h = Host.open(mut c, dir, over)?
+    for l in h.links(mut c, [])? ?? [] {
+        let shown = t(h.shown(l.path))
+        let .Some(m) = h.mods.at(l.path) else { fail bgit.fault("No url found for submodule path '$shown' in .gitmodules") }
+        if bgit.submodule.open(h.top, l.path).is_none() { continue }
+        if !quiet { c.line("Entering '$shown'") }
+        c.say()?
+        let at = bgit.join(h.real, l.path)
+        if words.len() > 0 {
+            let more: Vec<(str, Vec<u8>)> = [("name", m.name.clone()), ("sm_path", l.path.clone()), ("displaypath", h.shown(l.path)), ("sha1", std.bytes.of_str(bgit.hex(l.id))), ("toplevel", h.real.clone())]
+            let rest: Vec<Vec<u8>> = [words[i].clone() for i in 1..words.len()]
+            let line = words[0].clone()
+            // Only a command in one piece gets `$path`.
+            if rest.len() == 0 { line = b"path=".to_vec(); line.push_bytes(bgit.net.shell_quote(l.path)); line.push_bytes(b"; "); line.push_bytes(words[0]) }
+            if bgit.hooks.shell(line, rest, at, more)? != 0 { fail bgit.fault("run_command returned non-zero status for $shown\n.") }
+        }
+        if deep { sub_foreach(mut c, bgit.join(h.top, l.path), h.below(l.path), words, deep, quiet) catch { e => { c.err.push_str("fatal: ${e.msg}\n"); fail bgit.fault("run_command returned non-zero status while recursing in the nested submodules of $shown\n.") } } }
+    }
+}
+
+/// submodule [-q] [status|init|deinit|sync|update|add|foreach|absorbgitdirs|set-url|set-branch] ...
+fn submodule(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    let a = c.args.clone()
+    let quiet = false
+    let front: Vec<Vec<u8>> = []
+    while a.len() > 0 && (a[0].eq(b"-q") || a[0].eq(b"--quiet") || a[0].eq(b"--cached")) { if a[0].eq(b"--cached") { front.push(a[0].clone()) } else { quiet = true }; let _ = a.remove(0) catch { _ => [] } }
+    let cmd = "status"
+    if a.len() > 0 { if a[0].len() > 0 && a[0][0] == '-' { fail bad_usage("submodule: unknown option ${t(a[0])}") }; cmd = t(a[0]); let _ = a.remove(0) catch { _ => [] } }
+    for x in a { front.push(x.clone()) }
+    a = front
+    if cmd == "status" {
+        let o = Opts.parse(a, "-q|--quiet --cached --recursive")?
+        return sub_status(mut c, c.dir, [], o.words, o.has("--cached"), o.has("--recursive"), quiet || o.has("-q"))?
+    }
+    if cmd == "init" {
+        let o = Opts.parse(a, "-q|--quiet")?
+        let h = Host.open(mut c, c.dir, [])?
+        let .Some(links) = h.links(mut c, o.words)? else { return 1 }
+        for l in h.wanted(links, o.words)? { h.init(mut c, l, quiet || o.has("-q"))? }
+        return 0
+    }
+    if cmd == "sync" { let o = Opts.parse(a, "-q|--quiet --recursive")?; return sub_sync(mut c, c.dir, [], o.words, o.has("--recursive"), quiet || o.has("-q"))? }
+    if cmd == "deinit" { let o = Opts.parse(a, "-q|--quiet -f|--force --all")?; return sub_deinit(mut c, o.words, o.has("--all"), o.has("-f"), quiet || o.has("-q"))? }
+    if cmd == "add" { return sub_add(mut c, a, quiet)? }
+    if cmd == "update" {
+        let o = Opts.parse(a, "-q|--quiet --init --recursive --remote --checkout --merge --rebase -f|--force -N|--no-fetch --progress --require-init --recommend-shallow --no-recommend-shallow --reference: --dissociate --depth: -j|--jobs: --filter: --single-branch --no-single-branch")?
+        refuse(o, ["--reference", "--dissociate", "--filter"])?
+        let mode: Option<bgit.submodule.Mode> = .None
+        for g in o.got { if g.0 == "--checkout" { mode = .Some(.Checkout) } else if g.0 == "--merge" { mode = .Some(.Merge) } else if g.0 == "--rebase" { mode = .Some(.Rebase) } }
+        return sub_update(mut c, c.dir, [], o.words, Updating { init: o.has("--init") || o.has("--require-init"), deep: o.has("--recursive"), quiet: quiet || o.has("-q"), force: o.has("-f"), no_fetch: o.has("-N"), remote: o.has("--remote"), mode, strict: o.has("--require-init"), cut: Cut { depth: depth_of(o)?, single: either(o, "--single-branch", "--no-single-branch") }, advised: either(o, "--recommend-shallow", "--no-recommend-shallow") })?
+    }
+    if cmd == "foreach" {
+        let deep = false
+        while a.len() > 0 && a[0].len() > 1 && a[0][0] == '-' {
+            if a[0].eq(b"--recursive") { deep = true } else if a[0].eq(b"-q") || a[0].eq(b"--quiet") { quiet = true } else if !a[0].eq(b"--") { fail bad_usage("submodule foreach: unknown option ${t(a[0])}") }
+            let last = a[0].eq(b"--")
+            let _ = a.remove(0) catch { _ => [] }
+            if last { break }
+        }
+        sub_foreach(mut c, c.dir, [], a, deep, quiet)?
+        return 0
+    }
+    if cmd == "absorbgitdirs" {
+        let o = Opts.parse(a, "-q|--quiet")?
+        let h = Host.open(mut c, c.dir, [])?
+        let .Some(links) = h.links(mut c, o.words)? else { return 1 }
+        for l in links { let _ = sub_absorb(mut c, h, l, quiet || o.has("-q"))? }
+        return 0
+    }
+    if cmd == "set-url" || cmd == "set-branch" {
+        let o = Opts.parse(a, if cmd == "set-url" { "-q|--quiet" } else { "-q|--quiet -b|--branch: -d|--default" })?
+        let h = Host.open(mut c, c.dir, [])?
+        let file = bgit.join(h.top, bgit.submodule.FILE)
+        o.count(if cmd == "set-url" { 2 } else { 1 }, if cmd == "set-url" { 2 } else { 1 })?
+        if cmd == "set-branch" && o.has("-b") == o.has("-d") { fail bgit.fault(if o.has("-b") { "options '--branch' and '--default' cannot be used together" } else { "--branch or --default required" }) }
+        let path = h.p.lexical(o.words[0])?
+        let .Some(m) = h.mods.at(path) else { fail bgit.fault("no submodule mapping found in .gitmodules for path '${t(o.words[0])}'") }
+        if cmd == "set-url" {
+            if o.words[1].len() == 0 || o.words[1][0] == '-' { fail bgit.fault("bad submodule url '${t(o.words[1])}'") }
+            bgit.config.set(file, bgit.submodule.key(m.name, "url"), o.words[1])?
+            return sub_sync(mut c, h.top, [], [path], false, quiet || o.has("-q"))?
+        }
+        if o.get("-b") is .Some(b) { bgit.config.set(file, bgit.submodule.key(m.name, "branch"), b)? } else { let _ = bgit.config.unset(file, bgit.submodule.key(m.name, "branch"), .Any, false)? }
+        return 0
+    }
+    if cmd == "summary" { return sub_summary(mut c, a)? }
+    fail bad_usage("submodule: unknown command '$cmd'")
+}

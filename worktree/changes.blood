@@ -1,0 +1,170 @@
+/// Differences between a tree, the index and the files, as pairs for the printers of bgit.diff.
+namespace bgit.worktree
+
+pub const NULL: [u8; 20] = [0; 20]
+
+/// A difference. `dirty` says that the new side is a file whose blob git does not know; it prints a null id for it.
+/// `unmerged` stands for a path with a conflict.
+pub struct Changed { pub pair: bgit.diff.Pair, pub dirty: bool, pub unmerged: bool }
+
+priv fn side(mode: u32, id: [u8; 20], path: [u8]) -> bgit.diff.Side { bgit.diff.Side { mode, id, path: path.to_vec() } }
+priv fn pair_of(path: [u8], a: (u32, [u8; 20]), b: (u32, [u8; 20]), dirty: bool) -> Changed {
+    let st: u8 = if a.0 == 0 { 'A' } else if b.0 == 0 { 'D' } else if a.0 & bgit.FMT != b.0 & bgit.FMT { 'T' } else { 'M' }
+    Changed { pair: bgit.diff.Pair { old: side(a.0, a.1, path), new: side(b.0, b.1, path), status: st, score: 0 }, dirty, unmerged: false }
+}
+priv fn conflict(path: [u8], mode: u32) -> Changed {
+    Changed { pair: bgit.diff.Pair { old: side(0, NULL, path), new: side(mode, NULL, path), status: 'U', score: 0 }, dirty: false, unmerged: true }
+}
+
+/// Blobs of files that differ, for the printers that need content. They stay in memory up to `IN_MEMORY` bytes; more become loose objects in a folder of
+/// their own, outside the repository. Must end in `close`.
+pub linear struct Scratch { pub dir: Vec<u8>, store: bgit.write.Store, f: bgit.Files, kept: Vec<([u8; 20], Vec<u8>)>, size: u64 }
+const IN_MEMORY: u64 = 67108864
+/// `tmp` is where temporary files go.
+pub fn Scratch.open(tmp: [u8]) -> Scratch needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    for k in 0..1000 {
+        let dir = bgit.join(tmp, "bgit-diff-${std.os.current_pid()}-${std.sys.Clock.now()}-$k")
+        std.os.mkdir_bytes(dir, 0o700) catch { e => { if e.code == std.os.EEXIST { continue }; fail bgit.fault_io("cannot create folder", dir, e) } }
+        let f = bgit.Files.new()
+        let r = try bgit.write.Store.open(dir, mut f, 0)
+        match move r {
+            .Ok(store) => return Scratch { dir, store, f: move f, kept: [], size: 0 },
+            .Err(e) => { bgit.Files.close(move f); remove_tree(dir) catch { _ => {} }; fail e },
+        }
+    }
+    fail bgit.fault("cannot create a temporary folder")
+}
+pub fn Scratch.close(move x: Scratch) needs { std.os.Libc } {
+    let Scratch { dir, f, .. } = move x
+    bgit.Files.close(move f)
+    remove_tree(dir) catch { _ => {} }
+}
+/// Lets `o` find these blobs.
+pub fn Scratch.join(x: Scratch, mut o: bgit.Odb) {
+    for k in x.kept { o.give(k.0, bgit.BLOB, k.1) }
+    o.dirs.push(x.dir.clone())
+}
+
+/// Index entry against file; `None` if there is no difference. With `contents`, a file that only has other stat data is no
+/// difference, and the blob of one that differs goes there.
+priv fn Site.file_change(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, e: bgit.write.Entry, path: [u8], mut contents: Option<Scratch>) -> Option<(u32, [u8; 20])> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if e.valid || e.skip { return .Some((e.mode, e.id)) }
+    let m: Option<bgit.write.Seen> = if real_folder(t.w, path) { bgit.write.look(full(t.w, path))? } else { .None }
+    let .Some(x) = m else { return .None }
+    let kind = x.mode & bgit.FMT
+    if kind == bgit.DIR && e.mode != bgit.write.GITLINK { return .None }
+    if kind != bgit.DIR && kind != bgit.REG && kind != bgit.LNK { return .None }
+    if e.fresh { return .Some((e.mode, e.id)) }
+    if kind == bgit.DIR { return .Some((e.mode, submodule_head(t.w, path) ?? e.id)) }
+    let mode = index_mode(t.w, e, x.mode)
+    if contents is .None { return .Some((mode, NULL)) }
+    let d = content_of(mut t.w, ix, mut s, f, mut v, path, x.mode)?
+    let id = bgit.object_id(bgit.BLOB, d)?
+    if id != e.id { keep_blob(mut contents, id, move d)? }
+    .Some((mode, id))
+}
+priv fn keep_blob(mut c: Option<Scratch>, id: [u8; 20], move d: Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
+    match move c {
+        .Some(x) => {
+            if x.size + d.len() <= IN_MEMORY { x.size += d.len(); x.kept.push((id, move d)); c = .Some(move x); return }
+            let r = try x.store.write(x.f, bgit.BLOB, d)
+            c = .Some(move x)
+            if r is .Err(e) { fail e.clone() }
+        },
+        .None => c = .None,
+    }
+}
+
+/// `git diff-files`: the index, refreshed or not, against the files. `paths` limits it; empty is all.
+pub fn Site.index_to_files(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, paths: [Vec<u8>], mut contents: Option<Scratch>) -> Vec<Changed> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<Changed> = []
+    let i: u64 = 0
+    while i < ix.entries.len() {
+        let e = ix.entries[i]
+        let path = ix.path(e).to_vec()
+        i += 1
+        let skip = paths.len() > 0 && !covers(paths, path)
+        if e.stage != 0 {
+            let ours: Option<bgit.write.Entry> = if e.stage == 2 { .Some(e) } else { .None }
+            while ix.at_path(i, path) { if ix.entries[i].stage == 2 { ours = .Some(ix.entries[i]) }; i += 1 }
+            if skip { continue }
+            let m = bgit.lstat(full(t.w, path))
+            out.push(conflict(path, if m is .Some(x) { bgit.write.tidy_mode(x.mode) } else { 0 }))
+            if ours is .Some(o) {
+                // git also compares "ours" with the file.
+                let q = o
+                q.stage = 0
+                let n = t.file_change(ix, mut s, f, mut v, q, path, mut contents)?
+                if n is .Some(y) { if y.1 != o.id || y.0 != o.mode { out.push(pair_of(path, (o.mode, o.id), y, true)) } } else { out.push(pair_of(path, (o.mode, o.id), (0, NULL), false)) }
+            }
+            continue
+        }
+        if skip { continue }
+        let n = t.file_change(ix, mut s, f, mut v, e, path, mut contents)?
+        if e.ita {
+            if n is .Some(y) { out.push(pair_of(path, (0, NULL), y, true)) }
+            continue
+        }
+        match n {
+            .None => out.push(pair_of(path, (e.mode, e.id), (0, NULL), false)),
+            .Some(y) => if y.1 != e.id || y.0 != e.mode { out.push(pair_of(path, (e.mode, e.id), y, true)) },
+        }
+    }
+    out
+}
+
+/// `git diff-index`: a tree (`None` is the empty one) against the index with `cached`, else against the files that the index knows.
+/// With `hidden`, `add -N` alone puts nothing into the index.
+pub fn Site.tree_to_index(mut t: Site, tree: Option<[u8; 20]>, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, cached: bool, hidden: bool, paths: [Vec<u8>], mut contents: Option<Scratch>) -> Vec<Changed> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let y = if tree is .Some(x) { bgit.write.read_tree(mut s, f, x, 2)? } else { bgit.write.Index.new(2) }
+    let out: Vec<Changed> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < ix.entries.len() || k < y.entries.len() {
+        let old_first = i < ix.entries.len() && (k == y.entries.len() || !(std.bytes.cmp(ix.path(ix.entries[i]), y.path(y.entries[k])) is .Greater))
+        let path = if old_first { ix.path(ix.entries[i]).to_vec() } else { y.path(y.entries[k]).to_vec() }
+        let a: (u32, [u8; 20]) = (0, NULL)
+        if y.at_path(k, path) { a = (y.entries[k].mode, y.entries[k].id); k += 1 }
+        let cur: Option<bgit.write.Entry> = .None
+        let split = false
+        while ix.at_path(i, path) { cur = .Some(ix.entries[i]); if ix.entries[i].stage != 0 { split = true }; i += 1 }
+        if paths.len() > 0 && !covers(paths, path) { continue }
+        if split && cached { let c = conflict(path, 0); c.pair.old = side(a.0, a.1, path); out.push(c); continue }
+        let b: (u32, [u8; 20]) = (0, NULL)
+        let dirty = false
+        if cur is .Some(e) {
+            if cached { if !(e.ita && hidden) { b = (e.mode, e.id) } } else {
+                // Of a path with a conflict only the file counts.
+                let one = e
+                one.stage = 0
+                let n = t.file_change(ix, mut s, f, mut v, one, path, mut contents)?
+                if n is .Some(z) { b = z; dirty = split || z.1 != e.id || z.0 != e.mode }
+            }
+        }
+        if a.0 == b.0 && a.1 == b.1 { continue }
+        if a.0 == 0 && b.0 == 0 { continue }
+        out.push(pair_of(path, a, b, dirty))
+    }
+    out
+}
+
+/// The stat data as git compares them: whole seconds, and no device.
+priv fn same_stat(w: bgit.write.Worktree, e: bgit.write.Entry, m: bgit.write.Seen) -> bool {
+    let a = e.st
+    let b = m.st
+    let all = w.set.check_stat
+    a.mtime == b.mtime && a.size == b.size && !(a.size == 0 && e.id != bgit.write.EMPTY_BLOB) && (!all || (a.uid == b.uid && a.gid == b.gid && a.ino == b.ino && (!w.set.trust_ctime || a.ctime == b.ctime)))
+}
+/// Marks the entries whose stat data say that the file is as it was, and looks inside only where time stamps can't tell, as the plumbing does.
+pub fn Site.note_fresh(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        if e.stage != 0 || e.ita || e.valid || e.skip { continue }
+        let p = ix.path(e).to_vec()
+        if !real_folder(t.w, p) { continue }
+        let .Some(m) = bgit.write.look(full(t.w, p))? else { continue }
+        if e.mode == bgit.write.GITLINK { ix.entries[i].fresh = m.mode & bgit.FMT == bgit.DIR && (submodule_head(t.w, p) ?? e.id) == e.id; continue }
+        let racy = ix.time != 0 && ix.time <= e.st.mtime
+        if same_stat(t.w, e, m) && index_mode(t.w, e, m.mode) == e.mode && (!racy || has_content(mut t.w, ix, mut s, f, mut v, e, p, m.mode)) { ix.entries[i].fresh = true }
+    }
+}

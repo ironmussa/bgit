@@ -1,0 +1,172 @@
+/// What another package will own in the end: listing refs, reading reflogs, finding a path in the index.
+namespace bgit.rev
+
+/// `peeled` is what a tag stands for, if `packed-refs` says so; `known` is whether it would.
+pub struct Ref { pub name: Vec<u8>, pub id: [u8; 20], peeled: Option<[u8; 20]>, known: bool }
+
+/// All refs whose name starts with `prefix` (such as `refs/tags/`), in the order of their names. Symbolic refs are resolved;
+/// broken ones are left out. HEAD is not part of it.
+pub fn refs(r: bgit.Repo, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Ref> = []
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    loose_refs(r, r.common, prefix, mut out, mut seen, 0)?
+    if !std.bytes.eq(r.git_dir, r.common) {
+        for own in [b"refs/bisect/".to_vec(), b"refs/worktree/".to_vec(), b"refs/rewritten/".to_vec()] {
+            if bgit.starts(own, 0, prefix) || bgit.starts(prefix, 0, own) { loose_refs(r, r.git_dir, if own.len() > prefix.len() { own.view_of() } else { prefix }, mut out, mut seen, 0)? }
+        }
+    }
+    if bgit.read_optional(bgit.join(r.common, "packed-refs"))? is .Some(d) {
+        let at: u64 = 0
+        let known = false
+        while at < d.len() {
+            let from = at
+            let end = std.bytes.next_line(d, mut at)
+            if end == from { continue }
+            if d[from] == '#' { if std.bytes.find(d, from, end, b" fully-peeled") < end { known = true }; continue }
+            if d[from] == '^' { fail bgit.fault("bad packed-refs") }
+            if end < from + 42 || d[from + 40] != ' ' { fail bgit.fault("bad packed-refs") }
+            let id = bgit.parse_id(d, from)?
+            let peeled: Option<[u8; 20]> = .None
+            if at < d.len() && d[at] == '^' { peeled = .Some(bgit.parse_id(d, at + 1)?); let _ = std.bytes.next_line(d, mut at) }
+            let name = d[from + 41..end].to_vec()
+            if !bgit.starts(name, 0, prefix) || seen.contains(name) { continue }
+            out.push(Ref { name, id, known: known || peeled.is_some(), peeled })
+        }
+    }
+    out.sort_by { (a: Ref, b: Ref) -> Ordering => std.bytes.cmp(a.name, b.name) }
+    out
+}
+priv fn loose_refs(r: bgit.Repo, base: [u8], prefix: [u8], mut out: Vec<Ref>, mut seen: Map<Vec<u8>, bool>, depth: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 64 { return }
+    let names = bgit.list_names(bgit.join(base, prefix)) catch { _ => return }
+    for n in names {
+        let name = prefix.to_vec()
+        name.push_bytes(n)
+        let .Some(m) = bgit.stat(bgit.join(base, name)) else { continue }
+        if m.mode & bgit.FMT == bgit.DIR {
+            name.push('/')
+            loose_refs(r, base, name, mut out, mut seen, depth + 1)?
+            continue
+        }
+        if !name_ok(name) { continue }
+        seen.insert(name.clone(), true)
+        let id: Option<[u8; 20]> = r.resolve(name) catch { _ => .None }
+        if id is .Some(x) { out.push(Ref { name, id: x, peeled: .None, known: false }) }
+    }
+}
+
+/// Git's rules for a ref name; one part is enough.
+pub fn name_ok(n: [u8]) -> bool {
+    if n.len() == 0 || n.eq(b"@") || n[n.len() - 1] == '.' { return false }
+    let start: u64 = 0
+    for i in 0..=n.len() {
+        if i == n.len() || n[i] == '/' {
+            if i == start || n[start] == '.' || (i - start >= 5 && n[i - 5..i].eq(b".lock")) { return false }
+            start = i + 1
+            continue
+        }
+        let c = n[i]
+        if c <= ' ' || c == 127 || c == ':' || c == '?' || c == '[' || c == '\\' || c == '^' || c == '~' || c == '*' { return false }
+        if i > 0 && ((c == '.' && n[i - 1] == '.') || (c == '{' && n[i - 1] == '@')) { return false }
+    }
+    true
+}
+
+/// The name a ref ends at after following symbolic refs, and its id.
+fn follow(r: bgit.Repo, name: [u8]) -> Option<(Vec<u8>, [u8; 20])> needs { std.os.Libc } {
+    if !name_ok(name) { return .None }
+    let id = r.resolve(name) catch { _ => return .None }
+    let .Some(x) = id else { return .None }
+    let at = name.to_vec()
+    for _ in 0..6 {
+        let d = bgit.read_file(ref_path(r, at)) catch { _ => break }
+        if !bgit.starts(d, 0, b"ref:") { break }
+        let a: u64 = 4
+        while a < d.len() && (d[a] == ' ' || d[a] == '\t') { a += 1 }
+        let b = d.len()
+        while b > a && d[b - 1] <= ' ' { b -= 1 }
+        at = d[a..b].to_vec()
+    }
+    .Some((at, x))
+}
+priv fn own(name: [u8]) -> bool { !bgit.starts(name, 0, b"refs/") || bgit.starts(name, 0, b"refs/bisect/") || bgit.starts(name, 0, b"refs/worktree/") || bgit.starts(name, 0, b"refs/rewritten/") }
+priv fn ref_path(r: bgit.Repo, name: [u8]) -> Vec<u8> { bgit.join(if own(name) { r.git_dir } else { r.common }, name) }
+
+/// One line of a reflog.
+pub struct Move { pub old: [u8; 20], pub new: [u8; 20], pub time: u64, pub message: Vec<u8> }
+
+/// The reflog of a ref by its full name, oldest entry first; `None` if there is none. Lines that are no entries are skipped.
+pub fn reflog(r: bgit.Repo, name: [u8]) -> Option<Vec<Move>> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(bgit.join(if own(name) { r.git_dir } else { r.common }, "logs"), name)
+    let .Some(m) = bgit.stat(p) else { return .None }
+    if m.mode & bgit.FMT != bgit.REG { return .None }
+    let .Some(d) = bgit.read_optional(p)? else { return .None }
+    let out: Vec<Move> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let end = std.bytes.next_line(d, mut at)
+        if end < from + 82 || d[from + 40] != ' ' || d[from + 81] != ' ' { continue }
+        let old = bgit.parse_id(d, from) catch { _ => continue }
+        let new = bgit.parse_id(d, from + 41) catch { _ => continue }
+        let mail = std.bytes.find_byte(d, from + 82, end, '>')
+        if mail + 2 >= end || d[mail + 1] != ' ' { continue }
+        let (time, next) = number(d, mail + 2, end)
+        if next + 6 > end || d[next] != ' ' || (d[next + 1] != '+' && d[next + 1] != '-') { continue }
+        let tab = std.bytes.find_byte(d, next, end, '\t')
+        out.push(Move { old, new, time, message: if tab < end { d[tab + 1..end].to_vec() } else { [] } })
+    }
+    .Some(out)
+}
+
+/// The mode and id of `path` in the index at this stage.
+pub fn in_index(r: bgit.Repo, path: [u8], stage: u8) -> Option<(u32, [u8; 20])> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = bgit.read_optional(bgit.join(r.git_dir, "index"))? else { return .None }
+    find_in_index(d, path, stage)?
+}
+pub fn find_in_index(d: [u8], path: [u8], stage: u8) -> Option<(u32, [u8; 20])> fails { bgit.Fault } {
+    if d.len() < 32 || !bgit.starts(d, 0, b"DIRC") { fail bgit.fault("bad index") }
+    let version = bgit.be32(d, 4)
+    if version < 2 || version > 4 { fail bgit.fault("unsupported: index version $version") }
+    let last = d.len() - 20
+    let at: u64 = 12
+    let name: Vec<u8> = []
+    let found: Option<(u32, [u8; 20])> = .None
+    for _ in 0..bgit.be32(d, 8) {
+        if at + 64 > last { fail bgit.fault("bad index") }
+        let flags = bgit.be32(d, at + 60)
+        let start = at + 62
+        if flags & 0x40000000 != 0 {
+            if version < 3 { fail bgit.fault("bad index") }
+            start += 2
+        }
+        let mode = bgit.be32(d, at + 24).to_u32()
+        let id = at + 40
+        let p = start
+        if version == 4 {
+            let cut: u64 = 0
+            loop {
+                if p >= last || cut >> 40 != 0 { fail bgit.fault("bad index") }
+                let c = d[p].to_u64()
+                p += 1
+                cut = (cut << 7) | (c & 0x7f)
+                if c & 0x80 == 0 { break }
+                cut += 1
+            }
+            if cut > name.len() { fail bgit.fault("bad index") }
+            name.truncate(name.len() - cut)
+        } else { name.clear() }
+        let end = std.bytes.find_byte(d, p, last, 0)
+        if end == last { fail bgit.fault("bad index") }
+        name.push_bytes(d[p..end])
+        at = if version == 4 { end + 1 } else { at + ((end - at + 8) & ~7u64) }
+        if (flags >> 28) & 3 == stage.to_u64() && std.bytes.eq(name, path) { found = .Some((mode, bgit.to_id(d, id))) }
+    }
+    while at + 8 <= last {
+        let size = bgit.be32(d, at + 4)
+        if bgit.starts(d, at, b"link") { fail bgit.fault("unsupported: split index") }
+        if bgit.starts(d, at, b"sdir") { fail bgit.fault("unsupported: sparse index") }
+        at += 8 + size
+    }
+    found
+}

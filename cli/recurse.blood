@@ -1,0 +1,116 @@
+/// Which submodules a range of commits changes, for `fetch`, `push` and `pull`.
+namespace bgit.cli
+
+/// The commits that a submodule was set to, and the first commit in which that was seen, with its path and entry there.
+struct NewLinks { name: Vec<u8>, path: Vec<u8>, commit: [u8; 20], module: Option<bgit.submodule.Module>, ids: Vec<[u8; 20]> }
+/// The submodules of a worktree: `links` are the paths in the index, `mods` the entries of `.gitmodules`.
+struct Subs { p: Place, top: Vec<u8>, links: Vec<Vec<u8>>, mods: bgit.submodule.Modules }
+
+/// Whether there can be a submodule at all.
+fn has_modules(p: Place) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(top) = p.repo.workdir else { return false }
+    bgit.lstat(bgit.join(top, ".gitmodules")).is_some() || (bgit.list_names(bgit.join(p.repo.common, "modules")) catch { _ => [] }).len() > 0 || bgit.write.read_index(p.repo.git_dir, 2)?.entries.any({ e => e.mode == bgit.write.GITLINK })
+}
+fn Subs.open(p: Place) -> Subs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let top = p.top()?
+    let links: Vec<Vec<u8>> = []
+    for e in ix.entries { if e.mode == bgit.write.GITLINK { let q = ix.path(e).to_vec(); if links.len() == 0 || !links[links.len() - 1].eq(q) { links.push(q) } } }
+    Subs { mods: bgit.submodule.Modules.load(top, ix, mut s, f)?, links, top, p: Place { repo: p.repo.clone(), cfg: p.cfg.clone(), prefix: [] } }
+}
+fn Subs.short(h: Subs, id: [u8; 20]) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(h.p.repo.clone(), mut f, true)?
+    s.short(f, id, .None)?
+}
+/// The repository of a submodule: in its folder, or the git dir that is left of it.
+fn Subs.place(h: Subs, path: [u8], name: [u8]) -> Option<Place> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    bgit.submodule.check_place(h.top, path)?
+    let repo = bgit.submodule.open(h.top, path)
+    if repo.is_none() {
+        if !bgit.fsck.good_module_name(name) { return .None }
+        let gd = bgit.submodule.module_dir(h.p.repo.common, name)?
+        if bgit.is_git_dir(gd) { repo = .Some(bgit.Repo { git_dir: gd.clone(), common: gd, workdir: .None }) }
+    }
+    let .Some(r) = repo else { return .None }
+    .Some(Place { cfg: bgit.config.Config.load(r)?, repo: r, prefix: [] })
+}
+
+/// The submodules that the commits from `new` and not from `old` set to something else than their parents, by name. `old` can have
+/// ids that are not here.
+fn Subs.changed(h: Subs, mut c: Cx, new: [[u8; 20]], old: [[u8; 20]]) -> Vec<NewLinks> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let out: Vec<NewLinks> = []
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(h.p.repo.clone(), mut f, true)?
+    let words: Vec<Vec<u8>> = []
+    for id in new { if commit_behind(mut s, f, id) is .Some(x) { words.push(std.bytes.of_str(bgit.hex(x))) } }
+    if words.len() == 0 { return out }
+    for id in old { if commit_behind(mut s, f, id) is .Some(x) { words.push(std.bytes.of_str("^${bgit.hex(x)}")) } }
+    let ids: Vec<[u8; 20]> = []
+    let w = s.walk_specs(f, words, bgit.rev.WalkOptions {})?
+    while w.next(mut s, f)? is .Some(n) { ids.push(s.id_of(n)) }
+    let read: Map<Vec<u8>, bgit.submodule.Modules> = Map.new()
+    for id in ids {
+        let n = s.commit(f, id)?
+        s.commits.load(mut s.odb, f, n)?
+        let ups: Vec<[u8; 20]> = []
+        for u in s.parents(n).to_vec() { ups.push(s.id_of(u)) }
+        // Of a merge, only what differs from all parents is its own.
+        let hits: Vec<(Vec<u8>, [u8; 20])> = []
+        for k in 0..std.num.max<u64>(ups.len(), 1) {
+            let up: Option<[u8; 20]> = if k < ups.len() { .Some(ups[k]) } else { .None }
+            let now: Vec<(Vec<u8>, [u8; 20])> = []
+            for d in bgit.diff.trees(mut s, f, up, .Some(id), bgit.diff.TreeOptions {})? { if d.new.mode == bgit.write.GITLINK { now.push((d.new.path.clone(), d.new.id)) } }
+            if k == 0 { hits = now } else { hits.retain({ x => now.any({ y => y.0.eq(x.0) }) }) }
+        }
+        if hits.len() == 0 { continue }
+        // The names are those of `.gitmodules` in the same commit.
+        let mods = bgit.submodule.Modules { list: [], notes: [] }
+        for e in bgit.diff.trees(mut s, f, .None, .Some(id), bgit.diff.TreeOptions { recursive: false })? {
+            if !e.new.path.eq(b".gitmodules") || e.new.mode & bgit.FMT != bgit.REG { continue }
+            if read.get_cloned(e.new.id.to_vec()) is .Some(m) { mods = m; continue }
+            let k = s.load(f, e.new.id)?
+            mods = bgit.submodule.Modules.parse(s.cache.bytes(k)) catch { _ => bgit.submodule.Modules { list: [], notes: [] } }
+            read.insert(e.new.id.to_vec(), mods.clone())
+        }
+        for x in hits {
+            let m = mods.at(x.0)
+            let name = if m is .Some(y) { y.name.clone() } else if bgit.submodule.populated(h.top, x.0).is_some() { x.0.clone() } else { continue }
+            if m.is_none() && mods.named(name).is_some() { c.err.push_str("warning: Submodule in commit ${bgit.hex(id)} at path: '${t(x.0)}' collides with a submodule named the same. Skipping it.\n"); continue }
+            let at = out.len()
+            for i in 0..out.len() { if out[i].name.eq(name) { at = i } }
+            if at == out.len() { out.push(NewLinks { name, path: x.0.clone(), commit: id, module: m, ids: [] }) }
+            if !out[at].ids.contains(x.1) { out[at].ids.push(x.1) }
+        }
+    }
+    out.sort_by({ (a: NewLinks, b: NewLinks) -> Ordering => std.bytes.cmp(a.name, b.name) })
+    out
+}
+priv fn commit_behind(mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> Option<[u8; 20]> needs { std.os.Libc } { if s.odb.find(f, id, 0).is_none() { return .None }; s.peel(f, id, bgit.COMMIT) catch { _ => .None } }
+
+/// Where the submodule is in the worktree now, by `.gitmodules`.
+fn Subs.path_of(h: Subs, x: NewLinks) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if h.mods.named(x.name) is .Some(m) { return m.path.clone() }
+    if bgit.submodule.populated(h.top, x.name).is_some() { .Some(x.name.clone()) } else { .None }
+}
+/// Whether the submodule has all the commits, each behind some ref.
+fn Subs.has_all(h: Subs, x: NewLinks) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(path) = h.path_of(x) else { return false }
+    let .Some(r) = bgit.submodule.open(h.top, path) else { return false }
+    for id in x.ids { if !has_commit(r, id) { return false } }
+    true
+}
+/// Those of `ids` that are no commits in this repository.
+fn missing_commits(q: Place, ids: [[u8; 20]]) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(q.repo.clone(), mut f, true)?
+    let v: Vec<[u8; 20]> = []
+    for id in ids { if s.odb.find(f, id, 0).is_none() { v.push(id); continue }; if s.kind(f, id)? != bgit.COMMIT { v.push(id) } }
+    v
+}

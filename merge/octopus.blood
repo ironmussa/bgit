@@ -1,0 +1,197 @@
+/// Merging more than two heads at once: git's strategy "octopus", which merges one head after the other without looking for renames, and
+/// only leaves conflicts with the last one. Everything is worked out before index or files change.
+namespace bgit.merge
+
+/// A head to merge: its commit, the object that was named, which may be a tag, and the name.
+struct Head { id: [u8; 20], given: [u8; 20], name: Vec<u8> }
+
+/// What a tree has at a path. `Folder` also stands for something below a file.
+@derive(Copy, Eq)
+priv enum Has { Nothing, Folder, File { v: Ver } }
+/// The files of a tree in order.
+priv struct Flat { ix: bgit.write.Index }
+priv fn Flat.at(t: Flat, path: [u8]) -> Has {
+    let (k, hit) = t.ix.find(path, 0)
+    if hit { let e = t.ix.entries[k]; return .File { v: Ver { mode: e.mode, id: e.id } } }
+    let below = path.to_vec()
+    below.push('/')
+    let (i, _) = t.ix.find(below, 0)
+    if i < t.ix.entries.len() && bgit.starts(t.ix.path(t.ix.entries[i]), 0, below) { return .Folder }
+    for j in 0..path.len() { if path[j] == '/' && t.ix.find(path[0..j], 0).1 { return .Folder } }
+    .Nothing
+}
+priv fn Work.flat(mut k: Work, tree: [u8; 20]) -> Flat needs { std.os.Libc } fails { bgit.Fault } { Flat { ix: if tree == bgit.write.EMPTY_TREE { bgit.write.Index.new(2) } else { bgit.write.read_tree(mut k.w.s, k.w.f, tree, 2)? } } }
+
+/// What came of one head: a tree, or that and conflicts.
+priv struct Round { files: Vec<(Vec<u8>, Ver)>, conflicts: Vec<Unmerged> }
+
+/// What is to be done with a head. `Skip`: all of it is there already; `Forward`: nothing else is there yet, so that its tree is the result; `Join`: merge it
+/// on these bases; `Alone`: it has no history in common with the others.
+priv enum Turn { Skip, Forward, Join { bases: Vec<u32> }, Alone }
+/// Decides that for each head by the history alone, up to the first that stands alone.
+priv fn Work.plan(mut k: Work, head: [u8; 20], heads: [Head]) -> Vec<Turn> needs { std.os.Libc } fails { bgit.Fault } {
+    let steps: Vec<Turn> = []
+    // The commits that the result contains so far.
+    let joined: Vec<u32> = [k.g.commit(k.f, head)?]
+    let pure = true
+    for h in heads {
+        let n = k.g.commit(k.f, h.id)?
+        let bases = k.g.merge_bases(k.f, n, joined)?
+        if bases.len() == 0 { steps.push(.Alone); return steps }
+        if bases.contains(n) { steps.push(.Skip); continue }
+        if pure && bases.len() == 1 && bases[0] == joined[0] { steps.push(.Forward); joined = [n]; continue }
+        pure = false
+        joined.push(n)
+        steps.push(Turn.Join { bases })
+    }
+    steps
+}
+
+/// Merges `heads` into `head`, one after the other. `None`, with the reasons told, if that can't be done.
+fn Work.octopus(mut k: Work, head: [u8; 20], heads: Vec<Head>) -> Option<Merged> needs { std.os.Libc } fails { bgit.Fault } {
+    let steps = k.plan(head, heads)?
+    let first = k.tree(.Some(head))?
+    let now = k.flat(first)?
+    let conflicts: Vec<Unmerged> = []
+    for i in 0..steps.len() {
+        // Conflicts are for the user, and that only works at the very end.
+        if conflicts.len() > 0 { k.out("Automated merge did not work.\nShould not be doing an octopus.\n"); return .None }
+        let h = heads[i]
+        match steps[i] {
+            .Skip => k.put(false, say("Already up to date with ").b(h.name).t("\n").v.clone()),
+            .Forward => { k.put(false, say("Fast-forwarding to: ").b(h.name).t("\n").v.clone()); let t = k.tree(.Some(h.id))?; now = k.flat(t)? },
+            .Alone => { k.put(true, say("Unable to find common commit with ").b(h.name).t("\n").v.clone()); return .None },
+            .Join { bases } => {
+                k.put(false, say("Trying simple merge with ").b(h.name).t("\n").v.clone())
+                let old: Vec<Flat> = []
+                for b in bases { let t = k.tree(.Some(k.g.id_of(b)))?; old.push(k.flat(t)?) }
+                let theirs = k.tree(.Some(h.id))?
+                let r = k.simple_merge(old, now, k.flat(theirs)?, h.name)?
+                now = Flat { ix: bgit.write.Index.new(2) }
+                // First what is settled; a file in conflict only gets the place that is left.
+                for late in [false, true] {
+                    for x in r.files {
+                        if r.conflicts.any({ y => y.path.eq(x.0) }) != late || now.ix.put(x.0, bgit.write.Entry.new(x.1.mode, x.1.id, bgit.write.NO_STAT), true, false) == .Done || late { continue }
+                        k.put(true, say("error: '").b(x.0).t("' appears as both a file and as a directory\nfatal: merge program failed\n").v.clone())
+                        return .None
+                    }
+                }
+                conflicts = r.conflicts.clone()
+            },
+        }
+    }
+    let tree = bgit.write.write_tree(mut now.ix, mut k.w.s, k.w.f)?
+    .Some(Merged { clean: conflicts.len() == 0, tree, conflicts, messages: [], submodules: [], needed_limit: 0 })
+}
+
+/// How one side stands to the bases at a path: as one of them has it, without a file that it had, with something else, or with a folder in its place.
+@derive(Copy, Eq)
+priv enum Side { Same, Gone, Changed, Folder }
+priv fn side(x: Has, bases: [Has]) -> Side {
+    if x is .Folder { return .Folder }
+    if bases.any({ o => o == x }) { return .Same }
+    if x is .Nothing { .Gone } else { .Changed }
+}
+/// What a path becomes: what one side has, nothing, or a question for `one_file`.
+@derive(Copy, Eq)
+priv enum Choice { Ours, Theirs, Out, Open }
+/// Both sides differ. The one that is as some base has it gives way to the other.
+priv fn pick(a: Side, b: Side) -> Choice {
+    match (a, b) {
+        (.Same, .Same) => .Open,
+        (.Same, .Gone) => .Out,
+        (.Same, .Changed) => .Theirs,
+        (.Same, .Folder) => .Out,
+        (.Gone, .Same) => .Out,
+        (.Changed, .Same) => .Ours,
+        (.Folder, .Same) => .Out,
+        _ => .Open,
+    }
+}
+
+/// One head: `git read-tree -m --aggressive`, then `git merge-one-file` for what that leaves.
+priv fn Work.simple_merge(mut k: Work, bases: Vec<Flat>, ours: Flat, theirs: Flat, name: [u8]) -> Round needs { std.os.Libc } fails { bgit.Fault } {
+    let paths: Vec<Vec<u8>> = []
+    for t in bases { for e in t.ix.entries { paths.push(t.ix.path(e).to_vec()) } }
+    for e in ours.ix.entries { paths.push(ours.ix.path(e).to_vec()) }
+    for e in theirs.ix.entries { paths.push(theirs.ix.path(e).to_vec()) }
+    paths.sort_by({ a, b => std.bytes.cmp(a, b) })
+    let out = Round { files: [], conflicts: [] }
+    let open: Vec<(Vec<u8>, Has, Has, Has)> = []
+    let last: Option<Vec<u8>> = .None
+    for p in paths {
+        if last is .Some(l) { if std.bytes.eq(l, p) { continue } }
+        last = .Some(p.clone())
+        let a = ours.at(p)
+        let b = theirs.at(p)
+        let o: Vec<Has> = [t.at(p) for t in bases]
+        let done = if a == b { Choice.Ours } else { pick(side(a, o), side(b, o)) }
+        let keep = match done { .Ours => a, .Theirs => b, _ => Has.Nothing }
+        if keep is .File(v) { out.files.push((p.clone(), v)) }
+        if done == .Open {
+            // Without a side that changed there is no base to start from.
+            let old = Has.Nothing
+            if side(a, o) != .Same || side(b, o) != .Same { for x in o { if x is .File(_) { old = x; break } } }
+            open.push((p.clone(), old, a, b))
+        }
+    }
+    if open.len() == 0 { return out }
+    k.out("Simple merge did not work, trying automatic merge.\n")
+    let failed = false
+    for x in open {
+        match k.one_file(x.0, x.1, x.2, x.3, name)? {
+            .Ok(.Some(v)) => out.files.push((x.0.clone(), v)),
+            .Ok(.None) => {},
+            .Err(v) => {
+                failed = true
+                if v is .Some(w) { out.files.push((x.0.clone(), w)) }
+                for s in [(x.1, 1u8), (x.2, 2u8), (x.3, 3u8)] { if s.0 is .File(w) { out.conflicts.push(Unmerged { path: x.0.clone(), mode: w.mode, id: w.id, stage: s.1 }) } }
+            },
+        }
+    }
+    if failed { k.err("fatal: merge program failed\n") }
+    out
+}
+
+/// One path in the way of `git merge-one-file`: what it becomes, or with a conflict what the file has then.
+priv fn Work.one_file(mut k: Work, path: [u8], o: Has, a: Has, b: Has, name: [u8]) -> Result<Option<Ver>, Option<Ver>> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = path.to_vec()
+    let base: Option<Ver> = if o is .File(v) { .Some(v) } else { .None }
+    let .File(x) = a else {
+        let .File(y) = b else { return .Ok(.None) }
+        if base is .Some(z) {
+            k.put(true, if z.id == y.id { say("ERROR: File ").b(p).t(" deleted on one branch but had its\nERROR: permissions changed on the other.\n").v.clone() } else { say("ERROR: ").b(p).t(": Not handling case ${bgit.hex(z.id)} ->  -> ${bgit.hex(y.id)}\n").v.clone() })
+            return .Err(.None)
+        }
+        k.put(false, say("Adding ").b(p).t("\n").v.clone())
+        return .Ok(.Some(y))
+    }
+    let .File(y) = b else {
+        let .Some(z) = base else { return .Ok(.Some(x)) }
+        k.put(true, if z.id == x.id { say("ERROR: File ").b(p).t(" deleted on one branch but had its\nERROR: permissions changed on the other.\n").v.clone() } else { say("ERROR: ").b(p).t(": Not handling case ${bgit.hex(z.id)} -> ${bgit.hex(x.id)} -> \n").v.clone() })
+        return .Err(.Some(x))
+    }
+    if x.id == y.id && base.is_none() {
+        k.put(true, say("ERROR: File ").b(p).t(" added identically in both branches,\nERROR: but permissions conflict ${mode_text(x.mode)}->${mode_text(y.mode)}.\n").v.clone())
+        return .Err(.Some(x))
+    }
+    if kind(x.mode) == bgit.LNK || kind(y.mode) == bgit.LNK { k.put(true, say("ERROR: ").b(p).t(": Not merging symbolic link changes.\n").v.clone()); return .Err(.Some(x)) }
+    if x.mode == bgit.write.GITLINK || y.mode == bgit.write.GITLINK { k.put(true, say("ERROR: ").b(p).t(": Not merging conflicting submodule changes.\n").v.clone()); return .Err(.Some(x)) }
+    k.put(false, (if base.is_none() { say("Added ").b(p).t(" in both, but differently.\n") } else { say("Auto-merging ").b(p).t("\n") }).v.clone())
+    let ours = k.w.s.read(k.w.f, x.id, bgit.BLOB)?
+    let theirs = k.w.s.read(k.w.f, y.id, bgit.BLOB)?
+    let old: Vec<u8> = if base is .Some(z) { k.w.s.read(k.w.f, z.id, bgit.BLOB)? } else { [] }
+    let v: Vec<u8> = []
+    let good = base.is_some()
+    if bgit.diff.is_binary(ours) || bgit.diff.is_binary(theirs) || bgit.diff.is_binary(old) { good = false; v = ours; k.put(true, say("error: Cannot merge binary files: ").b(p).t("\n").v.clone()) } else {
+        let m = FileMerger.new(.Myers)
+        if m.merge(old, ours, theirs, FileOptions { style: k.m.o.style, names: [b"HEAD".to_vec(), b"base".to_vec(), name.to_vec()] }, mut v)? > 0 { good = false }
+    }
+    let new = Ver { mode: x.mode, id: k.w.write(bgit.BLOB, v)? }
+    let why = if good { "" } else { "content conflict" }
+    if x.mode != y.mode { why = "${if good { "" } else { "$why, " }}permissions conflict: ${if base is .Some(z) { mode_text(z.mode) } else { "" }}->${mode_text(x.mode)},${mode_text(y.mode)}" }
+    if why.len() == 0 { return .Ok(.Some(new)) }
+    k.put(true, say("ERROR: $why in ").b(p).t("\n").v.clone())
+    .Err(.Some(new))
+}
+priv fn mode_text(m: u32) -> str { let s = ""; let x = m; while x > 0 { s = "${x & 7}$s"; x >>= 3 }; while s.len() < 6 { s = "0$s" }; s }

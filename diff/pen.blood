@@ -1,0 +1,322 @@
+/// How lines of a patch are written with colours, and what stands for equal when white space is ignored; and the differences of words.
+namespace bgit.diff
+
+/// Which white space does not count. Each kind also ignores what those after it do.
+@derive(Copy, Eq, Show)
+pub enum Ignore { Nothing, All, Amount, AtEnd, CrAtEnd }
+
+/// Appends what of line `l` counts.
+pub fn loose(mut v: Vec<u8>, l: [u8], how: Ignore) {
+    if how == .CrAtEnd {
+        let n = l.len()
+        if n > 0 && l[n - 1] == '\n' { n -= 1; if n > 0 && l[n - 1] == '\r' { n -= 1 } }
+        v.push_bytes(l[0..n])
+        return
+    }
+    let n = l.len()
+    while n > 0 && is_space(l[n - 1]) { n -= 1 }
+    if how == .AtEnd { v.push_bytes(l[0..n]); return }
+    let gap = false
+    for c in l[0..n] {
+        if is_space(c) { gap = true; continue }
+        if gap && how == .Amount { v.push(' ') }
+        gap = false
+        v.push(c)
+    }
+}
+/// `tokenise` where lines that differ only in white space of that kind get the same number.
+pub fn tokenise_loose(mut l: Lines, d: [u8], mut v: Version, how: Ignore) {
+    v.toks.n = 0
+    v.starts.n = 0
+    let at: u64 = 0
+    let one: Vec<u8> = []
+    while at < d.len() {
+        let end = next_line_end(d, at)
+        one.clear()
+        loose(mut one, d[at..end], how)
+        v.toks.push(l.intern(one))
+        v.starts.push(at.to_u32())
+        at = end
+    }
+    v.starts.push(d.len().to_u32())
+}
+/// Whether a line counts as blank for `--ignore-blank-lines`.
+fn is_blank(l: [u8], how: Ignore) -> bool { if how == .Nothing { return l.len() <= 1 }; for c in l { if !is_space(c) { return false } }; true }
+
+/// The colours of a patch, each as the bytes that turn it on.
+pub struct Colors {
+    pub context: str = "", pub meta: str = "\x1b[1m", pub frag: str = "\x1b[36m", pub func: str = "", pub old: str = "\x1b[31m", pub new: str = "\x1b[32m",
+    pub whitespace: str = "\x1b[41m", pub reset: str = "\x1b[m",
+    /// Which lines show errors in white space.
+    pub errors_new: bool = true, pub errors_old: bool = false, pub errors_context: bool = false,
+}
+/// Puts a colour around what was written since `at`.
+fn Colors.around(c: Colors, mut out: std.bytes.Bytes, at: u64, color: str) {
+    let d = out.view_of()[at..out.len()].to_vec()
+    out.truncate(at)
+    out.push_str(color)
+    out.push_bytes(d)
+    out.push_str(c.reset)
+}
+fn Colors.title(c: Colors, mut out: std.bytes.Bytes, t: [u8]) {
+    let n: u64 = 0
+    while n < t.len() && (t[n] == ' ' || t[n] == '\t') { n += 1 }
+    out.push_str(c.context)
+    out.push_byte(' ')
+    out.push_bytes(t[0..n])
+    out.push_str(c.reset)
+    if n < t.len() { out.push_str(c.func); out.push_bytes(t[n..t.len()]); out.push_str(c.reset) }
+}
+
+/// The rules of `core.whitespace` and of the attribute `whitespace`; `tab` is the width of a tab.
+@derive(Copy)
+pub struct Spaces { pub at_eol: bool, pub at_eof: bool, pub before_tab: bool, pub indent: bool, pub tab_indent: bool, pub cr: bool, pub tab: u64 }
+priv const RULES: [str; 7] = ["trailing-space", "space-before-tab", "indent-with-non-tab", "cr-at-eol", "blank-at-eol", "blank-at-eof", "tab-in-indent"]
+/// Reads a list with commas between its words. Each switches a rule on, or off with a `-`; its beginning is enough.
+pub fn Spaces.parse(d: [u8]) -> Spaces {
+    let r = Spaces { at_eol: true, at_eof: true, before_tab: true, indent: false, tab_indent: false, cr: false, tab: 8 }
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), ',')
+        while at < end && is_space(d[at]) { at += 1 }
+        let on = at == end || d[at] != '-'
+        let word = d[(if on { at } else { at + 1 })..end]
+        at = end + 1
+        if word.len() == 0 { continue }
+        let width: [u8] = "tabwidth="
+        if bgit.starts(word, 0, width) {
+            let n: u64 = 0
+            for c in word[width.len()..word.len()] { if c < '0' || c > '9' || n > 63 { break }; n = n * 10 + (c - '0').to_u64() }
+            if n > 0 && n < 64 { r.tab = n }
+            continue
+        }
+        for k in 0u64..7 {
+            let rule: [u8] = RULES[k]
+            if !bgit.starts(rule, 0, word) { continue }
+            if k == 0 { r.at_eol = on; r.at_eof = on } else if k == 1 { r.before_tab = on } else if k == 2 { r.indent = on } else if k == 3 { r.cr = on } else if k == 4 { r.at_eol = on } else if k == 5 { r.at_eof = on } else { r.tab_indent = on }
+            break
+        }
+    }
+    r
+}
+
+@derive(Copy, Eq, Show)
+pub enum WordStyle { Plain, Color, Porcelain }
+
+/// Writes lines with colours, and collects lines for a difference of words.
+struct Pen {
+    rule: Spaces, old_line: u64, new_line: u64, eof_old: u64, eof_new: u64,
+    minus: Vec<u8>, plus: Vec<u8>, regex: Option<bgit.rev.Regex>, regex_text: Vec<u8>,
+    lines: Lines, differ: Differ, old: Version, new: Version,
+}
+/// Words have no indentation that could tell where a change goes.
+priv fn plain_differ() -> Differ { let d = Differ.new(.Myers, .Git); d.indent = false; d }
+fn Pen.new() -> Pen { Pen { rule: Spaces.parse([]), old_line: 0, new_line: 0, eof_old: std.u64.MAX, eof_new: std.u64.MAX, minus: [], plus: [], regex: .None, regex_text: [], lines: Lines.new(), differ: plain_differ(), old: Version.new(), new: Version.new() } }
+fn Pen.set_words(mut p: Pen, text: [u8]) fails { bgit.Fault } {
+    if std.bytes.eq(p.regex_text, text) { return }
+    p.regex = .None
+    if text.len() > 0 {
+        let .Some(r) = bgit.rev.Regex.with(text, bgit.rev.RegexOptions { lines: true })? else { fail bgit.fault("invalid regular expression: ${bgit.text(text)}") }
+        p.regex = .Some(move r)
+    }
+    p.regex_text = text.to_vec()
+}
+/// Finds out where the blank lines at the end begin that the new text has more of than the old one.
+fn Pen.look_at_ends(mut p: Pen, old: [u8], new: [u8]) {
+    p.eof_old = std.u64.MAX
+    p.eof_new = std.u64.MAX
+    if !p.rule.at_eof || old.len() == 0 { return }
+    let (a, x) = before_blanks(old)
+    let (b, y) = before_blanks(new)
+    if y > x { p.eof_old = a; p.eof_new = b }
+}
+/// How many lines `d` has up to the last one that is not blank, and how many after that.
+priv fn before_blanks(d: [u8]) -> (u64, u64) {
+    let end = d.len()
+    while end > 0 && is_space(d[end - 1]) { end -= 1 }
+    // The rest of the line that is not blank belongs to it.
+    let from = if end == 0 { 0 } else { next_line_end(d, end - 1) }
+    // In a text of blank lines alone git does not count those whose end is within the first two bytes.
+    if from == 0 {
+        while from < d.len() {
+            let e = next_line_end(d, from)
+            if (if d[e - 1] == '\n' { e - 1 } else { e }) > 1 { break }
+            from = e
+        }
+    }
+    (count_lines(d[0..from]), count_lines(d[from..d.len()]))
+}
+priv fn count_lines(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < d.len() { at = next_line_end(d, at); n += 1 }
+    n
+}
+
+/// One line of a hunk, with its end; without one git's note about it follows.
+fn Pen.line(mut p: Pen, o: PatchOptions, mark: u8, given: [u8], mut out: std.bytes.Bytes) fails { bgit.Fault } {
+    if o.bare_blanks && mark == ' ' && given.eq(b"\n") {
+        // Git counts such a line only on the old side.
+        p.old_line += 1
+        if o.words is .Some(style) { p.flush(o, mut out)?; if style == .Porcelain { out.push_str("\n~\n"); return } }
+        out.push_byte('\n')
+        return
+    }
+    let whole = given.len() > 0 && given[given.len() - 1] == '\n'
+    let l = given.to_vec()
+    if !whole { l.push('\n') }
+    if mark != '+' { p.old_line += 1 }
+    if mark != '-' { p.new_line += 1 }
+    if o.words is .Some(style) {
+        if mark == '-' { p.minus.push_bytes(l); return }
+        if mark == '+' { p.plus.push_bytes(l); return }
+        // The note about a missing line end is not shown here.
+        p.flush(o, mut out)?
+        let c = o.colors ?? NO_COLORS()
+        if style == .Porcelain { let v = b" ".to_vec(); v.push_bytes(l); plain_line(mut out, c, c.context, o.colors.is_some(), v); out.push_str("~\n") } else { plain_line(mut out, c, c.context, o.colors.is_some(), l) }
+        return
+    }
+    let .Some(c) = o.colors else { put_line(mut out, mark, given); return }
+    let color = if mark == '+' { c.new } else if mark == '-' { c.old } else { c.context }
+    let errors = c.whitespace.len() > 0 && (if mark == '+' { c.errors_new } else if mark == '-' { c.errors_old } else { c.errors_context })
+    if !errors { signed(mut out, c, color, mark, l) } else if mark == '+' && p.eof_old < p.old_line && p.eof_new < p.new_line && empty(l) { signed(mut out, c, c.whitespace, mark, l) } else {
+        out.push_str(color)
+        out.push_byte(mark)
+        out.push_str(c.reset)
+        checked(mut out, c, color, p.rule, l)
+    }
+    if !whole { plain_line(mut out, c, c.context, true, b"\\ No newline at end of file\n") }
+}
+priv fn NO_COLORS() -> Colors { Colors { context: "", meta: "", frag: "", func: "", old: "", new: "", whitespace: "", reset: "" } }
+priv fn empty(l: [u8]) -> bool { for c in l { if !is_space(c) { return false } }; true }
+/// The length of `l` without its line end, and whether a carriage return stands before that.
+priv fn body(l: [u8]) -> (u64, bool) {
+    let n = l.len()
+    if n > 0 && l[n - 1] == '\n' { n -= 1 }
+    if n > 0 && l[n - 1] == '\r' { (n - 1, true) } else { (n, false) }
+}
+/// A line in one colour. The line end stays outside.
+priv fn plain_line(mut out: std.bytes.Bytes, c: Colors, color: str, on: bool, l: [u8]) {
+    let (n, cr) = body(l)
+    if n > 0 { if on { out.push_str(color) }; out.push_bytes(l[0..n]); if on { out.push_str(c.reset) } }
+    if cr { out.push_byte('\r') }
+    out.push_byte('\n')
+}
+priv fn signed(mut out: std.bytes.Bytes, c: Colors, color: str, mark: u8, l: [u8]) {
+    let (n, cr) = body(l)
+    out.push_str(color)
+    out.push_byte(mark)
+    out.push_bytes(l[0..n])
+    out.push_str(c.reset)
+    if cr { out.push_byte('\r') }
+    out.push_byte('\n')
+}
+priv fn put_colored(mut out: std.bytes.Bytes, c: Colors, color: str, d: [u8]) { out.push_str(color); out.push_bytes(d); out.push_str(c.reset) }
+
+/// Which of the three kinds a piece of text is.
+@derive(Copy, Eq)
+priv enum Piece { Same, Old, New }
+/// Puts out the lines that were collected as one text, with its words marked that are gone or new.
+fn Pen.flush(mut p: Pen, o: PatchOptions, mut out: std.bytes.Bytes) fails { bgit.Fault } {
+    if p.minus.len() == 0 && p.plus.len() == 0 { return }
+    let minus = std.mem.take(mut p.minus)
+    let plus = std.mem.take(mut p.plus)
+    if plus.len() == 0 { put_piece(mut out, o, .Old, minus) } else {
+        let a = p.words_of(minus, true)
+        let b = p.words_of(plus, false)
+        p.differ.diff(p.lines, p.old.toks.view_of(), p.new.toks.view_of())
+        // How far the new text is written, and the difference between the numbers of a word that both have.
+        let done: u64 = 0
+        let gone: u64 = 0
+        let came: u64 = 0
+        for c in p.differ.changes {
+            let at = c.at.to_u64()
+            let was = at + gone - came
+            let (from, to) = if c.len > 0 { (b[at].0, b[at + c.len.to_u64() - 1].1) } else { let e = if at > 0 { b[at - 1].1 } else { 0 }; (e, e) }
+            put_piece(mut out, o, .Same, plus[done..from])
+            if c.del > 0 { put_piece(mut out, o, .Old, minus[a[was].0..a[was + c.del.to_u64() - 1].1]) }
+            put_piece(mut out, o, .New, plus[from..to])
+            done = to
+            gone += c.del.to_u64()
+            came += c.len.to_u64()
+        }
+        put_piece(mut out, o, .Same, plus[done..plus.len()])
+    }
+    minus.clear()
+    plus.clear()
+    p.minus = move minus
+    p.plus = move plus
+}
+/// Finds the words of a text and takes their numbers for the old or the new side: where each begins and ends.
+priv fn Pen.words_of(mut p: Pen, d: [u8], old: bool) -> Vec<(u64, u64)> {
+    let v: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = at
+        if p.regex is .Some(r) {
+            let .Some((a, b)) = r.find(d[at..d.len()]) else { break }
+            end = std.bytes.find_byte(d, at + a, at + b, '\n')
+            at += a
+            if end == at { at += 1; continue }
+        } else {
+            while at < d.len() && is_space(d[at]) { at += 1 }
+            end = at
+            while end < d.len() && !is_space(d[end]) { end += 1 }
+            if end == at { break }
+        }
+        v.push((at, end))
+        at = end
+    }
+    let t = if old { std.mem.take(mut p.old.toks.v) } else { std.mem.take(mut p.new.toks.v) }
+    t.clear()
+    for w in v { t.push(p.lines.intern(d[w.0..w.1])) }
+    if old { p.old.toks.n = t.len(); p.old.toks.v = move t } else { p.new.toks.n = t.len(); p.new.toks.v = move t }
+    v
+}
+/// Writes a piece of text of kind `k`; what of it stands in each line has marks of its own.
+priv fn put_piece(mut out: std.bytes.Bytes, o: PatchOptions, k: Piece, d: [u8]) {
+    let style = o.words ?? .Plain
+    let color = ""
+    if o.colors is .Some(c) { color = if k == .Same { c.context.clone() } else if k == .Old { c.old.clone() } else { c.new.clone() } }
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end > at {
+            if color.len() > 0 { out.push_str(color) }
+            if style == .Porcelain { out.push_byte(match k { .Same => ' ', .Old => '-', .New => '+' }) } else if style == .Plain { out.push_str(match k { .Same => "", .Old => "[-", .New => "{+" }) }
+            out.push_bytes(d[at..end])
+            if style == .Porcelain { out.push_byte('\n') } else if style == .Plain { out.push_str(match k { .Same => "", .Old => "-]", .New => "+}" }) }
+            if color.len() > 0 { if o.colors is .Some(c) { out.push_str(c.reset) } }
+        }
+        if end < d.len() { out.push_str(if style == .Porcelain { "~\n" } else { "\n" }) }
+        at = end + 1
+    }
+}
+
+/// A line of a patch behind its mark: where it breaks the rules `r` it is painted.
+priv fn checked(mut out: std.bytes.Bytes, c: Colors, color: str, r: Spaces, l: [u8]) {
+    let n = l.len()
+    if n > 0 && l[n - 1] == '\n' { n -= 1 }
+    let cr = r.cr && n > 0 && l[n - 1] == '\r'
+    if cr { n -= 1 }
+    let end = n
+    if r.at_eol { while end > 0 && is_space(l[end - 1]) { end -= 1 } }
+    // The indentation, in runs of blanks that a tab ends.
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < end && (l[i] == ' ' || l[i] == '\t') {
+        if l[i] == '\t' {
+            if i > at && r.before_tab { put_colored(mut out, c, c.whitespace, l[at..i]); out.push_byte('\t') } else {
+                out.push_bytes(l[at..i])
+                if r.tab_indent { put_colored(mut out, c, c.whitespace, l[i..i + 1]) } else { out.push_byte('\t') }
+            }
+            at = i + 1
+        }
+        i += 1
+    }
+    if r.indent && i - at >= r.tab { put_colored(mut out, c, c.whitespace, l[at..i]); at = i }
+    if end > at { put_colored(mut out, c, color, l[at..end]) }
+    if n > end { put_colored(mut out, c, c.whitespace, l[end..n]) }
+    if cr { out.push_byte('\r') }
+    out.push_byte('\n')
+}

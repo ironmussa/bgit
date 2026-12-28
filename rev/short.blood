@@ -1,0 +1,115 @@
+/// Short ids: what a prefix stands for, and the shortest unique one.
+namespace bgit.rev
+
+/// What to prefer when a short id has several candidates.
+@derive(Copy, Eq, Show)
+pub enum Hint { Any, Commit, Committish, Treeish }
+
+@inline
+priv fn nibble(d: [u8], at: u64, i: u64) -> u8 { let b = d[at + i / 2]; if i % 2 == 0 { b >> 4 } else { b & 15 } }
+/// How many hex digits two ids share.
+priv fn shared(a: [u8], x: u64, b: [u8], y: u64) -> u64 {
+    let i: u64 = 0
+    while i < 40 && nibble(a, x, i) == nibble(b, y, i) { i += 1 }
+    i
+}
+/// The first of the `n` sorted ids at `ids` that is not below `id`.
+priv fn lower_bound(d: [u8], fan: u64, ids: u64, n: u64, id: [u8]) -> u64 fails { bgit.Fault } {
+    let b = id[0].to_u64()
+    let lo = if b == 0 { 0 } else { bgit.be32(d, fan + (b - 1) * 4) }
+    let hi = bgit.be32(d, fan + b * 4)
+    if lo > hi || hi > n { fail bgit.fault("bad pack index") }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(d[ids + mid * 20..ids + mid * 20 + 20], id) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Every object whose id starts with these hex digits (4 to 40, of either case), without repetition and in order.
+pub fn Store.candidates(s: Store, f: bgit.Files, prefix: [u8]) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<[u8; 20]> = []
+    if prefix.len() < 4 || prefix.len() > 40 { return out }
+    let key: [u8; 20] = [0; 20]
+    for i in 0..prefix.len() {
+        let c = prefix[i]
+        let v = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return out }
+        key[i / 2] |= if i % 2 == 0 { v << 4 } else { v }
+    }
+    for k in 0..s.odb.packs.len() {
+        let d = f.idx_of(k)
+        let n = s.odb.packs[k].n
+        let i = lower_bound(d, 8, 1032, n, key)?
+        while i < n && shared(d, 1032 + i * 20, key, 0) >= prefix.len() { out.push(bgit.to_id(d, 1032 + i * 20)); i += 1 }
+    }
+    loose_like(s, key, prefix.len(), mut out)
+    out.sort_by { (a: [u8; 20], b: [u8; 20]) -> Ordering => std.bytes.cmp(a, b) }
+    let n: u64 = 0
+    for i in 0..out.len() { if i == 0 || out[i] != out[n - 1] { out[n] = out[i]; n += 1 } }
+    out.truncate(n)
+    out
+}
+/// Adds the loose objects that share `len` hex digits with `key`.
+priv fn loose_like(s: Store, key: [u8; 20], len: u64, mut out: Vec<[u8; 20]>) needs { std.os.Libc } {
+    let two = std.bytes.of_str(bgit.hex(key[0..1]))
+    for dir in s.odb.dirs {
+        let names = bgit.list_names(bgit.join(dir, two)) catch { _ => continue }
+        for name in names {
+            if name.len() != 38 { continue }
+            let full = two.clone()
+            full.push_bytes(name)
+            let id = bgit.parse_id(full, 0) catch { _ => continue }
+            if shared(id, 0, key, 0) >= len { out.push(id) }
+        }
+    }
+}
+
+/// The object a short id stands for: `None` if there is none, an error if the hint does not leave exactly one of several.
+pub fn Store.expand_short(mut s: Store, f: bgit.Files, prefix: [u8], hint: Hint) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let all = s.candidates(f, prefix)?
+    if all.len() == 0 { return .None }
+    if all.len() == 1 { return .Some(all[0]) }
+    let r: Option<[u8; 20]> = .None
+    let many = hint == .Any
+    if !many {
+        for id in all {
+            let fits = match hint {
+                .Commit => s.kind(f, id)? == bgit.COMMIT,
+                .Committish => s.peel(f, id, bgit.COMMIT)?.is_some(),
+                _ => s.peel(f, id, bgit.TREE)?.is_some(),
+            }
+            if fits { if r.is_some() { many = true }; r = .Some(id) }
+        }
+    }
+    if many || r.is_none() { fail bgit.fault("short object ID ${bgit.text(prefix)} is ambiguous") }
+    r
+}
+
+/// The number of digits git starts from: about half the bits of the number of packed objects, at least 7.
+pub fn Store.default_abbrev(s: Store) -> u64 {
+    let bits = 64 - (if s.odb.total == 0 { 1u64 } else { s.odb.total }).leading_zeros()
+    std.num.max<u64>((bits + 1) / 2, 7)
+}
+/// How many hex digits of `id` name nothing else, at least `least` (`None` for git's default, 0 for all 40).
+/// The object need not exist.
+pub fn Store.abbrev(s: Store, f: bgit.Files, id: [u8; 20], least: Option<u64>) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let len = least ?? s.default_abbrev()
+    if len == 0 || len >= 40 { return 40 }
+    for k in 0..s.odb.packs.len() {
+        let d = f.idx_of(k)
+        let n = s.odb.packs[k].n
+        let i = lower_bound(d, 8, 1032, n, id)?
+        if i > 0 { len = std.num.max<u64>(len, shared(d, 1032 + (i - 1) * 20, id, 0) + 1) }
+        if i < n && d[1032 + i * 20..1052 + i * 20].eq(id) { i += 1 }
+        if i < n { len = std.num.max<u64>(len, shared(d, 1032 + i * 20, id, 0) + 1) }
+    }
+    let near: Vec<[u8; 20]> = []
+    loose_like(s, id, len, mut near)
+    for x in near { if x != id { len = std.num.max<u64>(len, shared(x, 0, id, 0) + 1) } }
+    len
+}
+/// The shortest unique form of `id` as hex text.
+pub fn Store.short(s: Store, f: bgit.Files, id: [u8; 20], least: Option<u64>) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let n = s.abbrev(f, id, least)?
+    bgit.hex(id)[0..n].clone()
+}

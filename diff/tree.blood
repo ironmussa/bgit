@@ -1,0 +1,176 @@
+/// Tree against tree, and the raw and name-status output.
+namespace bgit.diff
+
+/// One side of a pair. `mode` 0 is for a file that is not there; its id is all zeros.
+pub struct Side { pub mode: u32, pub id: [u8; 20], pub path: Vec<u8> }
+pub fn Side.exists(s: Side) -> bool { s.mode != 0 }
+fn Side.clone_of(s: Side) -> Side { Side { mode: s.mode, id: s.id, path: s.path.clone() } }
+
+/// A path that differs. `status` is one of `A`, `D`, `M`, `T` (type), `R` (renamed), `C` (copied); `score` is the
+/// similarity for the last two, out of `MAX_SCORE`.
+pub struct Pair { pub old: Side, pub new: Side, pub status: u8, pub score: u32 }
+pub const MAX_SCORE: u32 = 60000
+
+pub struct TreeOptions {
+    /// Go into folders; without it a changed folder is a pair of its own.
+    pub recursive: bool = true,
+    /// Show changed folders also when going into them (`-t`).
+    pub show_trees: bool = false,
+    pub renames: Option<RenameOptions> = .None,
+}
+
+const NULL_ID: [u8; 20] = [0; 20]
+
+/// The differences from tree `old` to tree `new` (or commit or tag of one), in the order of git; `None` is an empty tree.
+pub fn trees(mut s: bgit.rev.Store, f: bgit.Files, old: Option<[u8; 20]>, new: Option<[u8; 20]>, o: TreeOptions) -> Vec<Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    let a = root(mut s, f, old)?
+    let b = root(mut s, f, new)?
+    let every = false
+    if o.renames is .Some(r) { every = r.harder }
+    let w = Walker { recursive: o.recursive, show: o.show_trees, every, out: [], old: [], new: [], prefix: [] }
+    w.level(mut s, f, a, b, 0)?
+    let out = std.mem.take(mut w.out)
+    if o.renames is .Some(r) { let _ = find_renames(mut s, f, mut out, r)? }
+    for p in mut out { if p.status == 0 { p.status = plain_status(p) } }
+    out
+}
+fn plain_status(p: Pair) -> u8 {
+    if p.old.mode == 0 { 'A' } else if p.new.mode == 0 { 'D' } else if p.old.mode & bgit.FMT != p.new.mode & bgit.FMT { 'T' } else { 'M' }
+}
+fn unchanged(p: Pair) -> bool { p.old.mode == p.new.mode && p.old.id == p.new.id && std.bytes.eq(p.old.path, p.new.path) }
+
+priv fn root(mut s: bgit.rev.Store, f: bgit.Files, id: Option<[u8; 20]>) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(x) = id else { return .None }
+    let t = s.peel(f, x, bgit.TREE)?
+    if t.is_none() { fail bgit.fault("${bgit.hex(x)} is not a tree") }
+    t
+}
+
+/// `old` and `new` have a buffer for each level, so that a tree stays while its folders are read.
+priv struct Walker { recursive: bool, show: bool, every: bool, out: Vec<Pair>, old: Vec<Vec<u8>>, new: Vec<Vec<u8>>, prefix: Vec<u8> }
+
+/// Git's order of tree entries: a folder sorts as if its name ended in a slash.
+@overflow(wrap)
+pub fn order(a: [u8], a_mode: u32, b: [u8], b_mode: u32) -> Ordering {
+    let k = std.num.min<u64>(a.len(), b.len())
+    let c = std.bytes.cmp(a[0..k], b[0..k])
+    if c != .Equal { return c }
+    let x: i32 = if a.len() > k { a[k].to_i32() } else if a_mode == bgit.DIR { 47 } else { 0 }
+    let y: i32 = if b.len() > k { b[k].to_i32() } else if b_mode == bgit.DIR { 47 } else { 0 }
+    x.cmp(y)
+}
+priv fn fill(mut s: bgit.rev.Store, f: bgit.Files, id: Option<[u8; 20]>, mut v: Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
+    v.clear()
+    let .Some(x) = id else { return }
+    let h = s.odb.need(f, x, 0)?
+    let i = s.odb.load(f, mut s.cache, h, bgit.TREE, bgit.NOPIN)?
+    v.push_bytes(s.cache.bytes(i))
+}
+priv fn Walker.level(mut w: Walker, mut s: bgit.rev.Store, f: bgit.Files, old: Option<[u8; 20]>, new: Option<[u8; 20]>, depth: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth > 2048 { fail bgit.fault("tree too deep") }
+    if depth == w.old.len() { w.old.push([]); w.new.push([]) }
+    fill(mut s, f, old, mut w.old[depth])?
+    fill(mut s, f, new, mut w.new[depth])?
+    let base = w.prefix.len()
+    let i: u64 = 0
+    let j: u64 = 0
+    let none = bgit.rev.Entry { mode: 0, name: 0, end: 0 }
+    while i < w.old[depth].len() || j < w.new[depth].len() {
+        let a: [u8] = w.old[depth]
+        let b: [u8] = w.new[depth]
+        // Equal entries are equal bytes, almost always.
+        if !w.every && i < a.len() && j < b.len() {
+            let e = std.bytes.find_byte(a, i, a.len(), 0) + 21
+            if e <= a.len() && j + e - i <= b.len() && a[i..e].eq(b[j..j + e - i]) { let _ = bgit.rev.entry(a, i)?; j += e - i; i = e; continue }
+        }
+        let x = if i < a.len() { bgit.rev.entry(a, i)? } else { none }
+        let y = if j < b.len() { bgit.rev.entry(b, j)? } else { none }
+        let r: Ordering = if i >= a.len() { .Greater } else if j >= b.len() { .Less } else { order(a[x.name..x.end], x.mode, b[y.name..y.end], y.mode) }
+        let name = if r == .Greater { b[y.name..y.end].to_vec() } else { a[x.name..x.end].to_vec() }
+        let p: Option<[u8; 20]> = .None
+        let q: Option<[u8; 20]> = .None
+        let m = x.mode
+        let n = y.mode
+        if r != .Greater { i = x.end + 21; p = .Some(bgit.to_id(a, x.end + 1)) } else { m = 0 }
+        if r != .Less { j = y.end + 21; q = .Some(bgit.to_id(b, y.end + 1)) } else { n = 0 }
+        if !w.every && m == n && p == q { continue }
+        let into = w.recursive && (if n != 0 { n } else { m }) == bgit.DIR
+        w.prefix.push_bytes(name)
+        if !into || w.show {
+            let path = w.prefix.clone()
+            w.out.push(Pair { old: Side { mode: m, id: p ?? NULL_ID, path: path.clone() }, new: Side { mode: n, id: q ?? NULL_ID, path }, status: 0, score: 0 })
+        }
+        if into {
+            w.prefix.push('/')
+            w.level(mut s, f, p, q, depth + 1)?
+        }
+        w.prefix.truncate(base)
+    }
+}
+
+/// How ids and paths are shown.
+pub struct RawOptions {
+    /// Leave out modes and ids (`--name-status`).
+    pub names: bool = false,
+    /// Digits of the ids: `None` for all.
+    pub abbrev: Option<u64> = .None,
+    /// Paths as they are, with NUL between fields (`-z`).
+    pub nul: bool = false,
+    /// Whether bytes from 128 on are put as numbers (`core.quotePath`).
+    pub high: bool = true,
+}
+/// `git diff-tree --raw` or `--name-status`.
+pub fn raw(s: bgit.rev.Store, f: bgit.Files, pairs: Vec<Pair>, o: RawOptions, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { bgit.Fault } {
+    let tab: u8 = if o.nul { 0 } else { '\t' }
+    for p in pairs {
+        if !o.names {
+            out.push_byte(':')
+            push_mode(mut out, p.old.mode)
+            out.push_byte(' ')
+            push_mode(mut out, p.new.mode)
+            for id in [p.old.id, p.new.id] {
+                out.push_byte(' ')
+                out.push_str(if o.abbrev is .Some(_) { s.short(f, id, o.abbrev)? } else { bgit.hex(id) })
+            }
+            out.push_byte(' ')
+        }
+        out.push_byte(p.status)
+        if p.score != 0 {
+            let k = p.score * 100 / MAX_SCORE
+            for d in [k / 100, k / 10 % 10, k % 10] { out.push_byte('0' + d.to_u8()) }
+        }
+        out.push_byte(tab)
+        let moved = p.status == 'R' || p.status == 'C'
+        if moved { push_name(mut out, p.old.path, o); out.push_byte(tab) }
+        push_name(mut out, if moved || p.old.mode == 0 { p.new.path } else { p.old.path }, o)
+        out.push_byte(if o.nul { 0 } else { '\n' })
+    }
+}
+priv fn push_name(mut out: std.bytes.Bytes, path: [u8], o: RawOptions) { if o.nul { out.push_bytes(path) } else { quote_as(mut out, b"", path, o.high) } }
+/// Six octal digits.
+fn push_mode(mut out: std.bytes.Bytes, m: u32) {
+    let k: u32 = 18
+    while k > 0 { k -= 3; out.push_byte('0' + ((m >> k) & 7).to_u8()) }
+}
+
+/// Whether git would put the path in quotes: control characters, quotes, backslashes and all bytes from 128 on.
+pub fn needs_quotes(p: [u8]) -> bool { for c in p { if c < 32 || c >= 127 || c == '"' || c == '\\' { return true } }; false }
+/// `prefix` and `path` as one name, in C style if one of them needs it (as with git's `core.quotePath`, which is the default).
+pub fn quote(mut out: std.bytes.Bytes, prefix: [u8], path: [u8]) { quote_as(mut out, prefix, path, true) }
+/// The same where without `high` bytes from 128 on stay as they are and are no reason for quotes.
+pub fn quote_as(mut out: std.bytes.Bytes, prefix: [u8], path: [u8], high: bool) {
+    if !needs_quotes_as(prefix, high) && !needs_quotes_as(path, high) { out.push_bytes(prefix); out.push_bytes(path); return }
+    out.push_byte('"')
+    escape(mut out, prefix, high)
+    escape(mut out, path, high)
+    out.push_byte('"')
+}
+pub fn needs_quotes_as(p: [u8], high: bool) -> bool { for c in p { if (c < 128 || high) && (c < 32 || c >= 127 || c == '"' || c == '\\') { return true } }; false }
+priv fn escape(mut out: std.bytes.Bytes, p: [u8], high: bool) {
+    for c in p {
+        if c >= 128 && !high { out.push_byte(c) } else if c == '"' || c == '\\' { out.push_byte('\\'); out.push_byte(c) } else if c >= 32 && c < 127 { out.push_byte(c) } else {
+            out.push_byte('\\')
+            if c >= 7 && c <= 13 { out.push_byte("abtnvfr".byte((c - 7).to_u64())) } else { out.push_byte('0' + (c >> 6)); out.push_byte('0' + ((c >> 3) & 7)); out.push_byte('0' + (c & 7)) }
+        }
+    }
+}

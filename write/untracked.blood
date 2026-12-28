@@ -1,0 +1,168 @@
+/// The untracked cache of the index (`UNTR`): kept, with the folders of changed paths marked as unknown, as git does.
+namespace bgit.write
+
+/// A folder of the cache; those below it come after it. `st` is its stat data as stored, `id` that of its ignore file.
+priv struct Folder { name: Vec<u8>, files: Vec<Vec<u8>>, kids: Vec<u32>, valid: bool, only: bool, st: Vec<u8>, id: Option<[u8; 20]> }
+
+/// `head` is everything before the folders.
+pub struct Untracked { head: Vec<u8>, flags: u32, dirs: Vec<Folder> }
+
+const SHOW_OTHER: u32 = 2
+
+/// Like git, drops the cache if it is damaged.
+pub fn Untracked.parse(d: [u8]) -> Option<Untracked> { try { Option.Some(read_all(d)?) } catch { _ => Option.None } }
+
+priv fn cut() -> bgit.Fault { oops("bad untracked cache") }
+
+priv fn read_all(d: [u8]) -> Untracked fails { bgit.Fault } {
+    if d.len() <= 1 || d[d.len() - 1] != 0 { fail cut() }
+    let end = d.len() - 1
+    let at: u64 = 0
+    let ident = varint(d, mut at, end)?
+    if ident > end - at || end - at - ident < 116 { fail cut() }
+    at += ident + 72
+    let flags = bgit.be32(d, at).to_u32()
+    at = std.bytes.find_byte(d, at + 44, d.len(), 0) + 1
+    if at > end { fail cut() }
+    let u = Untracked { head: d[0..at].to_vec(), flags, dirs: [] }
+    let n = varint(d, mut at, end)?
+    if n == 0 { return u }
+    if n > end - at { fail cut() }
+    read_folder(d, mut at, end, n, mut u, 0)?
+    if u.dirs.len() != n { fail cut() }
+    let valid = read_bits(d, mut at, end, n)?
+    let only = read_bits(d, mut at, end, n)?
+    let named = read_bits(d, mut at, end, n)?
+    for i in 0..n {
+        u.dirs[i].only = only[i]
+        if !valid[i] { continue }
+        if end - at < 36 { fail cut() }
+        u.dirs[i].valid = true
+        u.dirs[i].st = d[at..at + 36].to_vec()
+        at += 36
+    }
+    for i in 0..n {
+        if !named[i] { continue }
+        if end - at < 20 { fail cut() }
+        u.dirs[i].id = .Some(bgit.to_id(d, at))
+        at += 20
+    }
+    u
+}
+
+priv fn string(d: [u8], mut at: u64, end: u64) -> Vec<u8> fails { bgit.Fault } {
+    let z = std.bytes.find_byte(d, at, end, 0)
+    if z == end { fail cut() }
+    let s = d[at..z].to_vec()
+    at = z + 1
+    s
+}
+
+priv fn read_folder(d: [u8], mut at: u64, end: u64, n: u64, mut u: Untracked, depth: u64) -> u32 fails { bgit.Fault } {
+    if u.dirs.len() >= n || depth > 4096 { fail cut() }
+    let files = varint(d, mut at, end)?
+    let kids = varint(d, mut at, end)?
+    let me = u.dirs.len()
+    let name = string(d, mut at, end)?
+    u.dirs.push(Folder { name, files: [], kids: [], valid: false, only: false, st: [], id: .None })
+    if files > end - at || kids > n { fail cut() }
+    for _ in 0..files { let s = string(d, mut at, end)?; u.dirs[me].files.push(s) }
+    for _ in 0..kids { let k = read_folder(d, mut at, end, n, mut u, depth + 1)?; u.dirs[me].kids.push(k) }
+    me.to_u32()
+}
+
+/// An EWAH bitmap: bit count, word count, words, position of the last marker. A marker has a run bit, a run length (32 bits)
+/// and the number of plain words after it (31 bits).
+priv fn read_bits(d: [u8], mut at: u64, end: u64, n: u64) -> Vec<bool> fails { bgit.Fault } {
+    let out = Vec.filled<bool>(n, false)
+    if end - at < 12 { fail cut() }
+    let words = bgit.be32(d, at + 4)
+    let from = at + 8
+    if words * 8 + 4 > end - from { fail cut() }
+    at = from + words * 8 + 4
+    let i: u64 = 0
+    let bit: u64 = 0
+    while i < words {
+        let w = bgit.be64(d, from + i * 8)
+        i += 1
+        let run = ((w >> 1) & 0xffffffff) * 64
+        if w & 1 != 0 { for b in bit..std.num.min<u64>(bit + run, n) { out[b] = true } }
+        bit += run
+        for _ in 0..w >> 33 {
+            if i >= words { fail cut() }
+            let x = bgit.be64(d, from + i * 8)
+            i += 1
+            for b in 0..64 { if (x >> b) & 1 != 0 && bit + b < n { out[bit + b] = true } }
+            bit += 64
+        }
+    }
+    out
+}
+
+priv fn push_bits(mut v: Vec<u8>, bits: [bool]) {
+    // A compressed bitmap (EWAH). Runs and plain words are split up as in the index files that git writes, so that the bytes are the same.
+    let size: u64 = 0
+    for i in 0..bits.len() { if bits[i] { size = i + 1 } }
+    let words: Vec<u64> = [0]
+    let mark: u64 = 0
+    for k in 0..(size + 63) / 64 {
+        let x: u64 = 0
+        for b in 0..64 { if k * 64 + b < size && bits[k * 64 + b] { x |= 1u64 << b } }
+        if x != 0 && x != std.u64.MAX { words.push(x); words[mark] = words[mark] + (1u64 << 33); continue }
+        let run: u64 = x & 1
+        let m = words[mark]
+        // A run goes on only when it has the same bit and no plain words follow it yet.
+        if m >> 33 != 0 || (m >> 1 != 0 && m & 1 != run) { words.push(0); mark = words.len() - 1 }
+        words[mark] = (words[mark] + 2) | run
+    }
+    v.push_u32_be(size.to_u32())
+    v.push_u32_be(words.len().to_u32())
+    for w in words { v.push_u64_be(w) }
+    v.push_u32_be(mark.to_u32())
+}
+
+pub fn Untracked.write(u: Untracked) -> Vec<u8> {
+    let v = u.head.clone()
+    push_varint(mut v, u.dirs.len())
+    if u.dirs.len() == 0 { return v }
+    let valid: Vec<bool> = []
+    let only: Vec<bool> = []
+    let named: Vec<bool> = []
+    for f in u.dirs {
+        push_varint(mut v, if f.valid { f.files.len() } else { 0 })
+        push_varint(mut v, f.kids.len())
+        v.push_bytes(f.name)
+        v.push(0)
+        if f.valid { for s in f.files { v.push_bytes(s); v.push(0) } }
+        valid.push(f.valid)
+        only.push(f.valid && f.only)
+        named.push(f.id.is_some())
+    }
+    push_bits(mut v, valid)
+    push_bits(mut v, only)
+    push_bits(mut v, named)
+    for f in u.dirs { if f.valid { v.push_bytes(f.st) } }
+    for f in u.dirs { if f.id is .Some(id) { v.push_bytes(id) } }
+    v.push(0)
+    v
+}
+
+/// The entry `path` appears or goes: what is untracked in its folder is not known any more.
+pub fn Untracked.forget(mut u: Untracked, path: [u8]) {
+    if u.dirs.len() == 0 { return }
+    let line: Vec<u64> = [0]
+    let from: u64 = 0
+    // How many folders the path has, and how many of them the cache knows.
+    let depth: u64 = 0
+    loop {
+        let s = std.bytes.find_byte(path, from, path.len(), '/')
+        if s == path.len() { break }
+        if line.len() == depth + 1 {
+            let at = line[depth]
+            for k in u.dirs[at].kids { if std.bytes.eq(u.dirs[k.to_u64()].name, path[from..s]) { line.push(k.to_u64()) } }
+        }
+        depth += 1
+        from = s + 1
+    }
+    for i in 0..line.len() { if i == depth || u.flags & SHOW_OTHER != 0 { u.dirs[line[i]].valid = false } }
+}

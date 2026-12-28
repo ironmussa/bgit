@@ -1,0 +1,558 @@
+/// `git receive-pack`: takes what others push. Objects wait in a quarantine until all is checked, so that a push that is refused leaves no trace.
+namespace bgit.net
+
+/// Brings a worktree to a commit that is pushed to its branch (`receive.denyCurrentBranch=updateInstead`).
+pub service Yard {
+    /// `repo` is that worktree's, `old` its commit. Gives the reason if it does not do it, and then nothing has changed.
+    fn follow(repo: bgit.Repo, cfg: bgit.config.Config, old: Option<[u8; 20]>, new: [u8; 20]) -> str fails { bgit.Fault }
+}
+pub layer Yard.None: Yard { fn follow(_repo: bgit.Repo, _cfg: bgit.config.Config, _old: Option<[u8; 20]>, _new: [u8; 20]) -> str fails { bgit.Fault } { fail bgit.fault("unsupported: receive.denyCurrentBranch=updateInstead") } }
+
+/// One change that the client wants. `why` tells why it is not made, and empty that it may be; `cut` are commits that would end the history here.
+pub struct PushOrder { pub old: [u8; 20], pub new: [u8; 20], pub name: Vec<u8>, pub why: str = "", skip: bool = false, any: bool = false, done: bool = false, tree: Option<u64> = .None }
+
+/// Reads `<old> <new> <name>`.
+pub fn PushOrder.parse(d: [u8]) -> PushOrder fails { bgit.Fault } {
+    let bad = d.len() < 83 || d[40] != ' ' || d[81] != ' '
+    let old = [0u8; 20]
+    let new = [0u8; 20]
+    if !bad { old = bgit.parse_id(d, 0) catch { _ => { bad = true; [0u8; 20] } }; new = bgit.parse_id(d, 41) catch { _ => { bad = true; [0u8; 20] } } }
+    if bad { fail bgit.fault("protocol error: expected old/new/ref, got '${quoted(d)}'") }
+    PushOrder { old, new, name: d[82..d.len()].to_vec() }
+}
+
+@derive(Copy, Eq)
+priv enum Deny { Unset, Refuse, Warn, Ignore, Update }
+priv fn deny_of(cfg: bgit.config.Config, name: [u8]) -> Deny {
+    let .Some(v) = cfg.var(name) else { return .Unset }
+    let .Some(d) = v.value else { return .Refuse }
+    let w = bgit.config.lower(d)
+    if w.eq(b"warn") { .Warn } else if w.eq(b"ignore") { .Ignore } else if w.eq(b"updateinstead") { .Update } else if bgit.config.parse_bool(w) is .Some(false) { .Ignore } else { .Refuse }
+}
+
+/// What the settings say.
+priv struct Terms { atomic: bool, options: bool, deletes: bool, rewinds: bool, current: Deny, current_gone: Deny, few: u64, most: u64, fsck: bool, shallow: bool, info: bool }
+priv fn Terms.of(cfg: bgit.config.Config) -> Terms fails { bgit.Fault } {
+    if cfg.has(b"receive.procreceiverefs") { fail bgit.fault("unsupported: receive.procReceiveRefs") }
+    Terms {
+        atomic: cfg.bool(b"receive.advertiseatomic")? ?? true, options: cfg.bool(b"receive.advertisepushoptions")? ?? false
+        deletes: !(cfg.bool(b"receive.denydeletes")? ?? false), rewinds: !(cfg.bool(b"receive.denynonfastforwards")? ?? false)
+        current: deny_of(cfg, b"receive.denycurrentbranch"), current_gone: deny_of(cfg, b"receive.denydeletecurrent")
+        few: std.num.max<i64>(cfg.int(b"receive.unpacklimit")? ?? (cfg.int(b"transfer.unpacklimit")? ?? 100), 0).to_u64(), most: std.num.max<i64>(cfg.int(b"receive.maxinputsize")? ?? 0, 0).to_u64()
+        fsck: cfg.bool(b"receive.fsckobjects")? ?? (cfg.bool(b"transfer.fsckobjects")? ?? false), shallow: cfg.bool(b"receive.shallowupdate")? ?? false, info: cfg.bool(b"receive.updateserverinfo")? ?? false
+    }
+}
+
+/// A push on its way. `band` is the size of side band packets, or 0 without them.
+priv struct Taker {
+    sv: Served, terms: Terms, hide: Hiding, who: Vec<u8>, band: u64, report: bool, atomic: bool, trust: bool, orders: Vec<PushOrder>, words: Vec<Vec<u8>>
+    /// The client's shallow commits, and the border of this side.
+    ends: Vec<[u8; 20]>, border: Vec<[u8; 20]>, trees: Vec<bgit.worktree.Tree>, head: Vec<u8>
+}
+
+/// The most bytes that the lines of one request may have together.
+const LINES: u64 = 268435456
+
+/// Takes one push into the repository. `who` signs the reflogs. What goes wrong with single refs is told to the client and no fault.
+pub fn receive_pack(sv: Served, o: ServeOptions, who: [u8]) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { bgit.Fault } {
+    let t = Taker { sv: sv.clone(), terms: Terms.of(sv.cfg)?, hide: Hiding.of(sv.cfg, "receive")?, who: who.to_vec(), band: 0, report: false, atomic: false, trust: o.trust, orders: [], words: [], ends: [], border: read_shallow(sv.repo.common)?, trees: [], head: [] }
+    if o.advertise || !o.stateless {
+        let f = bgit.Files.new()
+        defer bgit.Files.close(move f)
+        let odb = bgit.Odb.open(bgit.join(sv.repo.common, "objects"), mut f)?
+        let shelf = Shelf.read(sv, t.hide, [b"refs/".to_vec()], false, mut odb, f)?
+        say_notes(shelf.notes)
+        let caps = "report-status report-status-v2 delete-refs side-band-64k quiet"
+        if t.terms.atomic { caps.push(" atomic") }
+        caps.push(" ofs-delta")
+        if t.terms.options { caps.push(" push-options") }
+        caps.push(" object-format=sha1 agent=$AGENT")
+        let out: Vec<u8> = []
+        // The ids of hidden refs would help to make smaller packs, but they are not told.
+        advertise(mut out, if o.version() == 1 { 1 } else { 0 }, caps, shelf.refs, false, if shelf.hidden.len() == 0 { t.border.clone() } else { Vec.new<[u8; 20]>() })?
+        Peer.say(out)?
+        if o.advertise { return }
+    }
+    let e = Ear.new()
+    t.listen(mut e)?
+    if t.orders.len() == 0 { return }
+    let q = Quarantine.open(bgit.join(sv.repo.common, "objects"))?
+    let r = try t.work(mut e, q)
+    Quarantine.discard(move q)
+    r?
+    t.after()?
+    if t.band > 0 { let v: Vec<u8> = []; put_flush(mut v); Peer.say(v)? }
+}
+
+/// Reads the orders of the client and its options.
+priv fn Taker.listen(mut t: Taker, mut e: Ear) needs { Peer } fails { bgit.Fault } {
+    let options = false
+    let all: u64 = 0
+    loop {
+        let p = e.need()?
+        if !(p.kind is .Data) { break }
+        let d = e.line(p).to_vec()
+        all += d.len()
+        if all > LINES { fail bgit.fault("the request is too large") }
+        if bgit.starts(d, 0, b"shallow ") {
+            t.ends.push(if d.len() == 48 { bgit.parse_id(d, 8) catch { _ => fail bgit.fault("protocol error: expected shallow sha, got '${quoted(d[8..d.len()])}'") } } else { fail bgit.fault("protocol error: expected shallow sha, got '${quoted(d[8..d.len()])}'") })
+            continue
+        }
+        if bgit.starts(d, 0, b"push-cert") { fail bgit.fault("unsupported: signed pushes") }
+        let nul = index_of(d, 0, 0)
+        if nul < d.len() && t.orders.len() == 0 {
+            for w in bgit.text(d[nul + 1..d.len()]).split(" ") {
+                if w == "report-status" || w == "report-status-v2" { t.report = true } else if w == "side-band-64k" { t.band = BAND } else if w == "atomic" { t.atomic = t.terms.atomic } else if w == "push-options" { options = t.terms.options }
+                if w.starts_with("object-format=") && w != "object-format=sha1" { fail bgit.fault("error: unsupported object format '${quoted(std.bytes.of_str(w[14..w.len()]))}'") }
+            }
+        }
+        t.orders.push(PushOrder.parse(d[0..nul])?)
+    }
+    if !options { return }
+    loop {
+        let p = e.need()?
+        if !(p.kind is .Data) { return }
+        let d = e.line(p).to_vec()
+        all += d.len() + 32
+        if all > LINES { fail bgit.fault("the request is too large") }
+        t.words.push(d)
+    }
+}
+
+/// Something for the user of the client, or for this side if there is no way to him.
+priv fn Taker.tell(t: Taker, d: [u8]) needs { Peer } fails { bgit.Fault } {
+    if d.len() == 0 { return }
+    if t.band == 0 { Peer.note(d); return }
+    let v: Vec<u8> = []
+    put_band(mut v, t.band, 2, d)?
+    Peer.say(v)?
+}
+priv fn Taker.tell_text(t: Taker, s: str) needs { Peer } fails { bgit.Fault } { t.tell(std.bytes.of_str(s))? }
+
+/// The hooks of a repository that is pushed to run in its git dir.
+priv fn Taker.hooks(t: Taker) -> bgit.hooks.Hooks needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = t.sv.repo.clone()
+    r.workdir = .None
+    let h = bgit.hooks.Hooks.of(r, t.sv.cfg, [])?
+    h.env = [("GIT_DIR", b".".to_vec())]
+    if !t.sv.cfg.has(b"core.hookspath") && std.bytes.eq(r.git_dir, r.common) { h.shown = b"hooks".to_vec() }
+    h
+}
+/// Runs a hook and passes on what it prints; true if it is content, or not there.
+priv fn Taker.hook(t: Taker, name: str, args: [Vec<u8>], input: [u8], more: [(str, Vec<u8>)]) -> bool needs { Peer, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let h = t.hooks()?
+    if h.find(name).is_none() { say_notes(h.notes); return true }
+    if t.band > 0 { h.said = .Some([]) }
+    let r = try h.run(name, args, input, more)
+    if h.said is .Some(d) { t.tell(d)? }
+    say_notes(h.notes)
+    r? == 0
+}
+priv fn Taker.options(t: Taker) -> Vec<(str, Vec<u8>)> {
+    let v: Vec<(str, Vec<u8>)> = [("GIT_PUSH_OPTION_COUNT", std.bytes.of_str("${t.words.len()}"))]
+    for i in 0..t.words.len() { v.push(("GIT_PUSH_OPTION_$i", t.words[i].clone())) }
+    v
+}
+/// The lines for the hooks before and after.
+priv fn Taker.lines(t: Taker, done: bool) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for x in t.orders {
+        if if done { !x.done } else { x.why.len() > 0 } { continue }
+        v.push_bytes(std.bytes.of_str("${bgit.hex(x.old)} ${bgit.hex(x.new)} "))
+        v.push_bytes(x.name)
+        v.push('\n')
+    }
+    v
+}
+priv fn Taker.refuse_all(mut t: Taker, why: str) { for x in mut t.orders { if x.why.len() == 0 { x.why = why.clone() } } }
+
+/// Everything up to the report.
+priv fn Taker.work(mut t: Taker, mut e: Ear, q: Quarantine) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { bgit.Fault } {
+    let packs: Vec<Vec<u8>> = []
+    let few = false
+    if !t.orders.any({ x => x.new != bgit.refs.ZERO }) { t.ends = [] } else {
+        let bad = t.take(mut e, q, mut packs, mut few)?
+        if bad.len() > 0 { t.refuse_all("unpacker error"); t.answer(bad)?; return }
+    }
+    let real = bgit.config.real_path(q.dir)?
+    let env = t.options()
+    env.push(("GIT_OBJECT_DIRECTORY", real.clone()))
+    env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", bgit.join(t.sv.repo.common, "objects")))
+    env.push(("GIT_QUARANTINE_PATH", real))
+    let lines = t.lines(false)
+    if lines.len() > 0 { if !t.hook("pre-receive", [], lines, env)? { t.refuse_all("pre-receive hook declined") } }
+    let refs = bgit.refs.Refs.open(t.sv.repo, t.sv.cfg)?
+    for i in 0..t.orders.len() {
+        let x = t.orders[i].clone()
+        if x.why.len() == 0 && t.hide.covers(mut refs, x.name) { t.orders[i].why = if x.new == bgit.refs.ZERO { "deny deleting a hidden ref" } else { "deny updating a hidden ref" } }
+    }
+    let said = t.judge(q)?
+    if t.orders.any({ x => x.why.len() == 0 }) { t.install(q, packs, few)? }
+    t.change(said)?
+    t.answer("ok")?
+}
+
+/// Reads the pack and checks it; gives what is wrong for the report. Orders whose objects are not all there are refused.
+priv fn Taker.take(mut t: Taker, mut e: Ear, q: Quarantine, mut packs: Vec<Vec<u8>>, mut few: bool) -> str needs { Peer, std.os.Libc, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+    // From here on `ends` is the new border of this side, if there has to be one.
+    let given = std.mem.take(mut t.ends)
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let main = bgit.Odb.open(bgit.join(t.sv.repo.common, "objects"), mut f)?
+    let refs = bgit.refs.Refs.open(t.sv.repo, t.sv.cfg)?
+    let held = local_ids(t.sv.repo, good_refs(mut refs)?, mut main, f)
+    let r = q.take(mut e, t.terms.most, t.terms.few, held.len() == 0 && given.len() == 0, mut main, f)?
+    if r.bad is .Some(b) { t.tell_text(b.said)?; return b.why.clone() }
+    few = r.count < t.terms.few
+    if r.name is .Some(n) { packs.push(n.clone()) }
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let o = bgit.Odb.open(q.dir, mut g)?
+    if t.terms.fsck && packs.len() > 0 {
+        let (said, good) = t.inspect(r.count, mut o, g, mut main, f)?
+        t.tell_text(said)?
+        if !good { return if few { "unpack-objects abnormal exit" } else { "index-pack abnormal exit" } }
+    }
+    for i in 0..t.orders.len() {
+        let id = t.orders[i].new
+        if id != bgit.refs.ZERO && o.find(g, id, 0).is_none() { t.tell_text("fatal: bad object ${bgit.hex(id)}\n")?; t.orders[i].why = "missing necessary objects" }
+    }
+    let news: Vec<[u8; 20]> = [x.new for x in t.orders if x.new != bgit.refs.ZERO && x.why.len() == 0]
+    if t.trust || r.closed || news.len() == 0 { return "" }
+    let common = t.sv.repo.common.clone()
+    if (try check_connected(mut o, mut g, common, t.border, news, held)).is_ok() { return "" }
+    // Something is missing. It may be behind the ends of the client's own history.
+    let far: Vec<[u8; 20]> = []
+    let c = bgit.Cache.new(4, 16777216)
+    for id in Ids.of(move given).v { if !t.border.contains(id) && o.find(g, id, 0).is_some() { if (o.kind(g, mut c, o.need(g, id, 0)?) catch { _ => 0 }) == bgit.COMMIT { if cut(mut o, g, mut c, id) catch { _ => false } { far.push(id) } } } }
+    let both = t.border.clone()
+    for id in far { both.push(id) }
+    let used: Vec<[u8; 20]> = []
+    let said = ""
+    for x in mut t.orders {
+        if x.new == bgit.refs.ZERO || x.why.len() > 0 { continue }
+        let one: [[u8; 20]] = [x.new]
+        if (try check_connected(mut o, mut g, common, t.border, one, held)).is_ok() { continue }
+        if (try check_connected(mut o, mut g, common, both, one, held)) is .Err(e) { x.why = "missing necessary objects"; said.push("fatal: ${quoted(std.bytes.of_str(e.msg))}\n"); continue }
+        if !t.terms.shallow { x.why = "shallow update not allowed"; continue }
+        let s = commits_of(common, both, o, mut g)?
+        for id in ends_below(mut s, mut o, g, x.new, far)? { used.push(id) }
+    }
+    if used.len() > 0 { for id in t.border { used.push(id) }; t.ends = Ids.of(move used).v }
+    t.tell_text(said)?
+    ""
+}
+/// Those of `far` that the history of `from` comes to.
+priv fn ends_below(mut cs: bgit.Commits, mut o: bgit.Odb, f: bgit.Files, from: [u8; 20], far: [[u8; 20]]) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let c = bgit.Cache.new(4, 16777216)
+    let out: Vec<[u8; 20]> = []
+    let .Some(top) = commit_of(mut o, f, mut c, from)? else { return out }
+    let set = Ids.of(far.to_vec())
+    let seen: Vec<bool> = []
+    let todo: Vec<u32> = [cs.find(mut o, f, top, 0)?]
+    while (try todo.pop()).ok() is .Some(n) {
+        if !first_time(mut seen, n) { continue }
+        cs.load(mut o, f, n)?
+        let x = cs.all[n.to_u64()]
+        if set.has(x.id) { out.push(x.id) }
+        for p in x.parents.to_u64()..(x.parents + x.nparents).to_u64() { todo.push(cs.pool[p]) }
+    }
+    out
+}
+
+/// `receive.fsckObjects`: looks at every new object by git's rules, which `receive.fsck.*` can change. Gives what to tell, and whether all is well.
+priv fn Taker.inspect(t: Taker, sent: u64, mut o: bgit.Odb, g: bgit.Files, mut main: bgit.Odb, f: bgit.Files) -> (str, bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let said = ""
+    let skip: Vec<[u8; 20]> = []
+    let rules = bgit.fsck.Rules { strict: true }
+    for v in t.sv.cfg.vars {
+        if !v.section().eq(b"receive") { continue }
+        let .Some(sub) = v.sub() else { continue }
+        if !bgit.config.lower(sub).eq(b"fsck") { continue }
+        let k = bgit.text(v.key())
+        if k == "skiplist" {
+            let .Some(path) = t.sv.cfg.path(v.name)? else { continue }
+            let d = bgit.read_file(path) catch { _ => fail bgit.fault("could not open object name list: ${quoted(path)}") }
+            let at: u64 = 0
+            while at < d.len() {
+                let from = at
+                let end = std.bytes.next_line(d, mut at)
+                let l = std.bytes.trim_ascii(d[from..index_of(d[0..end], from, '#')])
+                if l.len() > 0 { skip.push(bgit.parse_id(l, 0) catch { _ => fail bgit.fault("invalid object name: ${quoted(l)}") }) }
+            }
+            continue
+        }
+        if !bgit.fsck.known_rule(k) { said.push("warning: skipping unknown msg id '$k'\n"); continue }
+        let w = bgit.text(v.string()?)
+        let l: bgit.fsck.Level = if w == "error" { .Error } else if w == "warn" { .Warn } else if w == "ignore" { .Ignore } else { fail bgit.fault("Unknown fsck message type: '$w'") }
+        if !(l is .Error) && bgit.fsck.is_fatal(k) { fail bgit.fault("Cannot demote $k to $w") }
+        rules.changed.push((k, l))
+    }
+    let pass = Ids.of(move skip)
+    let c = bgit.Cache.new(8, 67108864)
+    let special = bgit.fsck.Special {}
+    let count = if o.packs.len() > 0 { o.packs[0].n } else { 0 }
+    for i in 0..count {
+        let h = i.to_u32()
+        let id = o.id_of(g, h)
+        // A thin pack got the bases that it lacked, which nobody sent.
+        if count > sent { if main.find(f, id, 0).is_some() { continue } }
+        let kind = o.kind(g, mut c, h)?
+        if kind == bgit.BLOB { continue }
+        let s = o.load_any(g, mut c, h, bgit.NOPIN)?
+        let d = c.bytes(s)
+        let ps = if kind == bgit.COMMIT { bgit.fsck.check_commit(rules, d) } else if kind == bgit.TREE { bgit.fsck.check_tree(rules, d, mut special) } else { bgit.fsck.check_tag(rules, d) }
+        if pass.has(id) { continue }
+        if problems(mut said, id, ps) { said.push("fatal: fsck error in packed object\n"); return (said, false) }
+    }
+    for which in 0u64..2 {
+        let list = Ids.of(if which == 0 { special.modules.clone() } else { special.attributes.clone() })
+        for id in list.v {
+            if pass.has(id) { continue }
+            let name = if which == 0 { "gitmodules" } else { "gitattributes" }
+            let ps: Vec<bgit.fsck.Problem> = []
+            if o.find(g, id, 0) is .Some(h) {
+                if o.kind(g, mut c, h)? != bgit.BLOB { ps.push(bgit.fsck.Problem { name: "${name}Blob", level: rules.level("${name}Blob"), text: "non-blob found at .$name" }) } else if o.size(g, mut c, h)? > 104857600 {
+                    ps.push(bgit.fsck.Problem { name: "${name}Large", level: rules.level("${name}Large"), text: "too large to parse" })
+                } else { let s = o.load_any(g, mut c, h, bgit.NOPIN)?; ps = if which == 0 { bgit.fsck.check_modules(rules, c.bytes(s)) } else { bgit.fsck.check_attributes(rules, c.bytes(s)) } }
+            } else { ps.push(bgit.fsck.Problem { name: "${name}Missing", level: rules.level("${name}Missing"), text: "unable to read .$name blob" }) }
+            if problems(mut said, id, ps) { said.push("fatal: fsck error in pack objects\n"); return (said, false) }
+        }
+    }
+    (said, true)
+}
+/// Writes them down; true if one is an error.
+priv fn problems(mut said: str, id: [u8; 20], ps: [bgit.fsck.Problem]) -> bool {
+    let bad = false
+    for p in ps {
+        if p.level is .Ignore { continue }
+        if p.level is .Error { bad = true }
+        said.push("${if p.level is .Error { "error" } else { "warning" }}: object ${bgit.hex(id)}: ${p.name}: ${quoted(std.bytes.of_str(p.text))}\n")
+    }
+    bad
+}
+
+const CURRENT: str = "error: By default, updating the current branch in a non-bare repository\nis denied, because it will make the index and work tree inconsistent\nwith what you pushed, and will require 'git reset --hard' to match\nthe work tree to HEAD.\n\nYou can set the 'receive.denyCurrentBranch' configuration variable\nto 'ignore' or 'warn' in the remote repository to allow pushing into\nits current branch; however, this is not recommended unless you\narranged to update its work tree to match what you pushed in some\nother way.\n\nTo squelch this message and still keep the default behaviour, set\n'receive.denyCurrentBranch' configuration variable to 'refuse'.\n"
+const GONE: str = "error: By default, deleting the current branch is denied, because the next\n'git clone' won't result in any file checked out, causing confusion.\n\nYou can set 'receive.denyDeleteCurrent' configuration variable to\n'warn' or 'ignore' in the remote repository to allow deleting the\ncurrent branch, with or without a warning message.\n\nTo squelch this message, you can set it to 'refuse'.\n"
+
+/// Decides by the settings, before anything changes, which orders stand. Gives what is to be said about each when its turn comes.
+priv fn Taker.judge(mut t: Taker, q: Quarantine) -> Vec<str> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let said: Vec<str> = []
+    let refs = bgit.refs.Refs.open(t.sv.repo, t.sv.cfg)?
+    if (try refs.resolve(b"HEAD")) is .Ok(h) { if h.symbolic { t.head = h.name.clone() } }
+    t.trees = bgit.worktree.trees(t.sv.repo, t.sv.cfg)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(q.dir, mut f)?
+    let c = bgit.Cache.new(8, 16777216)
+    let by: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..t.orders.len() { by.insert(t.orders[i].name.clone(), i) }
+    for i in 0..t.orders.len() {
+        let x = t.orders[i].clone()
+        let say = ""
+        if x.why.len() == 0 {
+            let w = t.verdict(mut x, mut o, mut f, mut c, mut say)?
+            x.why = w
+        }
+        // A symbolic ref and what it leads to: one change is enough, and two different ones are nonsense.
+        if x.why.len() == 0 {
+            if (try refs.read(x.name)) is .Ok(.Some(.Symbolic(to))) {
+                if by.get_cloned(to) is .Some(k) {
+                    let y = t.orders[k].clone()
+                    if y.old == x.old && y.new == x.new { x.skip = true } else {
+                        say.push("error: refusing inconsistent update between symref '${quoted(x.name)}' (${bgit.hex(x.old)[0..7]}..${bgit.hex(x.new)[0..7]}) and its target '${quoted(to)}' (${bgit.hex(y.old)[0..7]}..${bgit.hex(y.new)[0..7]})\n")
+                        x.why = "inconsistent aliased update"
+                        t.orders[k].why = "inconsistent aliased update"
+                    }
+                }
+            }
+        }
+        t.orders[i] = move x
+        said.push(move say)
+    }
+    if t.atomic && t.orders.any({ x => x.why.len() > 0 }) {
+        for i in 0..t.orders.len() { if t.orders[i].why.len() == 0 { t.orders[i].why = "atomic push failure"; said[i] = "" } }
+    }
+    said
+}
+priv fn Taker.verdict(t: Taker, mut x: PushOrder, mut o: bgit.Odb, mut f: bgit.Files, mut c: bgit.Cache, mut say: str) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let n = quoted(x.name)
+    let gone = x.new == bgit.refs.ZERO
+    if !bgit.starts(x.name, 0, b"refs/") || !bgit.refs.valid_name(x.name[5..x.name.len()], false, false) { say.push("error: refusing to update funny ref '$n' remotely\n"); return "funny refname" }
+    for i in 0..t.trees.len() {
+        if t.trees[i].bare || !(t.trees[i].branch is .Some(_)) { continue }
+        if !std.bytes.eq(t.trees[i].branch ?? [], x.name) { continue }
+        if t.terms.current is .Unset | .Refuse {
+            say.push("error: refusing to update checked out branch: $n\n")
+            if t.terms.current is .Unset { say.push(CURRENT) }
+            return "branch is currently checked out"
+        }
+        if t.terms.current is .Warn { say.push("warning: updating the current branch\n") }
+        if t.terms.current is .Update && !gone { x.tree = .Some(i) }
+        break
+    }
+    let branch = bgit.starts(x.name, 0, b"refs/heads/")
+    if gone && branch {
+        if !t.terms.deletes { say.push("error: denying ref deletion for $n\n"); return "deletion prohibited" }
+        if std.bytes.eq(x.name, t.head) {
+            if t.terms.current_gone is .Warn { say.push("warning: deleting the current branch\n") }
+            if t.terms.current_gone is .Unset | .Refuse | .Update {
+                if t.terms.current_gone is .Unset { say.push(GONE) }
+                say.push("error: refusing to delete the current branch: $n\n")
+                return "deletion of the current branch prohibited"
+            }
+        }
+    }
+    if !t.terms.rewinds && branch && !gone && x.old != bgit.refs.ZERO {
+        let ok = false
+        if o.find(f, x.old, 0).is_some() {
+            if commit_of(mut o, f, mut c, x.old)? is .Some(a) { if commit_of(mut o, f, mut c, x.new)? is .Some(b) { let cs = commits_of(t.sv.repo.common, t.border, o, mut f)?; ok = is_ancestor(mut cs, mut o, f, a, b)? } }
+        }
+        if !ok { say.push("error: denying non-fast-forward $n (you should pull first)\n"); return "non-fast-forward" }
+    }
+    // As in git, a ref whose value nobody can name may still be deleted.
+    if gone && o.find(f, x.old, 0).is_none() { x.any = true }
+    ""
+}
+
+/// Puts what came to the other objects: as single files if there are only a few, or as a pack. It stays if a ref can't be changed after all: others may use it by then.
+priv fn Taker.install(t: Taker, q: Quarantine, packs: [Vec<u8>], few: bool) needs { std.os.Libc, std.sys.Fs } fails { bgit.Fault } {
+    if t.ends.len() > 0 { write_shallow(t.sv.repo.common, t.border, t.ends)? }
+    if packs.len() == 0 { return }
+    let r = try {
+        if few { if (try t.unpack(q)).is_ok() { return } }
+        let done: Vec<Installed> = []
+        q.install_all(packs, mut done)?
+        for p in done { p.release() }
+    }
+    if r is .Err(x) { if t.ends.len() > 0 { let _ = try write_shallow(t.sv.repo.common, t.ends, t.border) }; fail x.clone() }
+}
+priv fn Taker.unpack(t: Taker, q: Quarantine) needs { std.os.Libc } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(q.dir, mut f)?
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let s = bgit.write.Store.open(bgit.join(t.sv.repo.common, "objects"), mut g, bgit.write.loose_level(t.sv.cfg.int(b"core.compression")?, t.sv.cfg.int(b"core.loosecompression")?)?)?
+    let c = bgit.Cache.new(6, 67108864)
+    // What a commit needs is there before it.
+    for pass in 0u64..2 {
+        for i in 0..o.packs[0].n {
+            let h = i.to_u32()
+            let kind = o.kind(f, mut c, h)?
+            if (kind == bgit.BLOB || kind == bgit.TREE) != (pass == 0) { continue }
+            let k = o.load_any(f, mut c, h, bgit.NOPIN)?
+            let _ = s.write(g, kind, c.bytes(k))?
+        }
+    }
+}
+
+/// Changes the refs, each for itself or all together.
+priv fn Taker.change(mut t: Taker, said: [str]) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(bgit.join(t.sv.repo.common, "objects"), mut f)?
+    let c = bgit.Cache.new(8, 16777216)
+    let refs = bgit.refs.Refs.open(t.sv.repo, t.sv.cfg)?
+    let note = bgit.refs.Note { who: t.who.clone(), message: .Some(b"push".to_vec()) }
+    let all: Vec<bgit.refs.Edit> = []
+    for i in 0..t.orders.len() {
+        t.tell_text(said[i])?
+        if t.orders[i].why.len() > 0 { continue }
+        let x = t.orders[i].clone()
+        if !t.hook("update", [x.name.clone(), std.bytes.of_str(bgit.hex(x.old)), std.bytes.of_str(bgit.hex(x.new))], [], [])? {
+            t.tell_text("error: hook declined to update ${quoted(x.name)}\n")?
+            t.orders[i].why = "hook declined"
+            if t.atomic { t.refuse_all("atomic push failure"); return }
+            continue
+        }
+        if x.tree is .Some(k) {
+            // The ref can be known to have moved before the files do.
+            let now = refs.id(x.name) catch { _ => .None }
+            if (now ?? bgit.refs.ZERO) == x.old {
+                let why = t.follow(k, x)?
+                if why.len() > 0 { t.orders[i].why = why; if t.atomic { t.refuse_all("atomic push failure"); return }; continue }
+            }
+        }
+        if x.new == bgit.refs.ZERO && x.any { t.tell_text(if (refs.id(x.name) catch { _ => .Some(bgit.refs.ZERO) }).is_some() { "warning: allowing deletion of corrupt ref\n" } else { "warning: deleting a non-existent ref\n" })? }
+        if x.skip { t.orders[i].done = true; continue }
+        let expect: bgit.refs.Expect = if x.any { .Any } else if x.old == bgit.refs.ZERO { .Missing } else { .Is { id: x.old } }
+        if x.any && (refs.id(x.name) catch { _ => .Some(bgit.refs.ZERO) }).is_none() { continue }
+        let edit = if x.new == bgit.refs.ZERO { bgit.refs.Edit.delete(x.name, expect) } else { bgit.refs.Edit.set(x.name, x.new, expect) }
+        if t.atomic { all.push(edit); continue }
+        if t.commit([edit], note, mut refs, mut o, f, mut c)? { t.orders[i].done = true } else { t.orders[i].why = "failed to update ref"; t.go_back(x)? }
+    }
+    if all.len() == 0 { return }
+    if t.commit(all, note, mut refs, mut o, f, mut c)? { for x in mut t.orders { if x.why.len() == 0 { x.done = true } } } else {
+        t.refuse_all("atomic transaction failed")
+        for x in mut t.orders { x.done = false }
+        for i in 0..t.orders.len() { t.go_back(t.orders[i])? }
+    }
+}
+/// Undoes `follow`, for a ref that did not change after all.
+priv fn Taker.go_back(t: Taker, x: PushOrder) needs { Yard } fails { bgit.Fault } {
+    let .Some(k) = x.tree else { return }
+    let w = t.trees[k].clone()
+    if w.commit is .Some(old) { let _ = Yard.follow(bgit.Repo { git_dir: w.git_dir.clone(), common: t.sv.repo.common.clone(), workdir: .Some(w.path.clone()) }, t.sv.cfg, .Some(x.new), old)? }
+}
+priv fn Taker.commit(t: Taker, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> bool needs { Peer, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let h = t.hooks()?
+    let r = try bgit.hooks.apply(mut refs, mut h, edits, note, mut o, f, mut c)
+    say_notes(h.notes)
+    let .Err(x) = r else { return true }
+    // git gives up altogether then.
+    if x.msg.starts_with("ref updates aborted by hook") || x.msg.starts_with("unsupported:") { fail x.clone() }
+    // A hidden ref in the way is not named.
+    for e in edits {
+        let below = e.name.clone()
+        below.push('/')
+        for r in refs.list(below) catch { _ => [] } { if t.hide.hides(r.name) { t.tell_text("error: cannot lock ref '${quoted(e.name)}'\n")?; return false } }
+    }
+    t.tell_text("error: ${x.msg}\n")?
+    false
+}
+/// Brings the worktree `k` to the new commit; the reason if that was not done.
+priv fn Taker.follow(t: Taker, k: u64, x: PushOrder) -> str needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let w = t.trees[k].clone()
+    let h = t.hooks()?
+    if h.find("push-to-checkout").is_some() {
+        h.env = [("GIT_DIR", bgit.config.real_path(w.git_dir)?), ("GIT_WORK_TREE", w.path.clone())]
+        let code = h.run("push-to-checkout", [std.bytes.of_str(bgit.hex(x.new))], [], [])?
+        say_notes(h.notes)
+        return if code == 0 { "" } else { "push-to-checkout hook declined" }
+    }
+    Yard.follow(bgit.Repo { git_dir: w.git_dir.clone(), common: t.sv.repo.common.clone(), workdir: .Some(w.path.clone()) }, t.sv.cfg, w.commit, x.new)?
+}
+
+/// The report.
+priv fn Taker.answer(t: Taker, unpack: str) needs { Peer } fails { bgit.Fault } {
+    if !t.report { return }
+    let v: Vec<u8> = []
+    put_str(mut v, "unpack $unpack\n")?
+    for x in t.orders {
+        let l = if x.why.len() == 0 { b"ok ".to_vec() } else { b"ng ".to_vec() }
+        l.push_bytes(x.name)
+        if x.why.len() > 0 { l.push_bytes(std.bytes.of_str(" ${x.why}")) }
+        l.push('\n')
+        put(mut v, l)?
+    }
+    put_flush(mut v)
+    if t.band == 0 { Peer.say(v)?; return }
+    let w: Vec<u8> = []
+    put_band(mut w, t.band, 1, v)?
+    Peer.say(w)?
+}
+
+/// What follows a push that changed something.
+priv fn Taker.after(t: Taker) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let lines = t.lines(true)
+    if lines.len() == 0 { return }
+    let _ = t.hook("post-receive", [], lines, t.options())?
+    let _ = t.hook("post-update", [x.name.clone() for x in t.orders if x.done], [], [])?
+    if !t.terms.info { return }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(bgit.join(t.sv.repo.common, "objects"), mut f)?
+    let c = bgit.Cache.new(8, 16777216)
+    bgit.gc.server_info(t.sv.repo, t.sv.cfg, mut o, f, mut c)?
+}

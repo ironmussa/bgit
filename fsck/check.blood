@@ -1,0 +1,310 @@
+/// What is wrong inside one object, named and worded as git does.
+namespace bgit.fsck
+
+@derive(Copy, Eq)
+pub enum Level { Ignore, Warn, Error }
+pub struct Problem { pub name: str, pub level: Level, pub text: str }
+
+/// Rules changed by `fsck.<name>` (in lower case), and by `strict`, which makes warnings of git's own into errors.
+pub struct Rules { pub strict: bool = false, pub changed: Vec<(str, Level)> = [] }
+
+/// How bad a problem is by itself. A `Note` stays a warning with `strict`, a `Warn` becomes an error; `Quiet` is told only on demand.
+@derive(Copy, Eq)
+priv enum Weight { Error, Warn, Note, Quiet }
+/// The problems in the order of git's documentation (fsck-msgids).
+priv const PROBLEMS: [(str, Weight); 58] = [
+    ("badDate", .Error), ("badDateOverflow", .Error), ("badEmail", .Error), ("badFilemode", .Note), ("badName", .Error), ("badObjectSha1", .Error),
+    ("badParentSha1", .Error), ("badTagName", .Note), ("badTimezone", .Error), ("badTree", .Error), ("badTreeSha1", .Error), ("badType", .Error),
+    ("duplicateEntries", .Error), ("emptyName", .Warn), ("extraHeaderEntry", .Quiet), ("fullPathname", .Warn), ("gitattributesBlob", .Error),
+    ("gitattributesLarge", .Error), ("gitattributesLineLength", .Error), ("gitattributesMissing", .Error), ("gitattributesSymlink", .Note),
+    ("gitignoreSymlink", .Note), ("gitmodulesBlob", .Error), ("gitmodulesLarge", .Error), ("gitmodulesMissing", .Error), ("gitmodulesName", .Error),
+    ("gitmodulesParse", .Note), ("gitmodulesPath", .Error), ("gitmodulesSymlink", .Error), ("gitmodulesUpdate", .Error), ("gitmodulesUrl", .Error),
+    ("hasDot", .Warn), ("hasDotdot", .Warn), ("hasDotgit", .Warn), ("largePathname", .Warn), ("mailmapSymlink", .Note), ("missingAuthor", .Error),
+    ("missingCommitter", .Error), ("missingEmail", .Error), ("missingNameBeforeEmail", .Error), ("missingObject", .Error),
+    ("missingSpaceBeforeDate", .Error), ("missingSpaceBeforeEmail", .Error), ("missingTag", .Error), ("missingTagEntry", .Error),
+    ("missingTaggerEntry", .Note), ("missingTree", .Error), ("missingType", .Error), ("missingTypeEntry", .Error), ("multipleAuthors", .Error),
+    ("nulInCommit", .Warn), ("nulInHeader", .Error), ("nullSha1", .Warn), ("treeNotSorted", .Error), ("unknownType", .Error),
+    ("unterminatedHeader", .Error), ("zeroPaddedDate", .Error), ("zeroPaddedFilemode", .Warn)]
+priv fn weight_of(low_name: str) -> Option<Weight> { for x in PROBLEMS { if std.text.ascii_lower_str(x.0) == low_name { return .Some(x.1) } }; .None }
+
+/// Whether git knows a rule of this name, in any case.
+pub fn known_rule(name: str) -> bool { weight_of(std.text.ascii_lower_str(name)).is_some() }
+/// Those that no setting can make less.
+pub fn is_fatal(name: str) -> bool { let n = std.text.ascii_lower_str(name); n == "nulinheader" || n == "unterminatedheader" }
+
+pub fn Rules.level(r: Rules, name: str) -> Level {
+    let n = std.text.ascii_lower_str(name)
+    let i = r.changed.len()
+    while i > 0 { i -= 1; if r.changed[i].0 == n { return r.changed[i].1 } }
+    match weight_of(n) ?? .Error { .Error => .Error, .Warn => if r.strict { .Error } else { .Warn }, .Note => .Warn, .Quiet => .Ignore }
+}
+
+/// Notes a problem. The result says whether the check of this object has to end: git stops at an error in most places.
+fn add(r: Rules, mut out: Vec<Problem>, name: str, text: str) -> bool {
+    let level = r.level(name)
+    if level is .Ignore { return false }
+    out.push(Problem { name: name.clone(), level, text: text.clone() })
+    level is .Error
+}
+
+/// A header must end in an empty line, or be the whole object and end in a line feed. True means stop.
+priv fn header_bad(r: Rules, mut out: Vec<Problem>, d: [u8]) -> bool {
+    for i in 0..d.len() {
+        if d[i] == 0 { return add(r, mut out, "nulInHeader", "unterminated header: NUL at offset $i") }
+        if d[i] == '\n' && i + 1 < d.len() && d[i + 1] == '\n' { return false }
+    }
+    if d.len() > 0 && d[d.len() - 1] == '\n' { return false }
+    add(r, mut out, "unterminatedHeader", "unterminated header")
+}
+@inline
+priv fn at_of(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+
+/// Whether 40 hex digits (of either case) and then a line feed stand at `at`.
+priv fn id_line(d: [u8], at: u64) -> bool {
+    if at + 40 >= d.len() || d[at + 40] != '\n' { return false }
+    for i in at..at + 40 { let c = low(d[i]); if !digit(c) && (c < 'a' || c > 'f') { return false } }
+    true
+}
+
+/// The line at `at` if it is the header `name`: where its value begins, and where the line ends.
+priv fn field(d: [u8], at: u64, name: str) -> Option<(u64, u64)> {
+    let w = std.bytes.of_str(name)
+    if !bgit.starts(d, at, w) || at_of(d, at + w.len()) != ' ' { return .None }
+    .Some((at + w.len() + 1, std.bytes.find_byte(d, at, d.len(), '\n')))
+}
+
+/// What is wrong first in `Name <mail> seconds zone`: the name of the problem and git's words for it.
+priv fn person(l: [u8]) -> Option<(str, str)> {
+    let n = l.len()
+    if n > 0 && l[0] == '<' { return .Some(("missingNameBeforeEmail", "missing space before email")) }
+    let a: u64 = 0
+    while a < n && l[a] != '<' && l[a] != '>' { a += 1 }
+    if a == n { return .Some(("missingEmail", "missing email")) }
+    if l[a] == '>' { return .Some(("badName", "bad name")) }
+    if l[a - 1] != ' ' { return .Some(("missingSpaceBeforeEmail", "missing space before email")) }
+    let b = a + 1
+    while b < n && l[b] != '<' && l[b] != '>' { b += 1 }
+    if at_of(l, b) != '>' { return .Some(("badEmail", "bad email")) }
+    if at_of(l, b + 1) != ' ' { return .Some(("missingSpaceBeforeDate", "missing space before date")) }
+    let t = b + 2
+    while at_of(l, t) == ' ' { t += 1 }
+    let e = t
+    let big = false
+    let secs: u64 = 0
+    while digit(at_of(l, e)) { if secs > 922337203685477580 { big = true } else { secs = secs * 10 + (l[e] - '0').to_u64() }; e += 1 }
+    if e == t { return .Some(("badDate", "bad date")) }
+    if l[t] == '0' && at_of(l, t + 1) != ' ' { return .Some(("zeroPaddedDate", "zero-padded date")) }
+    if big || secs > 9223372036854775807 { return .Some(("badDateOverflow", "date causes integer overflow")) }
+    if at_of(l, e) != ' ' { return .Some(("badDate", "bad date")) }
+    let zone = n == e + 6 && (l[e + 1] == '+' || l[e + 1] == '-')
+    if zone { for i in e + 2..n { if !digit(l[i]) { zone = false } } }
+    if zone { .None } else { .Some(("badTimezone", "bad time zone")) }
+}
+/// True means stop.
+priv fn person_bad(r: Rules, mut out: Vec<Problem>, l: [u8]) -> bool { if person(l) is .Some(x) { add(r, mut out, x.0, "invalid author/committer line - ${x.1}") } else { false } }
+priv fn expected(r: Rules, mut out: Vec<Problem>, name: str, line: str) -> bool { add(r, mut out, name, "invalid format - expected '$line' line") }
+
+pub fn check_commit(r: Rules, d: [u8]) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if header_bad(r, mut out, d) { return out }
+    let .Some(t) = field(d, 0, "tree") else { let _ = expected(r, mut out, "missingTree", "tree"); return out }
+    if !id_line(d, t.0) { if add(r, mut out, "badTreeSha1", "invalid 'tree' line format - bad sha1") { return out } }
+    let at = t.1 + 1
+    while field(d, at, "parent") is .Some(p) {
+        if !id_line(d, p.0) { if add(r, mut out, "badParentSha1", "invalid 'parent' line format - bad sha1") { return out } }
+        at = p.1 + 1
+    }
+    let authors: u64 = 0
+    while field(d, at, "author") is .Some(a) {
+        authors += 1
+        if person_bad(r, mut out, d[a.0..a.1]) { return out }
+        at = a.1 + 1
+    }
+    if authors == 0 { if expected(r, mut out, "missingAuthor", "author") { return out } }
+    if authors > 1 { if add(r, mut out, "multipleAuthors", "invalid format - multiple 'author' lines") { return out } }
+    let .Some(c) = field(d, at, "committer") else { let _ = expected(r, mut out, "missingCommitter", "committer"); return out }
+    if person_bad(r, mut out, d[c.0..c.1]) { return out }
+    if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { let _ = add(r, mut out, "nulInCommit", "NUL byte in the commit object body") }
+    out
+}
+
+pub fn check_tag(r: Rules, d: [u8]) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if header_bad(r, mut out, d) { return out }
+    let .Some(o) = field(d, 0, "object") else { let _ = expected(r, mut out, "missingObject", "object"); return out }
+    if !id_line(d, o.0) { if add(r, mut out, "badObjectSha1", "invalid 'object' line format - bad sha1") { return out } }
+    let .Some(t) = field(d, o.1 + 1, "type") else { let _ = expected(r, mut out, "missingTypeEntry", "type"); return out }
+    if t.1 == d.len() { let _ = add(r, mut out, "missingType", "invalid format - unexpected end after 'type' line"); return out }
+    if bgit.kind_of(d[t.0..t.1]).is_none() { if add(r, mut out, "badType", "invalid 'type' value") { return out } }
+    let .Some(n) = field(d, t.1 + 1, "tag") else { let _ = expected(r, mut out, "missingTagEntry", "tag"); return out }
+    if n.1 == d.len() { let _ = add(r, mut out, "missingTag", "invalid format - unexpected end after 'type' line"); return out }
+    let name = b"refs/tags/".to_vec()
+    name.push_bytes(d[n.0..n.1])
+    if !bgit.refs.valid_name(name, false, false) { if add(r, mut out, "badTagName", "invalid 'tag' name: ${bgit.text(d[n.0..n.1])}") { return out } }
+    let at = n.1 + 1
+    if field(d, at, "tagger") is .Some(p) {
+        if person_bad(r, mut out, d[p.0..p.1]) { return out }
+        at = p.1 + 1
+    } else if expected(r, mut out, "missingTaggerEntry", "tagger") { return out }
+    if at < d.len() && d[at] != '\n' { let _ = add(r, mut out, "extraHeaderEntry", "invalid format - extra header(s) after 'tagger'") }
+    out
+}
+
+/// One entry of a tree as it stands there.
+@derive(Copy)
+pub struct Raw { pub mode: u32, pub name: u64, pub end: u64 }
+/// `None` for an entry that git cannot read. The id is behind `end`.
+pub fn raw_entry(d: [u8], at: u64) -> Option<Raw> {
+    if d.len() < at + 23 || d[d.len() - 21] != 0 || d[at] == ' ' { return .None }
+    let i = at
+    let mode: u32 = 0
+    while d[i] != ' ' {
+        if d[i] < '0' || d[i] > '7' { return .None }
+        mode = ((mode << 3) | (d[i] - '0').to_u32()) & 0xffffffff
+        i += 1
+        if i >= d.len() || i - at > 11 { return .None }
+    }
+    i += 1
+    let end = std.bytes.find_byte(d, i, d.len(), 0)
+    if end == i || end + 21 > d.len() { return .None }
+    .Some(Raw { mode: mode & 0xffff, name: i, end })
+}
+
+/// The files of a tree with rules of their own, for `check_blob`.
+pub struct Special { pub modules: Vec<[u8; 20]> = [], pub attributes: Vec<[u8; 20]> = [] }
+
+/// Whether the entry `a` stands rightly before `b`; the name of a folder counts as if it ended in a slash.
+priv fn before(d: [u8], a: Raw, b: Raw) -> bool {
+    let x = d[a.name..a.end]
+    let y = d[b.name..b.end]
+    let n = std.num.min<u64>(x.len(), y.len())
+    let c = std.bytes.cmp(x[0..n], y[0..n])
+    if c != .Equal { return c == .Less }
+    let p: u8 = if x.len() > n { x[n] } else if a.mode & bgit.FMT == bgit.DIR { '/' } else { 0 }
+    let q: u8 = if y.len() > n { y[n] } else if b.mode & bgit.FMT == bgit.DIR { '/' } else { 0 }
+    p < q
+}
+pub fn check_tree(r: Rules, d: [u8], mut found: Special) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let (null, full, empty, dot, dots, git, padded, odd, double, mixed, long) = (false, false, false, false, false, false, false, false, false, false, false)
+    let last: Option<Raw> = .None
+    // Files whose name is a beginning of the present one: a folder with the same name may come after others such as `x.y`, as `.` sorts before `/`.
+    let files: Vec<Raw> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let .Some(e) = raw_entry(d, at) else { let _ = add(r, mut out, "badTree", "cannot be parsed as a tree"); return out }
+        let name = d[e.name..e.end]
+        let link = e.mode & bgit.FMT == bgit.LNK
+        let folder = e.mode & bgit.FMT == bgit.DIR
+        if d[at] == '0' { padded = true }
+        let zero = true
+        for i in e.end + 1..e.end + 21 { if d[i] != 0 { zero = false; break } }
+        if zero { null = true }
+        if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { full = true }
+        if name.len() == 0 { empty = true }
+        if name.eq(b".") { dot = true }
+        if name.eq(b"..") { dots = true }
+        if name.len() > 4096 { long = true }
+        // Names of git's own files begin with a dot or an ignored character, or are short forms.
+        let (gits, modules) = (is_dot_git(name), is_modules(name))
+        // On Windows a backslash parts folders.
+        for i in 0..name.len() { if name[i] == '\\' { let part = name[i + 1..name.len()]; if ntfs_git(part) { gits = true }; if ntfs_modules(part) { modules = true } } }
+        if gits { git = true }
+        if modules { if link { let _ = add(r, mut out, "gitmodulesSymlink", ".gitmodules is a symbolic link") } else { found.modules.push(bgit.to_id(d, e.end + 1)) } }
+        if is_attributes(name) { if link { let _ = add(r, mut out, "gitattributesSymlink", ".gitattributes is a symlink") } else { found.attributes.push(bgit.to_id(d, e.end + 1)) } }
+        if link {
+            if is_ignore(name) { let _ = add(r, mut out, "gitignoreSymlink", ".gitignore is a symlink") }
+            if is_mailmap(name) { let _ = add(r, mut out, "mailmapSymlink", ".mailmap is a symlink") }
+        }
+        let m = e.mode
+        if !(m == 0o100644 || m == 0o100755 || m == bgit.LNK || m == bgit.DIR || m == bgit.rev.GITLINK || (m == 0o100664 && !r.strict)) { odd = true }
+        if last is .Some(l) { if d[l.name..l.end].eq(name) { double = true } else if !before(d, l, e) { mixed = true } }
+        while files.len() > 0 { let x = files[files.len() - 1]; let k = x.end - x.name; if k <= name.len() && bgit.starts(name, 0, d[x.name..x.end]) && (k == name.len() || name[k] < '/') { break }; files.truncate(files.len() - 1) }
+        if folder { if files.len() > 0 { let x = files[files.len() - 1]; if x.end - x.name == name.len() { double = true } } } else { files.push(e) }
+        last = .Some(e)
+        at = e.end + 21
+    }
+    let all = [
+        (null, "nullSha1", "contains entries pointing to null sha1"), (full, "fullPathname", "contains full pathnames"), (empty, "emptyName", "contains empty pathname"),
+        (dot, "hasDot", "contains '.'"), (dots, "hasDotdot", "contains '..'"), (git, "hasDotgit", "contains '.git'"), (padded, "zeroPaddedFilemode", "contains zero-padded file modes"),
+        (odd, "badFilemode", "contains bad file modes"), (double, "duplicateEntries", "contains duplicate file entries"), (mixed, "treeNotSorted", "not properly sorted"), (long, "largePathname", "contains excessively large pathname")]
+    for x in all { if x.0 { let _ = add(r, mut out, x.1, x.2) } }
+    out
+}
+
+/// Checks a file called `.gitmodules` in some tree. A path, URL or command in it must not be able to do harm when it is used.
+pub fn check_modules(r: Rules, d: [u8]) -> Vec<Problem> needs { std.os.Libc, std.sys.Env } {
+    let out: Vec<Problem> = []
+    let vars = bgit.config.parse_text(d)
+    for v in vars.0 {
+        if !v.section().eq(b"submodule") { continue }
+        let .Some(name) = v.sub() else { continue }
+        if !good_module_name(name) { let _ = add(r, mut out, "gitmodulesName", "disallowed submodule name: ${bgit.text(name)}") }
+        let .Some(x) = v.value else { continue }
+        if v.key().eq(b"url") && !good_url(x) { let _ = add(r, mut out, "gitmodulesUrl", "disallowed submodule url: ${bgit.text(x)}") }
+        if v.key().eq(b"path") && x.len() > 0 && x[0] == '-' { let _ = add(r, mut out, "gitmodulesPath", "disallowed submodule path: ${bgit.text(x)}") }
+        if v.key().eq(b"update") && x.len() > 0 && x[0] == '!' { let _ = add(r, mut out, "gitmodulesUpdate", "disallowed submodule update setting: ${bgit.text(x)}") }
+    }
+    if !vars.1 { let _ = add(r, mut out, "gitmodulesParse", "could not parse gitmodules blob") }
+    out
+}
+/// No `..` as a part of the name, with either slash.
+pub fn good_module_name(n: [u8]) -> bool {
+    if n.len() == 0 { return false }
+    let from: u64 = 0
+    for i in 0..n.len() + 1 { if i == n.len() || n[i] == '/' || n[i] == '\\' { if n[from..i].eq(b"..") { return false }; from = i + 1 } }
+    true
+}
+priv fn slash(c: u8) -> bool { c == '/' || c == '\\' }
+/// Whether a URL of a submodule can do no harm: it is no option, names the host that it seems to name, and has no line feed, which would
+/// lead a helper for passwords to another host.
+pub fn good_url(u: [u8]) -> bool {
+    if u.len() > 0 && u[0] == '-' { return false }
+    // Climbing out of the place of the superproject, and then on to something that is a host.
+    let at: u64 = 0
+    let ups: u64 = 0
+    loop {
+        if at_of(u, at) == '.' && slash(at_of(u, at + 1)) { at += 2 } else if at_of(u, at) == '.' && at_of(u, at + 1) == '.' && slash(at_of(u, at + 2)) { at += 3; ups += 1 } else { break }
+    }
+    if at > 0 { return !has_line_feed(u) && !(ups > 0 && (at_of(u, at) == ':' || at_of(u, at) == '/')) }
+    if bgit.starts(u, 0, b"git://") { return !has_line_feed(u) }
+    let web = ["http", "https", "ftp", "ftps"]
+    // `http::` in front names the helper for what follows.
+    let rest = u
+    let helped = false
+    for w in web { if bgit.starts(u, 0, std.bytes.of_str("$w::")) { rest = u[w.len() + 2..u.len()]; helped = true; break } }
+    let plain = false
+    for w in web { if bgit.starts(rest, 0, std.bytes.of_str("$w://")) { plain = true; rest = rest[w.len() + 3..rest.len()]; break } }
+    if helped && !plain {
+        // Any other scheme will do behind it, but it has to have a host too.
+        let k = std.bytes.find(rest, 0, rest.len(), b"://")
+        if k == 0 || k >= rest.len() { return false }
+        rest = rest[k + 3..rest.len()]
+    } else if !plain { return true }
+    let e: u64 = 0
+    while e < rest.len() && rest[e] != '/' && rest[e] != '?' && rest[e] != '#' { e += 1 }
+    let host = rest[0..e]
+    let from: u64 = match std.bytes.rfind_byte(host, '@') { .Some(k) => k + 1, .None => 0 }
+    host = host[from..host.len()]
+    host.len() > 0 && !has_line_feed(u)
+}
+/// Also as `%0a`.
+priv fn has_line_feed(u: [u8]) -> bool {
+    for i in 0..u.len() { if u[i] == '\n' || (u[i] == '%' && i + 2 < u.len() && u[i + 1] == '0' && low(u[i + 2]) == 'a') { return true } }
+    false
+}
+
+/// Checks a file called `.gitattributes`: git reads none that is larger than 100 MB, nor lines of 2048 bytes and more.
+pub fn check_attributes(r: Rules, d: [u8]) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if d.len() > 104857600 { let _ = add(r, mut out, "gitattributesLarge", ".gitattributes too large to parse"); return out }
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        if e - at >= 2048 { let _ = add(r, mut out, "gitattributesLineLength", ".gitattributes has too long lines to parse"); break }
+        at = e + 1
+    }
+    out
+}

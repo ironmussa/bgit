@@ -1,0 +1,589 @@
+/// Moving commits to another base.
+namespace bgit.merge
+
+/// What to do with commits that become empty.
+@derive(Copy, Eq, Show)
+pub enum Empty { Drop, Keep, Stop }
+
+/// `upstream..head` goes on top of `onto`. The names are what the user typed; `branch` is the full ref to move, if any.
+/// `switch` is the branch or commit to rebase if it is not the current one.
+pub struct RebaseOptions {
+    pub upstream: Option<[u8; 20]>, pub onto: [u8; 20], pub onto_name: Vec<u8>, pub head: [u8; 20], pub branch: Option<Vec<u8>>, pub shown: Vec<u8>,
+    pub switch: Option<Vec<u8>> = .None,
+    /// Commits behind this one are left out too (the fork point).
+    pub limit: Option<[u8; 20]> = .None,
+    pub interactive: bool = false, pub force: bool = false, pub autosquash: bool = false, pub keep_empty: bool = true, pub reapply: bool = false,
+    pub empty: Empty = .Drop, pub exec: Vec<Vec<u8>> = [], pub quiet: bool = false, pub stat: bool = false, pub sign_off: bool = false,
+    pub rerere: Option<bool> = .None,
+    pub strategy: Option<Vec<u8>> = .None, pub xopts: Vec<Vec<u8>> = [], pub reschedule: bool = false,
+    /// The empty commit made for `--root`.
+    pub squash_onto: Option<[u8; 20]> = .None,
+    /// Whether merges are made anew, also for commits that do not come from `upstream` (`cousins`), and whether branches on the way move too.
+    pub merges: bool = false, pub cousins: bool = false, pub update_refs: bool = false,
+    /// What the hook pre-rebase is told: the upstream as given, or `--root`. `None` leaves the hook out.
+    pub ask: Option<Vec<u8>> = .None,
+    /// Whether commits are signed, and with which key; empty for the usual one.
+    pub sign: Option<Vec<u8>> = .None,
+    /// Whether local changes are put aside and brought back.
+    pub autostash: bool = false,
+}
+
+/// Whether a rebase is in progress; fails for one that another program would have to go on with.
+pub fn Work.rebasing(k: Work) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if k.has("rebase-apply") { fail bgit.fault("unsupported: a rebase or am with the apply backend is in progress") }
+    k.has("rebase-merge")
+}
+
+/// The first paragraph of a message on one line.
+fn title(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let n = e
+        while n > at && bgit.write.is_space(d[n - 1]) { n -= 1 }
+        if n == at { break }
+        if v.len() > 0 { v.push(' ') }
+        v.push_bytes(d[at..n])
+        at = e + 1
+    }
+    v
+}
+
+pub fn Work.rebase(mut k: Work, o: RebaseOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    for x in ["instructionformat", "abbreviatecommands", "missingcommitscheck"] {
+        let v = k.t.cfg.string(std.bytes.of_str("rebase.$x"))? ?? []
+        if v.len() > 0 && !v.eq(b"false") && !v.eq(b"ignore") { fail bgit.fault("unsupported: rebase.$x") }
+    }
+    if k.rebasing()? { fail bgit.fault("It seems that there is already a rebase-merge directory, and\nI wonder if you are in the middle of another rebase.  If that is the\ncase, please try\n\tgit rebase (--continue | --abort | --skip)\nIf that is not the case, please\n\trm -fr \"${k.shown("rebase-merge")}\"\nand run me again.  I am stopping in case you still have something\nvaluable there.\n") }
+    if k.t.cfg.has(b"notes.rewriteref") { fail bgit.fault("unsupported: notes.rewriteRef") }
+    if o.autostash { k.create_autostash(REBASE_STASH)? }
+    match try k.start_rebase(o) {
+        // Whatever went wrong, the changes come back.
+        .Err(e) => { if k.has("rebase-merge") { k.close_rebase() catch { _ => {} } }; fail e.clone() },
+        .Ok(.Err(code)) => code,
+        .Ok(.Ok(x)) => { let l = x.0.clone(); let p = x.1.clone(); k.run_list(mut l, mut p)? },
+    }
+}
+/// Up to the first commit to move: the list, or the exit status if there is nothing to go on with.
+priv fn Work.start_rebase(mut k: Work, o: RebaseOptions) -> Result<(List, PickOptions), i32> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.clean_worktree("Please commit or stash them.", true)? { k.close_rebase()?; return .Err(1) }
+    let onto = k.g.commit(k.f, o.onto)?
+    let head = k.g.commit(k.f, o.head)?
+    let bases = k.g.merge_bases(k.f, onto, [head])?
+    let base: Option<[u8; 20]> = if bases.len() == 1 { .Some(k.g.id_of(bases[0])) } else { .None }
+    if !o.interactive && o.exec.len() == 0 && !o.autosquash && k.is_on_top(o, base)? {
+        if !o.force {
+            if o.switch is .Some(name) {
+                let note = say("${k.action("rebase")}: checkout ").b(name).v
+                if !k.jump(o.head, o.branch, false, note, .None)? { k.put(true, say("error: could not switch to ").b(name).t("\n").v.clone()); k.close_rebase()?; return .Err(1) }
+            }
+            if !o.quiet { k.put(false, (if o.shown.eq(b"HEAD") { say("HEAD is up to date.\n") } else { say("Current branch ").b(o.shown).t(" is up to date.\n") }).v.clone()) }
+            k.drop("REBASE_HEAD")
+            k.drop("AUTO_MERGE")
+            k.close_rebase()?
+            return .Err(0)
+        }
+        if !o.quiet { k.put(false, (if o.shown.eq(b"HEAD") { say("HEAD is up to date, rebase forced.\n") } else { say("Current branch ").b(o.shown).t(" is up to date, rebase forced.\n") }).v.clone()) }
+    }
+    if o.ask is .Some(u) {
+        let v: Vec<Vec<u8>> = [u.clone()]
+        if o.switch is .Some(b) { v.push(b.clone()) }
+        if k.hook("pre-rebase", v, b"", [])? != 0 { fail bgit.fault("The pre-rebase hook refused to rebase.") }
+    }
+    if o.stat { if base is .Some(b) { k.log.push(Line.Stat { old: b, new: o.onto }) } else { fail bgit.fault("unsupported: --stat without a single merge base") } }
+    // The state, as git writes it.
+    let p = PickOptions {
+        action: .Rebase, allow_ff: !o.force && !o.sign_off, allow_empty: true, allow_empty_message: true, drop_redundant: o.empty == .Drop, keep_redundant: o.empty == .Keep,
+        quiet: o.quiet, sign_off: o.sign_off, xopts: o.xopts.clone(), rerere: o.rerere, strategy: o.strategy.clone(), squash_onto: o.squash_onto, reschedule: o.reschedule, cleanup: k.configured_cleanup()?, sign: o.sign.clone(),
+    }
+    k.set_strategy(p)?
+    let dir = k.path("rebase-merge")
+    if !k.has("rebase-merge") { std.os.mkdir_bytes(dir, 0o777) catch { e => fail bgit.fault_io("could not create temporary", dir, e) } }
+    let r = try k.prepare_rebase(o, p)
+    match r {
+        .Err(e) => fail e.clone(),
+        .Ok(.Failed) => { k.close_rebase()?; .Err(1) },
+        .Ok(.Waits) => .Err(1),
+        .Ok(.Goes(l)) => .Ok((l.clone(), p.clone())),
+    }
+}
+fn Work.configured_cleanup(k: Work) -> Option<bgit.write.Cleanup> fails { bgit.Fault } { if k.t.cfg.string(b"commit.cleanup")? is .Some(v) { if v.eq(b"default") { .None } else { .Some(cleanup_named(v)?) } } else { .None } }
+
+
+/// Whether `head` is already a straight line of commits on top of `onto`, with nothing to leave out below it.
+priv fn Work.is_on_top(mut k: Work, o: RebaseOptions, base: Option<[u8; 20]>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if base != .Some(o.onto) { return false }
+    if o.limit is .Some(x) { if x != o.onto { return false } }
+    let .Some(up) = o.upstream else { return false }
+    let head = k.g.commit(k.f, o.head)?
+    if up != o.onto { let n = k.g.commit(k.f, up)?; let v = k.g.merge_bases(k.f, n, [head])?; if v.len() != 1 || k.g.id_of(v[0]) != o.onto { return false } }
+    let at = o.head
+    while at != o.onto {
+        let c = k.load(at)?
+        if c.parents.len() != 1 { return false }
+        at = c.parents[0]
+    }
+    true
+}
+/// Goes to a commit, on a branch or with a detached HEAD, and notes it in the reflog of HEAD. `force` throws local changes away. `old` is put into
+/// ORIG_HEAD. False, with the reasons told, if local changes are in the way.
+priv fn Work.jump(mut k: Work, to: [u8; 20], branch: Option<Vec<u8>>, force: bool, note: [u8], old: Option<[u8; 20]>) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let from = k.id(b"HEAD")?
+    let tree = k.tree(.Some(to))?
+    if force {
+        k.look_again()
+        let _ = k.t.update(mut k.w.s, k.w.f, .None, .Some(tree), .Force)?
+        for n in std.mem.take(mut k.t.w.notes) { k.err("$n\n") }
+        k.look_again()
+    } else if !k.go(if from is .Some(h) { .Some(k.tree(.Some(h))?) } else { .None }, tree, "checkout")? { return false }
+    if old is .Some(x) { k.mark("ORIG_HEAD", x)? }
+    if branch is .Some(b) {
+        // On the branch itself even a step to where it is stands in the reflog of HEAD.
+        if force || k.id(b)? != .Some(to) || k.t.head()?.branch == .Some(b.clone()) { k.apply([bgit.refs.Edit.set(b, to, .Any)], note)? }
+        k.apply([bgit.refs.Edit.point(b"HEAD", b)], note)?
+    } else { k.apply([bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id: to }, expect: if from is .Some(h) { bgit.refs.Expect.Is { id: h } } else { .Any }, deref: false }], note)? }
+    true
+}
+
+
+
+/// A commit to move: whether it was empty from the start, and whether it stays behind as others have its change or as it is empty.
+struct Moved { c: Item, empty: bool, left_out: bool }
+
+/// A line of a todo list before it is text.
+struct Plan { cmd: Cmd, id: Option<[u8; 20]>, arg: Vec<u8>, title: Vec<u8>, edit: bool }
+priv fn Work.plan_text(mut k: Work, ps: Vec<Plan>, short: bool) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    for p in ps {
+        if p.cmd == .Comment { v.push_bytes(p.arg); v.push('\n'); continue }
+        v.push_bytes(std.bytes.of_str(p.cmd.name()))
+        if p.cmd == .Merge && p.id.is_some() { v.push_bytes(if p.edit { b" -c" } else { b" -C" }) }
+        if p.id is .Some(id) { v.push(' '); v.push_bytes(std.bytes.of_str(if short { k.short(id)? } else { bgit.hex(id) })) }
+        if p.arg.len() > 0 { v.push(' '); v.push_bytes(p.arg) }
+        v.push('\n')
+    }
+    v
+}
+/// What stands below a todo list in the editor.
+priv const HELP: str = """
+#
+# Each line above is one step; they are taken from the top to the bottom.
+# <commit> is an id, short or long. A command can be written by its first letter
+# where one stands before it.
+#
+# p, pick <commit>       take the commit as it is
+# r, reword <commit>     take it and open its message in the editor
+# e, edit <commit>       take it, then stop, so that it can be amended
+# s, squash <commit>     put it into the commit above and join both messages
+# f, fixup <commit>      the same, but keep only the message above; with -C keep
+#                        only the message of this one, with -c also edit it
+# d, drop <commit>       leave it out, as if the line was deleted
+# x, exec <command>      run a shell command, and stop if it fails
+# b, break               stop here; "git rebase --continue" goes on
+# l, label <name>        remember this place under a name
+# t, reset <name>        go back to a place that has a name
+# m, merge [-C <commit> | -c <commit>] <name>... [# <title>]
+#                        merge these places into this one, with the message of
+#                        the commit; with -c, or without one, edit the message
+# u, update-ref <ref>    let this branch follow; it moves when the rebase is done
+#
+# The order of the lines can be changed.
+# A commit whose line is missing is lost.
+#
+
+"""
+priv fn help_text(first: str, last: str) -> str { let s = "$first$HELP"; while s.ends_with("\n\n") { s = s[0..s.len() - 1].clone() }; "$s$last" }
+
+
+/// How the preparation ended: with a list to work through, with nothing to do or an error, or with a state that waits for `--edit-todo`
+/// or `--abort`. The reasons are told.
+priv enum Started { Goes { l: List }, Failed, Waits }
+
+/// The commits to move, oldest first. Those that the other side has as the same patch stay behind, with a warning.
+priv fn Work.commits_to_move(mut k: Work, o: RebaseOptions) -> Vec<Moved> needs { std.os.Libc } fails { bgit.Fault } {
+    let hide: Vec<[u8; 20]> = []
+    if o.upstream is .Some(x) { hide.push(x) } else if o.squash_onto.is_none() { hide.push(o.onto) }
+    let mine = k.between(o.head, if o.limit is .Some(x) { let v = hide.clone(); v.push(x); v } else { hide.clone() })?
+    let theirs: Vec<Item> = []
+    if hide.len() > 0 && !o.reapply { for c in k.between(hide[0], [o.head])? { if c.parents.len() < 2 { theirs.push(c.clone()) } } }
+    // First by the paths alone: a patch is only made where these agree.
+    let near: Map<Vec<u8>, Vec<u64>> = Map.new()
+    for i in 0..theirs.len() { let q = k.patch_key(theirs[i], false)?; let v = near.lookup(q) ?? []; v.push(i); near.insert(q, v) }
+    let whole: Map<u64, Vec<u8>> = Map.new()
+    let out: Vec<Moved> = []
+    let known: Vec<[u8; 20]> = []
+    for c in mine {
+        if c.parents.len() > 1 { if o.merges { out.push(Moved { c: c.clone(), empty: false, left_out: false }) }; continue }
+        let empty = c.tree == k.tree(if c.parents.len() > 0 { .Some(c.parents[0]) } else { .None })?
+        let same = false
+        if theirs.len() > 0 && !empty { if near.lookup(k.patch_key(c, false)?) is .Some(v) {
+            let q = k.patch_key(c, true)?
+            for i in v {
+                if whole.get_view(i).is_none() { whole.insert(i, k.patch_key(theirs[i], true)?) }
+                if whole.get_view(i) is .Some(w) { if q.eq(w) { same = true } }
+            }
+        } }
+        if same { known.push(c.id) }
+        out.push(Moved { c: c.clone(), empty, left_out: same || (empty && !o.keep_empty) })
+    }
+    if known.len() > 0 && !o.quiet && k.advises("skippedcherrypicks") {
+        for id in known { k.err("warning: skipped previously applied commit ${k.short(id)?}\n") }
+        k.hint("use --reapply-cherry-picks to include skipped commits\nDisable this message with \"git config advice.skippedCherryPicks false\"")
+    }
+    out
+}
+/// What `head` has and `hide` has not, oldest first, parents before their children.
+priv fn Work.between(mut k: Work, head: [u8; 20], hide: Vec<[u8; 20]>) -> Vec<Item> needs { std.os.Libc } fails { bgit.Fault } {
+    let tips: Vec<bgit.rev.Tip> = [bgit.rev.Tip { id: head, exclude: false, path: .None }]
+    for x in hide { tips.push(bgit.rev.Tip { id: x, exclude: true, path: .None }) }
+    let w = k.g.walk(k.f, tips, bgit.rev.WalkOptions { order: .Topo })?
+    let out: Vec<Item> = []
+    while w.next(mut k.g, k.f)? is .Some(n) { out.push(k.load(k.g.id_of(n))?) }
+    out.reverse()
+    out
+}
+
+/// The list for the commits. With `short` names it is what the user edits.
+priv fn Work.make_plan(mut k: Work, all: Vec<Moved>, bases: Vec<[u8; 20]>, o: RebaseOptions) -> Vec<Plan> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let v: Vec<Plan> = []
+    if o.merges { v = k.merge_script(all, bases, o)? } else { for m in all { if !m.left_out { v.push(pick_plan(m)) } } }
+    if o.update_refs { v = k.add_followers(v, o.branch.clone())? }
+    if o.autosquash { v = k.squash_plans(v)? }
+    if o.exec.len() > 0 { v = exec_plans(v, o.exec) }
+    if v.len() == 0 { v.push(step(.Noop, b"")) }
+    v
+}
+/// The line for one commit, with a note if it never had a change.
+fn pick_plan(m: Moved) -> Plan {
+    let t = title(m.c.message)
+    let arg = t.clone()
+    if m.empty { if arg.len() > 0 { arg.push(' ') }; arg.push_bytes(b"# empty") }
+    Plan { cmd: .Pick, id: .Some(m.c.id), arg, title: t, edit: false }
+}
+/// The title without the words that say it belongs to another commit, and the command that the first of them stands for.
+priv fn target_of(t: [u8]) -> Option<(Cmd, Vec<u8>)> {
+    let cmd: Option<Cmd> = .None
+    let at: u64 = 0
+    loop {
+        let c: Cmd = if bgit.starts(t, at, b"fixup!") { .Fixup } else if bgit.starts(t, at, b"squash!") { .Squash } else { break }
+        let e = at + (if c == .Fixup { 6 } else { 7 })
+        if e >= t.len() || !bgit.write.is_space(t[e]) { break }
+        while e < t.len() && bgit.write.is_space(t[e]) { e += 1 }
+        if cmd.is_none() { cmd = .Some(c) }
+        at = e
+    }
+    match cmd { .Some(c) => .Some((c, t[at..t.len()].to_vec())), .None => .None }
+}
+/// Moves each `fixup!` and `squash!` behind the commit it names.
+priv fn Work.squash_plans(mut k: Work, ps: Vec<Plan>) -> Vec<Plan> needs { std.os.Libc } fails { bgit.Fault } {
+    let of_title: Map<Vec<u8>, u64> = Map.new()
+    let of_id: Map<Vec<u8>, u64> = Map.new()
+    // For each line the one whose commit it ends up behind, and for these all that follow, in order.
+    let owner: Vec<u64> = [i for i in 0..ps.len()]
+    let moved: Map<u64, Vec<(u64, Cmd)>> = Map.new()
+    let gone = Vec.filled<bool>(ps.len(), false)
+    for i in 0..ps.len() {
+        let .Some(id) = ps[i].id else { continue }
+        if ps[i].cmd != .Pick && ps[i].cmd != .Merge { continue }
+        let t = ps[i].title.clone()
+        if bgit.starts(t, 0, b"amend! ") { fail bgit.fault("unsupported: amend! commits with --autosquash") }
+        let to: Option<u64> = .None
+        if ps[i].cmd == .Pick { if target_of(t) is .Some(x) {
+            let name = x.1.clone()
+            to = of_title.lookup(name)
+            if to.is_none() && !name.any({ c => bgit.write.is_space(c) }) { if (try k.g.resolve_commit(k.f, name)) is .Ok(n) { to = of_id.lookup(key(k.g.id_of(n))) } }
+            if to.is_none() { for j in 0..i { if ps[j].id.is_some() && bgit.starts(ps[j].title, 0, name) { to = .Some(j); break } } }
+            if to is .Some(j) {
+                let top = owner[j]
+                let l = moved.lookup(top) ?? []
+                l.push((i, x.0))
+                moved.insert(top, l)
+                owner[i] = top
+                gone[i] = true
+            }
+        } }
+        of_id.insert(key(id), i)
+        if to.is_none() && !of_title.contains(t) { of_title.insert(t, i) }
+    }
+    let out: Vec<Plan> = []
+    for i in 0..ps.len() {
+        if gone[i] { continue }
+        out.push(ps[i].clone())
+        for x in moved.lookup(i) ?? [] { let p = ps[x.0].clone(); p.cmd = x.1; out.push(p) }
+    }
+    out
+}
+/// Puts the programs behind each commit and what goes into it.
+priv fn exec_plans(ps: Vec<Plan>, lines: Vec<Vec<u8>>) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    for i in 0..ps.len() {
+        out.push(ps[i].clone())
+        let made = ps[i].cmd == .Pick || ps[i].cmd == .Merge || ps[i].cmd.melds()
+        if made && !(i + 1 < ps.len() && ps[i + 1].cmd.melds()) { for l in lines { out.push(step(.Exec, l)) } }
+    }
+    out
+}
+
+/// Writes the options of a rebase, one file for each.
+priv fn Work.save_rebase(k: Work, o: RebaseOptions, p: PickOptions) needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<(str, Vec<u8>)> = []
+    v.push(("head-name", o.branch.clone() ?? b"detached HEAD".to_vec()))
+    v.push(("onto", std.bytes.of_str(bgit.hex(o.onto))))
+    v.push(("orig-head", std.bytes.of_str(bgit.hex(o.head))))
+    if p.strategy is .Some(s) { v.push(("strategy", s.clone())) }
+    if p.xopts.len() > 0 {
+        let l: Vec<u8> = []
+        for x in p.xopts { if l.len() > 0 { l.push(' ') }; l.push('"'); for c in x { if c == '"' || c == '\\' { l.push('\\') }; l.push(c) }; l.push('"') }
+        v.push(("strategy_opts", l))
+    }
+    if p.rerere is .Some(r) { v.push(("allow_rerere_autoupdate", if r { b"--rerere-autoupdate".to_vec() } else { b"--no-rerere-autoupdate".to_vec() })) }
+    if p.sign is .Some(s) { v.push(("gpg_sign_opt", say("-S").b(s).v)) }
+    if p.sign_off { v.push(("signoff", b"--signoff".to_vec())) }
+    if p.squash_onto is .Some(x) { v.push(("squash-onto", std.bytes.of_str(bgit.hex(x)))) }
+    for x in v { let d = x.1.clone(); d.push('\n'); k.write("rebase-merge/${x.0}", d)? }
+    for x in [("interactive", true), ("quiet", p.quiet), ("verbose", p.verbose), ("drop_redundant_commits", p.drop_redundant), ("keep_redundant_commits", p.keep_redundant), ("reschedule-failed-exec", p.reschedule), ("no-reschedule-failed-exec", !p.reschedule)] {
+        if x.1 { k.write("rebase-merge/${x.0}", b"")? }
+    }
+}
+/// Reads them again; what git or `save_rebase` has written.
+priv fn Work.read_rebase(k: Work) -> PickOptions needs { std.os.Libc } fails { bgit.Fault } {
+    let p = PickOptions {
+        action: .Rebase, allow_empty: true, allow_empty_message: true, sign_off: k.has("rebase-merge/signoff"), allow_ff: !k.has("rebase-merge/signoff"), quiet: k.has("rebase-merge/quiet"), verbose: k.has("rebase-merge/verbose"),
+        drop_redundant: k.has("rebase-merge/drop_redundant_commits"), keep_redundant: k.has("rebase-merge/keep_redundant_commits"), reschedule: k.has("rebase-merge/reschedule-failed-exec"), strategy: k.word("rebase-merge/strategy")?, cleanup: k.configured_cleanup()?,
+    }
+    if k.word("rebase-merge/strategy_opts")? is .Some(d) { p.xopts = quoted_words(d) }
+    if k.word("rebase-merge/allow_rerere_autoupdate")? is .Some(w) { if w.eq(b"--rerere-autoupdate") { p.rerere = .Some(true) } else if w.eq(b"--no-rerere-autoupdate") { p.rerere = .Some(false) } }
+    if k.word("rebase-merge/gpg_sign_opt")? is .Some(w) { if bgit.starts(w, 0, b"-S") { p.sign = .Some(w[2..w.len()].to_vec()) } }
+    if k.word("rebase-merge/squash-onto")? is .Some(w) { p.squash_onto = .Some(bgit.parse_id(w, 0) catch { _ => fail bgit.fault("unusable squash-onto") }) }
+    if k.read(CHAIN)? is .Some(d) { p.fixups = d.clone(); while p.fixups.len() > 0 && p.fixups[p.fixups.len() - 1] == '\n' { let _ = p.fixups.pop() catch { _ => 0u8 } }; p.fixup_count = lines_of(p.fixups).len() }
+    p
+}
+/// Words in double quotes, with `\` before quotes and backslashes.
+priv fn quoted_words(d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let w: Option<Vec<u8>> = .None
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if w is .Some(x) {
+            let y = x.clone()
+            if c == '"' { out.push(y); w = .None; continue }
+            if c == '\\' && i < d.len() { y.push(d[i]); i += 1 } else { y.push(c) }
+            w = .Some(y)
+        } else if c == '"' { w = .Some([]) }
+    }
+    out
+}
+
+/// Writes state and list, lets the user edit the list, and goes to where the first commit is made.
+priv fn Work.prepare_rebase(mut k: Work, o: RebaseOptions, p: PickOptions) -> Started needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.save_rebase(o, p)?
+    let ends: [u8; 20] = o.upstream ?? o.onto
+    let bases: Vec<[u8; 20]> = []
+    if o.merges && o.squash_onto.is_none() {
+        let a = k.g.commit(k.f, ends)?
+        let b = k.g.commit(k.f, o.head)?
+        for n in k.g.merge_bases(k.f, a, [b])? { bases.push(k.g.id_of(n)) }
+    }
+    let plans = k.make_plan(k.commits_to_move(o)?, bases, o)?
+    let n: u64 = 0
+    for x in plans { if x.cmd != .Comment { n += 1 } }
+    let what = "${if o.upstream is .Some(u) { "${k.short(u)?}.." } else { "" }}${k.short(o.head)?} onto ${k.short(o.onto)?}"
+    let help = std.bytes.of_str(help_text("\n# Rebase $what ($n command${if n == 1 { "" } else { "s" }})\n", "# However, if you remove everything, the rebase will be aborted.\n#\n"))
+    let d = k.plan_text(plans, false)?
+    let full = d.clone()
+    full.push_bytes(help)
+    k.write("rebase-merge/git-rebase-todo.backup", full)?
+    if o.interactive {
+        let v = k.plan_text(plans, true)?
+        v.push_bytes(help)
+        k.write(TODO, v)?
+        if !k.edit_list()? { return .Failed }
+        d = bgit.write.clean_message(k.read(TODO)? ?? [], .Strip)
+        if d.len() == 0 { k.close_rebase()?; k.err("error: nothing to do\n"); return .Failed }
+    } else { d = bgit.write.clean_message(d, .Strip) }
+    let (l, good) = k.parse_todo(d)?
+    if good {
+        if o.interactive { l = k.parse_todo(k.plan_text(plans_of(l), false)?)?.0; k.match_followers(l)? }
+        k.write(TODO, l.d)?
+    }
+    // Commits that are where they belong already.
+    let at = o.onto
+    let skipped: Option<[u8; 20]> = .None
+    if good && p.allow_ff && o.squash_onto.is_none() {
+        while l.at < l.items.len() && l.items[l.at].cmd == .Pick {
+            let id = l.items[l.at].id ?? at
+            if !k.load(id)?.parents.eq([at]) { break }
+            at = id
+            skipped = .Some(id)
+            l.at += 1
+            l.done += 1
+        }
+        if l.at > 0 { let e = l.items[l.at - 1].end + 1; k.write("rebase-merge/done", l.d[0..e])?; k.write(TODO, l.d[e..l.d.len()])? }
+    }
+    let from = k.id(b"HEAD")?
+    let note = say("${k.action("rebase")} (start): checkout ").b(o.onto_name).v
+    if !k.jump(at, .None, false, note, .Some(o.head))? { k.err("error: could not detach HEAD\n"); return .Failed }
+    if from is .Some(f) { let _ = k.hook("post-checkout", [std.bytes.of_str(bgit.hex(f)), std.bytes.of_str(bgit.hex(at)), b"1".to_vec()], b"", [])? }
+    if !good { k.err("You can fix this with 'git rebase --edit-todo' and then run 'git rebase --continue'.\nOr you can abort the rebase with 'git rebase --abort'.\n"); return .Waits }
+    if skipped is .Some(id) { if l.peek(0) is .Some(c) { if c.melds() { k.rewritten(id, .Some(c))? } } }
+    .Goes { l }
+}
+priv const TODO: str = "rebase-merge/git-rebase-todo"
+priv fn plans_of(l: List) -> Vec<Plan> { let v: Vec<Plan> = []; for t in l.items { v.push(Plan { cmd: t.cmd, id: t.id, arg: t.arg.clone(), title: [], edit: t.edit }) }; v }
+
+/// The last step: the branch moves to what was made, HEAD goes back to it, and all that waited for the end is done.
+fn Work.finish_rebase(mut k: Work, o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let name = k.word("rebase-merge/head-name")? ?? []
+    let .Some(head) = k.id(b"HEAD")? else { fail bgit.fault("cannot read HEAD") }
+    if bgit.starts(name, 0, b"refs/") {
+        let orig = bgit.parse_id(k.word("rebase-merge/orig-head")? ?? [], 0) catch { _ => fail bgit.fault("could not read orig-head") }
+        let onto = k.word("rebase-merge/onto")? ?? []
+        let act = "${k.action("rebase")} (finish)"
+        k.apply([bgit.refs.Edit.set(name, head, .Is { id: orig })], say("$act: ").b(name).t(" onto ").b(onto).v)?
+        k.apply([bgit.refs.Edit.point(b"HEAD", name)], say("$act: returning to ").b(name).v)?
+    }
+    k.flush_rewritten()?
+    if k.read("rebase-merge/rewritten-list")? is .Some(d) { if d.len() > 0 { let _ = k.hook("post-rewrite", [b"rebase".to_vec()], d, [])? } }
+    k.unstash(REBASE_STASH, true)?
+    if !o.quiet {
+        k.clear_line()
+        k.put(true, say("Successfully rebased and updated ").b(name).t(".\n").v.clone())
+    }
+    // Where a ref could not follow, the files stay, so that nothing is forgotten.
+    if !k.move_followers(o.quiet)? { return -1 }
+    k.close_rebase()?
+    0
+}
+
+
+/// `rebase --continue`.
+pub fn Work.rebase_continue(mut k: Work) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.rebasing()? { fail bgit.fault("No rebase in progress?") }
+    let ix = k.refresh()?
+    k.tell_unmerged(ix)
+    if unstaged(ix) { k.out("You must edit all merge conflicts and then\nmark them as resolved using git add\n"); return 1 }
+    k.rebase_go_on()?
+}
+priv fn Work.rebase_go_on(mut k: Work) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let o = k.read_rebase()?
+    k.set_strategy(o)?
+    let .Some(got) = k.read_todo(.Rebase)? else { return -1 }
+    if k.has("rebase-merge/dropped") { fail bgit.fault("unsupported: rebase.missingCommitsCheck") }
+    let l = got.clone()
+    if !k.commit_staged(mut o, l)? { return -1 }
+    if k.word("rebase-merge/stopped-sha")? is .Some(x) { if x.len() == 40 { k.rewritten(bgit.parse_id(x, 0)?, l.peek(0))? } }
+    k.run_list(mut l, mut o)?
+}
+
+/// Commits what the user has resolved or changed since the stop. False, with the reasons told, if that is not possible.
+priv fn Work.commit_staged(mut k: Work, mut o: PickOptions, l: List) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(head) = k.id(b"HEAD")? else { fail bgit.fault("cannot read HEAD") }
+    let c = k.load(head)?
+    let staged = k.staged(bgit.write.read_index(k.t.repo.git_dir, k.t.w.set.index_version)?, c.tree)?.len() > 0
+    let kept = k.word("rebase-merge/amend")?
+    let amend = kept is .Some(w) && w.eq(std.bytes.of_str(bgit.hex(head)))
+    let sign = sign_word(o)
+    if !staged && !k.has("MERGE_HEAD") {
+        // The step at which it stopped has left nothing.
+        if amend && o.fixup_count > 0 { if !k.leave_step(mut o, l, c)? { return false } }
+        k.forget_stop()
+        return true
+    }
+    if kept.is_some() && !amend { k.err("error: \nYou have uncommitted changes in your working tree. Please, commit them\nfirst and then run 'git rebase --continue' again.\n"); return false }
+    let author = k.read_author()?
+    if !k.has("rebase-merge/message") || (author.is_none() && !amend) {
+        k.err("error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend $sign\n\nIf they are meant to go into a new commit, run:\n\n  git commit $sign\n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n\n")
+        return false
+    }
+    let n = k.git_commit(Committing {
+        message: k.read("rebase-merge/message")?, edit: true, dated: false, cleanup: o.cleanup ?? .Strip, sign: o.sign.clone(), amend, allow_empty: true, allow_empty_message: true, author: if amend { .None } else { author },
+        note: .Some("${k.action("rebase")} (continue)"), source: "message",
+    })?
+    if n != 0 { k.err("error: could not commit staged changes.\n"); return false }
+    k.end_chain(mut o)
+    k.forget_stop()
+    true
+}
+priv fn Work.forget_stop(mut k: Work) needs { std.os.Libc } {
+    for n in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "SQUASH_MSG", "MERGE_HEAD", "MERGE_MODE", "rebase-merge/amend"] { k.drop(n) }
+}
+/// A step in a chain of `squash` and `fixup` is passed over: its message no longer counts. If it was the last one, HEAD gets the message of the chain now.
+priv fn Work.leave_step(mut k: Work, mut o: PickOptions, l: List, head: Item) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let ls = lines_of(o.fixups)
+    let _ = ls.pop() catch { _ => [] }
+    if ls.len() == 0 { k.end_chain(mut o); return true }
+    o.fixups = []
+    for x in ls { if o.fixups.len() > 0 { o.fixups.push('\n') }; o.fixups.push_bytes(x) }
+    o.fixup_count = ls.len()
+    k.write(CHAIN, o.fixups)?
+    if l.peek(0) is .Some(c) { if c.melds() { k.write(ALL_MESSAGES, head.message)?; return true } }
+    let edit = ls.any({ x => bgit.starts(x, 0, b"squash ") })
+    let n = k.git_commit(Committing { message: .Some(head.message.clone()), edit, cleanup: .Strip, sign: o.sign.clone(), amend: true, allow_empty: true, allow_empty_message: true, note: .Some("${k.action("rebase")} (continue)"), source: "message", quiet: !edit })?
+    if n != 0 { k.err("error: could not commit staged changes.\n"); return false }
+    k.end_chain(mut o)
+    true
+}
+
+/// `rebase --skip`: throws away the changes of the commit it stopped at, and goes on.
+pub fn Work.rebase_skip(mut k: Work) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.rebasing()? { fail bgit.fault("No rebase in progress?") }
+    let _ = k.read_rebase()?
+    k.rerere_clear()?
+    let head = k.id(b"HEAD")?
+    let t = k.tree(head)?
+    k.look_again()
+    let _ = k.t.update(mut k.w.s, k.w.f, .None, .Some(t), .Force)?
+    k.look_again()
+    k.keep_autostash()?
+    k.t.clear_state()
+    k.rebase_go_on()?
+}
+/// `rebase --abort`: back to where it began.
+pub fn Work.rebase_abort(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.rebasing()? { fail bgit.fault("No rebase in progress?") }
+    let name = k.word("rebase-merge/head-name")? ?? []
+    let w = k.word("rebase-merge/orig-head")? ?? []
+    let orig = bgit.parse_id(w, 0) catch { _ => fail bgit.fault("invalid orig-head: '${bgit.text(w)}'") }
+    let branch: Option<Vec<u8>> = if bgit.starts(name, 0, b"refs/") { .Some(name.clone()) } else { .None }
+    let note = say("${k.action("rebase")} (abort): returning to ").b(branch ?? w.clone()).v
+    k.rerere_clear()?
+    let _ = k.jump(orig, branch, true, note, .None)?
+    k.keep_autostash()?
+    k.t.clear_state()
+    k.drop("REBASE_HEAD")
+    k.drop("AUTO_MERGE")
+    k.close_rebase()?
+}
+/// `rebase --quit`: forgets the rebase and leaves everything as it is.
+pub fn Work.rebase_quit(mut k: Work) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if !k.rebasing()? { fail bgit.fault("No rebase in progress?") }
+    k.unstash(REBASE_STASH, false)?
+    k.drop_labels()?
+    k.drop_folder("rebase-merge")?
+}
+/// Lets the user edit the list; false, with the reason told, if the editor fails.
+priv fn Work.edit_list(mut k: Work) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let r = try k.edit("rebase-merge/git-rebase-todo", true)
+    if r is .Err(e) { if e.msg.starts_with("unsupported:") { fail e.clone() }; k.err("error: ${e.msg}\n"); return false }
+    true
+}
+/// `rebase --edit-todo`.
+pub fn Work.edit_todo(mut k: Work) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    if !k.rebasing()? { fail bgit.fault("No rebase in progress?") }
+    let old = bgit.write.clean_message(k.read("rebase-merge/git-rebase-todo")? ?? [], .Strip)
+    let (l, good) = k.parse_todo(old.clone())?
+    let help = std.bytes.of_str(help_text("", "# You are editing the todo file of an ongoing interactive rebase.\n# To continue rebase after editing, run:\n#     git rebase --continue\n#\n"))
+    let v = if good { k.plan_text(plans_of(l), true)? } else { old }
+    v.push_bytes(help)
+    if good { let w = k.plan_text(plans_of(l), false)?; w.push_bytes(help); k.write("rebase-merge/git-rebase-todo.backup", w)? }
+    k.write("rebase-merge/git-rebase-todo", v)?
+    if !k.edit_list()? { return 1 }
+    let (n, ok) = k.parse_todo(bgit.write.clean_message(k.read("rebase-merge/git-rebase-todo")? ?? [], .Strip))?
+    if !ok { k.err("You can fix this with 'git rebase --edit-todo' and then run 'git rebase --continue'.\nOr you can abort the rebase with 'git rebase --abort'.\n"); return 1 }
+    k.match_followers(n)?
+    k.write("rebase-merge/git-rebase-todo", k.plan_text(plans_of(n), false)?)?
+    0
+}

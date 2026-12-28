@@ -1,0 +1,264 @@
+/// status, and what `commit` shows of it.
+namespace bgit.cli
+
+const STATUS: str = "-s|--short --long --porcelain? -b|--branch --no-branch -z|--null -u|--untracked-files? --ignored? --ignore-submodules? --renames --no-renames --find-renames? -M? --ahead-behind --no-ahead-behind --show-stash --no-show-stash -v|--verbose --no-column --column?"
+
+@derive(Copy, Eq)
+enum Form { Long, Short, Porcelain, Second }
+
+priv fn plain_status(o: Opts) -> bool {
+    let ok = false
+    if o.words.len() > 0 { return false }
+    for g in o.got {
+        if g.0 == "--porcelain" && (g.1.len() == 0 || g.1.eq(b"v1") || g.1.eq(b"1")) { ok = true } else if g.0 == "-z" { ok = true } else if g.0 != "-u" && g.0 != "--no-renames" { return false }
+    }
+    ok
+}
+priv fn mode_named(w: [u8]) -> u8 fails { bgit.Fault } {
+    if w.len() == 0 || w.eq(b"all") { return bgit.status.ALL }
+    if w.eq(b"no") { return bgit.status.NO }
+    if w.eq(b"normal") { return bgit.status.NORMAL }
+    fail bgit.fault("Invalid untracked files mode '${t(w)}'")
+}
+/// The untracked files to look for: by the option, or `status.showUntrackedFiles`.
+fn untracked_mode(p: Place, o: Opts) -> u8 fails { bgit.Fault } {
+    if o.get("-u") is .Some(w) { return mode_named(w)? }
+    match p.cfg.var(b"status.showuntrackedfiles") { .Some(v) => if v.value is .Some(x) { mode_named(x)? } else { bgit.status.NORMAL }, .None => bgit.status.NORMAL }
+}
+/// The search for renames that `status` makes by its options and settings.
+fn status_renames(p: Place, o: Opts) -> Option<bgit.diff.RenameOptions> fails { bgit.Fault } {
+    let r = bgit.diff.RenameOptions {}
+    let on = true
+    for k in ["diff.renames", "status.renames"] {
+        if p.cfg.var(std.bytes.of_str(k)) is .Some(v) {
+            let w = bgit.config.lower(v.value ?? b"true".to_vec())
+            r.copies = w.eq(b"copies") || w.eq(b"copy")
+            on = r.copies || v.bool()?
+        }
+    }
+    for k in ["diff.renamelimit", "status.renamelimit"] { if p.cfg.int(std.bytes.of_str(k))? is .Some(n) { r.limit = std.num.max<i64>(n, 0).to_u64() } }
+    for g in o.got {
+        if g.0 == "--no-renames" { on = false }
+        if g.0 == "--renames" { on = true }
+        if g.0 == "--find-renames" || g.0 == "-M" { on = true; if g.1.len() > 0 { let .Some(n) = bgit.diff.parse_score(g.1) else { fail bad_usage("invalid argument to find-renames") }; r.least = n } }
+    }
+    if on { .Some(r) } else { .None }
+}
+fn temporary() -> Vec<u8> needs { std.sys.Env } { let d = env("TMPDIR"); if d.len() > 0 { d } else { b"/tmp".to_vec() } }
+fn threads() -> u64 needs { std.os.Libc } { std.num.min<u64>(std.os.cpu_count(), 8) }
+/// The git dir as git shows it in messages.
+fn shown_git(p: Place) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if p.repo.workdir is .Some(top) { if std.bytes.eq(p.repo.git_dir, bgit.join(top, ".git")) { return b".git".to_vec() } }
+    bgit.config.real_path(p.repo.git_dir)?
+}
+
+/// How the settings and options want it to look, but for what depends on the form.
+fn status_style(p: Place, o: Opts, terminal: bool) -> bgit.report.Style needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let k = bgit.report.Style.new()
+    if terminal && (if p.cfg.has(b"color.status") { colored(p.cfg, o, "color.status")? } else { colored(p.cfg, o, "status.color")? }) { k.colors = bgit.report.Colors.of(p.cfg)? }
+    if p.cfg.bool(b"status.relativepaths")? ?? true { k.folder = p.prefix.clone() }
+    k.numbers = p.numbers()?
+    k.nul = o.has("-z")
+    k.hints = p.cfg.bool(b"advice.statushints")? ?? true
+    k.git = shown_git(p)?
+    for n in ["status.submodulesummary"] { if p.cfg.var(std.bytes.of_str(n)) is .Some(v) { if bgit.config.parse_bool(v.value ?? b"true".to_vec()) != .Some(false) { fail unsupported("$n") } } }
+    for n in ["column.ui", "column.status"] { if p.cfg.string(std.bytes.of_str(n))? is .Some(v) { if bgit.starts(bgit.config.lower(v), 0, b"always") { fail unsupported("$n=always") } } }
+    if o.get("--column") is .Some(v) { if !v.eq(b"never") { fail unsupported("status --column") } }
+    k
+}
+fn comment_char(p: Place) -> Option<u8> fails { bgit.Fault } {
+    let .Some(v) = p.cfg.string(b"core.commentchar")? else { return .Some('#') }
+    if bgit.config.lower(v).eq(b"auto") { return .None }
+    if v.len() != 1 || v[0] == '\n' { fail bgit.fault("core.commentChar should only be one ASCII character") }
+    .Some(v[0])
+}
+fn stashes(p: Place) -> u64 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = p.refs()?
+    let n: u64 = 0
+    if r.reflog(b"refs/stash")? is .Some(l) { let at: u64 = 0; while l.next(mut at) is .Some(_) { n += 1 } }
+    n
+}
+/// HEAD's branch, its upstream and what is going on.
+fn standing(p: Place, mut g: bgit.rev.Store, f: bgit.Files, tracking: bool, quick: bool) -> bgit.report.Place needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let refs = p.refs()?
+    let h = refs.resolve(b"HEAD")?
+    let branch: Option<Vec<u8>> = if h.symbolic { .Some(if bgit.starts(h.name, 0, b"refs/heads/") { h.name[11..h.name.len()].to_vec() } else { h.name.clone() }) } else { .None }
+    let state = bgit.report.State.read(p.repo, p.cfg, mut refs, mut g, f, branch.is_none())?
+    let of = if branch is .Some(b) { b.clone() } else if state.rebase || state.steps { state.onto ?? [] } else if state.detached is .Some(d) { d.0.clone() } else { [] }
+    let t: Option<bgit.report.Tracking> = if tracking && of.len() > 0 { bgit.report.Tracking.read(p.repo, p.cfg, mut g, f, of, quick)? } else { .None }
+    bgit.report.Place { branch, tracking: t, state }
+}
+/// Whether no merge, cherry-pick, or stop of a rebase waits to be committed.
+fn plain_time(p: Place) -> bool needs { std.os.Libc } { !["MERGE_HEAD", "CHERRY_PICK_HEAD"].any({ n => bgit.exists(bgit.join(p.repo.git_dir, n)) }) }
+
+/// status [-s|--long|--porcelain[=v1|v2]] [-b] [-z] [-u[MODE]] [--ignored[=MODE]] [--show-stash] [-v]... [PATHSPEC...]
+fn status(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, STATUS)?
+    if plain_status(o) && !c.told_where() { if quick_status(mut c, o)? { return 0 } }
+    let p = Place.open(c)?
+    let form: Option<Form> = .None
+    for g in o.got {
+        if g.0 == "-s" { form = .Some(.Short) } else if g.0 == "--long" { form = .Some(.Long) }
+        else if g.0 == "--porcelain" { form = .Some(if g.1.len() == 0 || g.1.eq(b"v1") || g.1.eq(b"1") { .Porcelain } else if g.1.eq(b"v2") || g.1.eq(b"2") { .Second } else { fail bgit.fault("unsupported porcelain version '${t(g.1)}'") }) }
+    }
+    let nul = o.has("-z")
+    if nul { if form.is_none() { form = .Some(.Porcelain) } else if form == .Some(.Long) { fail bgit.fault("options '--long' and '-z' cannot be used together") } }
+    // Scripts get no settings but those that they ask for.
+    let settings = form != .Some(.Porcelain) && form != .Some(.Second) && !nul
+    let how = form ?? (if settings && (p.cfg.bool(b"status.short")? ?? false) { Form.Short } else { Form.Long })
+    show_status(mut c, p, o, how, settings)?
+    0
+}
+/// `--porcelain` of everything, which does without most of the rest. `false` if there may be a rename.
+priv fn quick_status(mut c: Cx, o: Opts) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let repo = c.repo()?
+    let .Some(top) = repo.workdir else { fail bgit.fault("this operation must be run in a work tree") }
+    let mode: Option<u8> = .None
+    if o.get("-u") is .Some(w) { mode = .Some(mode_named(w)?) }
+    let x = try bgit.status.status_of(t(top), threads(), mode, 0)
+    if x is .Err(e) { if e.msg.contains("core.worktree") { return false } }
+    let r = x?
+    let d = r.text.view_of()
+    let (gone, new) = (false, false)
+    let at: u64 = 0
+    while at < d.len() {
+        let (x, y) = (d[at], d[at + 1])
+        if (x == 'D' && y != 'D' && y != 'U') || y == 'D' { gone = true }
+        if (x == 'A' && y != 'A' && y != 'U') || y == 'A' { new = true }
+        // With copies any change will do.
+        if x == 'M' || x == 'T' { gone = true }
+        at = std.bytes.find_byte(d, at, d.len(), 0) + 1
+    }
+    if gone && new && !o.has("--no-renames") { return false }
+    for n in r.notes { c.err.push_str(n); c.err.push_byte('\n') }
+    if o.has("-z") { c.out.push_bytes(d); return true }
+    at = 0
+    let k = bgit.report.Style { numbers: r.numbers }
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), 0)
+        c.out.push_bytes(d[at..at + 3])
+        c.out.push_bytes(k.name(d[at + 3..e], true))
+        c.out.push_byte('\n')
+        at = e + 1
+    }
+    true
+}
+
+/// `status`, and `commit --dry-run` with `index` for the index that would be committed. Tells whether there is something to commit.
+fn show_status(mut c: Cx, p: Place, o: Opts, form: Form, settings: bool) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let s = p.store(mut f)?
+    let q = Request.of(p, o, form)?
+    q.options.specs = .Some(p.specs(o.words, false)?)
+    let w = bgit.write.Worktree.new(p.top()?, p.repo, p.settings()?)
+    w.stay = p.prefix.clone()
+    let k = status_style(p, o, form == .Long || form == .Short)?
+    if form == .Porcelain || (form == .Second && k.nul) { k.folder = [] }
+    let _ = write_status(mut c, p, mut w, mut s, mut g, f, q, k, o, form, settings)?
+}
+/// What to gather, by options and settings.
+struct Request { options: bgit.report.Options, verbose: u64 = 0 }
+fn Request.of(p: Place, o: Opts, form: Form) -> Request needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let q = bgit.report.Options { untracked: untracked_mode(p, o)?, renames: status_renames(p, o)?, threads: threads(), tmp: temporary(), details: form == .Second || o.has("-v") }
+    if o.get("--ignored") is .Some(v) {
+        q.ignored = if v.len() == 0 || v.eq(b"traditional") { .Traditional } else if v.eq(b"matching") { .Matching } else if v.eq(b"no") { .No } else { fail bgit.fault("Invalid ignored mode '${t(v)}'") }
+        if q.ignored == .Matching && q.untracked == bgit.status.NO { fail bgit.fault("Unsupported combination of ignored and untracked-files arguments") }
+    }
+    if o.get("--ignore-submodules") is .Some(v) {
+        let w = if v.len() == 0 { b"all".to_vec() } else { v.clone() }
+        if !w.eq(b"all") && !w.eq(b"none") && !w.eq(b"dirty") && !w.eq(b"untracked") { fail bgit.fault("bad --ignore-submodules argument: ${t(w)}") }
+        q.ignore_submodules = .Some(w)
+    }
+    Request { options: q, verbose: o.all("-v").len() }
+}
+/// Gathers and prints. Gives whether something is there to commit.
+fn write_status(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, q: Request, given: bgit.report.Style, o: Opts, form: Form, settings: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let k = given.clone()
+    let r = bgit.report.collect(p.repo, mut w, mut s, mut g, f, q.options)?
+    c.tell(mut w.notes)
+    for n in r.notes { c.err.push_str(n); c.err.push_byte('\n') }
+    k.branch = if settings { p.cfg.bool(b"status.branch")? ?? false } else { false }
+    for x in o.got { if x.0 == "-b" { k.branch = true } else if x.0 == "--no-branch" { k.branch = false } }
+    k.quick = settings && !(p.cfg.bool(b"status.aheadbehind")? ?? true)
+    for x in o.got { if x.0 == "--ahead-behind" { k.quick = false } else if x.0 == "--no-ahead-behind" { k.quick = true } }
+    let stash = p.cfg.bool(b"status.showstash")? ?? false
+    for x in o.got { if x.0 == "--show-stash" { stash = true } else if x.0 == "--no-show-stash" { stash = false } }
+    if stash { k.stash = .Some(stashes(p)?) }
+    k.ignored = q.options.ignored != .No
+    let at = standing(p, mut g, f, form == .Long || k.branch, k.quick)?
+    match form {
+        .Short => { r.submodule_letters(); r.short(k, at, mut c.out) },
+        .Porcelain => { k.colors = bgit.report.Colors {}; r.short(k, at, mut c.out) },
+        .Second => r.porcelain(k, at, mut c.out),
+        .Long => {
+            if !k.quiet && (p.cfg.bool(b"status.displaycommentprefix")? ?? false) { k.comment = .Some(comment_char(p)? ?? '#') }
+            r.long(k, at, plain_time(p), mut g, f, mut c.out)?
+            let n = q.verbose
+            // The patches are those of everything, whatever the paths.
+            let all = r.clone()
+            if n > 0 { if q.options.specs is .Some(x) { if !x.is_empty() { let whole = q.options.clone(); whole.specs = .None; whole.untracked = bgit.status.NO; whole.ignored = .No; all = bgit.report.collect(p.repo, mut w, mut s, mut g, f, whole)? } } }
+            if n > 0 { verbose(mut c.out, p, mut w, mut s, mut g, f, all, r.committable(at.state.merge), k, n > 1, n > 1 && r.changed_later(), false)? }
+            r.closing(k, at.state.merge, mut c.out)
+        }
+    }
+    r.committable(at.state.merge)
+}
+
+priv fn as_pair(i: bgit.report.Item, staged: bool) -> bgit.diff.Pair {
+    let c = if staged { i.x } else { i.y }
+    let moved = c == 'R' || c == 'C'
+    let (a, b) = if staged { (i.head, i.index) } else { (i.index, bgit.report.Known { mode: i.work, id: [0; 20] }) }
+    if c == 'A' { a = bgit.report.Known { mode: 0, id: [0; 20] } }
+    if c == 'D' { b = bgit.report.Known { mode: 0, id: [0; 20] } }
+    let old = if moved { i.from.clone() ?? i.path.clone() } else { i.path.clone() }
+    bgit.diff.Pair { old: bgit.diff.Side { mode: a.mode, id: a.id, path: old }, new: bgit.diff.Side { mode: b.mode, id: b.id, path: i.path.clone() }, status: c, score: if moved { i.score * (bgit.diff.MAX_SCORE / 100) } else { 0 } }
+}
+/// The patches of `status -v`, and with `twice` those of the files too. `r` must have details. `file` is for a commit message: without
+/// colour, and below the line that cuts it off. `ready` is whether there is something to commit.
+fn verbose(mut out: std.bytes.Bytes, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, r: bgit.report.Report, ready: bool, k: bgit.report.Style, twice: bool, later: bool, file: bool) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    known_settings(p.cfg)?
+    let none = Opts.parse([], "")?
+    let text = patch_options(p.cfg, none, false)?
+    if file { text.colors = .None; let l: Vec<u8> = []; bgit.editor.cut_line(mut l, k.comment ?? '#'); out.push_bytes(l) }
+    let both = twice && ready
+    if both {
+        if file { k.line(mut out, "", "") }
+        k.line(mut out, k.colors.header, "Changes to be committed:")
+        text.old_prefix = "c/"
+        text.new_prefix = "i/"
+    }
+    let q = any_patcher(p, mut g, f, text.clone(), true)?
+    for i in r.items {
+        if i.stages != 0 { out.push_str("* Unmerged path "); out.push_bytes(i.path); out.push_byte('\n'); continue }
+        if i.x == 0 { continue }
+        let x = as_pair(i, true)
+        text_of_files(p, mut q, mut g, f, x)?
+        q.pair(mut g, f, x, mut out)?
+    }
+    if !later { return }
+    k.line(mut out, k.colors.header, "--------------------------------------------------")
+    k.line(mut out, k.colors.header, "Changes not staged for commit:")
+    text.old_prefix = "i/"
+    text.new_prefix = "w/"
+    let q2 = any_patcher(p, mut g, f, move text, true)?
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    let x = bgit.worktree.Scratch.open(temporary())?
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let done = try {
+        x.join(mut g.odb)
+        for i in r.items {
+            if i.stages != 0 { out.push_str("* Unmerged path "); out.push_bytes(i.path); out.push_byte('\n'); continue }
+            if i.y == 0 { continue }
+            let y = as_pair(i, false)
+            if y.new.mode == bgit.write.GITLINK { y.new.id = bgit.worktree.submodule_head(w, i.path) ?? y.old.id }
+            else if y.new.mode != 0 { y.new.id = x.store.write(x.f, bgit.BLOB, bgit.worktree.content_of(mut w, ix, mut s, f, mut v, i.path, y.new.mode)?)? }
+            text_of_files(p, mut q2, mut g, f, y)?
+            q2.pair(mut g, f, y, mut out)?
+        }
+    }
+    bgit.attr.Converter.close(move v)
+    bgit.worktree.Scratch.close(move x)
+    if done is .Err(e) { fail e.clone() }
+}

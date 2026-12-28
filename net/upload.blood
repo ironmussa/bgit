@@ -1,0 +1,468 @@
+/// `git upload-pack`: gives refs and packs to whoever fetches or clones, by protocol versions 0, 1 and 2. It changes nothing in the repository and runs none of its programs.
+namespace bgit.net
+
+/// What the configuration lets a client ask for, beside the refs that it is told.
+priv struct Allowed { tip: bool = false, reachable: bool = false, any: bool = false }
+priv fn Allowed.of(cfg: bgit.config.Config) -> Allowed fails { bgit.Fault } {
+    let a = Allowed {}
+    for v in cfg.vars {
+        if v.name.eq(b"uploadpack.allowtipsha1inwant") { a.tip = v.bool()? } else if v.name.eq(b"uploadpack.allowreachablesha1inwant") { a.reachable = v.bool()? } else if v.name.eq(b"uploadpack.allowanysha1inwant") { a.any = v.bool()?; a.tip = a.any; a.reachable = a.any }
+        if v.name.eq(b"uploadpack.packobjectshook") && !(cfg.origin(v).scope is .Local | .Worktree) { fail bgit.fault("unsupported: uploadpack.packObjectsHook") }
+    }
+    a
+}
+
+/// One request for a pack. `have` are ids that both sides have, `band` the size of side band packets, or 0 without them.
+priv struct Ask {
+    wants: Vec<[u8; 20]>, want_set: bgit.pack.Ids, named: Vec<(Vec<u8>, [u8; 20])>, shallow: Vec<[u8; 20]>, shallow_set: bgit.pack.Ids, depth: Depth, not: Vec<[u8; 20]>, relative: bool
+    have: Vec<[u8; 20]>, have_set: bgit.pack.Ids, haves: u64, thin: bool, ofs: bool, tags: bool, silent: bool, band: u64, multi: u8, no_done: bool, done: bool, wait: bool
+}
+priv fn Ask.new() -> Ask {
+    Ask { wants: [], want_set: bgit.pack.Ids.new(), named: [], shallow: [], shallow_set: bgit.pack.Ids.new(), depth: Depth {}, not: [], relative: false, have: [], have_set: bgit.pack.Ids.new(), haves: 0, thin: false, ofs: false, tags: false, silent: false, band: 0, multi: 0, no_done: false, done: false, wait: false }
+}
+
+/// Tells the client why not, and ends.
+priv fn refuse(what: str) needs { Peer } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    put_str(mut v, "ERR $what")?
+    let _ = try Peer.say(v)
+    fail bgit.fault(if what.starts_with("upload-pack") { "git $what" } else { what.clone() })
+}
+priv fn count(d: [u8]) -> Option<u64> {
+    if d.len() == 0 || d.len() > 18 { return .None }
+    let v: u64 = 0
+    for c in d { if c < '0' || c > '9' { return .None }; v = v * 10 + (c - '0').to_u64() }
+    .Some(v)
+}
+
+priv fn Ask.want(mut a: Ask, id: [u8; 20], mut o: bgit.Odb, f: bgit.Files) needs { Peer, std.os.Libc } fails { bgit.Fault } {
+    if a.want_set.has(id) { return }
+    if o.find(f, id, 0).is_none() { refuse("upload-pack: not our ref ${bgit.hex(id)}")? }
+    let _ = a.want_set.insert(id, 0)
+    a.wants.push(id)
+}
+/// Notes an id that the client has; false if this side lacks it.
+priv fn Ask.has(mut a: Ask, d: [u8], mut o: bgit.Odb, f: bgit.Files) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let id = if d.len() == 45 { bgit.parse_id(d, 5) catch { _ => fail bgit.fault("git upload-pack: expected SHA1 object, got '${quoted(d[5..d.len()])}'") } } else { fail bgit.fault("git upload-pack: expected SHA1 object, got '${quoted(d[5..d.len()])}'") }
+    a.haves += 1
+    if o.find(f, id, 0).is_none() { return .None }
+    if a.have_set.insert(id, 0) { a.have.push(id) }
+    .Some(id)
+}
+/// The lines that both versions know: `shallow` and the four kinds of `deepen`. False for others.
+priv fn Ask.border(mut a: Ask, d: [u8], refs: [RemoteRef], mut s: bgit.rev.Store, f: bgit.Files) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if bgit.starts(d, 0, b"shallow ") {
+        let id = if d.len() == 48 { bgit.parse_id(d, 8) catch { _ => fail bgit.fault("invalid shallow line: ${quoted(d)}") } } else { fail bgit.fault("invalid shallow line: ${quoted(d)}") }
+        if s.odb.find(f, id, 0).is_none() || a.shallow_set.has(id) { return true }
+        if s.kind(f, id)? != bgit.COMMIT { fail bgit.fault("invalid shallow object ${bgit.hex(id)}") }
+        let _ = a.shallow_set.insert(id, 0)
+        a.shallow.push(id)
+        return true
+    }
+    if bgit.starts(d, 0, b"deepen ") {
+        let n = count(d[7..d.len()]) ?? 0
+        if n == 0 { fail bgit.fault("Invalid deepen: ${quoted(d)}") }
+        a.depth.commits = .Some(std.num.min<u64>(n, WHOLE))
+        return true
+    }
+    if bgit.starts(d, 0, b"deepen-since ") {
+        let .Some(n) = count(d[13..d.len()]) else { fail bgit.fault("Invalid deepen-since: ${quoted(d)}") }
+        if n == 0 { fail bgit.fault("Invalid deepen-since: ${quoted(d)}") }
+        a.depth.since = .Some(n.to_i64())
+        return true
+    }
+    if bgit.starts(d, 0, b"deepen-not ") {
+        // Only refs that the client may know: a hidden one is as good as none.
+        let .Some(k) = find_short(refs, d[11..d.len()]) else { fail bgit.fault("git upload-pack: ambiguous deepen-not: ${quoted(d)}") }
+        if !a.not.contains(refs[k].id) { a.not.push(refs[k].id); a.depth.exclude.push(refs[k].name.clone()) }
+        return true
+    }
+    if d.eq(b"deepen-relative") { a.relative = true; return true }
+    false
+}
+/// Puts the parts of the depth together.
+priv fn Ask.settle(mut a: Ask) fails { bgit.Fault } {
+    if a.depth.commits.is_some() && (a.depth.since.is_some() || a.depth.exclude.len() > 0) { fail bgit.fault("git upload-pack: deepen and deepen-since (or deepen-not) cannot be used together") }
+    if a.relative && a.depth.commits.is_some() { a.depth.more = a.depth.commits; a.depth.commits = .None }
+}
+
+/// What a client may ask for; `None` is everything.
+priv fn Allowed.open(set: Allowed, shelf: Shelf) -> Option<Ids> {
+    if set.any { return .None }
+    let open: Vec<[u8; 20]> = [r.id for r in shelf.refs]
+    if shelf.head is .Some(h) { open.push(h.id) }
+    if set.tip { for r in shelf.hidden { open.push(r.id) } }
+    .Some(Ids.of(move open))
+}
+/// Refuses what the settings do not allow. Unlike git's, this counts for version 2 as well.
+priv fn guard(a: Ask, set: Allowed, shelf: Shelf, mut s: bgit.rev.Store, f: bgit.Files) needs { Peer, std.os.Libc } fails { bgit.Fault } {
+    let .Some(open) = set.open(shelf) else { return }
+    if forbidden(mut s, f, a.wants, open, set.reachable)? is .Some(id) { refuse("upload-pack: not our ref ${bgit.hex(id)}")? }
+}
+
+/// A server for one client: what stays the same between its requests.
+priv struct Giver { sv: Served, o: ServeOptions, hide: Hiding, set: Allowed }
+
+/// Serves the repository in `dir` until the client is satisfied. A fault is what the client did wrong, or what is wrong here; it may have been told already.
+pub fn upload_pack(sv: Served, o: ServeOptions) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Threads } fails { bgit.Fault } {
+    let g = Giver { sv: sv.clone(), o: o.clone(), hide: Hiding.of(sv.cfg, "uploadpack")?, set: Allowed.of(sv.cfg)? }
+    if o.version() == 2 { g.second()? } else { g.first()? }
+}
+
+priv fn say_notes(notes: [str]) needs { Peer } { for n in notes { Peer.note(std.bytes.of_str("$n\n")) } }
+
+/// Versions 0 and 1.
+priv fn Giver.first(g: Giver) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Threads } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = open_store(g.sv.repo, mut f, true)?
+    let shelf = Shelf.read(g.sv, g.hide, [], true, mut s.odb, f)?
+    say_notes(shelf.notes)
+    if g.o.advertise || !g.o.stateless {
+        let caps = "multi_ack thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag multi_ack_detailed"
+        if g.set.tip { caps.push(" allow-tip-sha1-in-want") }
+        if g.set.reachable { caps.push(" allow-reachable-sha1-in-want") }
+        if g.o.advertise { caps.push(" no-done") }
+        let all: Vec<RemoteRef> = []
+        if shelf.head is .Some(h) {
+            // A capability with a space in it would be two, and a name that is not UTF-8 would be another one.
+            if h.symref is .Some(t) { if std.bytes.is_valid_utf8(t) { caps.push(" symref=HEAD:${bgit.text(t)}") } }
+            all.push(h.clone())
+        }
+        for r in shelf.refs { all.push(r.clone()) }
+        caps.push(" object-format=sha1 agent=$AGENT")
+        let out: Vec<u8> = []
+        let ends: Vec<[u8; 20]> = if s.commits.shallow.len() == 0 { [] } else if shelf.hidden.len() == 0 { s.commits.shallow.clone() } else { own_border(mut s, f, [r.id for r in all])? }
+        advertise(mut out, g.o.version(), caps, all, true, ends)?
+        Peer.say(out)?
+        if g.o.advertise { return }
+    }
+    let e = Ear.new()
+    let a = Ask.new()
+    loop {
+        let p = e.need()?
+        if !(p.kind is .Data) { break }
+        let d = e.line(p).to_vec()
+        if bgit.starts(d, 0, b"want ") {
+            let bad = d.len() < 45 || (d.len() > 45 && (a.wants.len() > 0 || d[45] != ' '))
+            let id = [0u8; 20]
+            if !bad { id = bgit.parse_id(d, 5) catch { _ => { bad = true; [0u8; 20] } } }
+            if bad { fail bgit.fault("git upload-pack: protocol error, expected to get object ID, not '${quoted(d)}'") }
+            if d.len() > 45 { a.capabilities(d[46..d.len()])? }
+            a.want(id, mut s.odb, f)?
+            continue
+        }
+        if bgit.starts(d, 0, b"filter ") { fail bgit.fault("git upload-pack: filtering capability not negotiated") }
+        if d.eq(b"deepen-relative") || !a.border(d, shelf.refs, mut s, f)? { fail bgit.fault("git upload-pack: protocol error, expected to get object ID, not '${quoted(d)}'") }
+    }
+    if a.wants.len() == 0 { return }
+    a.settle()?
+    guard(a, g.set, shelf, mut s, f)?
+    let out: Vec<u8> = []
+    let cut: Option<Cut> = .None
+    if a.depth.any() {
+        let c = cut_at(mut s, f, a.wants, a.depth, Ids.of(a.shallow.clone()), a.not, g.set.open(shelf))?
+        // As git's, without a line feed.
+        for x in c.now { put_str(mut out, "shallow ${bgit.hex(x)}")? }
+        for x in c.whole { put_str(mut out, "unshallow ${bgit.hex(x)}")? }
+        put_flush(mut out)
+        Peer.say(out)?
+        out.clear()
+        cut = .Some(c)
+    }
+    if !g.talk(mut e, mut a, mut s, f, mut out)? { return }
+    g.send(a, cut, shelf, mut s, f, mut out)?
+}
+priv fn Ask.capabilities(mut a: Ask, d: [u8]) fails { bgit.Fault } {
+    for w in bgit.text(d).split(" ") {
+        if w == "multi_ack" { a.multi = std.num.max<u8>(a.multi, 1) } else if w == "multi_ack_detailed" { a.multi = 2 } else if w == "side-band-64k" { a.band = BAND } else if w == "side-band" { if a.band == 0 { a.band = OLD_BAND } } else if w == "thin-pack" { a.thin = true } else if w == "ofs-delta" { a.ofs = true } else if w == "no-progress" { a.silent = true } else if w == "include-tag" { a.tags = true } else if w == "no-done" { a.no_done = true } else if w == "deepen-relative" { a.relative = true }
+        if w.starts_with("object-format=") && w != "object-format=sha1" { fail bgit.fault("mismatched object format: server sha1; client ${quoted(std.bytes.of_str(w[14..w.len()]))}") }
+    }
+}
+
+/// Finds out what both sides have; false if the client has to ask again.
+priv fn Giver.talk(g: Giver, mut e: Ear, mut a: Ask, mut s: bgit.rev.Store, f: bgit.Files, mut out: Vec<u8>) -> bool needs { Peer, std.os.Libc } fails { bgit.Fault } {
+    let meet = Meet.new(numbers(mut s, f, a.wants)?)
+    let last: [u8; 20] = [0; 20]
+    // Of the ids since the last flush: whether some were known, and whether some were not.
+    let known = false
+    let unknown = false
+    let told = false
+    loop {
+        let p = e.need()?
+        if !(p.kind is .Data) {
+            if a.multi == 2 && known && !unknown { if meet.done(mut s, f)? { put_id(mut out, "ACK", last, " ready")?; told = true } }
+            if a.have.len() == 0 || a.multi > 0 { put_str(mut out, "NAK\n")? }
+            if a.no_done && told { put_id(mut out, "ACK", last, "")?; return true }
+            Peer.say(out)?
+            out.clear()
+            if g.o.stateless { return false }
+            known = false
+            unknown = false
+            continue
+        }
+        let d = e.line(p).to_vec()
+        if d.eq(b"done") {
+            if a.have.len() == 0 { put_str(mut out, "NAK\n")? } else if a.multi > 0 { put_id(mut out, "ACK", last, "")? }
+            return true
+        }
+        if !bgit.starts(d, 0, b"have ") { fail bgit.fault("git upload-pack: expected SHA1 list, got '${quoted(d)}'") }
+        let n = a.have.len()
+        match a.has(d, mut s.odb, f)? {
+            .Some(id) => {
+                known = true
+                last = id
+                if a.have.len() > n { meet.add(mut s, f, id) }
+                if a.multi > 0 { put_id(mut out, "ACK", id, if a.multi == 2 { " common" } else { " continue" })? } else if a.have.len() == 1 { put_id(mut out, "ACK", id, "")? }
+            },
+            .None => {
+                unknown = true
+                if a.multi > 0 { if meet.done(mut s, f)? { put_id(mut out, "ACK", bgit.parse_id(d, 5)?, if a.multi == 2 { " ready" } else { " continue" })?; told = true } }
+            },
+        }
+        if out.len() > 65536 { Peer.say(out)?; out.clear() }
+    }
+}
+
+/// A setting that is on unless it says no. Other values than those for yes and no are ways to do it.
+priv fn usable(c: bgit.config.Config, name: [u8]) -> bool { match try c.bool(name) { .Ok(x) => x ?? true, .Err(_) => true } }
+/// The objects for a request.
+priv fn Giver.objects(g: Giver, a: Ask, cut: Option<Cut>, mut s: bgit.rev.Store, f: bgit.Files) -> bgit.pack.Selection needs { std.os.Libc } fails { bgit.Fault } {
+    let old = Ids.of(a.shallow.clone())
+    if cut is .Some(c) {
+        let gone = Ids.of(c.whole.clone())
+        let border = c.border.clone()
+        for x in a.shallow { if !gone.has(x) { border.push(x) } }
+        return pick(mut s, f, a.wants, a.have, Ids.of(move border), old, c.whole)?
+    }
+    if a.shallow.len() == 0 {
+        // A client that has nothing gets most often all there is; with a bitmap that is known at once.
+        if a.have.len() == 0 && a.ofs && s.commits.shallow.len() == 0 && usable(g.sv.cfg, b"pack.usebitmaps") && usable(g.sv.cfg, b"pack.allowpackreuse") {
+            if (try bgit.pack.whole_pack(mut s, f, a.wants)) is .Ok(x) { if x is .Some(w) { return bgit.pack.Selection { items: w.rest.clone(), outer: [], commits: 0, whole: .Some(w.clone()) } } }
+        }
+        if (try bgit.pack.select(mut s, f, a.wants, a.have, a.thin)) is .Ok(x) { return x }
+        // Something below what the client has may be missing here, which does no harm.
+        return pick(mut s, f, a.wants, a.have, old, old, [])?
+    }
+    // The client's history ends where it says, for what it has and for what it gets.
+    let h = bgit.Files.new()
+    defer bgit.Files.close(move h)
+    let t = open_store(g.sv.repo, mut h, false)?
+    for x in a.shallow { t.commits.shallow.push(x) }
+    if (try bgit.pack.select(mut t, h, a.wants, a.have, a.thin)) is .Ok(x) { return x }
+    pick(mut s, f, a.wants, a.have, old, old, [])?
+}
+
+priv fn in_whole(sel: bgit.pack.Selection, id: [u8; 20], s: bgit.rev.Store, f: bgit.Files) -> bool { match sel.whole { .Some(w) => w.has(id, s.odb, f), .None => false } }
+/// Tags on objects that are in the selection go along if the client may know them.
+priv fn add_tags(mut sel: bgit.pack.Selection, shelf: Shelf, a: Ask, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let look: Vec<[u8; 20]> = []
+    for r in shelf.refs { if r.peeled is .Some(p) { look.push(p); look.push(r.id) } }
+    if look.len() == 0 { return }
+    let set = Ids.of(move look)
+    let hit: Vec<[u8; 20]> = []
+    for x in sel.items { if set.has(x.id) { hit.push(x.id) } }
+    let there = bgit.pack.Ids.new()
+    for x in hit { let _ = there.insert(x, 0) }
+    for r in shelf.refs {
+        let .Some(p) = r.peeled else { continue }
+        if !there.has(p) && !in_whole(sel, p, s, f) { continue }
+        let at = r.id
+        while at != p && !there.has(at) && !a.have_set.has(at) && !in_whole(sel, at, s, f) {
+            let _ = there.insert(at, 0)
+            sel.items.push(bgit.pack.Item { id: at, path: [] })
+            let k = s.load(f, at)?
+            if s.cache.kinds[k] != bgit.TAG { break }
+            at = bgit.rev.parse_tag(s.cache.bytes(k))?.target
+        }
+    }
+}
+
+const BROKEN_HERE: str = "aborting due to possible repository corruption on the remote side."
+
+/// Sends the pack, behind what is in `out` already.
+priv fn Giver.send(g: Giver, a: Ask, cut: Option<Cut>, shelf: Shelf, mut s: bgit.rev.Store, f: bgit.Files, mut out: Vec<u8>) needs { Peer, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let band = a.band
+    // The client learns that it is about to come.
+    Peer.say(out)?
+    out.clear()
+    let r = try {
+        let sel = g.objects(a, cut, mut s, f)?
+        if a.tags { add_tags(mut sel, shelf, a, mut s, f)? }
+        let opt = bgit.gc.pack_options(g.sv.cfg)?
+        opt.ofs_delta = a.ofs
+        let all = sel.items.len() + (match sel.whole { .Some(w) => w.count, .None => 0 })
+        if !a.silent { tell(band, "Enumerating objects: $all, done.\nCounting objects: 100% ($all/$all), done.\n")? }
+        let p = bgit.pack.Packer.new(bgit.join(g.sv.repo.common, "objects"), sel.items, sel.outer, opt, mut s.odb, f, mut s.cache)?
+        if sel.whole is .Some(w) { p.lead(w.pack, s.odb, f)? }
+        if !a.silent && p.deltas > p.reused { tell(band, "Compressing objects: 100% (${p.deltas - p.reused}/${p.deltas - p.reused}), done.\n")? }
+        let raw: Vec<u8> = []
+        loop {
+            raw.clear()
+            if !p.next(mut raw, mut s.odb, f, mut s.cache)? { break }
+            if band == 0 { Peer.say(raw)?; continue }
+            put_band(mut out, band, 1, raw)?
+            Peer.say(out)?
+            out.clear()
+        }
+        if !a.silent { tell(band, "Total ${p.count} (delta ${p.deltas}), reused ${p.reused} (delta ${p.reused}), pack-reused 0\n")? }
+    }
+    if r is .Err(e) {
+        let v: Vec<u8> = []
+        if band > 0 { put_band(mut v, band, 3, std.bytes.of_str(BROKEN_HERE))?; let _ = try Peer.say(v) }
+        fail bgit.fault("git upload-pack: ${e.msg}")
+    }
+    if band > 0 { put_flush(mut out); Peer.say(out)?; out.clear() }
+}
+priv fn tell(band: u64, text: str) needs { Peer } fails { bgit.Fault } {
+    if band == 0 { Peer.note(std.bytes.of_str(text)); return }
+    let v: Vec<u8> = []
+    put_band(mut v, band, 2, std.bytes.of_str(text))?
+    Peer.say(v)?
+}
+
+/// Version 2: capabilities, and then one command after another.
+priv fn Giver.second(g: Giver) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Threads } fails { bgit.Fault } {
+    let unborn = !(g.sv.cfg.string(b"lsrefs.unborn")? ?? []).eq(b"ignore")
+    let by_name = g.sv.cfg.bool(b"uploadpack.allowrefinwant")? ?? false
+    if g.o.advertise || !g.o.stateless {
+        let out: Vec<u8> = []
+        for l in ["version 2", "agent=$AGENT", if unborn { "ls-refs=unborn" } else { "ls-refs" }, if by_name { "fetch=shallow wait-for-done ref-in-want" } else { "fetch=shallow wait-for-done" }, "server-option", "object-format=sha1"] { put_str(mut out, "$l\n")? }
+        put_flush(mut out)
+        Peer.say(out)?
+        if g.o.advertise { return }
+    }
+    let e = Ear.new()
+    loop {
+        let what = ""
+        let more = false
+        let any = false
+        loop {
+            let q = e.next()?
+            let .Some(p) = q else { if !any { return }; fail bgit.fault(HUNG_UP) }
+            if p.kind is .Flush { if !any { return }; break }
+            if p.kind is .Delim { more = true; break }
+            if p.kind is .End { fail bgit.fault("protocol error: unexpected response end packet") }
+            any = true
+            let w = quoted(e.line(p))
+            if w.starts_with("command=") {
+                if what.len() > 0 { fail bgit.fault("command '${w[8..w.len()]}' requested after already requesting command '$what'") }
+                what = w[8..w.len()].clone()
+                if what != "ls-refs" && what != "fetch" { fail bgit.fault("invalid command '$what'") }
+            } else if w.starts_with("object-format=") { if w != "object-format=sha1" { fail bgit.fault("mismatched object format: server sha1; client ${w[14..w.len()]}") } } else if w != "agent" && !w.starts_with("agent=") && !w.starts_with("server-option=") { fail bgit.fault("unknown capability '$w'") }
+        }
+        if what.len() == 0 { fail bgit.fault("no command requested") }
+        if what == "ls-refs" { g.list(mut e, more, unborn)? } else { g.fetch(mut e, more, by_name)? }
+        if g.o.stateless { return }
+    }
+}
+/// The next argument of a command, or `None` behind the last.
+priv fn argument(mut e: Ear, more: bool) -> Option<Vec<u8>> needs { Peer } fails { bgit.Fault } {
+    if !more { return .None }
+    let p = e.need()?
+    if p.kind is .Flush { return .None }
+    if !(p.kind is .Data) { fail bgit.fault("protocol error: expected flush after the arguments") }
+    .Some(e.line(p).to_vec())
+}
+/// With more prefixes than this all refs are told: they only save work.
+const PREFIXES: u64 = 65536
+
+priv fn Giver.list(g: Giver, mut e: Ear, more: bool, may_unborn: bool) needs { Peer, std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let peel = false
+    let symrefs = false
+    let unborn = false
+    let prefix: Vec<Vec<u8>> = []
+    let many = false
+    while argument(mut e, more)? is .Some(d) {
+        if d.view_of().eq(b"peel") { peel = true } else if d.view_of().eq(b"symrefs") { symrefs = true } else if may_unborn && d.view_of().eq(b"unborn") { unborn = true } else if bgit.starts(d, 0, b"ref-prefix ") {
+            if prefix.len() < PREFIXES { prefix.push(d[11..d.len()].to_vec()) } else { many = true }
+        } else { fail bgit.fault("unexpected line: '${quoted(d)}'") }
+    }
+    if many { prefix = [] }
+    prefix.sort_by({ (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) })
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let o = bgit.Odb.open(bgit.join(g.sv.repo.common, "objects"), mut f)?
+    let shelf = Shelf.read(g.sv, g.hide, prefix, peel, mut o, f)?
+    say_notes(shelf.notes)
+    let out: Vec<u8> = []
+    if shelf.unborn is .Some(t) { if unborn { let l = b"unborn HEAD symref-target:".to_vec(); l.push_bytes(t); l.push('\n'); put(mut out, l)? } }
+    if shelf.head is .Some(h) { put_shown(mut out, h, symrefs, peel)? }
+    for r in shelf.refs { put_shown(mut out, r, symrefs, peel)?; if out.len() > 1048576 { Peer.say(out)?; out.clear() } }
+    put_flush(mut out)
+    Peer.say(out)?
+}
+priv fn put_shown(mut out: Vec<u8>, r: RemoteRef, symrefs: bool, peel: bool) fails { bgit.Fault } {
+    let l = std.bytes.of_str("${bgit.hex(r.id)} ")
+    l.push_bytes(r.name)
+    if symrefs { if r.symref is .Some(t) { l.push_bytes(b" symref-target:"); l.push_bytes(t) } }
+    if peel { if r.peeled is .Some(p) { l.push_bytes(std.bytes.of_str(" peeled:${bgit.hex(p)}")) } }
+    l.push('\n')
+    put(mut out, l)?
+}
+
+priv fn Giver.fetch(g: Giver, mut e: Ear, more: bool, by_name: bool) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Threads } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = open_store(g.sv.repo, mut f, true)?
+    let a = Ask.new()
+    a.band = BAND
+    let shelf = Shelf.read(g.sv, g.hide, [], true, mut s.odb, f)?
+    let acks: Vec<u8> = []
+    while argument(mut e, more)? is .Some(x) {
+        let d: [u8] = x
+        if bgit.starts(d, 0, b"want ") {
+            let id = if d.len() == 45 { bgit.parse_id(d, 5) catch { _ => fail bgit.fault("git upload-pack: protocol error, expected to get oid, not '${quoted(d)}'") } } else { fail bgit.fault("git upload-pack: protocol error, expected to get oid, not '${quoted(d)}'") }
+            a.want(id, mut s.odb, f)?
+        } else if by_name && bgit.starts(d, 0, b"want-ref ") {
+            let name: [u8] = d[9..d.len()]
+            let id: Option<[u8; 20]> = .None
+            for r in shelf.refs { if r.name.view_of().eq(name) { id = .Some(r.id) } }
+            if name.eq(b"HEAD") { if shelf.head is .Some(h) { id = .Some(h.id) } }
+            let .Some(i) = id else { refuse("unknown ref ${quoted(name)}")?; return }
+            for n in a.named { if n.0.view_of().eq(name) { fail bgit.fault("duplicate want-ref ${quoted(name)}") } }
+            a.named.push((name.to_vec(), i))
+            a.want(i, mut s.odb, f)?
+        } else if bgit.starts(d, 0, b"have ") { if a.has(d, mut s.odb, f)? is .Some(id) { put_id(mut acks, "ACK", id, "")? } } else if d.eq(b"done") { a.done = true } else if d.eq(b"thin-pack") { a.thin = true } else if d.eq(b"no-progress") { a.silent = true } else if d.eq(b"include-tag") { a.tags = true } else if d.eq(b"ofs-delta") { a.ofs = true } else if d.eq(b"wait-for-done") { a.wait = true } else if !a.border(d, shelf.refs, mut s, f)? { fail bgit.fault("unexpected line: '${quoted(d)}'") }
+    }
+    if a.wants.len() == 0 { return }
+    a.settle()?
+    guard(a, g.set, shelf, mut s, f)?
+    let out: Vec<u8> = []
+    if !a.done && a.haves > 0 {
+        put_str(mut out, "acknowledgments\n")?
+        let ready = false
+        if a.have.len() == 0 { put_str(mut out, "NAK\n")? } else {
+            out.push_bytes(acks)
+            if !a.wait {
+                let meet = Meet.new(numbers(mut s, f, a.wants)?)
+                for id in a.have { meet.add(mut s, f, id) }
+                ready = meet.done(mut s, f)?
+            }
+        }
+        if !ready { put_flush(mut out); Peer.say(out)?; return }
+        put_str(mut out, "ready\n")?
+        put_delim(mut out)
+    }
+    let cut: Option<Cut> = .None
+    let known = Ids.of(a.shallow.clone())
+    if a.depth.any() {
+        let c = cut_at(mut s, f, a.wants, a.depth, known, a.not, g.set.open(shelf))?
+        put_str(mut out, "shallow-info\n")?
+        for x in c.now { put_str(mut out, "shallow ${bgit.hex(x)}")? }
+        for x in c.whole { put_str(mut out, "unshallow ${bgit.hex(x)}")? }
+        put_delim(mut out)
+        cut = .Some(c)
+    } else if a.shallow.len() > 0 || s.commits.shallow.len() > 0 {
+        put_str(mut out, "shallow-info\n")?
+        for x in own_border(mut s, f, a.wants)? { if !known.has(x) { put_str(mut out, "shallow ${bgit.hex(x)}")? } }
+        put_delim(mut out)
+    }
+    if a.named.len() > 0 {
+        put_str(mut out, "wanted-refs\n")?
+        for n in a.named { let l = std.bytes.of_str("${bgit.hex(n.1)} "); l.push_bytes(n.0); l.push('\n'); put(mut out, l)? }
+        put_delim(mut out)
+    }
+    put_str(mut out, "packfile\n")?
+    g.send(a, cut, shelf, mut s, f, mut out)?
+}
