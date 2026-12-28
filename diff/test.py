@@ -176,6 +176,7 @@ def damage():
 
 def gix():
     """The rules of gix, against gix-imara-diff through the Rust control."""
+    if not os.path.exists(DIFFTEST): print("gix rules: skipped, there is no DIFFTEST"); return
     for seed in ([5] if QUICK else [11, 22, 33]):
         w = run([DIFFTEST, "300" if QUICK else "1500", str(seed), T + "/d"]).stdout.split(b"\n"); o = run([BIN, "check", T + "/d"]).stdout.split(b"\n")
         count["gix rules"] = count.get("gix rules", 0) + int(o[1].split()[0])

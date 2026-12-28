@@ -37,6 +37,6 @@ for cfg in ("", MAIN, "[init]\n\tdefaultBranch = a..b\n", "[init]\n\tdefaultBran
         case(cfg, ["init", *a]); case(cfg, ["init", *a], ["init", *a]); case(cfg, ["init", *a], ["init", "-b", "z", *[x for x in a if x[0] != "-"]])
 case(MAIN, ["init"], put("f", "1\n"), ["add", "f"], ["status", "--porcelain"], ["init"], ["ls-files"])
 case(MAIN, ["init", "a"], put("b/.git", "gitdir: ../a/.git\n"), ["init", "b"]); case(MAIN, put("f", "x"), ["init", "f"])
-case(MAIN, ["init", "--bare", "s"], ["clone", "-q", "s", "c"]); case(MAIN, ["-C", "/nonexistent", "init"])
+case(MAIN, ["init", "--bare", "s"], ["clone", "-q", "s", "c"]); case(MAIN, put("f", "x"), ["-C", "/no such folder", "init"], ["-C", "f", "init"])
 case(MAIN, put(".git/config", "[core]\n\tbare = false\n[a]\n\tb = c\n"), ["init"])
 print(f"{n} checks, {bad} failed"); sys.exit(bool(bad))
