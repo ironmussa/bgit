@@ -72,7 +72,8 @@ def make(name, commits):
 
 def main():
     shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
-    if "--no-build" not in sys.argv and subprocess.run(["blood", "build", "bgit.pack.main", "-o", BIN], cwd=ROOT, stdout=subprocess.DEVNULL).returncode: sys.exit("build failed")
+    for x in ("pack", "indexpack"):
+        if "--no-build" not in sys.argv and subprocess.run(["blood", "build", f"bgit.{x}.main", "-o", f"{ROOT}/bin/{x}"], cwd=ROOT, stdout=subprocess.DEVNULL).returncode: sys.exit("build failed")
     d = make("r", 25 if QUICK else 80)
     everything = git(d, "for-each-ref", "--format=%(refname)").split()
     for stage in ("loose", "packed", "two packs", "loose, one pack and long chains"):

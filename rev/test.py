@@ -2,7 +2,7 @@
 import os, random, re, shutil, subprocess, sys, time
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); T = H + "/work/rev"; BIN = H + "/bin/rev"
 QUICK = "--quick" in sys.argv
-BIG = os.environ.get("REPOS", "/home/claude/bench/repos") + "/git.git"; GRAPH = "/home/claude/spike/wt-cg/.git"
+BIG = os.environ.get("REPOS", "/home/claude/bench/repos") + "/git.git"; GRAPH = os.environ.get("REPOS", "/home/claude/bench/repos") + "/wt-cg/.git"
 for _ in range(20):
     # Another build in the same workspace may take the store away.
     if subprocess.run(["blood", "build", "bgit.rev.main", "-o", BIN], cwd=H, stdout=subprocess.DEVNULL).returncode == 0: break

@@ -24,6 +24,7 @@ A Git library written in Blood, designed after gitoxide's functions, with git 2.
     blood test                                              # unit and property tests
     python3 -I X/test.py [--quick]                          # comparison with git (test.sh for blame and status)
     QUICK=1 sh test-all.sh                                  # all of them, short
+    sh bench/repos.sh DIR                                   # test data for rev, diff, write and the benchmark: then set REPOS=DIR
     python3 bench/run.py                                    # speed against git and gix; fails when bgit gets slower
 
 What is not supported fails with a message that starts with `unsupported:`. Each package lists its limits in `NOTES.md`; the rules for contributors are in
