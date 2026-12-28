@@ -44,3 +44,4 @@ Set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, fixed dates and names fo
   (MIT/Apache-2.0, /home/claude/src/gitoxide; name the file you follow in NOTES.md). The repositories above may still be used as data in tests.
 - Whoever compares our code with git's source writes down what is found as behaviour, never as code, and does not write the replacement.
 - Messages that have to be the same as git's are taken from its output.
+- If you find that you remember how git does something inside, do not build on it: work out the rule by running git, design your own way, and say so in your report.
