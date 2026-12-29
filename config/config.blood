@@ -15,7 +15,7 @@ pub struct Format { pub version: i64, pub worktree_config: bool, pub object_form
 pub struct Config { pub vars: Vec<Var>, pub origins: Vec<Origin>, pub home: Option<Vec<u8>>, pub xdg: Option<Vec<u8>>, pub format: Format }
 
 /// What the includes depend on.
-struct Reader { roots: Vec<Origin>, own_idx: u64, own_vars: Option<Vec<Var>>, command: Vec<Var>, git_dir: Option<Vec<u8>>, common: Vec<u8>, urls: Option<Vec<Vec<u8>>>, gather: bool, forbid: bool }
+struct Reader { roots: Vec<Origin>, own_idx: u64, own_vars: Option<Vec<Var>>, command: Vec<Var>, git_dir: Option<Vec<u8>>, common: Vec<u8>, urls: Option<Vec<Vec<u8>>>, gather: bool, forbid: bool, follow: bool = true }
 
 const MAX_DEPTH: u64 = 10
 
@@ -35,7 +35,9 @@ pub fn Config.user_file(c: Config, name: [u8]) -> Option<Vec<u8>> {
 }
 
 /// Everything `git config --list` shows inside the repository.
-pub fn Config.load(r: bgit.Repo) -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+pub fn Config.load(r: bgit.Repo) -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { Config.of_repo(r, true)? }
+/// The same; without `follow` nothing that an include names is read.
+pub fn Config.of_repo(r: bgit.Repo, follow: bool) -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let c = empty()
     let own = bgit.join(r.common, "config")
     let own_raw = bgit.read_optional(own)?
@@ -45,15 +47,24 @@ pub fn Config.load(r: bgit.Repo) -> Config needs { std.os.Libc, std.sys.Env } fa
     let own_idx = roots.len()
     roots.push(Origin { scope: .Local, file: own })
     if c.format.worktree_config { roots.push(Origin { scope: .Worktree, file: bgit.join(r.git_dir, "config.worktree") }) }
-    let x = Reader { roots, own_idx, own_vars, command: command_vars()?, git_dir: .Some(r.git_dir.clone()), common: r.common.clone(), urls: .None, gather: false, forbid: false }
+    let x = Reader { roots, own_idx, own_vars, command: command_vars()?, git_dir: .Some(r.git_dir.clone()), common: r.common.clone(), urls: .None, gather: false, forbid: false, follow }
     x.run(mut c)?
     c
 }
 /// The system's and the user's configuration, without a repository.
-pub fn Config.load_global() -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+pub fn Config.load_global() -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { Config.of_user(true)? }
+pub fn Config.of_user(follow: bool) -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let c = empty()
-    let x = Reader { roots: user_files(c)?, own_idx: std.u64.MAX, own_vars: .None, command: command_vars()?, git_dir: .None, common: [], urls: .None, gather: false, forbid: false }
+    let x = Reader { roots: user_files(c)?, own_idx: std.u64.MAX, own_vars: .None, command: command_vars()?, git_dir: .None, common: [], urls: .None, gather: false, forbid: false, follow }
     x.run(mut c)?
+    c
+}
+/// The variables in the text `d`, with those of the files that it includes; `file` is where it stands, empty if in no file. `r` is what conditions look at.
+pub fn Config.of_text(d: [u8], file: [u8], scope: Scope, r: Option<bgit.Repo>) -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let c = empty()
+    let o = Origin { scope, file: file.to_vec() }
+    let x = Reader { roots: if file.len() > 0 { [o.clone()] } else { [] }, own_idx: std.u64.MAX, own_vars: .None, command: [], git_dir: match r { .Some(y) => .Some(y.git_dir.clone()), .None => .None }, common: match r { .Some(y) => y.common.clone(), .None => [] }, urls: .None, gather: false, forbid: false }
+    x.feed(mut c, parse_file(d, file)?, move o, 0)?
     c
 }
 /// One file alone, as `git config --file`: `include.path` is a plain variable. A missing file has no variables.
@@ -179,6 +190,14 @@ priv fn Reader.run(mut x: Reader, mut c: Config) needs { std.os.Libc, std.sys.En
     if command.len() > 0 { x.feed(mut c, command.clone(), Origin { scope: .Command, file: [] }, 0)? }
     x.command = move command
 }
+/// The file that `v` includes, as it is written, and whether there is a condition, which holds.
+priv fn Reader.named(mut x: Reader, v: Var, file: [u8]) -> (Option<Vec<u8>>, bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if std.bytes.eq(v.name, "include.path") { return (.Some(v.string()?), false) }
+    if std.bytes.eq(v.section(), "includeif") && std.bytes.eq(v.key(), "path") {
+        if v.sub() is .Some(q) { if x.holds(q, file)? { return (.Some(v.string()?), true) } }
+    }
+    (.None, false)
+}
 /// Adds the variables of one place, and those of the files it includes right after the variable that includes them.
 priv fn Reader.feed(mut x: Reader, mut c: Config, move vars: Vec<Var>, move o: Origin, depth: u64) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let n = c.origins.len().to_u32()
@@ -191,12 +210,7 @@ priv fn Reader.feed(mut x: Reader, mut c: Config, move vars: Vec<Var>, move o: O
         if x.forbid && std.bytes.eq(v.section(), "remote") && v.sub().is_some() && std.bytes.eq(v.key(), "url") {
             fail bgit.fault("remote URLs cannot be configured in file directly or indirectly included by includeIf.hasconfig:remote.*.url")
         }
-        let target: Option<Vec<u8>> = .None
-        let conditional = false
-        if std.bytes.eq(v.name, "include.path") { target = .Some(v.string()?) }
-        else if std.bytes.eq(v.section(), "includeif") && std.bytes.eq(v.key(), "path") {
-            if v.sub() is .Some(q) { if x.holds(q, file)? { target = .Some(v.string()?); conditional = true } }
-        }
+        let (target, conditional) = if x.follow { x.named(v, file)? } else { (Option<Vec<u8>>.None, false) }
         c.vars.push(move v)
         let .Some(t) = target else { continue }
         let p = expand(t, c.home, false)?

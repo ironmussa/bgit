@@ -7,6 +7,8 @@ values that an expression matched; matching them is for the caller (`config` in 
 `--rename-section` goes by the headers that the parser finds: a line of a continued value that looks like a header stays, where git changes it.
 `edit.blood` is written from git-config(1) and compared with the program on random files.
 
+`Config.of_text` reads a text with its includes, `of_repo` and `of_user` can leave them out.
+
 A relative `includeIf "gitdir:./"` that comes from the environment does not hold; git also prints an error there, and goes on too.
 
 The cases in `values_tests.blood`, `include_tests.blood` and `pretty/color_tests.blood` follow gitoxide 0.62 (MIT or Apache-2.0): the inputs of
