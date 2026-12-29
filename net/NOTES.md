@@ -32,6 +32,8 @@ The file `shallow` has the commits whose parents are left out. `Local.shallow` i
 After a deepening all local refs and all new ones are walked again up to the new border; the older history counts as complete only without `depth`.
 - From a server that is shallow itself, a fetch leaves out refs whose history comes to its border (`RejectedShallow`, which is no failure, as in git), or takes the border over
   with `update_shallow`. A clone always takes it over. Tags that only follow are left out too, where git was seen to take one.
+- The border has every commit that the server names, also one that did not come because it lies behind another end (`--shallow-since` with dates that go back). git dies when such a
+  commit is no end any more ("error in object: unshallow"); bgit goes on.
 - `push` tells its border; the server decides (`receive.shallowUpdate`).
 - As in git, a new depth is only asked for refs that moved on the server, or for all if none did.
 - `clone --depth` of a plain path warns and copies all, as git; but through the protocol, so only tags of the cloned branch come along.
@@ -43,7 +45,7 @@ bundle talks like a server of version 0 (`open_bundle` in wire.blood). Bundles a
 A pack with deltas on objects that are not in it is completed by `thin`, which holds it in memory; servers are never asked for one.
 - `create` understands refs, ranges, `^`, `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--stdin`, a number of commits and `--since`.
 - An annotated tag that is left out by itself (`^tag`) or below another tag is no end of a bundle, without a word; one whose commit alone is left out still is. Only a commit that the limits
-  leave out gets the warning, by the name as it was given; with any `^end` also those that `--since` leaves out get none. As git.
+  leave out gets the warning, by the name as it was given; with any `^end` also those that `--since` leaves out get none, nor does a prerequisite. As git.
 - Where a bundle has several prerequisites their lines can be in another order than git's.
 - Reading a bundle from the standard input is unsupported.
 
