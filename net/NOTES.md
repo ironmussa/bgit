@@ -42,6 +42,8 @@ After a deepening all local refs and all new ones are walked again up to the new
 bundle talks like a server of version 0 (`open_bundle` in wire.blood). Bundles are read by mapping the file, and version 3 only without a filter.
 A pack with deltas on objects that are not in it is completed by `thin`, which holds it in memory; servers are never asked for one.
 - `create` understands refs, ranges, `^`, `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--stdin`, a number of commits and `--since`.
+- An annotated tag that is left out by itself (`^tag`) or below another tag is no end of a bundle, without a word; one whose commit alone is left out still is. Only a commit that the limits
+  leave out gets the warning, by the name as it was given; with any `^end` also those that `--since` leaves out get none. As git.
 - Where a bundle has several prerequisites their lines can be in another order than git's.
 - Reading a bundle from the standard input is unsupported.
 
