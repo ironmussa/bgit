@@ -22,13 +22,14 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
 - `add`: no `--ignore-errors`. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
 - `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input.
-- `rev-parse`: no `--parseopt`, `--disambiguate`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
-- `grep`: no `-P`, `-p`, `-W`, `-O`, `--no-index`, `--recurse-submodules`, colours. One thread. `checkout-index`: no `--stage=all`, no absolute `--prefix`. `patch-id`: no binary files.
+- `rev-parse`: no `--parseopt`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
+- `grep`: no `-P`, `-p`, `-W`, `-O`, `--no-index`, `--recurse-submodules`, colours. One thread. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files.
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
 - `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--edit-description`, `--recurse-submodules`.
 - `config` (settings.blood, reading.blood): complete but for includes in a blob or in standard input, which are refused where git reads up to them; `--edit --global` leaves the name and the address in a new file empty.
-- `describe` (describe.blood): no `--debug`. `pack-refs` needs `--all`. `reflog`: show and exists. `verify-pack`: no `-v`.
-- `index-pack`: no `--stdin`. `read-tree`: one tree.
+- `describe` (describe.blood): no `--debug`. `pack-refs` needs `--all`. `reflog`: show and exists.
+- `index-pack`: no `--stdin`. `read-tree`: no `-m` with three trees, no `--reset` with two, no `--index-output`; trees over each other are refused where one has a file and the other a folder. With `-m`, a file with old stat data and the content of the index counts as unchanged (git refuses it until `update-index --refresh`).
+- `replace` is not there on purpose: all that reads objects refuses a repository with `refs/replace`, so what it writes could not be used. It needs a swap of ids in `core/`. Before the command: no `--namespace`, no `--attr-source`; the `--*-pathspecs` work in all commands but `bisect`.
 
 ## Differences
 - `remote remove` also takes `branch.<name>.merge` away if it has several values; git warns and leaves them. `remote rename` and `remove` write the configuration once, after the refs.
@@ -48,7 +49,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - remote: complete but for remotes in `.git/remotes` and `.git/branches`, and patterns that start with `!`. A rename sets the new names first and then deletes the old ones, where git goes the other
   way. `remote show` refuses push refspecs that fit nothing.
 - pull: fetch, then our own merge or rebase.
-- Tests: `bin/suite options` (describe, config and other options of the commands of every day), `mv` (mv, add, rm, sparse, submodules), `where` (GIT_DIR and the like, rev-parse), `small` (the small commands, grep, diff-tree), `lists` (for-each-ref, lists of branch and tag, verify-tag --format), `remote` (remote, fetch, pull, push with hook and submodules), `blame-cli` (blame, annotate).
+- Tests: `bin/suite options` (describe, config, read-tree, the options before the command and others of the commands of every day), `mv` (mv, add, rm, sparse, submodules), `where` (GIT_DIR and the like, rev-parse), `small` (the small commands, grep, diff-tree), `lists` (for-each-ref, lists of branch and tag, verify-tag --format), `remote` (remote, fetch, pull, push with hook and submodules), `blame-cli` (blame, annotate).
 
 
 ## Choosing by hand

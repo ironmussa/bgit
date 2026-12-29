@@ -74,14 +74,26 @@ priv fn check_object(kind: u8, d: [u8]) fails { bgit.Fault } {
 
 /// mktree [-z] [--missing]
 fn mktree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "-z --missing")?
+    let o = Opts.parse(c.args, "-z --missing --batch")?
     o.count(0, 0)?
     let p = Place.open(c)?
     p.writable()?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = p.store(mut f)?
-    c.id_line(s.write(f, bgit.TREE, bgit.write.mktree(stdin()?, mut s, f, c.args)?)?)
+    let d = stdin()?
+    let flags = [x.clone() for x in c.args if !x.eq(b"--batch")]
+    if !o.has("--batch") { c.id_line(s.write(f, bgit.TREE, bgit.write.mktree(d, mut s, f, flags)?)?); return 0 }
+    // An empty line ends a tree.
+    let stop: u8 = if o.has("-z") { 0 } else { '\n' }
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), stop)
+        if e == at { c.id_line(s.write(f, bgit.TREE, bgit.write.mktree(d[from..at], mut s, f, flags)?)?); from = e + 1 }
+        at = e + 1
+    }
+    if from < d.len() { c.id_line(s.write(f, bgit.TREE, bgit.write.mktree(d[from..d.len()], mut s, f, flags)?)?) }
     0
 }
 
@@ -198,20 +210,40 @@ priv fn write_whole(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault }
     if code != 0 { std.os.unlink_bytes_quiet(tmp); fail bgit.fault("cannot write ${t(p)}: errno $code") }
 }
 
-/// verify-pack INDEX...
+/// verify-pack [-v | -s] INDEX...
 fn verify_pack(mut c: Cx) -> u8 needs { std.os.Libc, std.tasks.Tasks } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "")?
+    let o = Opts.parse(c.args, "-v|--verbose -s|--stat-only")?
     o.count(1, std.u64.MAX)?
     let bad: u8 = 0
     for w in o.words {
         let stem = c.path(w)
         if std.bytes.ends_with(stem, ".idx") { stem.truncate(stem.len() - 4) } else if std.bytes.ends_with(stem, ".pack") { stem.truncate(stem.len() - 5) }
-        let why = verify_one(stem)
-        if why is .Some(x) { c.err.push_str("error: ${t(stem)}.pack: $x\n"); bad = 1 }
+        let list: Option<bool> = if o.has("-s") { .Some(false) } else if o.has("-v") { .Some(true) } else { .None }
+        let (a, b) = (stem.clone(), stem.clone())
+        a.push_bytes(b".idx")
+        b.push_bytes(b".pack")
+        let there = bgit.exists(a) && bgit.exists(b)
+        let why: Option<str> = if there { verify_one(stem, list, mut c.out) } else { .Some("") }
+        if why is .Some(x) { if there { c.err.push_str("error: ${t(stem)}.pack: $x\n") } else { c.err.push_str("fatal: Cannot open existing pack file '${t(a)}'\n") }; bad = 1 }
+        if o.has("-v") && !o.has("-s") || o.has("-s") && why.is_some() { c.line("${t(stem)}.pack: ${if why.is_some() { "bad" } else { "ok" }}") }
     }
     bad
 }
-priv fn verify_one(stem: [u8]) -> Option<str> needs { std.os.Libc, std.tasks.Tasks } {
+/// The objects of a pack in their order, if they are wanted, and how long the chains of deltas are.
+priv fn packed_list(mut out: std.bytes.Bytes, l: Vec<bgit.verify.Packed>, objects: bool) {
+    let chains: Vec<u64> = [0]
+    for x in l {
+        while chains.len() <= x.depth { chains.push(0) }
+        chains[x.depth] += 1
+        if !objects { continue }
+        let kind = bgit.text(bgit.kind_name(x.kind))
+        while kind.len() < 6 { kind.push(" ") }
+        out.push_str("${bgit.hex(x.id)} $kind ${x.size} ${x.used} ${x.at}${if x.depth > 0 { " ${x.depth} ${bgit.hex(x.base)}" } else { "" }}\n")
+    }
+    if chains[0] > 0 { out.push_str("non delta: ${chains[0]} object${if chains[0] > 1 { "s" } else { "" }}\n") }
+    for i in 1..chains.len() { if chains[i] > 0 { out.push_str("chain length = $i: ${chains[i]} object${if chains[i] > 1 { "s" } else { "" }}\n") } }
+}
+priv fn verify_one(stem: [u8], list: Option<bool>, mut out: std.bytes.Bytes) -> Option<str> needs { std.os.Libc, std.tasks.Tasks } {
     let a = stem.to_vec()
     a.push_bytes(b".idx")
     let b = stem.to_vec()
@@ -222,5 +254,5 @@ priv fn verify_one(stem: [u8]) -> Option<str> needs { std.os.Libc, std.tasks.Tas
     let pm: Result<std.ReadMap, i32> = try { .Ok(std.os.mmap_ro_bytes(b)?) } catch { e => .Err(e.code) }
     let pack = match move pm { .Ok(m) => m, .Err(code) => return .Some("cannot open the pack: errno $code") }
     defer { std.ReadMap.close(move pack) catch { _ => {} } }
-    try { bgit.verify.verify_pack(pack.view_of(), idx.view_of(), std.num.min<u64>(std.os.cpu_count(), 2))?; Option.None } catch { e => Option.Some("$e") }
+    try { bgit.verify.verify_pack(pack.view_of(), idx.view_of(), std.num.min<u64>(std.os.cpu_count(), 2))?; if list is .Some(x) { packed_list(mut out, bgit.verify.listing(pack.view_of(), idx.view_of())?, x) }; Option.None } catch { e => Option.Some("$e") }
 }
