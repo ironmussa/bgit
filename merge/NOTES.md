@@ -78,7 +78,7 @@ post-merge, pre-commit, post-commit, post-rewrite, pre-rebase, post-checkout and
 
 ## Not supported, with an error that starts with "unsupported:"
 Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`;
-rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fixup -C` in todo lists,
+rebase: apply backend with `--ignore-whitespace`, `--whitespace`, `-C`; `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
 `-e` in cherry-pick and revert with `commit.cleanup` set to whitespace, verbatim or scissors (tests of `--cleanup`: `bin/suite merge cleanup`);
 bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
