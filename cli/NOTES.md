@@ -1,7 +1,7 @@
 # bgit.cli
 
 The program `bin/bgit`. `opts` parses command lines, `place` finds the repository, its settings, paths and identities, `main` chooses the command;
-`work` (worktree and index), `files` (ls-files, check-ignore, check-attr, clean), `objects` (objects and packs), `names` (refs, reflogs), `settings` (config), `stage` (add, rm), `mv`, `revparse`, `grep`, `difftree` (diff-tree, whatchanged), `index_tools` (checkout-index, merge-index, merge-one-file), `trailers`, `blame` (blame, annotate), `patch` (hunks for `-p`, `add -e`), `menu` (`add -i`), `small` (version, var, stripspace, column,
+`work` (worktree and index), `files` (ls-files, check-ignore, check-attr, clean), `objects` (objects and packs), `names` (refs, reflogs), `settings` (config), `stage` (add, rm), `mv`, `revparse`, `parseopt` (`rev-parse --parseopt`), `grep`, `difftree` (diff-tree, whatchanged), `index_tools` (checkout-index, merge-index, merge-one-file), `trailers`, `blame` (blame, annotate), `patch` (hunks for `-p`, `add -e`), `menu` (`add -i`), `small` (version, var, stripspace, column,
 name-rev, patch-id, hook, show-index, get-tar-commit-id, for-each-repo, maintenance), `history` (rev-list, merge-base, describe, diff), `log`, `shortlog`, `cat` (ls-tree, cat-file), `people` (check-mailmap), `sign` (verify-commit, verify-tag), `net` (clone, fetch, ls-remote).
 Output and exit codes are git's: 128 for errors, 129 for wrong usage, 1 where git says 1. Texts of errors on stderr are not git's.
 What an option, a setting or a hook would change and this can't do ends with "unsupported:" and changes nothing. `-c` reaches every package through
@@ -21,8 +21,8 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   settings `diff.*` that would change the output and are not known are refused.
 - `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
 - `add`: no `--ignore-errors`. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
-- `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input.
-- `rev-parse`: no `--parseopt`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
+- `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input. The sides of a conflict (`-0` to `-3`, `--base`, `--ours`, `--theirs`, `-c`, `--cc`, `diff --merge-base`) are in changes.blood; the test is `bin/suite diff sides`.
+- `rev-parse`: complete. A table for `--parseopt` (parseopt.blood) that uses a letter twice, or a `_` in the name of an argument, is refused; git aborts there. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
 - `grep`: no `-P` (nor `grep.patternType=perl`), and `--recurse-submodules` only where there are no submodules. Not `-O` with `-q`. Faults of expressions have not git's words. Its display is in hits.blood. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files without an `index` line.
 - `credential`: nothing is asked on the terminal; without a helper and an askpass program it fails. `credential-cache`: a process of bgit and one of git serve each other's programs; that of bgit has no `--debug`, and ends as soon as it holds nothing.
 - `fast-export`: refused are `--anonymize`, `--boundary`, `--children`, `--cherry-mark`, `--no-walk`, `--merge`, `--reflog` and encodings that `log` does not know (git leaves such text as it is). The files of `--export-marks` are sorted by number; those of git have the order of its table. No warning for a name that is both branch and tag. The test is `bin/suite history fast-export`.

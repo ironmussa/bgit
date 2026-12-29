@@ -18,3 +18,4 @@ written from git-status(1), gitrevisions(7) and comparisons with the program on 
 - Untracked cache and fsmonitor are not used. `status.submoduleSummary` is refused.
 - Hooks and editors see `next-index-PID.lock` as GIT_INDEX_FILE in `commit -a` and `-i`, where git names `index.lock`. The content is the same.
 - `commit`: `-p`, `--interactive`, `--trailer`, `--pathspec-from-file`, `-S` and `notes.rewriteRef` are "unsupported:".
+- `status --column` on a window that is narrower than the indent with its colour writes one name in each line; git takes the width for endless, or dies ("size_t overflow").
