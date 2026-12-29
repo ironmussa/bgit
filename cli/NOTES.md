@@ -13,7 +13,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `status`: needs `--porcelain` or `--short`; refuses when an added and a deleted file could be a rename (`--no-renames` works), and paths.
 - `log`, `show`, `shortlog`: what is refused is in history/NOTES.md. `rev-list` with paths, dates, people or words has no `--objects`.
 - `cat-file`: no `--textconv`, `--follow-symlinks`, `%(objectsize:disk)`, `%(deltabase)`. `ls-tree`, `check-mailmap`: complete.
-- `ls-files`: no `--debug`, `--with-tree`, `--resolve-undo`, `--recurse-submodules`, `-f`. `clean`: no `-i`. `check-ignore`, `check-attr`: complete.
+- `ls-files`: no `--recurse-submodules`; `--with-tree` is refused where a file of one is a folder of the other. `clean`: no `-i`. `check-ignore`, `check-attr`: complete.
   `clean` tells the files of a folder that stays in sorted order; git in the order of the file system.
 - `hash-object`: no `--literally`. Filters run and line ends are converted as in `add`.
 - `blame`, `annotate` (blame.blood): lines and output of git; see blame/NOTES.md. For `-M`, `-C` and `--ignore-rev` the choice among several origins is our own. Refused: `--score-debug`, `-M` and `-C` with something that is not a number, encodings other than UTF-8, and options of rev-list but for `--since` and `--first-parent`.
@@ -28,6 +28,8 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--edit-description`, `--recurse-submodules`.
 - `config` (settings.blood, reading.blood): complete but for includes in a blob or in standard input, which are refused where git reads up to them; `--edit --global` leaves the name and the address in a new file empty.
 - `describe` (describe.blood): no `--debug`. `pack-refs` needs `--all`. `reflog`: show and exists.
+- `log -g` and `reflog show` (reflogs.blood) take several refs, `--all`, paths and dates. Not with `--boundary`, `--left-only`, `--right-only`, `--ancestry-path`, `--simplify-by-decoration`, `--no-walk`, `--source`; `--grep-reflog` not with `--all-match` or `--invert-grep`. No `show -g`, no `rev-list -g`.
+- `ref@{yesterday}` (`Cx.date_words`): before a command of the list `DATED` begins, dates in its words become dates that need no clock. `Cx.as_typed` gives back what the user wrote, for messages and reflogs. A new command that takes revisions has to go on the list; a new option with a text into `takes_text`, or its text would be changed.
 - `index-pack`: no `--stdin`. `read-tree`: no `-m` with three trees, no `--reset` with two, no `--index-output`; trees over each other are refused where one has a file and the other a folder. With `-m`, a file with old stat data and the content of the index counts as unchanged (git refuses it until `update-index --refresh`).
 - `replace` is not there on purpose: all that reads objects refuses a repository with `refs/replace`, so what it writes could not be used. It needs a swap of ids in `core/`. Before the command: no `--namespace`, no `--attr-source`; the `--*-pathspecs` work in all commands but `bisect`.
 
@@ -55,7 +57,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 ## Choosing by hand
 `patch.blood` makes the patch, prints, reads answers and applies; what an answer does is decided in bgit.choose. `Way` says what is compared and where the parts go, `Held` whether the index is that of the repository or one in memory
 (`commit` and `stash`, so that nothing has changed if they stop). `Answers` is the one reader of standard input. Written from git-add(1) and from what git 2.43 prints, writes for the editor and hands to `git apply` (seen with a program in the place of `git` in GIT_EXEC_PATH).
-- Refused: `interactive.singleKey`, `--pathspec-from-file`, parts of a submodule for the worktree (for the index they work), `add -e` with a revision, `diff.external` and drivers with a command in the `diff` of the menu.
+- Refused: `interactive.singleKey`, parts of a submodule for the worktree (for the index they work), `add -e` with a revision, `diff.external` and drivers with a command in the `diff` of the menu.
 - `e` at a change of mode is refused with a message; git 2.43 breaks there if it has offered `e` before. Where an edit leaves only the line with `@@`, git ends with a BUG or asks again; bgit asks again.
 - With answers after which git 2.43 asks the same thing for ever (split and decided parts, then the end of the input), bgit ends.
 - The editor for a hunk does not get GIT_INDEX_FILE, as the index of `commit -p` and `stash -p` is in memory.

@@ -1,0 +1,88 @@
+/// `checkout -m`: takes the changes of the files along to another commit, and makes conflicts of the index anew.
+namespace bgit.merge
+
+/// The style that `--conflict` names, or the one of the configuration.
+pub fn style_named(name: Option<Vec<u8>>, c: bgit.config.Config) -> Style fails { bgit.Fault } {
+    let usual = style_of(c)?
+    let .Some(v) = name else { return usual }
+    known_style(v)?
+}
+
+/// Goes from the tree `old`, that of HEAD, to `new`, and merges what the files have changed into it; where that fails the index gets a conflict,
+/// else it is `new`. `labels` are those of the new side, the old one and the files. The result is what to tell if nothing was done.
+pub fn Work.carry(mut k: Work, old: [u8; 20], new: [u8; 20], labels: [Vec<u8>; 3], style: Style) -> Option<str> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    k.m.o.style = style
+    k.m.o.older = true
+    k.look_again()
+    let e = bgit.write.Edit.open(k.t.repo.git_dir, k.t.w.set.index_version)?
+    let v = bgit.attr.Converter.new(k.t.w.set.convert.clone())
+    let r = try k.carry_in(mut e.ix, mut v, old, new, labels)
+    k.t.w.notes.append_move(std.mem.take(mut v.notes))
+    bgit.attr.Converter.close(move v)
+    for x in std.mem.take(mut k.m.said) { k.put(x.0, x.1.clone()) }
+    for n in std.mem.take(mut k.t.w.notes) { k.err("$n\n") }
+    match r {
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
+        .Ok(.Some(x)) => { bgit.write.Edit.abort(move e); return .Some(x.clone()) },
+        .Ok(.None) => bgit.write.Edit.save(move e, .Some(k.t.w.clone()), k.t.w.set.skip_hash, mut k.w.s, k.w.f)?,
+    }
+    .None
+}
+priv fn Work.carry_in(mut k: Work, mut ix: bgit.write.Index, mut v: bgit.attr.Converter, old: [u8; 20], new: [u8; 20], labels: [Vec<u8>; 3]) -> Option<str> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let dirty = k.staged(ix, old)?
+    for e in ix.entries { if e.ita { dirty.push(ix.path(e).to_vec()) } }
+    if dirty.len() > 0 {
+        dirty.sort_by({ a, b => std.bytes.cmp(a, b) })
+        let list: Vec<u8> = []
+        for p in dirty { if list.len() > 0 { list.push(' ') }; list.push_bytes(p) }
+        fail bgit.fault("cannot continue with staged changes in the following files:\n${bgit.text(list)}")
+    }
+    // The files as a tree, which then is merged with the new one.
+    bgit.write.add_tracked(mut k.t.w, mut ix, mut k.w.s, k.w.f, mut v, [])?
+    let mine = bgit.write.write_tree(mut ix, mut k.w.s, k.w.f)?
+    let r = k.m.merge_trees(mut k.g, k.f, mut k.w, old, new, mine, labels)?
+    if k.land_in(mut ix, r, mine, mut v)? is .Some(x) { return .Some(match x { .Loss(why) => "error: ${why.first()}\n", .Unmerged(_) => "error: you need to resolve your current index first\n" }) }
+    // What was merged stays in the files only.
+    let y = if new == bgit.write.EMPTY_TREE { bgit.write.Index.new(2) } else { bgit.write.read_tree(mut k.w.s, k.w.f, new, 2)? }
+    for p in [ix.path(e).to_vec() for e in ix.entries if e.stage == 0] { if !y.find(p, 0).1 { let _ = ix.remove(p) } }
+    for e in y.entries { let p = y.path(e).to_vec(); if ix.any_stage(p).is_none() || ix.find(p, 0).1 { bgit.worktree.take_entry(mut ix, p, e)? } }
+    ix.changed = true
+    .None
+}
+
+/// The files for the conflicts of `ix` in the paths of `only`, merged anew from the three versions; those without two sides are left out.
+pub fn Merger.remake(mut m: Merger, mut g: bgit.rev.Store, mut s: bgit.write.Store, f: bgit.Files, ix: bgit.write.Index, only: bgit.attr.Specs) -> Map<Vec<u8>, (u32, [u8; 20])> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Map<Vec<u8>, (u32, [u8; 20])> = Map.new()
+    let todo: Vec<(Vec<u8>, [Ver; 3])> = []
+    let lacking = false
+    let i: u64 = 0
+    while i < ix.entries.len() {
+        let p = ix.path(ix.entries[i]).to_vec()
+        let v: [Ver; 3] = [NOTHING; 3]
+        let open = false
+        while ix.at_path(i, p) { let e = ix.entries[i]; if e.stage > 0 { open = true; v[e.stage.to_u64() - 1] = Ver { mode: e.mode, id: e.id } }; i += 1 }
+        if !open || !only.takes(p, false) { continue }
+        if v[1].mode == 0 || v[2].mode == 0 { lacking = true } else { todo.push((p, v)) }
+    }
+    for x in todo {
+        let (p, v) = x.clone()
+        // Nothing will be written then.
+        if lacking { let _ = out.insert(p, (v[1].mode, v[1].id)); continue }
+        for y in v { if y.mode != 0 && !regular(y.mode) { fail bgit.fault("unsupported: to merge '${bgit.text(p)}' anew, which is no file") } }
+        let d = m.remade(mut g, f, p, v)?
+        let _ = out.insert(p, (v[1].mode, s.write(f, bgit.BLOB, d)?))
+    }
+    out
+}
+priv fn Merger.remade(mut m: Merger, mut g: bgit.rev.Store, f: bgit.Files, path: [u8], v: [Ver; 3]) -> Vec<u8> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let (how, size) = m.o.rules.of(mut g, f, path, false)?
+    let d: [Vec<u8>; 3] = [blob(mut g, f, v[0])?, blob(mut g, f, v[1])?, blob(mut g, f, v[2])?]
+    if how is .Own(i) { let line = m.o.rules.line(i)?; return m.run_driver(line, path, d, size)?.0 }
+    if how == .Binary || bgit.diff.is_binary(d[0]) || bgit.diff.is_binary(d[1]) || bgit.diff.is_binary(d[2]) {
+        m.said.push((true, say("warning: Cannot merge binary files: ").b(path).t(" (ours vs. theirs)\n").v.clone()))
+        return d[1].clone()
+    }
+    let out: Vec<u8> = []
+    let _ = m.file.merge(d[0], d[1], d[2], FileOptions { style: m.o.style, favor: if how == .Union { Favor.Union } else { m.o.favor }, level: 2, marker: size, names: [b"ours".to_vec(), b"base".to_vec(), b"theirs".to_vec()] }, mut out)?
+    out
+}

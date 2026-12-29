@@ -30,8 +30,8 @@ These results of git look like defects but are kept, as trees and exit codes hav
 - A file of our side that took the place of a folder and then follows another folder becomes an entry without mode and id (`GHOST`). If something of another type is there, the index has such an entry for the base too. Commands refuse to go on with it before they change files.
 - If one side renames a file to a path that both sides have with the same content, the version of our side there is taken without looking at the other one (`settled`). The same holds when that path is one of the two targets of a rename/rename conflict: it stays in conflict, but the two versions are not merged and nothing is said about them.
 
-## Merges of `am -3` (older)
-`TreeOptions.older` takes another way from step 3 on (`settle_older`), as git 2.43 does in `am -3` only: all renames of both sides count, no file follows a folder, and one pass over the paths from the last to the first decides,
+## Merges of `am -3` and `checkout -m` (older)
+`TreeOptions.older` takes another way from step 3 on (`settle_older`), as git 2.43 does in `am -3` and in `checkout -m` (carry.blood) only: all renames of both sides count, no file follows a folder, and one pass over the paths from the last to the first decides,
 where a file is decided at its new path. It was found by running `git am -3`. What differs from `merge`:
 - The messages come in the order of that pass and in other words; those about binary files go to the error output (`Merged.warned`).
 - rename/delete is one conflict with only the renamed version in the index; rename/rename to two paths keeps the version of each side in the index and the merged one in the files.
@@ -80,7 +80,7 @@ post-merge, pre-commit, post-commit, post-rewrite, pre-rebase, post-checkout and
 Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`; `revert --reference`;
 rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
-`stash --pathspec-from-file`; bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
+bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
 
 ## Differences from git
 - Contradicting renames on which git 2.43 dies of a failed assertion are refused ("the renames around ..."). Not all are: where one side moves a folder to where the other side had moved another one, git now and then

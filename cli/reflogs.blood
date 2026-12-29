@@ -1,0 +1,186 @@
+/// `log -g` and `reflog`: the steps of the reflogs instead of history.
+namespace bgit.cli
+
+/// The commands in whose words `ref@{yesterday}` is a revision.
+const DATED: str = "log show diff diff-tree diff-index rev-parse rev-list branch checkout switch reset restore merge merge-base merge-tree cherry-pick revert rebase tag worktree shortlog describe blame annotate reflog format-patch cherry range-diff cat-file ls-tree read-tree archive bisect notes update-ref stash commit-tree commit"
+
+/// The steps of one ref that are still to be shown: `next` is one more than the place of the newest of them. `shown` is how the ref is called,
+/// `dated` whether its steps are told by their dates.
+priv struct Course { shown: Vec<u8>, short: Vec<u8>, moves: Vec<bgit.refs.Entry>, next: u64, dated: bool }
+
+priv fn moves_of(r: bgit.refs.Refs, name: [u8]) -> Vec<bgit.refs.Entry> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<bgit.refs.Entry> = []
+    if !bgit.refs.valid_name(name, true, false) { return v }
+    let .Some(l) = r.reflog(name)? else { return v }
+    let at: u64 = 0
+    while l.next(mut at) is .Some(e) { v.push(e.clone()) }
+    v
+}
+/// The name before `@{...}`, where that may be left out or say `@` or `@{-1}`; and what stands in the braces.
+priv fn parted_step(s: bgit.rev.Store, mut r: bgit.refs.Refs, w: [u8]) -> (Vec<u8>, Option<Vec<u8>>) needs { std.os.Libc } fails { bgit.Fault } {
+    if w.eq(b"@") { return (b"HEAD".to_vec(), .None) }
+    let k = std.bytes.find(w, 0, w.len(), b"@{")
+    if k == w.len() { return (w.to_vec(), .None) }
+    let e = std.bytes.find_byte(w, k, w.len(), '}')
+    let inner = w[k + 2..e].to_vec()
+    if k > 0 { return (w[0..k].to_vec(), .Some(inner)) }
+    if inner.len() > 0 && inner[0] == '-' {
+        return (match s.name_of_ref(w)? { .Some(x) => bgit.worktree.short_branch(x), .None => w.to_vec() }, .None)
+    }
+    (r.resolve(b"HEAD")?.name, .Some(inner))
+}
+/// The steps that `w` names, `None` if it is no ref with a reflog: `main`, `main@{2}` for that step and older ones, `main@{yesterday}`.
+priv fn course(p: Place, s: bgit.rev.Store, w: [u8], dated: bool) -> Option<Course> needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let r = p.refs()?
+    let (name, step) = parted_step(s, mut r, w)?
+    let moves: Vec<bgit.refs.Entry> = []
+    for rule in ["", "refs/", "refs/heads/", "refs/tags/", "refs/remotes/"] {
+        let q = std.bytes.of_str(rule)
+        q.push_bytes(name)
+        moves = moves_of(r, q)?
+        if moves.len() == 0 { continue }
+        // The last two are found another way in git, and then called by their whole names.
+        if rule == "refs/tags/" || rule == "refs/remotes/" { name = q }
+        break
+    }
+    if moves.len() == 0 { return .None }
+    let short = if bgit.starts(name, 0, b"refs/") { short_ref(s, name)? } else { name.clone() }
+    let x = Course { shown: name, short, next: moves.len(), moves, dated }
+    let .Some(d) = step else { return .Some(x) }
+    if bgit.write.decimal(d) is .Some(n) { x.dated = false; x.next = if n >= x.next { 0 } else { x.next - n }; return .Some(x) }
+    if d.len() > 0 && (d[0] == 'u' || d[0] == 'p') { fail unsupported("log -g ${t(w)}") }
+    let now = bgit.pretty.now()
+    let until = bgit.pretty.approxidate(d, now) ?? now
+    x.dated = true
+    while x.next > 0 && x.moves[x.next - 1].time > until { x.next -= 1 }
+    .Some(x)
+}
+/// All steps to show, each as its course and its place there. Of several refs the one whose next step is the newest goes first.
+priv fn steps_of(courses: [Course], h: bgit.history.Options) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let next = [x.next for x in courses]
+    loop {
+        let best: Option<u64> = .None
+        for i in 0..next.len() {
+            if next[i] == 0 { continue }
+            if best is .Some(b) { if courses[b].moves[next[b] - 1].time >= courses[i].moves[next[i] - 1].time { continue } }
+            best = .Some(i)
+        }
+        let .Some(i) = best else { break }
+        next[i] -= 1
+        let e = courses[i].moves[next[i]]
+        if (h.since is .Some(a) && e.time < a) || (h.from is .Some(a) && e.time < a) || (h.until is .Some(z) && e.time > z) { continue }
+        if h.steps is .Some(m) { if !m.says(e.message) { continue } }
+        out.push((i, next[i]))
+    }
+    out
+}
+/// log -g [REF | REF@{N} | REF@{DATE}]...
+fn walk_reflog(mut c: Cx, p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, b: Begin, move h: bgit.history.Options, move r: bgit.history.Printer) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let i: u64 = 0
+    for x in b.tips { if x.exclude { let w = b.names[i].1.clone(); fail bgit.fault("cannot walk reflogs for ${t(w)}") }; i += 1 }
+    if h.reverse { fail bgit.fault("options '--reverse' and '--walk-reflogs' cannot be used together") }
+    if h.order != .Default || ["--children", "--cherry-pick", "--cherry-mark", "--cherry", "--simplify-merges"].any({ n => o.has(n) }) { fail bgit.fault("cannot combine --walk-reflogs with history-limiting options") }
+    for n in ["--boundary", "--left-only", "--right-only", "--ancestry-path", "--simplify-by-decoration", "--no-walk", "--source"] { if o.has(n) { fail unsupported("$n with --walk-reflogs") } }
+    let courses: Vec<Course> = []
+    let dated = o.has("--date") || o.has("--relative-date")
+    for x in b.names { if course(p, s, x.1, dated)? is .Some(y) { courses.push(y.clone()) } }
+    r.changes = changes(c, p, o, mut s, f, b, false, mut h)?
+    if r.changes is .Some(x) { if x.choosy() { r.always = false } }
+    let list: Vec<u32> = []
+    let which: Vec<(u64, u64)> = []
+    for x in steps_of(courses, h) {
+        let id = courses[x.0].moves[x.1].new
+        if s.odb.find(f, id, 0).is_none() { continue }
+        if s.kind(f, id)? != bgit.COMMIT { continue }
+        list.push(s.commit(f, id)?)
+        which.push(x)
+    }
+    h.since = .None
+    h.from = .None
+    h.until = .None
+    let walk = bgit.history.History.just(s, list, move h)?
+    while walk.next(mut s, f)? is .Some(n) {
+        let (i, k) = which[walk.place()]
+        let e = courses[i].moves[k]
+        let at: str = if courses[i].dated { let d: Vec<u8> = []; bgit.pretty.show_date(mut d, e.time.to_u64(), e.zone, r.look.date, r.look.now)?; t(d) } else { "${courses[i].moves.len() - 1 - k}" }
+        let long = courses[i].shown.clone()
+        long.push_bytes(std.bytes.of_str("@{$at}"))
+        let short = courses[i].short.clone()
+        short.push_bytes(std.bytes.of_str("@{$at}"))
+        let step = bgit.pretty.Step { long, short, message: e.message.clone(), who: e.who.clone() }
+        let done = try r.commit(mut c.out, mut s, f, mut walk, n, .Some(bgit.history.Reached { step, person: e.who.clone() }))
+        c.heard(mut r)
+        if !done? { walk.give_back() }
+        if c.out.len() > 1048576 { flush(mut c)? }
+    }
+    r.code()
+}
+
+/// Writes the dates in the revisions of a command line in a form that needs neither clock nor time zone: `main@{yesterday}` becomes
+/// `main@{2023-11-14 22:15:00 +0000}`. Only for the commands whose words are revisions; texts, and paths behind `--`, are left alone.
+fn Cx.date_words(mut c: Cx, cmd: str) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    if !DATED.split(" ").any({ x => x == cmd }) || !c.args.any({ x => std.bytes.find(x, 0, x.len(), b"@{") < x.len() }) { return }
+    let place: Option<Place> = .None
+    for i in 0..c.args.len() {
+        if c.args[i].eq(b"--") { break }
+        if i > 0 && takes_text(cmd, c.args[i - 1]) { continue }
+        let at = std.bytes.find(c.args[i], 0, c.args[i].len(), b"@{")
+        if at == c.args[i].len() || c.args[i][0] == '-' { continue }
+        let v: Vec<u8> = []
+        let from: u64 = 0
+        while at < c.args[i].len() {
+            let e = std.bytes.find_byte(c.args[i], at, c.args[i].len(), '}')
+            let d = c.args[i][std.num.min<u64>(at + 2, e)..e].to_vec()
+            v.push_bytes(c.args[i][from..at])
+            if e < c.args[i].len() && date_word(d)? is .Some(secs) {
+                if place.is_none() { place = (try Place.open(c)).ok() }
+                let known = if place is .Some(p) { warn_old(mut c, p, v, secs)? } else { false }
+                // A great number is no date for `log -g`, and all others know what it means.
+                if known && bgit.write.decimal(d).is_none() { v.push_bytes(b"@{"); bgit.pretty.show_date(mut v, secs.to_u64(), 0, bgit.pretty.DateMode { kind: .Iso }, secs)? } else { v.push_bytes(c.args[i][at..e]) }
+            } else { v.push_bytes(c.args[i][at..e]) }
+            from = e
+            at = std.bytes.find(c.args[i], e, c.args[i].len(), b"@{")
+        }
+        v.push_bytes(c.args[i][from..c.args[i].len()])
+        if !v.eq(c.args[i]) { c.typed.push((v.clone(), c.args[i].clone())) }
+        c.args[i] = v
+    }
+}
+/// Whether the word after this one is a text and no revision. `-am` is `-a -m`.
+priv fn takes_text(cmd: str, x: [u8]) -> bool {
+    if cmd == "commit" { return !x.eq(b"-C") && !x.eq(b"-c") }
+    if x.len() < 2 || x[0] != '-' { return false }
+    if x[1] != '-' { let z = x[x.len() - 1]; return z == 'm' || z == 'F' || (x.len() == 2 && b"SGetOXsu".any({ y => y == z })) }
+    ["--message", "--file", "--grep", "--grep-reflog", "--author", "--committer", "--format", "--pretty", "--reason", "--subject-prefix", "--trailer"].any({ n => n == t(x) })
+}
+/// The time that stands in the braces, unless that is a number or a word of its own.
+priv fn date_word(d: [u8]) -> Option<i64> needs { std.sys.Clock, std.sys.Env } fails { bgit.Fault } {
+    let low = bgit.config.lower(d)
+    if d.len() == 0 || d[0] == '-' || low.eq(b"u") || low.eq(b"upstream") || low.eq(b"push") { return .None }
+    if bgit.write.decimal(d) is .Some(n) { if n < 100000000 { return .None } }
+    match bgit.pretty.approxidate(d, bgit.pretty.now()) { .Some(x) => if x >= 0 { .Some(x) } else { .Some(0) }, .None => .None }
+}
+/// Tells if the reflog of the ref at the end of `head` begins later than `secs`. False if there is none.
+priv fn warn_old(mut c: Cx, p: Place, head: [u8], secs: i64) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let k = head.len()
+    while k > 0 && head[k - 1] != '.' && head[k - 1] != '^' { k -= 1 }
+    let name = head[k..head.len()].to_vec()
+    let r = p.refs()?
+    let moves: Vec<bgit.refs.Entry> = []
+    if name.len() == 0 { name = r.resolve(b"HEAD")?.name; moves = moves_of(r, name)?; name = bgit.worktree.short_branch(name) } else {
+        if name.eq(b"@") { name = b"HEAD".to_vec() }
+        for rule in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+            let q = std.bytes.of_str(rule)
+            q.push_bytes(name)
+            moves = moves_of(r, q)?
+            if moves.len() > 0 { break }
+        }
+    }
+    if moves.len() == 0 { return bgit.starts(name, 0, b"@{-") }
+    if moves[0].time <= secs { return true }
+    let v: Vec<u8> = []
+    bgit.pretty.show_date(mut v, moves[0].time.to_u64(), moves[0].zone, bgit.pretty.DateMode { kind: .Rfc }, moves[0].time)?
+    c.err.push_str("warning: log for '${t(name)}' only goes back to ${t(v)}\n")
+    true
+}

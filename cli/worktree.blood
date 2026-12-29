@@ -105,7 +105,7 @@ priv fn stopped(mut c: Cx, x: bgit.worktree.Stopped, cmd: str) -> u8 {
 }
 
 /// What `checkout` and `switch` have in common once the options are read.
-priv struct Move { word: Option<Vec<u8>>, create: Option<Vec<u8>>, reset: bool, orphan: bool, detach: bool, force: bool, quiet: bool, guess: bool, track: Option<bool>, elsewhere: bool, switching: bool, subs: bool }
+priv struct Move { word: Option<Vec<u8>>, create: Option<Vec<u8>>, reset: bool, orphan: bool, detach: bool, force: bool, quiet: bool, guess: bool, track: Option<bool>, elsewhere: bool, switching: bool, subs: bool, style: Option<bgit.merge.Style> }
 
 priv fn go(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     c.say()?
@@ -120,9 +120,14 @@ priv fn go(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move) -> u8 needs { st
     // git has this only for a forced checkout.
     if n == 0 && m.force && b.t.failed > 0 { 1 } else { n }
 }
+/// `switch` does not leave a merge or the like behind.
+priv fn not_busy(at: str) fails { bgit.Fault } {
+    if at.is_empty() { return }
+    let how = match at { "merging" => "merge --quit", "rebasing" => "rebase --quit", "cherry-picking" => "cherry-pick --quit", "reverting" => "revert --quit", "in the middle of an am session" => "am --quit", _ => "" }; fail bgit.fault("cannot switch branch ${if at.starts_with("in ") { at.clone() } else { "while $at" }}${if how.len() > 0 { "\nConsider \"git $how\" or \"git worktree add\"." } else { "" }}")
+}
 priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: Option<[u8; 20]>) -> u8 needs { std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     let _ = b.p.top()?
-    if m.switching && !b.t.busy().is_empty() { let at = b.t.busy(); let how = match at { "merging" => "merge --quit", "rebasing" => "rebase --quit", "cherry-picking" => "cherry-pick --quit", "reverting" => "revert --quit", "in the middle of an am session" => "am --quit", _ => "" }; fail bgit.fault("cannot switch branch ${if at.starts_with("in ") { at.clone() } else { "while $at" }}${if how.len() > 0 { "\nConsider \"git $how\" or \"git worktree add\"." } else { "" }}") }
+    if m.switching { not_busy(b.t.busy())? }
     let head = b.t.head()?
     let word = b.unfold(m.word ?? b"HEAD".to_vec())?
     let create = m.create.clone()
@@ -180,7 +185,7 @@ priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: O
     }
     // Without a place to start from, git does not look at the files.
     new = goal.commit
-    o.only_refs = m.word.is_none() && !m.orphan && goal.commit.is_some() && (if m.switching { create.is_some() || m.detach } else { create.is_some() && !m.reset && !m.force && !m.elsewhere && bgit.exists(bgit.join(b.p.repo.git_dir, "index")) })
+    o.only_refs = m.word.is_none() && m.style.is_none() && !m.orphan && goal.commit.is_some() && (if m.switching { create.is_some() || m.detach } else { create.is_some() && !m.reset && !m.force && !m.elsewhere && bgit.exists(bgit.join(b.p.repo.git_dir, "index")) })
     // Without any commit only HEAD changes.
     if head.id.is_none() && goal.commit.is_none() && create.is_some() && !m.orphan { o.only_refs = true }
     let turns: Vec<Turn> = []
@@ -204,9 +209,10 @@ priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: O
         // Even this ends a merge or the like.
         b.t.clear_state()
     } else {
+        goal.name = c.as_typed(goal.name)
         let r = try b.t.switch(mut b.s, f, goal, o)
         c.tell(mut b.t.w.notes)
-        if r? is .Some(x) { return stopped(mut c, x, "checkout") }
+        if r? is .Some(x) { let code = b.switch_merging(mut c, f, goal, o, m.style, x)?; if code != 0 { return code } }
     }
     subs_after(mut c, b.p.top()?, b.over(), turns, m.force)?
     if m.quiet && track_ref.is_none() { return 0 }
@@ -229,6 +235,7 @@ priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: O
         if (create.is_none() || existed) && !m.orphan { if goal.commit is .Some(id) { c.out.push_str(b.t.tracking(mut b.g, f, short, id)?) } }
     } else if (m.word.is_some() || m.detach) && goal.commit.is_some() {
         let id = goal.commit ?? bgit.refs.ZERO
+        if head.branch.is_some() && !m.detach && (b.p.cfg.bool(b"advice.detachedhead")? ?? true) { c.err.push_str("Note: switching to '${t(goal.name)}'.$DETACHED") }
         c.err.push_str("HEAD is now at ${b.brief(f, id)?}\n")
     }
     0
@@ -276,12 +283,64 @@ priv fn put_back(mut c: Cx, mut b: Bench, r: bgit.worktree.Restored, tell: Optio
 priv fn restored(mut c: Cx, r: bgit.worktree.Restored, tell: Option<str>) -> u8 {
     match r {
         .Bad(lines) => { for l in lines { c.err.push_str("$l\n") }; 1 },
-        .Files(n) => { if tell is .Some(from) { c.err.push_str("Updated $n path${if n == 1 { "" } else { "s" }} from $from\n") }; 0 },
+        .Files { n, made } => {
+            if tell is .Some(from) {
+                if made > 0 { c.err.push_str("Recreated $made merge conflict${if made == 1 { "" } else { "s" }}\n") }
+                if made == 0 || n > 0 { c.err.push_str("Updated $n path${if n == 1 { "" } else { "s" }} from $from\n") }
+            }
+            0
+        },
     }
 }
 
-const NOT_HERE: str = " -m|--merge --conflict: --recurse-submodules? -p|--patch --pathspec-from-file: --ignore-skip-worktree-bits"
+const NOT_HERE: str = " -m|--merge --no-merge --conflict: --recurse-submodules? -p|--patch --pathspec-from-file: --pathspec-file-nul --ignore-skip-worktree-bits"
 priv fn refuse(o: Opts, names: [str]) fails { bgit.Fault } { for n in names { if o.has(n) { fail unsupported("the option $n") } } }
+/// Whether `-m` is given, and how its conflicts look; `--conflict` means `-m`, too.
+priv fn merging_style(o: Opts, cfg: bgit.config.Config) -> Option<bgit.merge.Style> fails { bgit.Fault } {
+    if !o.has("-m") && !o.has("--conflict") && !o.has("--no-merge") { return .None }
+    let style = bgit.merge.style_named(o.get("--conflict"), cfg)?
+    if o.has("--conflict") || last_of(o, "-m", "--no-merge") { .Some(style) } else { .None }
+}
+/// Paths of `checkout` and `restore`: with a style, conflicts are merged anew. Refuses what does not go with that.
+priv fn Bench.remake(mut b: Bench, mut c: Cx, f: bgit.Files, o: Opts, style: Option<bgit.merge.Style>, only: bgit.attr.Specs, mut r: bgit.worktree.RestoreOptions) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let ways = [style.is_some(), r.stage != 0, o.has("-f")]
+    if (style.is_some() || r.stage != 0) && r.tree.is_some() { fail bgit.fault("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree") }
+    if [x for x in ways if x].len() > 1 { fail bgit.fault("git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index.") }
+    let .Some(s) = style else { return }
+    let ix = bgit.write.read_index(b.p.repo.git_dir, 2)?
+    bgit.worktree.reopen(mut ix, only)
+    let m = bgit.merge.Merger.new(bgit.merge.TreeOptions.of_repo(b.p.repo, b.p.cfg, .None)?, b.p.repo)
+    m.o.style = s
+    r.remade = .Some(m.remake(mut b.g, mut b.s, f, ix, only)?)
+    for x in std.mem.take(mut m.said) { if x.0 { c.err.push_bytes(x.1) } else { c.out.push_bytes(x.1) } }
+}
+const DETACHED: str = "\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n\n"
+/// Goes on after `x` stopped a switch: with a style by merging the files. Else the exit code, with the reason told.
+priv fn Bench.switch_merging(mut b: Bench, mut c: Cx, f: bgit.Files, goal: bgit.worktree.Goal, o: bgit.worktree.SwitchOptions, style: Option<bgit.merge.Style>, x: bgit.worktree.Stopped) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let .Some(y) = style else { let _ = stopped(mut c, x, "checkout"); return 1 }
+    if !(x is .Loss(_)) || b.t.head()?.id.is_none() || goal.commit.is_none() { let _ = stopped(mut c, x, "checkout"); return 1 }
+    if !b.carry(mut c, f, goal, y)? { return 128 }
+    let q = o.clone()
+    q.only_refs = true
+    if b.t.switch(mut b.s, f, goal, q)?.is_none() { 0 } else { 1 }
+}
+/// Takes changes of the files along to `goal`, if they are in the way. True if index and files are there now; else it told why not.
+priv fn Bench.carry(mut b: Bench, mut c: Cx, f: bgit.Files, goal: bgit.worktree.Goal, style: bgit.merge.Style) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let head = b.t.head()?
+    let .Some(old) = head.id else { return false }
+    let .Some(new) = goal.commit else { return false }
+    let from = if head.branch is .Some(x) { bgit.worktree.short_branch(x) } else { std.bytes.of_str(b.g.short(f, old, .None)?) }
+    let to = goal.name.clone()
+    let (a, z) = (bgit.worktree.tree_of(mut b.s, f, old)?, bgit.worktree.tree_of(mut b.s, f, new)?)
+    let k = begin(b.p)?
+    let r = try k.carry(a, z, [to, from, b"local".to_vec()], style)
+    let _ = finish(mut c, b.p, move k, false, .Ok(0))?
+    if r? is .Some(x) { c.err.push_str(x); return false }
+    b.t.last = .None
+    b.t.look_again()
+    b.t.index_written()?
+    true
+}
 
 /// Fails for a first word that is a revision and a file.
 priv fn not_both(words: [Vec<u8>], making: bool) fails { bgit.Fault } {
@@ -292,7 +351,7 @@ priv fn not_both(words: [Vec<u8>], making: bool) fails { bgit.Fault } {
 /// checkout [-q] [-f] [-b|-B NAME [-t|--no-track]] [--orphan NAME] [-d] [BRANCH|COMMIT] | checkout [-f|--ours|--theirs] [TREE] [--] PATH...
 fn checkout(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "-b: -B: -f|--force -d|--detach -q|--quiet -t|--track? --no-track -2|--ours -3|--theirs --orphan: -l --guess --no-guess --ignore-other-worktrees --overwrite-ignore --no-overwrite-ignore --overlay --no-overlay --progress --no-progress --no-recurse-submodules$NOT_HERE")?
-    refuse(o, ["-m", "--conflict", "--pathspec-from-file", "--no-overwrite-ignore", "-l"])?
+    refuse(o, ["--no-overwrite-ignore", "-l"])?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let b = Bench.open(c, mut f)?
@@ -311,6 +370,9 @@ fn checkout(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proce
         let guessed = !known && !file && branch_like(words[0]) && words.len() == 1 && !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true)
         if known || making || guessed { first = .Some(words[0].clone()); let _ = words.remove(0) catch { _ => [] } }
     }
+    let style = merging_style(o, b.p.cfg)?
+    if o.has("-p") && style.is_some() { fail bgit.fault("options '--merge' and '--patch' cannot be used together") }
+    words = c.checkout_words(o, words, if making { .Some(create.clone()) } else { .None })?
     if o.has("-p") { return checkout_patch(mut c, mut b, f, o, first, words)? }
     if words.len() > 0 {
         if recursing(o, b.p.cfg)? { fail unsupported("--recurse-submodules with paths") }
@@ -319,7 +381,6 @@ fn checkout(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proce
         let from = "the index"
         if o.has("-2") { ro.stage = 2 } else if o.has("-3") { ro.stage = 3 }
         if first is .Some(w) {
-            if ro.stage != 0 { fail bgit.fault("'--ours/--theirs' cannot be used with a tree") }
             let id = b.g.resolve(f, b.unfold(w)?)?
             let .Some(tr) = b.g.peel(f, id, bgit.TREE)? else { fail bgit.fault("reference is not a tree: ${t(w)}") }
             ro.tree = .Some(tr)
@@ -330,20 +391,38 @@ fn checkout(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proce
         }
         let _ = b.p.top()?
         let ps = b.only(words, false)?
+        b.remake(mut c, f, o, style, ps, mut ro)?
         let r = try b.t.restore(mut b.s, f, ps, ro)
         c.tell(mut b.t.w.notes)
-        return put_back(mut c, mut b, r?, if o.has("-q") || o.dash.is_some() { .None } else { .Some(from) })?
+        return put_back(mut c, mut b, r?, if o.has("-q") || o.dash.is_some() || (o.has("--pathspec-from-file") && first.is_none()) { .None } else { .Some(from) })?
     }
     // `checkout HEAD` stays on the branch, as `checkout` alone.
     if first is .Some(w) { if w.eq(b"HEAD") && !making && !o.has("-d") { first = .None } }
-    if o.has("-2") || o.has("-3") { fail bgit.fault("'--ours/--theirs' cannot be used with switching branches") }
-    if making && o.has("-d") { fail bgit.fault("'--detach' cannot be used with '-b/-B/--orphan'") }
-    let track: Option<bool> = if o.has("--no-track") { .Some(false) } else if o.has("-t") { .Some(true) } else { .None }
-    if o.get("-t") is .Some(v) { if v.eq(b"inherit") { fail unsupported("--track=inherit") } }
+    apart_for_switch(o, making, style.is_some())?
+    let track = track_asked(o)?
     let name: Option<Vec<u8>> = if making { .Some(create) } else { .None }
     if track == .Some(true) && !making { name = .Some(tracked_name(first ?? [])?) }
     go(mut c, mut b, mut f, Move { word: first, create: name, reset: o.has("-B"), orphan: o.has("--orphan"), detach: o.has("-d"), force: o.has("-f"), quiet: o.has("-q"),
-        guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true) && o.dash.is_none(), track, elsewhere: o.has("--ignore-other-worktrees"), switching: false, subs: recursing(o, b.p.cfg)? })?
+        guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true) && o.dash.is_none(), track, elsewhere: o.has("--ignore-other-worktrees"), switching: false, subs: recursing(o, b.p.cfg)?, style })?
+}
+/// The paths of `checkout`, from its words or a file; `branch` is the one to make, which goes with no paths of a file.
+priv fn Cx.checkout_words(mut c: Cx, o: Opts, words: [Vec<u8>], branch: Option<Vec<u8>>) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    if o.has("--pathspec-from-file") {
+        if branch is .Some(n) { fail bgit.fault("Cannot update paths and switch to branch '${t(n)}' at the same time.") }
+        if o.has("-d") { fail bgit.fault("options '--pathspec-from-file' and '--detach' cannot be used together") }
+    }
+    c.pathspecs_or(o, words)?
+}
+/// What `checkout` cannot do while it switches.
+priv fn apart_for_switch(o: Opts, making: bool, merging: bool) fails { bgit.Fault } {
+    if o.has("-2") || o.has("-3") { fail bgit.fault("'--ours/--theirs' cannot be used with switching branches") }
+    if making && o.has("-d") { fail bgit.fault("'--detach' cannot be used with '-b/-B/--orphan'") }
+    if merging && o.has("-f") { fail bgit.fault("'-f' cannot be used with '-m'") }
+}
+/// Where a branch is to be tracked: as asked, or `None` for what the configuration says.
+priv fn track_asked(o: Opts) -> Option<bool> fails { bgit.Fault } {
+    if o.get("-t") is .Some(v) { if v.eq(b"inherit") { fail unsupported("--track=inherit") } }
+    if o.has("--no-track") { .Some(false) } else if o.has("-t") { .Some(true) } else { .None }
 }
 /// `--track origin/x` alone makes the branch `x`.
 priv fn tracked_name(w: [u8]) -> Vec<u8> fails { bgit.Fault } {
@@ -357,7 +436,8 @@ priv fn tracked_name(w: [u8]) -> Vec<u8> fails { bgit.Fault } {
 /// switch [-q] [-f] [-c|-C NAME] [-t|--no-track] [--orphan NAME] [-d] [BRANCH|COMMIT]
 fn switch_(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "-c|--create: -C|--force-create: -f|--force|--discard-changes -d|--detach -q|--quiet -t|--track? --no-track --orphan: --guess --no-guess --ignore-other-worktrees --overwrite-ignore --no-overwrite-ignore --progress --no-progress --no-recurse-submodules$NOT_HERE")?
-    refuse(o, ["-m", "--conflict", "-p", "--no-overwrite-ignore"])?
+    refuse(o, ["-p", "--no-overwrite-ignore"])?
+    if o.has("--pathspec-from-file") || o.has("--pathspec-file-nul") { fail bad_usage("unknown option `pathspec-from-file'") }
     if o.words.len() > 1 { fail bgit.fault("only one reference expected") }
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
@@ -365,30 +445,35 @@ fn switch_(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proces
     let making = o.has("-c") || o.has("-C") || o.has("--orphan")
     if o.words.len() == 0 && !making && !o.has("-d") { fail bgit.fault("missing branch or commit argument") }
     if making && o.has("-d") { fail bgit.fault("'--detach' cannot be used with '-c/-C/--orphan'") }
-    let track: Option<bool> = if o.has("--no-track") { .Some(false) } else if o.has("-t") { .Some(true) } else { .None }
-    if o.get("-t") is .Some(v) { if v.eq(b"inherit") { fail unsupported("--track=inherit") } }
+    let style = merging_style(o, b.p.cfg)?
+    if style.is_some() && o.has("-f") { fail bgit.fault(if c.args.any({ x => x.eq(b"--discard-changes") }) { "'--discard-changes' cannot be used with '--merge'" } else { "'-f' cannot be used with '-m'" }) }
+    let track = track_asked(o)?
     let word: Option<Vec<u8>> = if o.words.len() > 0 { .Some(o.words[0].clone()) } else { .None }
     let name: Option<Vec<u8>> = if making { .Some(o.get("-c") ?? (o.get("-C") ?? (o.get("--orphan") ?? []))) } else { .None }
     if track == .Some(true) && !making { name = .Some(tracked_name(word ?? [])?) }
     go(mut c, mut b, mut f, Move { word, create: name, reset: o.has("-C"), orphan: o.has("--orphan"), detach: o.has("-d"), force: o.has("-f"), quiet: o.has("-q"),
-        guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true), track, elsewhere: o.has("--ignore-other-worktrees"), switching: true, subs: recursing(o, b.p.cfg)? })?
+        guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true), track, elsewhere: o.has("--ignore-other-worktrees"), switching: true, subs: recursing(o, b.p.cfg)?, style })?
 }
 
 /// restore [-q] [-s TREE] [-S] [-W] [--ours|--theirs] [--overlay] [--] PATH...
 fn restore(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "-s|--source: -S|--staged -W|--worktree -q|--quiet -2|--ours -3|--theirs --ignore-unmerged --overlay --no-overlay --progress --no-progress --no-recurse-submodules$NOT_HERE")?
-    refuse(o, ["-m", "--conflict", "--recurse-submodules", "--pathspec-from-file"])?
-    if o.has("-p") { return restore_patch(mut c, o)? }
-    if o.words.len() == 0 { fail bgit.fault("you must specify path(s) to restore") }
+    refuse(o, ["--recurse-submodules"])?
+    let words = c.pathspecs(o)?
+    if o.has("-p") { if o.has("--conflict") || last_of(o, "-m", "--no-merge") { fail bgit.fault("options '--merge' and '--patch' cannot be used together") }; return restore_patch(mut c, o)? }
+    if words.len() == 0 { fail bgit.fault("you must specify path(s) to restore") }
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let b = Bench.open(c, mut f)?
     let _ = b.p.top()?
     let r = bgit.worktree.RestoreOptions { to_index: o.has("-S"), to_files: o.has("-W") || !o.has("-S"), overlay: o.has("--overlay"), skip_unmerged: o.has("--ignore-unmerged") }
     if o.has("-2") { r.stage = 2 } else if o.has("-3") { r.stage = 3 }
+    let style = merging_style(o, b.p.cfg)?
+    if style.is_some() && r.to_index { fail bgit.fault("'--merge' or '--conflict' cannot be used with --staged") }
+    if style.is_some() && r.skip_unmerged { fail bgit.fault("options '--ignore-unmerged' and '-m' cannot be used together") }
     let source: Option<Vec<u8>> = o.get("-s")
     if source.is_none() && r.to_index { source = .Some(b"HEAD".to_vec()) }
-    if r.stage != 0 && (r.to_index || source.is_some()) { fail bgit.fault("'--ours' or '--theirs' cannot be used with --staged or --source") }
+    if r.stage != 0 && r.to_index { fail bgit.fault("'--ours' or '--theirs' cannot be used with --staged") }
     if source is .Some(w) {
         let id = b.g.resolve(f, b.unfold(w)?) catch { _ => fail bgit.fault("could not resolve ${t(w)}") }
         let .Some(tr) = b.g.peel(f, id, bgit.TREE)? else { fail bgit.fault("reference is not a tree: ${t(w)}") }
@@ -396,17 +481,24 @@ fn restore(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, s
         r.word = b.unfold(w)?
         r.named = b.g.peel(f, id, bgit.COMMIT) catch { _ => .None }
     }
-    let ps = b.only(o.words, false)?
+    let ps = b.only(words, false)?
+    b.remake(mut c, f, o, style, ps, mut r)?
     let done = try b.t.restore(mut b.s, f, ps, r)
     c.tell(mut b.t.w.notes)
     put_back(mut c, mut b, done?, .None)?
 }
 
+priv fn reset_mode(o: Opts) -> Option<bgit.worktree.ResetMode> {
+    let mode: Option<bgit.worktree.ResetMode> = .None
+    for g in o.got {
+        let m: Option<bgit.worktree.ResetMode> = if g.0 == "--soft" { .Some(.Soft) } else if g.0 == "--mixed" { .Some(.Mixed) } else if g.0 == "--hard" { .Some(.Hard) } else if g.0 == "--merge" { .Some(.Merge) } else if g.0 == "--keep" { .Some(.Keep) } else { .None }
+        if m.is_some() { mode = m }
+    }
+    mode
+}
 /// reset [-q] [--soft|--mixed|--hard|--merge|--keep] [COMMIT] | reset [-q] [TREE] [--] PATH...
 fn reset(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "-q|--quiet --no-quiet --soft --mixed --hard --merge --keep --refresh --no-refresh -N|--intent-to-add -p|--patch --pathspec-from-file: --recurse-submodules? --no-recurse-submodules")?
-    refuse(o, ["--pathspec-from-file"])?
-    if !o.has("-p") { refuse(o, ["-N"])? }
+    let o = Opts.parse(c.args, "-q|--quiet --no-quiet --soft --mixed --hard --merge --keep --refresh --no-refresh -N|--intent-to-add -p|--patch$FROM_FILE --recurse-submodules? --no-recurse-submodules")?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let b = Bench.open(c, mut f)?
@@ -416,11 +508,9 @@ fn reset(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std
     if o.dash is .Some(k) { if k > 0 { rev = words[0].clone(); given = true; let _ = words.remove(0) catch { _ => [] } } } else if words.len() > 0 {
         if b.is_rev(c, f, words[0])? { rev = words[0].clone(); given = true; let _ = words.remove(0) catch { _ => [] } }
     }
-    let mode: Option<bgit.worktree.ResetMode> = .None
-    for g in o.got {
-        let m: Option<bgit.worktree.ResetMode> = if g.0 == "--soft" { .Some(.Soft) } else if g.0 == "--mixed" { .Some(.Mixed) } else if g.0 == "--hard" { .Some(.Hard) } else if g.0 == "--merge" { .Some(.Merge) } else if g.0 == "--keep" { .Some(.Keep) } else { .None }
-        if m.is_some() { mode = m }
-    }
+    let mode = reset_mode(o)
+    words = c.pathspecs_or(o, words)?
+    if o.has("-N") && !o.has("-p") { if (mode ?? .Mixed) != .Mixed { fail bgit.fault("the option '-N' requires '--mixed'") }; b.t.intend = true }
     if o.has("-p") {
         if mode.is_some() { fail bgit.fault("options '--patch' and '--{hard,mixed,soft}' cannot be used together") }
         let from: Option<Vec<u8>> = if given || b.t.head()?.id.is_some() { .Some(rev) } else { .None }
@@ -465,7 +555,7 @@ fn reset(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std
     // Of a conflict outside the patterns of a sparse checkout git says nothing afterwards.
     let hushed: Vec<Vec<u8>> = []
     if b.t.sparse is .Some(m) { for x in bgit.worktree.unmerged_paths(bgit.write.read_index(b.p.repo.git_dir, 2)?) { if !m.wants(x) { hushed.push(x.clone()) } } }
-    let done = try b.t.reset(mut b.s, f, id, rev, how)
+    let done = try b.t.reset(mut b.s, f, id, c.as_typed(rev), how)
     c.tell(mut b.t.w.notes)
     if b.t.failed > 0 { fail bgit.fault("Could not reset index file to revision '${t(rev)}'.") }
     if done? is .Some(x) {
