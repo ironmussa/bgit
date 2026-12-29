@@ -262,7 +262,7 @@ def refusing():
     p.no(*set_('core.sharedRepository=group'), *c)
     p.no(*set_('core.sharedRepository=group'), 'add', 'x'); p.no(*c, '--trailer', 'a: b')
     p.no('add', ':(attr:text)', text=b'magic not supported'); p.no('log', '-L1,2:a.txt', text=b'unknown switch'); p.no('log', '--boundary', text=b'unknown option'); p.no('pack-refs');
-    p.no('diff', '-R', text=b''); p.no('config', '--get', 'a.b', 'regex.*'); p.no('--git-dir=x', 'log', text=b'not a git repository'); p.no('add', 'x', env={'GIT_INDEX_FILE': 'i'})
+    p.no('diff', '-R', text=b''); p.no('--git-dir=x', 'log', text=b'not a git repository'); p.no('add', 'x', env={'GIT_INDEX_FILE': 'i'})
     p.no('commit', '--allow-empty', '-m', 'x', '--date=nonsense', text=b'invalid date format')
     p.no('commit', '--allow-empty', '-m', 'x', env={'GIT_COMMITTER_NAME': '', 'GIT_COMMITTER_EMAIL': ''}, text=b'identity')
     p.no('frobnicate', code=(1,), text=b'not a git command')

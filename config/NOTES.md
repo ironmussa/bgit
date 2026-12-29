@@ -1,8 +1,8 @@
 # bgit.config
 
 Differences from git 2.43: `--rename-section` on a missing file does not create it; a value with CR is quoted so that it reads back; a NUL in a
-subsection is an error (git cuts the name); `~user` is looked up in /etc/passwd only; `%(prefix)/` is unsupported; value patterns are exact
-values (`--fixed-value`), not regular expressions.
+subsection is an error (git cuts the name); `~user` is looked up in /etc/passwd only; `%(prefix)/` is unsupported. `Pick.OneOf` takes the
+values that an expression matched; matching them is for the caller (`config` in cli/settings.blood).
 
 `--rename-section` goes by the headers that the parser finds: a line of a continued value that looks like a header stays, where git changes it.
 `edit.blood` is written from git-config(1) and compared with the program on random files.

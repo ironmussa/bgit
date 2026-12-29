@@ -26,7 +26,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `grep`: no `-P`, `-p`, `-W`, `-O`, `--no-index`, `--recurse-submodules`, colours. One thread. `checkout-index`: no `--stage=all`, no absolute `--prefix`. `patch-id`: no binary files.
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
 - `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--edit-description`, `--recurse-submodules`.
-- `config`: `--fixed-value` for value patterns; types only when reading. `pack-refs` needs `--all`. `reflog`: show and exists. `verify-pack`: no `-v`.
+- `config`: types only when reading. `pack-refs` needs `--all`. `reflog`: show and exists. `verify-pack`: no `-v`.
 - `index-pack`: no `--stdin`. `read-tree`: one tree.
 
 ## Differences
