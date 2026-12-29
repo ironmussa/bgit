@@ -275,11 +275,12 @@ priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchInde
     }
     // As git: what only had old time stamps is noted, if nobody else is at the index.
     if !plumbing && !cached && ix.changed && (p.cfg.bool(b"diff.autorefreshindex")? ?? true) { note_times(mut b, f, mut v, p) }
-    let content = !cached && (deep || renames)
+    // "Ours" of a path with a conflict has no stat data, so that only the content tells whether the file is the same.
+    let content = !cached && (deep || renames || (!plumbing && ix.unmerged().is_some()))
     let tmp = env("TMPDIR")
     if tmp.len() == 0 { tmp = b"/tmp".to_vec() }
     let scratch: Option<bgit.worktree.Scratch> = if content { .Some(bgit.worktree.Scratch.open(tmp)?) } else { .None }
-    let r = try b.show(f, mut v, mut c, p, move ix, base, against_tree, cached, paths, mut scratch, Look { forms, deep, renames, how, text, raw, plumbing, status: o.has("--exit-code") || o.has("-q") })
+    let r = try b.show(f, mut v, mut c, p, move ix, base, against_tree, cached, paths, mut scratch, Look { forms, deep, renames, how, text, raw, plumbing, status: o.has("--exit-code") || o.has("-q"), full: o.has("--full-index") })
     if move scratch is .Some(x) { bgit.worktree.Scratch.close(move x) }
     match r { .Ok(code) => code, .Err(e) => fail e.clone() }
 }
@@ -311,15 +312,44 @@ fn with_dirt(v: Vec<bgit.worktree.Changed>, ix: bgit.write.Index, dirt: Dirt) ->
     out.sort_by { (a: bgit.worktree.Changed, b: bgit.worktree.Changed) -> Ordering => std.bytes.cmp(a.pair.new.path, b.pair.new.path) }
     out
 }
-priv struct Look { forms: Vec<str>, deep: bool, renames: bool, how: bgit.diff.RenameOptions, text: bgit.diff.PatchOptions, raw: bgit.diff.RawOptions, plumbing: bool, status: bool }
+priv struct Look { forms: Vec<str>, deep: bool, renames: bool, how: bgit.diff.RenameOptions, text: bgit.diff.PatchOptions, raw: bgit.diff.RawOptions, plumbing: bool, status: bool, full: bool }
 
+/// Shows the paths that both sides of a merge have, as git does before all others: the file against both. Gives back the rest of `v`.
+priv fn Bench.show_joints(mut b: Bench, f: bgit.Files, mut c: Cx, p: Place, ix: bgit.write.Index, v: Vec<bgit.worktree.Changed>, k: Look) -> Vec<bgit.worktree.Changed> needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let rest: Vec<bgit.worktree.Changed> = []
+    let text = k.text.clone()
+    let by = any_patcher_ix(p, mut b.g, f, k.text.clone(), true, .Some(ix.clone()))?
+    let lines = bgit.diff.Patcher.new(bgit.diff.PatchOptions { algorithm: text.algorithm, ignore: text.ignore, context: 0 })
+    let paint = if text.colors is .Some(y) { joint_paint(y) } else { bgit.history.Paint {} }
+    let raw = k.forms.any({ y => y == "--raw" })
+    let i: u64 = 0
+    while i < v.len() {
+        let x = v[i].clone()
+        i += 1
+        let path = x.pair.new.path.clone()
+        let (ours, one) = ix.find(path, 2)
+        let (theirs, two) = ix.find(path, 3)
+        if !x.unmerged || !one || !two { rest.push(x); continue }
+        let (a, z) = (ix.entries[ours], ix.entries[theirs])
+        // The file is as "ours", unless a pair for the difference follows.
+        let (mode, id) = (x.pair.new.mode, a.id)
+        if i < v.len() && !v[i].unmerged && v[i].pair.new.path.eq(path) { id = v[i].pair.new.id; if v[i].pair.new.mode == 0 { mode = 0 }; i += 1 }
+        let gone = bgit.lstat(bgit.join(p.top()?, path)).is_none()
+        let j = bgit.history.Joint { path, mode, id, old: [('M', a.mode, a.id), ('M', z.mode, z.id)], file: true, gone }
+        if raw { j.line(b.g, f, 'r', .Some(k.raw.abbrev ?? 0), k.raw.nul, mut c.out)?; continue }
+        for y in j.pairs() { text_of_files(p, mut by, mut b.g, f, y)? }
+        j.patch(mut b.g, f, mut lines, mut by, true, text.context, if k.full { .Some(0) } else { .None }, paint, mut c.out)?
+        if c.out.len() > 1048576 { flush(mut c)? }
+    }
+    rest
+}
 fn Bench.show(mut b: Bench, f: bgit.Files, mut kit: bgit.attr.Converter, mut c: Cx, p: Place, move ix: bgit.write.Index, base: Option<[u8; 20]>, against_tree: bool, cached: bool, paths: [Vec<u8>], mut scratch: Option<bgit.worktree.Scratch>, k: Look) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let v = if against_tree { b.t.tree_to_index(base, ix, mut b.s, f, mut kit, cached, !k.plumbing, paths, mut scratch)? } else { b.t.index_to_files(ix, mut b.s, f, mut kit, paths, mut scratch)? }
     if scratch is .Some(x) { x.join(mut b.g.odb) }
     let dirt = b.dirt(f, ix, paths, cached, false)?
     v = with_dirt(v, ix, dirt)
     if !k.deep && (k.forms[0] == "-q" || k.forms[0] == "-s") { return if k.status && v.len() > 0 { 1 } else { 0 } }
-    if k.deep && v.any({ x => x.unmerged }) { fail unsupported("a diff of paths with conflicts, use --name-status") }
+    if !against_tree && k.forms.any({ y => y == "-p" }) && v.any({ x => x.unmerged }) { v = b.show_joints(f, mut c, p, ix, v, k)? }
     let pairs: Vec<bgit.diff.Pair> = []
     let dirty: Set<Vec<u8>> = Set.new()
     for x in v { pairs.push(x.pair.clone()); if x.dirty { let _ = dirty.insert(x.pair.new.path.clone()) } }

@@ -28,13 +28,15 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
   loses the entry. Sparse patterns that are no cone: git leaves entries without files there, or files without entries; here index and files agree afterwards.
 - No advice text for a detached HEAD, no warning about commits left behind.
 - Stat-dirty files with equal content are left out by diff-files and diff-index with `-p`, `--stat` or `-M`.
+- Paths with conflicts take no part in the search for renames of `diff`. Git takes them for new files, so that a deleted file can hide behind the name of one, and `--raw` shows their ids.
+- `diff -U0` of a deleted file with a conflict: git counts 18446744073709551615 lines.
 - `branch -m` of a branch that HEAD is on is several steps (refs, HEAD, reflogs, config), as in git; a kill in between can leave both names.
 
 ## Refused with "unsupported:"
 core.ignoreCase (but for `mv`, `add`, `rm`); sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
 `--pathspec-from-file`, `--no-overwrite-ignore`; pathspec magic; reset `-N`, `-p`; branch.autoSetupMerge inherit/simple, `--track=inherit`; `branch --sort/--format/--column`;
 `worktree add --orphan/--track/--guess-remote`, `worktree prune --expire` with a date; diff `-R`, `--relative`, `--diff-filter`, `--ignore-submodules`, `-0..-3`,
-`--find-copies-harder` with files, and patches of paths with conflicts (use `--name-status`).
+`--find-copies-harder` with files.
 
 ## For others
 - core: `Odb.give(id, kind, bytes)` has objects in memory. `Scratch` keeps up to 64 MiB of changed files that way for `diff`; what is more goes to loose objects below TMPDIR. `status -v -v` and

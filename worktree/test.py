@@ -202,8 +202,10 @@ if section("diff"):
     t = Twin(); t.commit("b", f="0\n"); t.both("branch", "o"); t.commit("m", f="1\n"); t.both("checkout", "-q", "o"); t.commit("t", f="2\n"); t.both("merge", "main", ok=False)
     for f in (["--name-status"], ["--name-only"], ["--raw"]):
         for b in ([], ["--cached"], ["HEAD"]): t("diff", *f, *b, state=False)
-    check(sh(B, ["diff"], t.b).stderr.startswith(b"fatal: unsupported:"), "conflict patch")
-    t("diff", "HEAD", state=False); t("diff", "--stat", "HEAD", state=False); t("checkout", "-b", "during"); t("checkout", "-b", "during2", "HEAD~1")
+    for f in ([], ["-p", "--raw"], ["--stat"], ["--numstat", "--summary"], ["-U0"], ["--exit-code"], ["--quiet"]):
+        for b in ([], ["--cached"], ["HEAD"]): t("diff", *f, *b, state=False)
+        t("diff-files", *f, state=False)
+    t("checkout", "-b", "during"); t("checkout", "-b", "during2", "HEAD~1")
 if section("safer"):
     t = Twin(); t.commit("m", g__h="yy\n"); t.both("rm", "-q", "g/h"); t.both("checkout", "-q", "-b", "f"); t.commit("f", g="file\n"); t.both("rm", "-q", "g"); t.write("g/h", "mine\n"); t.both("add", "g/h"); r = sh(B, ["checkout", "main"], t.b); check(r.returncode == 1 and b"\tg/h\n" in r.stderr and open(t.b + "/g/h").read() == "mine\n", "a staged file under a former file stays", r)
     t = Twin(); t.both("commit", "-q", "--allow-empty", "-m", "e")
