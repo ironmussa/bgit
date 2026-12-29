@@ -1,0 +1,395 @@
+/// fast-export: commits, files and tags as one stream of text that `fast-import` reads.
+namespace bgit.cli
+
+const EXPORTS: str = "--progress: --no-progress --signed-tags: --tag-of-filtered-object: --reencode: --export-marks: --import-marks: --import-marks-if-exists: --fake-missing-tagger --no-fake-missing-tagger --full-tree --no-full-tree --use-done-feature --no-use-done-feature --no-data --data --refspec: --no-refspec --anonymize --anonymize-map: --reference-excluded-parents --no-reference-excluded-parents --show-original-ids --no-show-original-ids --mark-tags --no-mark-tags -M|--find-renames? -C|--find-copies? --find-copies-harder --no-renames -l:"
+const NO_ONE: str = "0000000000000000000000000000000000000000"
+const PGP: str = "\n-----BEGIN PGP SIGNATURE-----\n"
+
+/// One of the ends as it was asked for: the word or the ref, whether it is a ref, and what it stands for.
+priv struct Goal { name: Vec<u8>, is_ref: bool, id: [u8; 20] }
+
+/// A `--refspec`: how refs are called on the other side. Without `from` it is a ref to delete there.
+priv struct Rename { from: Vec<u8>, to: Vec<u8> }
+priv fn Rename.parse(raw: [u8]) -> Rename fails { bgit.Fault } {
+    let v = if raw.len() > 0 && raw[0] == '+' { raw[1..raw.len()] } else { raw }
+    let at = std.bytes.rfind_byte(v, ':') ?? v.len()
+    let r = Rename { from: v[0..at].to_vec(), to: if at < v.len() { v[at + 1..v.len()].to_vec() } else { v.to_vec() } }
+    let star = r.from.contains('*')
+    if star != r.to.contains('*') || (r.from.len() > 0 && !bgit.net.valid_ref(r.from, star)) || (r.to.len() > 0 && !bgit.net.valid_ref(r.to, star)) { fail bgit.fault("invalid refspec '${t(raw)}'") }
+    r
+}
+priv fn Rename.map(r: Rename, name: [u8]) -> Option<Vec<u8>> {
+    if r.from.contains('*') { bgit.net.glob_map(r.from, name, r.to) } else if std.bytes.eq(r.from, name) { .Some(r.to.clone()) } else { .None }
+}
+
+priv struct Export {
+    o: Opts, blobs: bool, whole: bool, by_id: bool, ids: bool, mark_tags: bool, lost: Vec<u8>, signed: Vec<u8>, recode: Vec<u8>
+    specs: Vec<Rename>
+    /// The marks of all that was written, the commits among them, and the greatest mark.
+    marks: Map<Vec<u8>, u64>, commits: Vec<(u64, [u8; 20])>, last: u64
+    every: u64, count: u64
+    changes: bgit.history.Changes
+}
+priv fn one_of(o: Opts, name: str, what: str, good: [str], default: str) -> Vec<u8> fails { bgit.Fault } {
+    let v = o.get(name) ?? return std.bytes.of_str(default)
+    if !good.any({ g => v.eq(std.bytes.of_str(g)) }) { fail bad_usage("Unknown $what mode: ${t(v)}") }
+    v
+}
+priv fn Export.mark(mut x: Export, id: [u8; 20], commit: bool) {
+    x.last += 1
+    x.marks.insert(id.to_vec(), x.last)
+    if commit { x.commits.push((x.last, id)) }
+}
+priv fn Export.at(x: Export, id: [u8; 20]) -> Option<u64> { x.marks.get_cloned(id.to_vec()) }
+priv fn Export.told(mut x: Export, mut c: Cx) { x.count += 1; if x.every > 0 && x.count % x.every == 0 { c.line("progress ${x.count} objects") } }
+/// The name of a ref on the other side.
+priv fn Export.renamed(x: Export, name: [u8]) -> Vec<u8> {
+    for s in x.specs { if s.map(name) is .Some(n) { return n } }
+    name.to_vec()
+}
+/// Reads the marks of an earlier stream. Only commits count, but the numbers go on behind all of them.
+priv fn Export.read_marks(mut x: Export, mut s: bgit.rev.Store, f: bgit.Files, path: Vec<u8>, name: [u8], maybe: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    if maybe && !bgit.exists(path) { return }
+    let d = bgit.read_file(path) catch { e => fail bgit.fault("could not open '${t(name)}' for reading: ${if e.code == std.os.ENOENT { "No such file or directory" } else { "errno ${e.code}" }}") }
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e].to_vec()
+        at = e + 1
+        let gap = std.bytes.find_byte(l, 0, l.len(), ' ')
+        let n: Option<u64> = if l.len() > 1 && l[0] == ':' { bgit.write.decimal(l[1..gap]) } else { .None }
+        if n.is_none() || n == .Some(0) || gap + 41 > l.len() || e == d.len() { fail bgit.fault("corrupt mark line: ${t(l)}${if l.len() > 0 && l[0] != ':' && e < d.len() { "\n" } else { "" }}") }
+        let id = bgit.parse_id(l, gap + 1) catch { _ => fail bgit.fault("corrupt mark line: ${t(l)}") }
+        if s.odb.find(f, id, 0).is_none() { fail bgit.fault("object not found: ${bgit.hex(id)}") }
+        let k = n ?? 0
+        x.last = std.num.max<u64>(x.last, k)
+        if s.kind(f, id)? != bgit.COMMIT { continue }
+        x.marks.insert(id.to_vec(), k)
+        x.commits.push((k, id))
+    }
+}
+priv fn Export.write_marks(x: Export, path: Vec<u8>, name: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    let list = x.commits.clone()
+    list.sort_by({ (a: (u64, [u8; 20]), b: (u64, [u8; 20])) -> Ordering => a.0.cmp(b.0) })
+    for m in list { v.push_bytes(std.bytes.of_str(":${m.0} ${bgit.hex(m.1)}\n")) }
+    put_file(path, v) catch { _ => fail bgit.fault("Unable to open marks file ${t(name)} for writing.: No such file or directory") }
+}
+priv fn put_data(mut c: Cx, d: [u8]) { c.out.push_str("data ${d.len()}\n"); c.out.push_bytes(d) }
+priv fn Export.original(x: Export, mut c: Cx, id: [u8; 20]) { if x.ids { c.line("original-oid ${bgit.hex(id)}") } }
+/// Writes a file that has no mark yet.
+priv fn Export.blob(mut x: Export, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) needs { std.os.Libc } fails { bgit.Fault } {
+    if !x.blobs || x.at(id).is_some() { return }
+    let k = s.load(f, id)?
+    x.mark(id, false)
+    c.line("blob\nmark :${x.last}")
+    x.original(mut c, id)
+    put_data(mut c, s.cache.bytes(k))
+    c.out.push_byte('\n')
+    x.told(mut c)
+}
+/// Paths with a space are quoted, too, as they stand next to another one or end a line.
+priv fn put_path(mut c: Cx, p: [u8]) {
+    let v = std.bytes.Bytes.new()
+    bgit.diff.quote(mut v, b"", p)
+    let bare = v.len() == p.len() && std.bytes.find_byte(p, 0, p.len(), ' ') < p.len()
+    if bare { c.out.push_byte('"') }
+    c.out.push_bytes(v)
+    if bare { c.out.push_byte('"') }
+}
+priv fn moves(p: bgit.diff.Pair) -> bool { p.status == 'R' || p.status == 'C' }
+/// By the old names. What lies in a folder comes before a file of the folder's name, and the new name of a file after all else that is made of it.
+priv fn change_order(a: bgit.diff.Pair, b: bgit.diff.Pair) -> Ordering {
+    let (x, y) = (a.old.path.view_of(), b.old.path.view_of())
+    let k = std.num.min<u64>(x.len(), y.len())
+    let r = std.bytes.cmp(x[0..k], y[0..k])
+    if r != .Equal { return r }
+    if x.len() != y.len() { return y.len().cmp(x.len()) }
+    (if a.status == 'R' { 1u8 } else { 0u8 }).cmp(if b.status == 'R' { 1u8 } else { 0u8 })
+}
+/// `done` are the files that this commit has changed so far: nothing is moved or copied from them any more, as they are no longer what they were.
+priv fn Export.change(x: Export, mut c: Cx, p: bgit.diff.Pair, mut done: Set<Vec<u8>>) {
+    if p.status == 'D' { c.out.push_str("D "); put_path(mut c, p.old.path); c.out.push_byte('\n'); return }
+    if moves(p) && !done.contains(p.old.path) {
+        c.out.push_byte(p.status)
+        c.out.push_byte(' ')
+        put_path(mut c, p.old.path)
+        c.out.push_byte(' ')
+        put_path(mut c, p.new.path)
+        c.out.push_byte('\n')
+        if p.old.id == p.new.id && p.old.mode == p.new.mode { return }
+    }
+    let mark = if p.new.mode == bgit.rev.GITLINK || !x.blobs { Option<u64>.None } else { x.at(p.new.id) }
+    done.insert(p.new.path.clone())
+    c.out.push_str("M ${mode_text(p.new.mode)} ")
+    c.out.push_str(match mark { .Some(n) => ":$n", .None => bgit.hex(p.new.id) })
+    c.out.push_byte(' ')
+    put_path(mut c, p.new.path)
+    c.out.push_byte('\n')
+}
+/// The lines of a commit's header that count, and its message.
+priv struct Said { author: Vec<u8>, committer: Vec<u8>, encoding: Option<Vec<u8>>, text: Vec<u8> }
+priv fn Said.of(id: [u8; 20], d: [u8]) -> Said fails { bgit.Fault } {
+    let r = Said { author: [], committer: [], encoding: .None, text: [] }
+    let at: u64 = 0
+    while at < d.len() && d[at] != '\n' {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e].to_vec()
+        if bgit.starts(l, 0, b"author ") && r.author.len() == 0 { r.author = l } else if bgit.starts(l, 0, b"committer ") && r.committer.len() == 0 { r.committer = l } else if bgit.starts(l, 0, b"encoding ") && r.encoding.is_none() { r.encoding = .Some(l[9..l.len()].to_vec()) }
+        at = e + 1
+    }
+    if r.author.len() == 0 { fail bgit.fault("could not find author in commit ${bgit.hex(id)}") }
+    if r.committer.len() == 0 { fail bgit.fault("could not find committer in commit ${bgit.hex(id)}") }
+    if at < d.len() { r.text = d[at + 1..d.len()].to_vec() }
+    r
+}
+priv fn Export.recoded(x: Export, id: [u8; 20], mut r: Said) fails { bgit.Fault } {
+    let name = r.encoding.clone() ?? return
+    if x.recode.eq(b"abort") { fail bgit.fault("Encountered commit-specific encoding ${t(name)} in commit ${bgit.hex(id)}; use --reencode=[yes|no] to handle it") }
+    if x.recode.eq(b"yes") { if bgit.pretty.to_utf8(r.text, name)? is .Some(v) { r.text = v; r.encoding = .None } }
+}
+/// The parents that are in the stream, or all where the others are named by their ids.
+priv fn Export.parents(x: Export, mut c: Cx, parents: [[u8; 20]]) {
+    let first = true
+    for q in parents {
+        let mark = x.at(q)
+        if mark.is_none() && !x.by_id { continue }
+        c.line("${if first { "from" } else { "merge" }} ${match mark { .Some(m) => ":$m", .None => bgit.hex(q) }}")
+        first = false
+    }
+}
+/// Writes the new files of commit `id`.
+priv fn Export.files(mut x: Export, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, id: [u8; 20], partly: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let harder = match x.changes.renames { .Some(r) => r.harder, .None => false }
+    // Where copies are looked for everywhere, git writes also the files that did not change.
+    let files = if harder && partly && x.blobs { x.changes.between(mut s, f, .None, id)? } else { pairs.clone() }
+    for p in files { if p.new.mode != 0 && p.new.mode != bgit.rev.GITLINK { x.blob(mut c, mut s, f, p.new.id)? } }
+}
+/// Writes commit `n`, which was reached from `name`, and first the files that are new in it.
+priv fn Export.commit(mut x: Export, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, w: bgit.history.History, n: u32, name: Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
+    let id = s.id_of(n)
+    let k = s.load(f, id)?
+    let said = Said.of(id, s.cache.bytes(k))?
+    let parents: Vec<[u8; 20]> = [s.id_of(q) for q in w.parents(s, n)]
+    let from: Option<[u8; 20]> = if parents.len() > 0 && !x.whole && (x.at(parents[0]).is_some() || x.by_id) { .Some(parents[0]) } else { .None }
+    let pairs = x.changes.between(mut s, f, from, id)?
+    x.files(mut c, mut s, f, pairs, id, from.is_some())?
+    x.recoded(id, mut said)?
+    x.mark(id, true)
+    if parents.len() == 0 { c.out.push_str("reset "); c.out.push_bytes(name); c.out.push_byte('\n') }
+    c.out.push_str("commit ")
+    c.out.push_bytes(name)
+    c.line("\nmark :${x.last}")
+    x.original(mut c, id)
+    for l in [said.author.clone(), said.committer.clone()] { c.out.push_bytes(l); c.out.push_byte('\n') }
+    if said.encoding is .Some(v) { c.out.push_str("encoding "); c.out.push_bytes(v); c.out.push_byte('\n') }
+    put_data(mut c, said.text)
+    x.parents(mut c, parents)
+    if x.whole { c.line("deleteall") }
+    pairs.sort_by({ (a: bgit.diff.Pair, b: bgit.diff.Pair) -> Ordering => change_order(a, b) })
+    let done: Set<Vec<u8>> = Set.new()
+    for p in pairs { x.change(mut c, p, mut done) }
+    c.out.push_byte('\n')
+    x.told(mut c)
+}
+
+/// The commit that stands for `n` where paths limit the history; `None` if there is none before it.
+priv fn stand_in(x: Export, s: bgit.rev.Store, w: bgit.history.History, n: u32) -> Option<u32> {
+    let p = n
+    while x.at(s.id_of(p)).is_none() && !w.hidden(p) && w.same(p) {
+        let up = w.parents(s, p)
+        if up.len() == 0 { return .None }
+        p = up[0]
+    }
+    .Some(p)
+}
+priv struct TagText { text: Vec<u8>, tagger: Option<Vec<u8>>, goal: [u8; 20], kind: Vec<u8> }
+priv fn TagText.of(id: [u8; 20], d: [u8]) -> TagText fails { bgit.Fault } {
+    if !bgit.starts(d, 0, b"object ") || d.len() < 48 { fail bgit.fault("malformed tag ${bgit.hex(id)}") }
+    let goal = bgit.parse_id(d, 7) catch { _ => fail bgit.fault("malformed tag ${bgit.hex(id)}") }
+    let r = TagText { text: [], tagger: .None, goal, kind: [] }
+    let at: u64 = 0
+    while at < d.len() && d[at] != '\n' {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        if bgit.starts(d, at, b"tagger ") && r.tagger.is_none() { r.tagger = .Some(d[at..e].to_vec()) }
+        if bgit.starts(d, at, b"type ") { r.kind = d[at + 5..e].to_vec() }
+        at = e + 1
+    }
+    if at < d.len() { r.text = d[at + 1..d.len()].to_vec() }
+    r
+}
+/// What to do with a tag that is signed.
+priv fn Export.signature(x: Export, mut c: Cx, id: [u8; 20], mut l: TagText) fails { bgit.Fault } {
+    let at = std.bytes.find(l.text, 0, l.text.len(), std.bytes.of_str(PGP))
+    if at >= l.text.len() { return }
+    if x.signed.eq(b"abort") { fail bgit.fault("encountered signed tag ${bgit.hex(id)}; use --signed-tags=<mode> to handle it") }
+    if x.signed.eq(b"warn") { c.err.push_str("warning: exporting signed tag ${bgit.hex(id)}\n") }
+    if x.signed.eq(b"warn-strip") { c.err.push_str("warning: stripping signature from tag ${bgit.hex(id)}\n") }
+    if x.signed.eq(b"strip") || x.signed.eq(b"warn-strip") { l.text.truncate(at + 1) }
+}
+/// Writes the tag `id` that the ref `name` leads to.
+priv fn Export.tag(mut x: Export, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, w: bgit.history.History, name: Vec<u8>, id: [u8; 20]) needs { std.os.Libc } fails { bgit.Fault } {
+    let k = s.load(f, id)?
+    let l = TagText.of(id, s.cache.bytes(k))?
+    if s.peel(f, id, bgit.TREE)?.is_some() && s.peel(f, id, bgit.COMMIT)?.is_none() {
+        c.err.push_str("warning: Omitting tag ${bgit.hex(id)},\nsince tags of trees (or tags of tags of trees, etc.) are not supported.\n")
+        return
+    }
+    x.signature(mut c, id, mut l)?
+    let mark = x.at(l.goal)
+    if mark.is_none() {
+        if x.lost.eq(b"abort") { fail bgit.fault("tag ${bgit.hex(id)} tags unexported object; use --tag-of-filtered-object=<mode> to handle it") }
+        if x.lost.eq(b"drop") { return }
+        if l.kind.eq(b"tag") && !x.mark_tags { fail bgit.fault("Error: Cannot export nested tags unless --mark-tags is specified.") }
+        if l.kind.eq(b"commit") {
+            let n = s.commit(f, l.goal)?
+            let .Some(p) = stand_in(x, s, w, n) else { c.out.push_str("reset "); c.out.push_bytes(name); c.line("\nfrom $NO_ONE\n"); return }
+            mark = x.at(s.id_of(p))
+        }
+    }
+    if l.kind.eq(b"tag") { c.out.push_str("reset "); c.out.push_bytes(name); c.line("\nfrom $NO_ONE\n") }
+    c.out.push_str("tag ")
+    c.out.push_bytes(if bgit.starts(name, 0, b"refs/tags/") { name[10..name.len()] } else { name.view_of() })
+    c.out.push_byte('\n')
+    if x.mark_tags { x.mark(id, false); c.line("mark :${x.last}") }
+    c.line("from ${match mark { .Some(m) => ":$m", .None => bgit.hex(l.goal) }}")
+    x.original(mut c, id)
+    if l.tagger is .Some(v) { c.out.push_bytes(v); c.out.push_byte('\n') } else if x.o.has("--fake-missing-tagger") { c.line("tagger Unspecified Tagger <unspecified-tagger> 0 +0000") }
+    put_data(mut c, l.text)
+    c.out.push_byte('\n')
+}
+/// The refs that no commit was written for; `used` are those with one.
+priv fn Export.resets(mut x: Export, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, w: bgit.history.History, goals: [Goal], used: Set<Vec<u8>>) needs { std.os.Libc } fails { bgit.Fault } {
+    let seen = used.clone()
+    let v: Vec<(Vec<u8>, u32)> = []
+    for g in goals {
+        if !g.is_ref || s.kind(f, g.id)? != bgit.COMMIT { continue }
+        v.push((g.name.clone(), s.commit(f, g.id)?))
+    }
+    v.sort_by({ (a: (Vec<u8>, u32), b: (Vec<u8>, u32)) -> Ordering => std.bytes.cmp(b.0, a.0) })
+    for g in v {
+        if !seen.insert(g.0.clone()) { continue }
+        let p = stand_in(x, s, w, g.1)
+        let from = "$NO_ONE"
+        let marked = false
+        if p is .Some(n) {
+            if x.at(s.id_of(n)) is .Some(m) { from = ":$m"; marked = true } else if x.by_id { from = bgit.hex(s.id_of(n)) }
+        }
+        c.out.push_str("reset ")
+        c.out.push_bytes(g.0)
+        c.line("\nfrom $from\n")
+        if marked { x.told(mut c) }
+    }
+}
+/// The full name of the only ref that `w` can mean.
+priv fn ref_meant(mut refs: bgit.refs.Refs, w: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let found: Option<Vec<u8>> = .None
+    for (a, b) in [("", ""), ("refs/", ""), ("refs/tags/", ""), ("refs/heads/", ""), ("refs/remotes/", ""), ("refs/remotes/", "/HEAD")] {
+        let n = std.bytes.of_str(a)
+        n.push_bytes(if w.eq(b"@") { b"HEAD".to_vec() } else { w.to_vec() })
+        n.push_bytes(std.bytes.of_str(b))
+        let r = refs.resolve(n) catch { _ => continue }
+        if r.id.is_none() { continue }
+        if found.is_some() { return .None }
+        found = .Some(r.name.clone())
+    }
+    found
+}
+priv fn goals_of(x: Export, p: Place, b: Begin) -> Vec<Goal> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let refs = p.refs()?
+    let v: Vec<Goal> = []
+    for g in b.asked { let n = ref_meant(mut refs, g.0)?; v.push(Goal { is_ref: n.is_some(), name: if n is .Some(r) { x.renamed(r) } else { g.0.clone() }, id: g.1 }) }
+    v
+}
+/// The tags among the ends, the outer one before the one it leads to; files are written at once.
+priv fn Export.tags_of(mut x: Export, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, b: Begin, goals: [Goal]) -> Vec<(Vec<u8>, [u8; 20])> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<(Vec<u8>, [u8; 20])> = []
+    for i in 0..goals.len() {
+        if !goals[i].is_ref { continue }
+        let id = goals[i].id
+        let kind = s.kind(f, id)?
+        let tagged = kind == bgit.TAG
+        while kind == bgit.TAG {
+            v.push((goals[i].name.clone(), id))
+            let k = s.load(f, id)?
+            id = TagText.of(id, s.cache.bytes(k))?.goal
+            kind = s.kind(f, id)?
+        }
+        if kind == bgit.COMMIT { continue }
+        if tagged && kind == bgit.BLOB { x.blob(mut c, mut s, f, id)? } else if tagged { c.err.push_str("warning: Tag points to object of unexpected type tree, skipping.\n") } else { c.err.push_str("warning: ${t(b.asked[i].0)}: Unexpected object of type ${if kind == bgit.BLOB { "blob" } else { "tree" }}, skipping.\n") }
+    }
+    v
+}
+priv fn Export.new(p: Place, move o: Opts) -> Export needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if o.has("--anonymize-map") && !o.has("--anonymize") { fail bgit.fault("the option '--anonymize-map' requires '--anonymize'") }
+    if o.has("--anonymize") { fail unsupported("fast-export --anonymize") }
+    if o.has("--import-marks") && o.has("--import-marks-if-exists") { fail bgit.fault("options '--import-marks' and '--import-marks-if-exists' cannot be used together") }
+    let lost = one_of(o, "--tag-of-filtered-object", "tag-of-filtered", ["abort", "drop", "rewrite"], "abort")?
+    let signed = one_of(o, "--signed-tags", "signed-tags", ["abort", "verbatim", "ignore", "warn", "warn-strip", "strip"], "abort")?
+    let recode = one_of(o, "--reencode", "reencoding", ["yes", "no", "abort"], "abort")?
+    let list: Vec<Rename> = []
+    for v in o.all("--refspec") { list.push(Rename.parse(v)?) }
+    let changes = bgit.history.Changes.new(bgit.diff.PatchOptions {})
+    changes.renames = renames_of(p.cfg, o, true)?
+    let every = o.get("--progress") ?? b"0".to_vec()
+    let .Some(step) = bgit.write.decimal(every) else { fail bad_usage("option `progress' expects a numerical value") }
+    Export {
+        blobs: !last_of(o, "--no-data", "--data"), whole: last_of(o, "--full-tree", "--no-full-tree"), by_id: last_of(o, "--reference-excluded-parents", "--no-reference-excluded-parents")
+        ids: last_of(o, "--show-original-ids", "--no-show-original-ids"), mark_tags: last_of(o, "--mark-tags", "--no-mark-tags"), lost, signed, recode, specs: list
+        marks: Map.new(), commits: [], last: 0, every: step, count: 0, changes, o
+    }
+}
+/// A first `--` is not looked at: what stands behind it has to be a path that is there.
+priv fn export_options(a: [Vec<u8>]) -> Opts fails { bgit.Fault } {
+    let words = words_of(a)
+    let dash: u64 = 0
+    while dash < words.len() && !words[dash].eq(b"--") { dash += 1 }
+    let all = words[0..dash].to_vec()
+    if dash < words.len() { for x in words[dash + 1..words.len()] { all.push(x.clone()) } }
+    let o = Opts.parse(all, "$EXPORTS$TIPS$LIMITS")?
+    for n in ["--boundary", "--children", "--cherry-mark", "--no-walk", "--merge", "--reflog", "--grep-reflog"] { if o.has(n) { fail unsupported("fast-export with $n") } }
+    o
+}
+/// Files with marks are found from the top of the worktree, whatever the folder is.
+priv fn from_top(at: [u8], v: [u8]) -> Vec<u8> { if v.len() > 0 && v[0] == '/' { v.to_vec() } else { bgit.join(at, v) } }
+/// fast-export [OPTIONS] REVISIONS... [-- PATHS...]
+fn fast_export(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    if c.args.len() == 0 { fail bad_usage("git fast-export [<rev-list-opts>]") }
+    let o = export_options(c.args)?
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let x = Export.new(p, o.clone())?
+    let b = tips_and_paths(c, p, mut s, f, o)?
+    let h = limits(p, o, b)?
+    x.changes.specs = h.paths.clone()
+    if h.order == .Default { h.order = .Topo }
+    h.reverse = true
+    h.join = true
+    let goals = goals_of(x, p, b)?
+    h.choice.named = .Some([(g.id, g.name.clone()) for g in goals])
+    let at = p.repo.workdir ?? c.path(b"")
+    for n in ["--import-marks", "--import-marks-if-exists"] { if o.get(n) is .Some(v) { x.read_marks(mut s, f, from_top(at, v), v, n != "--import-marks")? } }
+    if last_of(o, "--use-done-feature", "--no-use-done-feature") { c.line("feature done") }
+    let tags = x.tags_of(mut c, mut s, f, b, goals)?
+    let w = list_from(mut s, f, b, move h)?
+    let used: Set<Vec<u8>> = Set.new()
+    while w.next(mut s, f)? is .Some(n) {
+        if x.at(s.id_of(n)).is_some() { continue }
+        let name = w.source(n) ?? b"HEAD".to_vec()
+        x.commit(mut c, mut s, f, w, n, name.clone())?
+        used.insert(name)
+        if c.out.len() > 1048576 { flush(mut c)? }
+    }
+    x.resets(mut c, mut s, f, w, goals, used)?
+    tags.reverse()
+    for g in tags { x.tag(mut c, mut s, f, w, g.0.clone(), g.1)? }
+    let gone = x.specs.clone()
+    gone.reverse()
+    for r in gone { if r.from.len() == 0 && r.to.len() > 0 { c.out.push_str("reset "); c.out.push_bytes(r.to); c.line("\nfrom $NO_ONE\n") } }
+    if o.get("--export-marks") is .Some(v) { x.write_marks(from_top(at, v), v)? }
+    if last_of(o, "--use-done-feature", "--no-use-done-feature") { c.line("done") }
+    0
+}
+priv fn mode_text(m: u32) -> str { let v: Vec<u8> = []; for i in 0u32..6 { v.push('0' + ((m >> (15 - i * 3)) & 7).to_u8()) }; t(v) }
