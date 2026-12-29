@@ -20,12 +20,14 @@ no pattern takes longer than the product of the two lengths.
 - `Converter` is linear, as it owns the running `process` filters: `close` it. `c.notes` has warnings and errors for the user, ready to print.
 - `Options.runs(v)` says whether a program would run, for code that must not (threads of status).
 - Pathspecs: `Specs.parse(words, folder of the user, real top, near)`; `matches(path, is_dir, attributes if wants_attributes())` marks `seen`.
+  With `sated` a pathspec that is the very name of a path takes no other: so git's `add`, `rm`, `commit` and `ls-files --error-unmatch` with `a*b` where a file has that name.
 
 ## Safety
 Commands of filters come from the configuration only; attributes name a driver, and a name without a driver does nothing. They run in the top folder.
 A path gets into a command only through `%f`, quoted for the shell.
 
 ## Known differences from git
+- With exclusions: git takes the beginning that all other pathspecs share for a part of the exclusions too, without a look, so that `ls-files -- :/e/ ':^*.o'` in the folder `d` also leaves out `e/x.o`. For bgit an exclusion means what it says.
 - `:/./a` and `:/../a`: counted from the top, a path is taken as it is, and no file has one with such parts. git now and then lists `./a` for it; bgit never does, and never leaves the worktree.
 - Encodings: UTF-8, UTF-16 and UTF-32 with their LE, BE and BOM forms, ISO-8859-1. Others are "unsupported:". git takes what iconv knows.
 - The `delay` capability of the filter protocol is not announced, which filters have to accept.
