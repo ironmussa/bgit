@@ -13,7 +13,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
 - No `unsafe`, no C, no FFI symbols. Paths, names and messages are bytes, not UTF-8.
 - What is not supported fails with `unsupported:`, never with a wrong result. Never special-case a test.
 - Before you write a helper, look for it: `blood map --sig 'std.*<word>*'` and `core/`.
-- New comparisons with git go in `suite/`, in Blood; write no new Python. What is right comes from running `git`, never from bgit's own code.
+- New comparisons with git go in `suite/`, in Blood; write no Python. What is right comes from running `git`, never from bgit's own code.
 - Commit only when asked.
 
 ## Commands
@@ -24,8 +24,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
     blood lint X/                                   # advice on what you changed
     blood build bgit.cli.main --opt 3 --lto thin -o bin/bgit
     blood build bgit.suite.main --release -o bin/suite
-    bin/suite X --quick                             # comparison with git, for the suites in `suite/`
-    python3 -I X/test.py --quick                    # the same for those still in Python (`bash X/test.sh` for blame and status)
+    bin/suite X --quick                             # comparison with git
     QUICK=1 sh test-all.sh                          # all of them, short
 
 Finished means: `blood check` passes, and so do the test blocks and the comparison with git of each package you touched. Say what you did not run.

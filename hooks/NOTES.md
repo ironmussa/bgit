@@ -13,7 +13,7 @@ In the command line: `p.hooked()?`, `c.hook(mut h, name, args, more)?` (writes o
 
 ## Safety
 Hooks come from the git dir or from the configuration, never from the worktree. A clone has no hooks: nothing in a tree can be written into `.git`, there are no
-templates, and the configuration of the other side is not read. `hooks/test.py --only clone` checks it.
+templates, and the configuration of the other side is not read. `bin/suite hooks clone` checks it.
 
 ## Known differences from git
 - With `commit -a` the index that hooks see is `next-index-PID.lock`, git's is `index.lock`.

@@ -22,7 +22,7 @@ replacement objects, `info/grafts`, reftable, split and sparse index; back refer
 ## Differences
 - Git ends a walk with excluded commits soon after the last included one, so with wrong dates, or with a commit-graph and `--first-parent`, it now and then shows a commit that is excluded.
   Here the result is the set that is really left. With `--objects` it depends on where the walk ended which objects of excluded commits are left out. The test proves both against the
-  whole history (`hidden` in test.py) and counts the cases.
+  whole history (`rev_hidden` in suite/rev.blood) and counts the cases.
 - Expressions work on bytes: `.` is one byte, also in UTF-8 text. git in a UTF-8 locale takes a character.
 - Warnings ("refname is ambiguous") are not given. `git rev-parse` prints the name of an existing file; here that is an unknown revision.
 - `^a^@` and other marks after `^` are an error, as in `git rev-parse` (`git rev-list` takes them).

@@ -6,7 +6,7 @@
 - `unique.blood`: patience and histogram. `tree.blood`: tree against tree, raw and name-status output, quoted paths. `rename.blood`: renames and copies.
 - `patch.blood`: `Patcher`: `hunks` for two texts, `pair` for a pair of `trees`. `Patcher.with(options, Drivers.of_repo(...))` follows the attributes, `Patcher.new(options)` does not.
 - `driver.blood`: `Drivers`: the attribute `diff`, `diff.<name>.*`, and the drivers that `languages.blood` makes of a language when it is first asked for: rules for headings and an expression for words, put together from lists of signs and
-  keywords; written from descriptions and from what git prints, checked by `lang_test.py`. `convert.blood`: `Patcher.convert_for` runs text conversions before `pair`; the commands come
+  keywords; written from descriptions and from what git prints, checked by `bin/suite lang`. `convert.blood`: `Patcher.convert_for` runs text conversions before `pair`; the commands come
   from the configuration only. `pen.blood`: white space that does not count, colours with errors in white space, differences of words. `stat.blood`: `--numstat`, `--stat`, `--shortstat`; names count by their columns.
 - `core.quotePath=false` is `high: false` in `PatchOptions`, `RawOptions` and `StatOptions`, and `numstat_as` and `quote_as(out, prefix, path, high)`; `quote` and `numstat` are those with true.
 - `PatchOptions.bytes` (`--binary`, bytes.blood): literals and deltas with whole ids. The packed bytes are not those of zlib, so they differ from git's; `git apply` takes them, both ways.
@@ -23,7 +23,7 @@
 ## Where git and gix-imara-diff differ in Myers (`Rules`)
 1. A long snake found by the backward search gets its score from the distance to diagonal 0 in gix, to the diagonal of the end in git; and gix adds the distance
    where git subtracts it, in both directions. So for git a snake counts twice the way in the text where the search has come less far. The cells next to the border that may hold it differ by one
-   in the backward search. All that needs texts of more than 65536 lines that both files have (`snakes` in test.py).
+   in the backward search. All that needs texts of more than 65536 lines that both files have (section `snakes` of `bin/suite diff`).
 2. `minimal`: git still drops lines that are very frequent in the other file; gix does not.
 3. Sliding: a line that is indented less than the one before, with only blank lines after it, is the end of a block for git (penalty 23) and the start of one for gix (24).
 4. Sliding: a form feed counts as a blank for gix, not for git.
@@ -40,10 +40,10 @@ Patience and histogram always follow git (gix's histogram is another algorithm),
 - Expressions work on bytes. In a UTF-8 locale git's `.` and `[^...]` stop at bytes that are no character; that only shows in files with other encodings.
 - A text conversion always gets a temporary file with the name of the original in it, without the conversions of line ends; git may give it the file in the worktree.
 - `diff.<name>.cachetextconv` is taken, but nothing is cached.
-- Words in Rust: digits and letters that are no number of Rust (`0x1.80xFF`, `1f320o17`) can be cut elsewhere. `lang_test.py` counts them apart; about 65 of 1600 lines of its random soup, none with valid numbers.
+- Words in Rust: digits and letters that are no number of Rust (`0x1.80xFF`, `1f320o17`) can be cut elsewhere. `bin/suite lang` counts them apart; about 65 of 1600 lines of its random soup, none with valid numbers.
 - Where git's histogram meets 64 different lines in one slot of its hash table it gives up with an error; here it goes on.
 - Git 2.43 forgets the last line of a file without a newline when it measures similarity; so does this. `count_tail` is for git from 2.44 on.
-- `-W`: where functions touch without a blank line between them git sometimes prints two hunks that show the same lines, or splits a hunk, or prints one where here are two that touch. The lines are the same, and `diff/test.py` takes only that. 6 of 6000 random small files.
+- `-W`: where functions touch without a blank line between them git sometimes prints two hunks that show the same lines, or splits a hunk, or prints one where here are two that touch. The lines are the same, and `bin/suite diff` takes only that. 6 of 6000 random small files.
   Now and then git leaves out a line between two functions, or takes in a function before the first one that changes; the test reports these: 1 to 3 of 1800 cases of the area `looks`, by the seed.
 - `--stat=W,N` with N below 3 gives `...` alone; git writes bytes from in front of the name.
 - Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it, here the word goes on. The test takes only that, and leaves out `-a` with words.

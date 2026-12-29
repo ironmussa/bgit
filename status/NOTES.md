@@ -8,7 +8,7 @@
   THREADS defaults to the CPU count, at most 8. Exit: 0, 1 for an error or refusal, 2 for bad usage.
 - Worktrees here: `big` (copy of wt), `touched` (big with every mtime changed: hashes all content), `edited1..3` (big with ~200
   random edits), `synth` (50,001 files in 4,000 directories), `synth-edited`.
-- `./build.sh` rebuilds; `./test.sh` rebuilds and tests (`QUICK=1`, `SEED=`, `COUNT=` change it).
+- `bin/suite status [--quick]` rebuilds and tests (`SEED=`, `COUNT=` change it; it needs GIX, and BIG as below).
 
 ## Design (the same in both languages)
 1. Map the index (Rust) or read it into memory (Blood, see below). One pass builds entries (28 bytes, stat fields stay in the file), the directories they imply, and one hash
@@ -40,11 +40,11 @@ Blood capability: `package.blood` declares `ffi: Ffi { symbols: [] }`. There is 
 compiler asks for that line before a package may use `std.os` (descriptor-relative calls), as pkg/walk does.
 
 ## Tests
-- `t/scen.py`: 85 scripted scenarios (86 worktrees, one is linked); `t/cmp.py` compares byte for byte with git at 1, 2 and 5
+- `scenarios`: 85 scripted scenarios (86 worktrees, one is linked); the suite compares byte for byte with git at 1, 2 and 5
   threads, checks that nothing in the repository changed, and compares gix's set of paths.
-- `t/fuzz.py`: random repositories with random ignore and attribute files, index versions and edits. It found one real difference
+- `random`: random repositories with random ignore and attribute files, index versions and edits. It found one real difference
   (a tracked directory replaced by a link to itself), now fixed and a scenario.
-- `t/refuse.py`: refusals, checksums, and 1,200 damaged indexes with a corrected checksum (no crash, both programs agree).
+- `refuse`, `damage`: refusals, checksums, and 1,200 damaged indexes with a corrected checksum (no crash, both programs agree).
 - Large worktrees above. SHA-1 vectors and the sha-mbles collision for the new single-stream code.
 
 ## Supported, beyond the basic cases

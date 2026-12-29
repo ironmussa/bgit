@@ -19,7 +19,7 @@
   history is walked as without. `pack-objects` and `repack` do not use bitmaps.
 - Not there: writing bitmaps, delta islands, splitting by size, objects above 512 MiB (core's limit).
 
-`python3 -I pack/test.py [--quick]` has git read every pack.
+`bin/suite pack [--quick]` has git read every pack.
 
 ## for core
 `pack_offset` and `entry_head` in odb.blood became `pub` for this package. `Odb.read_raw` (an entry's kind, base and compressed bytes) would replace both here.

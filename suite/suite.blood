@@ -7,8 +7,8 @@ pub struct Ran { code: i32, out: Vec<u8>, err: Vec<u8> }
 pub struct Suite {
     /// The folder of the checkout, that of this suite below work/, and that of the large repositories.
     top: str, work: str, repos: str
-    /// The program under test.
-    bgit: str
+    /// The program under test, and this one, which also has the tools that git calls in some cases.
+    bgit: str, me: str = ""
     quick: bool
     /// The whole environment of git and bgit.
     env: Vec<str>
@@ -16,7 +16,14 @@ pub struct Suite {
     git_env: Vec<str>
     rng: std.rand.Rng
     n: u64 = 0, bad: u64 = 0
+    /// The sections asked for, all when empty; the one that runs; and how many checks each had.
+    only: Vec<str> = [], where: str = "", groups: Vec<Group> = []
+    /// The time of the next commit in seconds, when the suite moves the clock itself; 0 leaves dates to `env`.
+    clock: i64 = 0
+    /// git is run again when it died of SIGPIPE.
+    again: bool = false
 }
+pub struct Group { name: str, n: u64 }
 
 pub fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
@@ -35,11 +42,16 @@ pub fn say(s: str) needs { std.sys.Stdio } {
 }
 
 /// Runs a program with exactly `env`. `input` empty means no input.
-pub fn spawn(prog: str, args: [str], dir: str, env: Vec<str>, input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
+pub fn spawn(prog: str, args: [str], dir: str, env: Vec<str>, input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } { spawn_for(600, prog, args, dir, env, input)? }
+
+/// The same with a limit in seconds, for what may hang.
+pub fn spawn_for(limit: u64, prog: str, args: [str], dir: str, env: Vec<str>, input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
     let cmd = std.sys.command(prog)
     for a in args { cmd.args.push(a.clone()) }
     cmd.cwd = dir.clone()
     cmd.env = .Some(env.clone())
+    // Nothing here takes long. What hangs is told as exit code 999.
+    cmd.timeout_ns = limit * 1_000_000_000
     let o = std.sys.SpawnOptions { stdin: if input.len() > 0 { .Pipe } else { .Null }, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
     let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run $prog in $dir: ${e.kind}") }
     // A program that has seen enough may close its input.
@@ -47,9 +59,11 @@ pub fn spawn(prog: str, args: [str], dir: str, env: Vec<str>, input: [u8]) -> Ra
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let whole = true
-    while (k.read_stdout_some(mut out) catch { _ => { whole = false; 0u64 } }) > 0 {}
-    while (k.read_stderr_some(mut err) catch { _ => { whole = false; 0u64 } }) > 0 {}
-    let end = std.sys.IoChild.close_exit(move k) catch { e => fail bgit.fault("cannot wait for $prog: ${e.kind}") }
+    let late = false
+    while (k.read_stdout_some(mut out) catch { e => { whole = false; if e.kind is .TimedOut { late = true }; 0u64 } }) > 0 {}
+    while (k.read_stderr_some(mut err) catch { e => { whole = false; if e.kind is .TimedOut { late = true }; 0u64 } }) > 0 {}
+    let end = std.sys.IoChild.close_exit(move k) catch { e => { if late || e.kind is .TimedOut { return Ran { code: 999, out: [], err: b"timeout".to_vec() } }; fail bgit.fault("cannot wait for $prog: ${e.kind}") } }
+    if late { return Ran { code: 999, out: [], err: b"timeout".to_vec() } }
     if !whole { fail bgit.fault("cannot read what $prog writes") }
     let code: i32 = match end { .Code(x) => x.to_i32(), .Signal(x) => 128 + x.to_i32(), .Unknown => fail bgit.fault("no exit code of $prog") }
     Ran { code, out: std.bytes.Bytes.into_vec(move out), err: std.bytes.Bytes.into_vec(move err) }
@@ -70,7 +84,9 @@ pub fn Suite.new(name: str, quick: bool) -> Suite needs { std.os.Libc, std.sys.E
     if !bgit.exec_ok(bytes(program)) { fail bgit.fault("no program $program") }
     for x in ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_COUNT=0"] { env.push(x.clone()) }
     let s = Suite { top, work: "$top/work/$name/t", repos: std.sys.Env.var("REPOS") ?? "/home/claude/bench/repos", bgit: program, quick, env, git_env: [], rng: std.rand.seeded(1) }
-    s.git_env.push("GIT_CEILING_DIRECTORIES=${s.work}")
+    s.me = bgit.text(bgit.read_link_at(b"/proc/self/exe") catch { e => fail bgit.fault_io("cannot find", b"/proc/self/exe", e) })
+    // The top folder too, for what runs in `work` itself: git would find the repository of bgit, and its remote.
+    s.git_env.push("GIT_CEILING_DIRECTORIES=${s.work}:${s.top}")
     remove(s.work)?
     folder(s.work)?
     s
@@ -79,24 +95,46 @@ pub fn Suite.new(name: str, quick: bool) -> Suite needs { std.os.Libc, std.sys.E
 /// Fixes who commits and when; `date` empty leaves the date to the clock.
 pub fn Suite.person(mut s: Suite, name: str, mail: str, date: str) {
     for r in ["AUTHOR", "COMMITTER"] {
-        s.env.push("GIT_${r}_NAME=$name")
-        s.env.push("GIT_${r}_EMAIL=$mail")
-        if date.len() > 0 { s.env.push("GIT_${r}_DATE=$date") }
+        s.set("GIT_${r}_NAME=$name")
+        s.set("GIT_${r}_EMAIL=$mail")
+        if date.len() > 0 { s.set("GIT_${r}_DATE=$date") }
     }
+}
+
+/// Sets a variable, given as NAME=VALUE; a NAME alone takes it away.
+pub fn set(mut env: Vec<str>, x: str) {
+    let name = if x.contains("=") { x.split("=")[0].clone() } else { x.clone() }
+    env.retain { y => !(y.starts_with(name) && y.len() > name.len() && y.byte(name.len()) == '=') }
+    if x.contains("=") { env.push(x.clone()) }
+}
+pub fn Suite.set(mut s: Suite, x: str) { set(mut s.env, x) }
+
+/// The value of a variable for git and bgit, empty when it is not there.
+pub fn Suite.value(s: Suite, name: str) -> str {
+    for x in s.env { if x.starts_with("$name=") { return x[name.len() + 1..x.len()].clone() } }
+    ""
+}
+
+/// The variables, with the date of the clock.
+pub fn Suite.dated(s: Suite) -> Vec<str> {
+    let env = s.env.clone()
+    if s.clock > 0 { for r in ["AUTHOR", "COMMITTER"] { set(mut env, "GIT_${r}_DATE=${s.clock} +0000") } }
+    env
 }
 
 /// git in `dir`, with more variables and input.
 pub fn Suite.theirs(s: Suite, dir: str, args: [str], more: [str], input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
-    let env = s.env.clone()
-    for x in s.git_env { env.push(x.clone()) }
-    for x in more { env.push(x.clone()) }
+    let env = s.dated()
+    for x in s.git_env { set(mut env, x) }
+    for x in more { set(mut env, x) }
+    for _ in 0..19 { let r = spawn("git", args, dir, env, input)?; if !s.again || r.code != 141 { return r } }
     spawn("git", args, dir, env, input)?
 }
 
 /// bgit in `dir`, the same way.
 pub fn Suite.ours(s: Suite, dir: str, args: [str], more: [str], input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
-    let env = s.env.clone()
-    for x in more { env.push(x.clone()) }
+    let env = s.dated()
+    for x in more { set(mut env, x) }
     spawn(s.bgit, args, dir, env, input)?
 }
 
@@ -118,13 +156,51 @@ pub fn words(args: [str]) -> str {
 /// Counts one check. What failed is told, the first 25 times.
 pub fn Suite.check(mut s: Suite, name: str, ok: bool, info: str) needs { std.sys.Stdio } {
     s.n += 1
+    let g = s.groups.len()
+    if g > 0 { s.groups[g - 1].n += 1 }
     if ok { return }
     s.bad += 1
-    if s.bad <= 25 { say("FAIL $name $info") }
+    if s.bad <= 25 { say("FAIL ${if s.where.len() > 0 { "${s.where}: " } else { "" }}$name $info") }
+}
+
+/// Whether this part of the suite is asked for. What follows counts for it.
+pub fn Suite.section(mut s: Suite, name: str) -> bool {
+    if s.only.len() > 0 && !s.only.contains(name) { return false }
+    s.where = name.clone()
+    s.groups.push(Group { name: name.clone(), n: 0 })
+    true
+}
+
+/// `a` when the suite is short, else `b`.
+pub fn Suite.few(s: Suite, a: u64, b: u64) -> u64 { if s.quick { a } else { b } }
+
+/// Whether both programs say and end the same in one folder. Gives what they did, git first.
+pub fn Suite.both(mut s: Suite, name: str, dir: str, args: [str], more: [str], input: [u8]) -> (Ran, Ran) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let x = s.theirs(dir, args, more, input)?
+    let y = s.ours(dir, args, more, input)?
+    let ok = x.code == y.code && std.bytes.eq(x.out, y.out)
+    s.check("$name [${words(args)}]", ok, if ok { "" } else { "exit ${x.code} ${y.code} ${parted(x.out, y.out)}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}" })
+    (x, y)
+}
+
+/// Builds the program of another package, bgit.NAME.main, and gives its path. With NO_BUILD set the one in bin/ is taken as it is.
+pub fn Suite.program(s: Suite, name: str) -> str needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let p = "${s.top}/bin/$name"
+    if std.sys.Env.var("NO_BUILD").is_none() {
+        let r = spawn("blood", ["build", "bgit.$name.main", "-o", p.clone()], s.top, s.env, [])?
+        if r.code != 0 { fail bgit.fault("cannot build $name: ${bgit.text(r.err)}") }
+    }
+    if !bgit.exec_ok(bytes(p)) { fail bgit.fault("no program $p") }
+    p
 }
 
 /// The last line and the exit code. The folder stays when something failed.
 pub fn Suite.finish(s: Suite) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    if s.groups.len() > 0 {
+        let out = ""
+        for g in s.groups { if out.len() > 0 { out.push(", ") }; out.push("${g.name}: ${g.n}") }
+        say(out)
+    }
     say("${s.n} checks, ${s.bad} failed")
     if s.bad > 0 || s.n == 0 { return 1 }
     remove(s.work)?
@@ -141,6 +217,81 @@ pub fn Suite.sample(mut s: Suite, n: u64, k: u64) -> Vec<u64> {
     s.rng.shuffle(mut all)
     all.truncate(std.num.min<u64>(n, k))
     all
+}
+
+/// One of `xs`.
+pub fn pick(mut r: std.rand.Rng, xs: [str]) -> str { xs[r.below(xs.len())].clone() }
+pub fn pick_u64(mut r: std.rand.Rng, xs: [u64]) -> u64 { xs[r.below(xs.len())] }
+/// True `k` times in a hundred.
+pub fn chance(mut r: std.rand.Rng, k: u64) -> bool { r.below(100) < k }
+/// A number from `lo` to `hi`, both included.
+pub fn between(mut r: std.rand.Rng, lo: u64, hi: u64) -> u64 { lo + r.below(hi - lo + 1) }
+/// `k` different ones of `xs` in any order, all when there are fewer.
+pub fn some_of(mut r: std.rand.Rng, xs: [str], k: u64) -> Vec<str> {
+    let all = xs.to_vec()
+    r.shuffle(mut all)
+    all.truncate(std.num.min<u64>(all.len(), k))
+    all
+}
+
+/// The words of a line, between blanks. An empty line has none.
+pub fn cut(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if w.len() > 0 { out.push(w.clone()) } }
+    out
+}
+
+/// `first` and then `rest`.
+pub fn with(first: [str], rest: [str]) -> Vec<str> {
+    let v = first.to_vec()
+    for x in rest { v.push(x.clone()) }
+    v
+}
+
+/// `b` with every `from` made `to`.
+pub fn swap(b: [u8], from: [u8], to: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let e = std.bytes.find(b, at, b.len(), from)
+        out.push_bytes(b[at..e])
+        if e == b.len() { break }
+        out.push_bytes(to)
+        at = e + from.len()
+    }
+    out
+}
+
+/// Whether `x` is somewhere in `b`.
+pub fn holds(b: [u8], x: [u8]) -> bool { std.bytes.find(b, 0, b.len(), x) < b.len() }
+
+/// The parts of `b` between `sep`, one more than there are separators.
+pub fn parts(b: [u8], sep: u8) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    loop {
+        let e = std.bytes.find_byte(b, at, b.len(), sep)
+        v.push(b[at..e].to_vec())
+        if e == b.len() { break v }
+        at = e + 1
+    }
+}
+
+/// Where two outputs part, for a message: up to three lines of each from there on. Nothing when they are the same.
+pub fn parted(a: [u8], b: [u8]) -> str {
+    if std.bytes.eq(a, b) { return "" }
+    let sep: u8 = if std.bytes.find_byte(a, 0, a.len(), 0) < a.len() || std.bytes.find_byte(b, 0, b.len(), 0) < b.len() { 0 } else { '\n' }
+    let x = parts(a, sep)
+    let y = parts(b, sep)
+    let i: u64 = 0
+    while i < x.len() && i < y.len() && std.bytes.eq(x[i], y[i]) { i += 1 }
+    let tell = "line ${i + 1}:"
+    for (who, v) in [("git", x), ("bgit", y)] {
+        tell.push("\n  $who ")
+        for k in i..std.num.min<u64>(i + 3, v.len()) { tell.push("«${brief(v[k])}» ") }
+        if i >= v.len() { tell.push("(ends)") }
+    }
+    tell
 }
 
 /// The start of `b` as text, for a message.
@@ -236,7 +387,19 @@ pub fn tree_diff(a: Vec<Item>, b: Vec<Item>) -> Option<str> {
         if i >= b.len() { return .Some("only git's: ${bgit.text(a[i].path)}") }
         if !std.bytes.eq(a[i].path, b[i].path) { return .Some("git has ${bgit.text(a[i].path)}, ours ${bgit.text(b[i].path)}") }
         if a[i].mode != b[i].mode { return .Some("modes ${a[i].mode} and ${b[i].mode}: ${bgit.text(a[i].path)}") }
-        if !std.bytes.eq(a[i].data, b[i].data) { return .Some("content of ${bgit.text(a[i].path)}: ${brief(a[i].data)} | ${brief(b[i].data)}") }
+        if !std.bytes.eq(a[i].data, b[i].data) { return .Some("${bgit.text(a[i].path)} ${parted(a[i].data, b[i].data)}") }
     }
     .None
+}
+
+/// One of `xs`, of any kind.
+pub fn any_of<T: std.Clone>(mut r: std.rand.Rng, xs: [T]) -> T { xs[r.below(xs.len())].clone() }
+
+/// Puts `new` in the place of `drop` items of `v` from `at` on, or of as many as there are.
+pub fn splice<T: std.Clone>(mut v: Vec<T>, at: u64, drop: u64, new: [T]) {
+    let end = std.num.min<u64>(v.len(), at + drop)
+    let rest = v.slice(end, v.len())
+    v.truncate(at)
+    for x in new { v.push(x.clone()) }
+    v.append_move(move rest)
 }

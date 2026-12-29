@@ -20,7 +20,7 @@ A path is a number (names.blood: folder and name). `Rec` (state.blood) is a path
 4. `settle` (entries.blood, after `pipeline.rs` and `entry.rs`) decides the paths from the last to the first, so that a file knows whether anything is left of a folder in its place.
 5. `write_folders` (trees.blood) applies the edits to the trees of our side, or to theirs for folders taken whole, deepest first.
 
-Where gitoxide and git differ, git was asked by running it; `shapes` in test.py has a small merge for each such rule. A `Merger` may be used for many merges, but knows nothing of the one before: setting
+Where gitoxide and git differ, git was asked by running it; section `shapes` of `bin/suite merge` has a small merge for each such rule. A `Merger` may be used for many merges, but knows nothing of the one before: setting
 `trees` to `.None`, as picks and rebases do, has no effect any more.
 
 These results of git look like defects but are kept, as trees and exit codes have to be the same. All but the last need files that follow a renamed folder:
@@ -76,7 +76,7 @@ rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fix
 - Contradicting renames on which git 2.43 dies of a failed assertion are refused ("the renames around ..."). Not all are: where one side moves a folder to where the other side had moved another one, git now and then
   stops (seed 7151 of the random trees, merge of c5 and c4) and bgit gives a conflict with all versions.
 - A file that goes although the other side has a folder of its name: git says "directory in the way", unless its search for renames made it begin again, and then sometimes for other files. bgit always says it
-  if renames were searched for on the side with the folder. 26 of the 74350 merges of random trees; trees, index and exit code are the same. `alike` in test.py accepts only that.
+  if renames were searched for on the side with the folder. 26 of the 74350 merges of random trees; trees, index and exit code are the same. `MergeRun.alike` in suite/merge.blood accepts only that.
 - The warnings about files that do not follow a folder ("Avoiding applying ...") come sorted by path; git has them in the order of a hash map. One of the 21588 merges of git.git shows it. Trees and index are the same.
 - Which `.gitattributes` tell how to normalise (`merge.renormalize`) where the worktree has none was found by trying; the rule is at `Merger.attributes`.
 - `git merge` with staged changes stashes them, fails and brings them back, with a line in the reflog of HEAD. bgit only fails.
@@ -109,5 +109,5 @@ rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fix
 - Deleting refs, git leaves a `packed-refs` with only its header; bgit does not make one.
 
 ## Tests
-`python3 -I merge/test.py [--quick] [--seed N] [--only files,trees,...]`. Fixtures run `git commit`: every run has a folder of its own, and GIT_CEILING_DIRECTORIES keeps git
+`bin/suite merge [--quick] [files|trees|...]`. Fixtures run `git commit`: every run has a folder of its own, and GIT_CEILING_DIRECTORIES keeps git
 from finding the repository of the project when one of them is missing. Keep it so.

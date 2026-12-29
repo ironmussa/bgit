@@ -32,5 +32,5 @@ Signatures of commits and tags, made and checked by the programs that git uses: 
 - What gpg or a wrong setting (`gpg.format`, `gpg.minTrustLevel`) causes is told in one line, with other words than git's two.
 - Refused: `verify-tag --format`, `tag -v --format`, `%G?` in `export-subst` for a signed commit (`archive` starts no programs), `push --signed`.
 
-Tests: `python3 -I sign/test.py [--quick] [--only commit|verify|status|programs|ssh|tag|merge|sequence|am|pull|cross]`, with keys of its own below `work/sign/t` that the real programs make. The clock of gpg stands
+Tests: `bin/suite sign [--quick] [commit|verify|status|programs|ssh|tag|merge|sequence|am|pull|cross]`, with keys of its own in a temporary folder (the path of the agent's socket has to be short) that the real programs make. The clock of gpg stands
 still there, so git and bgit make the same bytes; `cross` uses the clock as it is. It needs gpg, gpgsm, ssh-keygen and ssh-agent.

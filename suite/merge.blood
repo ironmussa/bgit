@@ -1,0 +1,585 @@
+/// Merges: files, trees, and the commands on top of them, that is merge, cherry-pick, revert, rebase, stash, rerere, cherry, range-diff and bisect.
+/// Here are single merges of random and of fixed trees; `merge_steps.blood` has fixed sequences of commands and `merge_random.blood` random ones, and broken repositories.
+/// The random parts take SEED from the environment as the first seed; a check that fails tells its own.
+namespace bgit.suite
+
+pub struct MergeRun {
+    /// The program of the package, bgit.merge.main.
+    bin: str
+    /// The first seed.
+    seed: u64
+    /// How often only one of the two told of a folder in the way, git died, bgit had an answer there, and git lost files or stopped half way.
+    told: u64 = 0, crashed: u64 = 0, answered: u64 = 0, quirks: u64 = 0
+}
+
+pub fn merge_suite(mut s: Suite) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let single = s.only.len() == 0 || ["files", "trees", "gitgit"].any({ x => s.only.contains(x) })
+    let from = s.value("SEED")
+    let m = MergeRun { bin: if single { s.program("merge")? } else { "" }, seed: if from.len() > 0 { std.num.parse_u64(from) catch { _ => fail bgit.fault("SEED is no number") } } else { 0 } }
+    let path = s.value("PATH")
+    s.env = ["PATH=$path", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "LC_ALL=C", "TERM=dumb", "GIT_EDITOR=:", "GIT_AUTHOR_NAME=An Author", "GIT_AUTHOR_EMAIL=a@x",
+        "GIT_COMMITTER_NAME=C O Mitter", "GIT_COMMITTER_EMAIL=c@x", "GIT_AUTHOR_DATE=1700000000 +0100", "GIT_COMMITTER_DATE=1700000100 -0230"]
+    // Where a repository is missing, git must not find that of the project, which is above.
+    s.git_env = ["GIT_CEILING_DIRECTORIES=${s.work}:${s.top}/work/merge:${s.top}/work:${s.top}"]
+    if s.section("files") { m.files(mut s)? }
+    if s.section("trees") { m.trees(mut s)? }
+    if s.section("shapes") { m.shapes(mut s)? }
+    if s.section("options") { m.options(mut s)? }
+    m.all_steps(mut s)?
+    if s.section("bisections") { m.bisections(mut s)? }
+    if s.section("cherry") { m.cherries(mut s)? }
+    if s.section("ranges") { m.ranges(mut s)? }
+    if s.section("random") { m.sequences(mut s)? }
+    if s.section("damage") { m.damage(mut s)? }
+    if s.section("gitgit") { m.gitgit(mut s)? }
+    if m.quirks > 0 { say("${m.quirks} times git lost staged files, stopped half way or could not go back from a conflict; bgit does not (see merge/NOTES.md)") }
+    if m.told > 0 { say("${m.told} merges or commands that tell of a \"directory in the way\" where git does not, or the other way round (see merge/NOTES.md)") }
+    if m.crashed > 0 { say("${m.crashed} merges on which git 2.43 itself fails an assertion; bgit refuses them, but for ${m.answered}") }
+}
+
+// ---- running ----
+
+/// bgit in a repository. It does not know GIT_CEILING_DIRECTORIES, so it only runs where there is one.
+pub fn merge_ours(s: Suite, d: str, args: [str], more: [str]) -> Ran needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !has("$d/.git") && !has("$d/HEAD") { fail bgit.fault("no repository in $d") }
+    s.ours(d, args, more, [])?
+}
+
+/// A line for the shell, which may fail.
+pub fn merge_sh(s: Suite, d: str, line: str) needs { std.sys.Process } fails { bgit.Fault } { let _ = spawn("sh", ["-c", line.clone()], d, with(s.env, s.git_env), [])? }
+
+/// An empty folder.
+pub fn merge_fresh(s: Suite, name: str) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    remove(d)?
+    folder(d)?
+    d
+}
+
+/// Whether a signal ended the program, such as that of a failed assertion.
+pub fn merge_died(r: Ran) -> bool { r.code > 129 }
+pub fn merge_same(a: Ran, b: Ran) -> bool { a.code == b.code && std.bytes.eq(a.out, b.out) }
+/// For a message: where the outputs part, and what both complained about.
+pub fn merge_tell(g: Ran, b: Ran) -> str { "exit ${g.code} ${b.code} ${parted(g.out, b.out)}\n  git  ${brief(g.err)}\n  bgit ${brief(b.err)}" }
+pub fn merge_has(b: [u8], x: [u8]) -> bool { std.bytes.find(b, 0, b.len(), x) < b.len() }
+
+/// `v` with `gone` things from `at` on, or as many as there are, replaced.
+pub fn merge_splice<T: std.Clone>(v: [T], at: u64, gone: u64, new: [T]) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..at { out.push(v[i].clone()) }
+    for x in new { out.push(x.clone()) }
+    for i in at + gone..v.len() { out.push(v[i].clone()) }
+    out
+}
+
+// ---- what may differ ----
+
+const MERGE_WARNED: str = "Directory rename skipped since directory was renamed on both sides"
+
+/// Where the warning about a file that does not follow one folder ends, if one starts at `at`; else `at`.
+priv fn merge_warning(b: [u8], at: u64) -> u64 {
+    if !bgit.starts(b, at, b"3\x00") { return at }
+    let k = at + 2
+    for _ in 0..3u64 {
+        let e = std.bytes.find_byte(b, k, b.len(), 0)
+        if e == k || e == b.len() { return at }
+        k = e + 1
+    }
+    let word = bytes("$MERGE_WARNED\0")
+    if !bgit.starts(b, k, word) { return at }
+    let e = std.bytes.find_byte(b, k + word.len(), b.len(), 0)
+    if e == b.len() { at } else { e + 1 }
+}
+
+/// These warnings come in the order of a hash map of git; bgit sorts them by path. All else has to be the same.
+priv fn merge_ordered(b: [u8]) -> Vec<u8> {
+    if !merge_has(b, bytes(MERGE_WARNED)) { return b.to_vec() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let row: Vec<Vec<u8>> = []
+        loop {
+            let e = merge_warning(b, at)
+            if e == at { break }
+            row.push(b[at..e].to_vec())
+            at = e
+        }
+        row.sort_by { (x: Vec<u8>, y: Vec<u8>) -> Ordering => std.bytes.cmp(x, y) }
+        for x in row { out.push_bytes(x) }
+        if at < b.len() { out.push(b[at]); at += 1 }
+    }
+    out
+}
+
+const MERGE_WAY: str = "CONFLICT (file/directory): directory in the way of "
+
+/// A message that a folder is in the way, from `at` on, with -z or as a line: where it ends, and the path to which the file would have been moved.
+priv fn merge_way(b: [u8], at: u64) -> Option<(u64, Vec<u8>)> {
+    if at > 0 && b[at - 1] == 0 && bgit.starts(b, at, b"2\x00") {
+        let one = std.bytes.find_byte(b, at + 2, b.len(), 0)
+        if one == at + 2 || one == b.len() { return .None }
+        let two = std.bytes.find_byte(b, one + 1, b.len(), 0)
+        if two == one + 1 || two == b.len() { return .None }
+        let head = b"CONFLICT (file/directory)\x00".to_vec()
+        head.push_bytes(bytes(MERGE_WAY))
+        if !bgit.starts(b, two + 1, head) { return .None }
+        let e = std.bytes.find_byte(b, two + 1 + head.len(), b.len(), 0)
+        return if e == b.len() { .None } else { .Some((e + 1, b[at + 2..one].to_vec())) }
+    }
+    if (at == 0 || b[at - 1] == '\n') && bgit.starts(b, at, bytes(MERGE_WAY)) {
+        let e = std.bytes.find_byte(b, at, b.len(), '\n')
+        let l = b[at + MERGE_WAY.len()..e]
+        if e == b.len() || !std.bytes.ends_with(l, b" instead.") { return .None }
+        if std.bytes.rfind(l, b"; moving it to ") is .Some(k) && k + 15 <= l.len() - 9 { return .Some((e + 1, l[k + 15..l.len() - 9].to_vec())) }
+    }
+    .None
+}
+
+/// A file that goes although a folder of the other side has its name: git tells of it as "directory in the way", unless it began the search for renames again.
+/// bgit always tells of it if renames were searched for (NOTES.md). This takes those messages out, but not if the file is among the entries of an index in `left`,
+/// as then it is a real conflict. There a path ends with 0, or with `end` where the message was a line.
+pub fn merge_without_way(b: [u8], left: [u8], end: u8) -> Vec<u8> {
+    if !merge_has(b, bytes(MERGE_WAY)) { return b.to_vec() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if merge_way(b, at) is .Some(w) {
+            let entry = b"\t".to_vec()
+            entry.push_bytes(w.1)
+            entry.push(if b[at] == '2' { 0 } else { end })
+            if merge_has(left, entry) { out.push_bytes(b[at..w.0]) }
+            at = w.0
+        } else { out.push(b[at]); at += 1 }
+    }
+    out
+}
+
+/// The same merge, or but for such messages.
+priv fn MergeRun.alike(mut m: MergeRun, g: Ran, b: Ran) -> bool {
+    if g.code != b.code { return false }
+    let x = merge_ordered(g.out)
+    let y = merge_ordered(b.out)
+    if std.bytes.eq(x, y) { return true }
+    if !std.bytes.eq(merge_without_way(x, x, '\n'), merge_without_way(y, y, '\n')) { return false }
+    m.told += 1
+    true
+}
+
+// ---- random histories ----
+
+const MERGE_NAMES: [str; 11] = ["a", "b", "c", "a.c", "lib", "x-y", "x", "README", "z.txt", "m.h", "t"]
+
+pub struct MergeFile { path: str, mode: str, data: Vec<u8> }
+
+priv fn merge_text(mut r: std.rand.Rng, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push_bytes(bytes("${between(mut r, 0, 400)} ${pick(mut r, ["alpha", "beta", "gamma", ""])}\n")) }
+    out
+}
+priv fn merge_some_text(mut r: std.rand.Rng) -> Vec<u8> { let n = pick_u64(mut r, [0, 1, 3, 8, 20, 40]); merge_text(mut r, n) }
+
+priv fn merge_mutate(mut r: std.rand.Rng, d: [u8]) -> Vec<u8> {
+    let l = parts(d, '\n')
+    for _ in 0..between(mut r, 1, 4) {
+        let i = between(mut r, 0, l.len())
+        if chance(mut r, 60) { l = merge_splice<Vec<u8>>(l, i, 0, [bytes("new ${between(mut r, 0, 99)}")]) } else { l = merge_splice<Vec<u8>>(l, i, between(mut r, 1, 3), []) }
+    }
+    merge_join(l, '\n')
+}
+
+pub fn merge_join(l: Vec<Vec<u8>>, sep: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..l.len() { if i > 0 { out.push(sep) }; out.push_bytes(l[i]) }
+    out
+}
+
+/// The folder of a path, empty at the top; and its name there.
+pub fn merge_folder(p: str) -> str { if std.bytes.rfind_byte(bytes(p), '/') is .Some(k) { p[0..k].clone() } else { "" } }
+pub fn merge_name(p: str) -> str { if std.bytes.rfind_byte(bytes(p), '/') is .Some(k) { p[k + 1..p.len()].clone() } else { p.clone() } }
+
+/// A new path, often in a folder that is there.
+priv fn merge_path(mut r: std.rand.Rng, t: Vec<MergeFile>, deep: u64) -> str {
+    let dirs: Vec<str> = []
+    for f in t { let d = merge_folder(f.path); if d.len() > 0 && !dirs.contains(d) { dirs.push(d) } }
+    if dirs.len() > 0 && chance(mut r, 60) { return "${pick(mut r, dirs)}/${pick(mut r, MERGE_NAMES)}${pick(mut r, ["", "1", "2"])}" }
+    let out = ""
+    for i in 0..between(mut r, 1, deep) { if i > 0 { out.push("/") }; out.push("${pick(mut r, MERGE_NAMES)}${pick(mut r, ["", "", "1"])}") }
+    out
+}
+
+/// Puts a file in the tree, in place of what is there, above or below. The tree stays sorted.
+priv fn merge_put(mut t: Vec<MergeFile>, move f: MergeFile) {
+    let below = "${f.path}/"
+    t.retain { q => !(q.path == f.path || q.path.starts_with(below) || f.path.starts_with("${q.path}/")) }
+    t.push(move f)
+    t.sort_by { (x: MergeFile, y: MergeFile) -> Ordering => std.bytes.cmp(bytes(x.path), bytes(y.path)) }
+}
+priv fn merge_take(mut t: Vec<MergeFile>, p: str) -> MergeFile {
+    let i = t.find_index({ q => q.path == p }) ?? 0
+    let f = t[i].clone()
+    t.retain { q => q.path != p }
+    f
+}
+priv fn merge_module(mut r: std.rand.Rng) -> Vec<u8> { bytes("${many("0", 39)}${between(mut r, 1, 9)}") }
+
+/// A few changes: new files, texts, renames of files and folders, types, modes, copies.
+priv fn merge_change(mut r: std.rand.Rng, old: Vec<MergeFile>, modules: bool) -> Vec<MergeFile> {
+    let t = old.clone()
+    for _ in 0..pick_u64(mut r, [1, 2, 3, 5, 9]) {
+        let k = r.below(100)
+        if t.len() == 0 || k < 12 {
+            let p = merge_path(mut r, t, 3)
+            merge_put(mut t, MergeFile { path: p, mode: if r.below(9) < 8 { "100644" } else { "100755" }, data: merge_some_text(mut r) })
+            continue
+        }
+        let v = t[r.below(t.len())].clone()
+        let p = v.path.clone()
+        let up = merge_folder(p)
+        if k < 35 {
+            v.data = if v.mode == "160000" { merge_module(mut r) } else { merge_mutate(mut r, v.data) }
+            merge_put(mut t, move v)
+        } else if k < 52 {
+            t.retain { q => q.path != p }
+            let n = merge_path(mut r, t, 3)
+            if !chance(mut r, 70) {
+                let d = merge_folder(n)
+                n = "${if d.len() > 0 { d } else { n }}/${merge_name(p)}"
+            }
+            if chance(mut r, 50) && v.mode.starts_with("100") { v.data = merge_mutate(mut r, v.data) }
+            v.path = n
+            merge_put(mut t, move v)
+        } else if k < 68 {
+            let ds: Vec<str> = []
+            for q in t {
+                let d = merge_folder(q.path)
+                while d.len() > 0 { if !ds.contains(d) { ds.push(d.clone()) }; d = merge_folder(d) }
+            }
+            if ds.len() == 0 { continue }
+            let d = pick(mut r, ds)
+            let n = merge_path(mut r, t, 2)
+            if chance(mut r, 15) { n = "" }
+            if n == d || n.starts_with("$d/") { continue }
+            let mv: Vec<str> = []
+            for q in t { if q.path.starts_with("$d/") { mv.push(q.path.clone()) } }
+            if chance(mut r, 30) {
+                let few: Vec<str> = []
+                for q in mv { if chance(mut r, 80) { few.push(q.clone()) } }
+                mv = few
+            }
+            let moved: Vec<MergeFile> = []
+            for q in mv { moved.push(merge_take(mut t, q)) }
+            for x in moved {
+                let f = x.clone()
+                f.path = "${if n.len() > 0 { "$n/" } else { "" }}${x.path[d.len() + 1..x.path.len()]}"
+                merge_put(mut t, move f)
+            }
+        } else if k < 76 {
+            t.retain { q => q.path != p }
+        } else if k < 80 {
+            if up.len() > 0 { t.retain { q => !q.path.starts_with("$up/") } }
+        } else if k < 84 {
+            merge_put(mut t, MergeFile { path: p, mode: "120000", data: bytes(pick(mut r, ["a", "b", "lib/x"])) })
+        } else if k < 87 {
+            if modules { merge_put(mut t, MergeFile { path: p, mode: "160000", data: merge_module(mut r) }) }
+        } else if k < 90 {
+            if v.mode == "160000" { v.data = b"x\n" }
+            v.mode = if v.mode == "100644" { "100755" } else { "100644" }
+            merge_put(mut t, move v)
+        } else if k < 93 {
+            let data = b"\x00bin".to_vec()
+            data.push_bytes(merge_text(mut r, 2))
+            merge_put(mut t, MergeFile { path: p, mode: "100644", data })
+        } else if k < 96 {
+            v.path = "$p/${pick(mut r, MERGE_NAMES)}"
+            merge_put(mut t, move v)
+        } else {
+            v.path = merge_path(mut r, t, 3)
+            merge_put(mut t, move v)
+        }
+    }
+    t
+}
+
+/// A random history with branches c0, c1, ... in the new repository `d`; how many.
+pub fn merge_history(s: Suite, mut r: std.rand.Rng, d: str, modules: bool) -> u64 needs { std.sys.Process } fails { bgit.Fault } {
+    let _ = s.git(s.work, ["init", "-q", "-b", "main", d.clone()])?
+    let t: Vec<MergeFile> = []
+    for _ in 0..pick_u64(mut r, [3, 6, 12, 30]) { let p = merge_path(mut r, t, 3); merge_put(mut t, MergeFile { path: p, mode: "100644", data: merge_some_text(mut r) }) }
+    let n = between(mut r, 5, 14)
+    let trees: Vec<Vec<MergeFile>> = [move t]
+    let parents: Vec<Vec<u64>> = [[]]
+    for i in 1..n {
+        let low: u64 = if i > 4 { i - 4 } else { 0 }
+        let ps: Vec<u64> = [if chance(mut r, 90) { low + r.below(i - low) } else { 0 }]
+        if i > 3 && chance(mut r, 35) { let q = r.below(i); if q != ps[0] { ps.push(q) } }
+        let b = trees[ps[0]].clone()
+        if ps.len() > 1 { for f in trees[ps[1]] { if chance(mut r, 50) { merge_put(mut b, f.clone()) } } }
+        trees.push(merge_change(mut r, b, modules))
+        parents.push(ps)
+    }
+    let out: Vec<u8> = []
+    for i in 0..n {
+        let text = "commit $i${pick(mut r, ["", "\n", "\n\nmore text\n", "\n\nSigned-off-by: X <x@y>\n"])}"
+        out.push_bytes(bytes("commit refs/heads/c$i\nmark :${i + 1}\nauthor O'Au thor <o@x> ${900000000 + i} +0200\ncommitter a <a@x> ${1000000000 + i * r.below(3)} +0000\ndata ${text.len()}\n$text"))
+        for j in 0..parents[i].len() { out.push_bytes(bytes("\n${if j > 0 { "merge" } else { "from" }} :${parents[i][j] + 1}")) }
+        out.push_bytes(b"\ndeleteall\n")
+        for f in trees[i] {
+            if f.mode == "160000" { out.push_bytes(bytes("M 160000 ${bgit.text(f.data)} ${f.path}\n")); continue }
+            out.push_bytes(bytes("M ${f.mode} inline ${f.path}\ndata ${f.data.len()}\n"))
+            out.push_bytes(f.data)
+            out.push('\n')
+        }
+    }
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--force"], out)?
+    let _ = s.git(d, ["symbolic-ref", "HEAD", "refs/heads/c0"])?
+    n
+}
+
+// ---- files and trees ----
+
+const MERGE_WORDS: [str; 10] = ["a", "b", "c", "}", "{", "", "  x", "foo bar", "int main", "return 0;"]
+
+priv fn merge_edit(mut r: std.rand.Rng, old: Vec<str>, words: Vec<str>, end: str) -> Vec<str> {
+    let l = old.clone()
+    for _ in 0..between(mut r, 0, 6) {
+        let i = between(mut r, 0, l.len())
+        let k = between(mut r, 0, 4)
+        let new: Vec<str> = []
+        if chance(mut r, 50) { for _ in 0..between(mut r, 0, 4) { new.push("${pick(mut r, words)}$end") } }
+        l = merge_splice<str>(l, i, k, new)
+    }
+    if chance(mut r, 10) { for x in mut l { x = if x.contains("\r\n") { x.replace("\r\n", "\n") } else { x.replace("\n", "\r\n") } } }
+    if l.len() > 0 && chance(mut r, 20) {
+        let x = l[l.len() - 1].clone()
+        while x.ends_with("\n") || x.ends_with("\r") { x = x[0..x.len() - 1].clone() }
+        l[l.len() - 1] = x
+    }
+    l
+}
+
+/// Random texts through `git merge-file`.
+priv fn MergeRun.files(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = merge_fresh(s, "files")?
+    for seed in m.seed..m.seed + s.few(300, 4000) {
+        let r = std.rand.seeded(seed)
+        let words = MERGE_WORDS.to_vec()
+        for i in 0..pick_u64(mut r, [0, 5, 60]) { words.push("$i") }
+        let end = pick(mut r, ["\n", "\n", "\r\n"])
+        let base: Vec<str> = []
+        for _ in 0..between(mut r, 0, 40) { base.push("${pick(mut r, words)}$end") }
+        write("$d/b", bytes(std.text.join(base, "")))?
+        for n in ["o", "t"] { write("$d/$n", bytes(std.text.join(merge_edit(mut r, base, words, end), "")))? }
+        for o in some_of(mut r, ["", "--diff3", "--zdiff3", "--ours", "--theirs", "--union", "--diff3 --union"], 2) {
+            let args = with(cut(o), ["o", "b", "t"])
+            let g = s.theirs(d, with(["merge-file", "-p"], args), [], [])?
+            let b = spawn(m.bin, with(["file"], args), d, s.env, [])?
+            let ok = merge_same(g, b)
+            s.check("seed $seed [$o]", ok, if ok { "" } else { merge_tell(g, b) })
+        }
+    }
+}
+
+/// Random histories through `git merge-tree --stdin`: renames on both sides, folders, types, links, submodules, criss-cross.
+priv fn MergeRun.trees(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for seed in m.seed..m.seed + s.few(60, 2000) {
+        let d = merge_fresh(s, "trees")?
+        let r = std.rand.seeded(seed)
+        let n = merge_history(s, mut r, d, true)?
+        let cfg: Vec<(str, str)> = []
+        if chance(mut r, 50) { cfg.push(("merge.directoryRenames", pick(mut r, ["true", "false", "conflict"]))) }
+        if chance(mut r, 30) { cfg.push(("merge.conflictStyle", pick(mut r, ["diff3", "zdiff3"]))) }
+        if chance(mut r, 10) { cfg.push(("merge.renameLimit", "1")) }
+        let had = ""
+        for (k, v) in cfg { let _ = s.git(d, ["config", k.clone(), v.clone()])?; had.push(" $k=$v") }
+        if chance(mut r, 30) {
+            let a = ""
+            for _ in 0..3u64 {
+                let what = pick(mut r, ["merge=union", "-merge", "merge=binary", "conflict-marker-size=", "merge", "binary"])
+                if what.ends_with("size=") { what.push(if chance(mut r, 7) { "-1" } else { "${between(mut r, 0, 12)}" }) }
+                a.push("${pick(mut r, ["*", "a*", "*.c", "lib", "/x", "*.h"])} $what\n")
+            }
+            write("$d/.gitattributes", bytes(a))?
+        }
+        let pairs: Vec<str> = []
+        for i in 0..n { for j in 0..n { if i != j { pairs.push("c$i c$j") } } }
+        pairs = some_of(mut r, pairs, 40)
+        let (g, b) = m.pair(s, d, bytes("${std.text.join(pairs, "\n")}\n"))?
+        if g.code == 0 && b.code == 0 && std.bytes.eq(merge_ordered(g.out), merge_ordered(b.out)) {
+            for p in pairs { s.check(p, true, "") }
+            continue
+        }
+        for p in pairs {
+            let (g, b) = m.pair(s, d, bytes("$p\n"))?
+            if merge_died(g) {
+                // git fails an assertion of its own: we refuse, or have a result where the closed folders of git got in its way.
+                m.crashed += 1
+                if b.code == 0 { m.answered += 1 }
+                s.check("seed $seed [$p] git crashes", b.code == 0 || b.code == 128 && merge_has(b.err, b"unsupported: the renames around"), "exit ${b.code} ${brief(b.err)}")
+            } else {
+                let ok = m.alike(g, b)
+                s.check("seed $seed [$p]$had", ok, if ok { "" } else { merge_tell(g, b) })
+            }
+        }
+    }
+}
+
+/// Merges pairs of commits, one on each line, with both programs.
+priv fn MergeRun.pair(m: MergeRun, s: Suite, d: str, input: [u8]) -> (Ran, Ran) needs { std.sys.Process } fails { bgit.Fault } {
+    let g = s.theirs(d, ["merge-tree", "--allow-unrelated-histories", "--stdin"], [], input)?
+    (g, spawn(m.bin, ["-C", d.clone(), "tree"], d, s.env, input)?)
+}
+
+/// The merge commits of git.git made again, all of them in the long form.
+priv fn MergeRun.gitgit(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/gg.git"
+    let _ = s.git(s.work, ["clone", "-q", "--bare", "--shared", "${s.repos}/git.git", d.clone()])?
+    let pairs: Vec<str> = []
+    for l in s.git(d, ["rev-list", "--min-parents=2", "--max-parents=2", "--parents", "HEAD"])?.lines() { let w = cut(l); pairs.push("${w[1]} ${w[2]}") }
+    if s.quick { pairs.truncate(300) }
+    let at: u64 = 0
+    while at < pairs.len() {
+        let part = pairs.slice(at, std.num.min<u64>(at + 1000, pairs.len()))
+        let (g, b) = m.pair(s, d, bytes("${std.text.join(part, "\n")}\n"))?
+        let ok = g.code == b.code && std.bytes.eq(merge_ordered(g.out), merge_ordered(b.out))
+        if ok { for p in part { s.check(p, true, "") } } else { s.check("merges $at..", false, merge_tell(g, b)) }
+        at += 1000
+    }
+    remove(d)?
+}
+
+// ---- shapes ----
+
+// The files of a small tree are pairs of path and text.
+
+/// `a` with the files of `b` besides, or in place of its own.
+priv fn merge_over(a: [(str, str)], b: [(str, str)]) -> Vec<(str, str)> {
+    let v = a.to_vec()
+    for x in b { v.retain { y => y.0 != x.0 }; v.push(x.clone()) }
+    v
+}
+
+/// One merge of `ours` and `theirs`, made from `base`; all is compared, with the messages of clean merges too.
+priv fn MergeRun.shape(mut m: MergeRun, mut s: Suite, base: [(str, str)], ours: [(str, str)], theirs: [(str, str)], cfg: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = merge_fresh(s, "shapes")?
+    let _ = s.git(s.work, ["init", "-q", "-b", "main", d.clone()])?
+    if cfg.len() > 0 { let _ = s.git(d, with(["config"], cfg.split("=")))? }
+    let out = ""
+    let i: u64 = 0
+    for t in [base, ours, theirs] {
+        out.push("commit refs/heads/c$i\nmark :${i + 1}\ncommitter a <a> ${1700000000 + i} +0000\ndata 1\nx\n${if i > 0 { "from :1\n" } else { "" }}deleteall\nM 100644 inline k\ndata 1\nk\n")
+        for (p, v) in t { out.push("M 100644 inline $p\ndata ${v.len()}\n$v\n") }
+        i += 1
+    }
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--force"], bytes(out))?
+    let args: Vec<str> = ["merge-tree", "--write-tree", "--messages", "c1", "c2"]
+    let g = s.theirs(d, args, [], [])?
+    let b = merge_ours(s, d, args, [])?
+    let ok = m.alike(g, b)
+    s.check("${s.groups[s.groups.len() - 1].n}: $cfg", ok, if ok { "" } else { "${merge_tell(g, b)}\n$out" })
+}
+/// The same with the sides both ways round.
+priv fn MergeRun.shapes_both(mut m: MergeRun, mut s: Suite, base: [(str, str)], one: [(str, str)], two: [(str, str)], cfg: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    m.shape(mut s, base, one, two, cfg)?
+    m.shape(mut s, base, two, one, cfg)?
+}
+
+/// Small merges, each for one rule that random trees seldom meet.
+priv fn MergeRun.shapes(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let lines: Vec<str> = []
+    for c in ["x", "y", "z"] { let t = ""; for i in 0..20u64 { t.push("$c $i\n") }; lines.push(t) }
+    let x = lines[0].clone()
+    let y = lines[1].clone()
+    let z = lines[2].clone()
+    let near = "${x[0..x.len() - 10]}q\nq\n"
+    let diff3 = "merge.conflictStyle=diff3"
+    // A folder in place of a file, with and without a search for renames, and one that makes git begin again.
+    m.shape(mut s, [("c", "f\n"), ("z", "$x")], [("c/x", "$y"), ("z", "$x")], [("c", "f\n"), ("z", "$x")], "")?
+    m.shape(mut s, [("c", "f\n"), ("z", "$x")], [("c/z", "$x")], [("c", "f\n"), ("z", "${x}1\n")], "")?
+    m.shape(mut s, [("c", "f\n"), ("z", "$x")], [("c/z", "$x")], [("c", "f\n")], "")?
+    m.shape(mut s, [("c", "f\n"), ("z", "$x")], [("r", "$x"), ("c/z", "$y")], [("c", "f\n"), ("z", "${x}1\n")], "")?
+    m.shape(mut s, [("c", "${x}c\n"), ("z", "$y")], [("c/z", "$y")], [("c", "$x")], "")?
+    m.shape(mut s, [("c", "f\n"), ("z", "")], [("c/a/b", "$y")], [("c", "f\n")], "")?
+    for n in [7u64, 8, 9, 20] {
+        let more: Vec<(str, str)> = []
+        for i in 0..n { more.push(("d/f$i", "$i\n")) }
+        for r in ["r", "t/r"] { m.shape(mut s, merge_over([("t", "f\n"), ("q", "$x")], more), [("$r", "$x"), ("t/z", "$y")], merge_over([("t", "f\n"), ("q", "${x}1\n")], more), "")? }
+    }
+    // Which of several files is the renamed one.
+    m.shape(mut s, [("X", "$x"), ("Y", "${near}y\n")], [("Z", "$near")], [("X", "$x"), ("Y", "${near}y\nmore\n")], "")?
+    m.shape(mut s, [("a/F", "$x"), ("c/F", "$y")], [("b/F", "$near"), ("b/G", "${x}1\n")], [("a/F", "${x}more\n"), ("c/F", "$y")], "")?
+    let some: Vec<Vec<(str, str)>> = [[], [("a", "$y")]]
+    for f in some { for (a, b) in [("a/c", "b/q"), ("a/c", "n/m/x"), ("a/c", "q"), ("a/c", "a/x")] { m.shape(mut s, merge_over([("s/x", "$x")], f), [("$a", "$x"), ("$b", "$x")], f, "")? } }
+    let some: Vec<Vec<(str, str)>> = [[], [("o/e", "$y")], [("o/f", "${x}1\n"), ("o/e", "$y")]]
+    for t in some { m.shape(mut s, [("o/f", "$x"), ("o/e", "$y")], [("n/f", "$near"), ("n/e", "$y"), ("v/f", "${near}r\n")], t, "merge.renameLimit=1")? }
+    // Both sides have the file to which one side renamed another.
+    for (o, t) in [("$x", "$x"), ("${x}2\n", "${x}2\n"), ("${x}2\n", "$x")] { m.shapes_both(mut s, [("a", "$x")], [("d/b", "$o")], [("d/b", "$t"), ("a", "1\n$x")], "")? }
+    m.shape(mut s, [("a", "$x")], [("b", "${x}1\n")], [("b", "${x}2\n")], diff3)?
+    m.shape(mut s, [("a", "$x")], [("a", "${x}1\n")], [("b", "${x}2\n")], diff3)?
+    for cfg in ["", "merge.directoryRenames=true"] {
+        // Each side renames the file to another path, and both sides have one of the two paths, alike or not: clean and with a conflict inside.
+        for (n1, n2) in [("1\n$x", "${x}2\n"), ("${x}1\n", "${x}2\n")] {
+            for e in ["$n2", "$x", "$y"] {
+                let some: Vec<Vec<(str, str)>> = [[], [("q", "$e")]]
+                for b in some { m.shapes_both(mut s, merge_over([("a", "$x")], b), [("p", "$n1"), ("q", "$e")], [("q", "$n2")], cfg)? }
+            }
+        }
+        // Files that follow folders: back to where they were, below a file, in place of a folder, to where another one comes.
+        for (p, q) in [("$x", "$x"), ("$x", "${x}2\n"), ("${x}1\n", "${x}2\n")] {
+            m.shapes_both(mut s, [("p", "$x"), ("d/a", "$y"), ("d/b", "$z")], [("d/a", "$y"), ("d/b", "$z"), ("d/p", "$p")], [("a", "$y"), ("b", "$z"), ("p", "$q")], cfg)?
+        }
+        m.shapes_both(mut s, [("x/a", "$x"), ("x/b", "$y")], [("x/a", "$x"), ("x/b", "$y"), ("x/s/t", "n\n"), ("x/n", "n\n")], [("y/a", "$x"), ("y/b", "$y"), ("y/s", "f\n")], cfg)?
+        m.shapes_both(mut s, [("m", "m\n"), ("x/a", "$x")], [("x/a", "$x"), ("x/m/t", "t\n"), ("x/n", "n\n")], [("a", "$x")], cfg)?
+        m.shapes_both(mut s, [("x/t/c", "$x")], [("x/t", "$y")], [("a/t/c", "$x")], cfg)?
+        m.shapes_both(mut s, [("x/b", "$x"), ("r", "$y")], [("x/b", "$x"), ("x/t", "$y")], [("a/b", "$x"), ("a/t/c", "c\n"), ("r", "${y}1\n")], cfg)?
+        m.shapes_both(mut s, [("m/a/z", "$x"), ("t/c", "$y")], [("t/R/a", "1\n2\n"), ("t/R/z", "$x"), ("t/n", "n\n")], [("m/a/a", "1\n3\n"), ("u/b/c", "$y")], cfg)?
+        // A folder at the place to which a file would follow, in one tree or more.
+        let some: Vec<(Vec<(str, str)>, Vec<(str, str)>)> = [([("t/q", "$z")], [("t/q", "$z")]), ([("t/q", "$z")], []), ([], [("t/q", "$z")]), ([("t/q", "$z")], [("t/q", "${z}1\n"), ("t/n", "n\n")]), ([("t", "$z")], [("t/q", "$z")])]
+        for (b, o) in some { m.shapes_both(mut s, merge_over([("m/a", "$x"), ("m/b", "$y")], b), merge_over([("a", "$x"), ("b", "$y")], o), [("m/a", "$x"), ("m/b", "$y"), ("m/t", "new\n")], cfg)? }
+    }
+    // Which attributes tell how to normalise. "-" is no such file.
+    let union = "* merge=union\n"
+    let binary = "a -merge\n"
+    for (a, b, c) in [("-", "$union", "-"), ("-", "-", "$union"), ("$union", "$union", "$union"), ("$binary", "$binary", "$union"), ("$binary", "$union", "$binary"), ("$union", "$union", "-"), ("$union", "-", "$union"), ("-", "$binary", "$union"),
+        ("-", "$union", "$binary"), ("x x\n", "$union", "$binary"), ("x x\n", "$union", "x x\n")] {
+        let trees: Vec<Vec<(str, str)>> = []
+        for (n, v) in [("", "$a"), ("1\n", "$b"), ("2\n", "$c")] { let t: Vec<(str, str)> = [("a", "$x$n")]; if v != "-" { t.push((".gitattributes", "$v")) }; trees.push(t) }
+        m.shape(mut s, trees[0], trees[1], trees[2], "merge.renormalize=true")?
+    }
+}
+
+// ---- options ----
+
+/// merge-tree and merge-file on the command line.
+priv fn MergeRun.options(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for seed in m.seed..m.seed + s.few(10, 150) {
+        let d = merge_fresh(s, "options")?
+        let r = std.rand.seeded(seed)
+        let n = merge_history(s, mut r, d, true)?
+        let _ = s.theirs(d, ["checkout", "-q", "-f", "c0"], [], [])?
+        for _ in 0..12u64 {
+            let a: Vec<str> = ["merge-tree", "--write-tree"]
+            for o in ["-z", "--name-only", "--messages", "--no-messages", "--allow-unrelated-histories", "-X ours", "-X theirs", "-X find-renames=80%", "-Xrename-threshold=20", "--merge-base c${r.below(n)}"] {
+                if chance(mut r, 25) { a = with(a, cut(o)) }
+            }
+            for _ in 0..2u64 { a.push("c${r.below(n)}") }
+            let g = s.theirs(d, a, [], [])?
+            let b = merge_ours(s, d, a, [])?
+            if merge_died(g) { continue }
+            let ok = merge_same(g, b) && std.bytes.eq(g.err, b.err)
+            s.check("seed $seed [${words(a)}]", ok, if ok { "" } else { "${merge_tell(g, b)} ${parted(g.err, b.err)}" })
+        }
+    }
+    let d = merge_fresh(s, "options")?
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    for (n, t) in [("b", "x\n"), ("c", "x\nz\n"), ("n", "x\0"), ("e", "")] { write("$d/$n", bytes(t))? }
+    for a in ["a b c", "-p a b c", "-L X -p a b c", "-L X -L Y -L Z --diff3 -p a b c", "--marker-size=3 -p a b c", "-q a b n", "a b n", "a gone c", "-p e e c", "--union a b c", "--ours -p a b c"] {
+        let args = with(["merge-file"], cut(a))
+        write("$d/a", b"x\ny\n")?
+        let g = s.theirs(d, args, [], [])?
+        let x = read(bytes("$d/a"))?
+        write("$d/a", b"x\ny\n")?
+        let b = merge_ours(s, d, args, [])?
+        let y = read(bytes("$d/a"))?
+        s.check("merge-file $a", merge_same(g, b) && std.bytes.eq(g.err, b.err) && std.bytes.eq(x, y), "${merge_tell(g, b)} ${parted(x, y)}")
+    }
+}

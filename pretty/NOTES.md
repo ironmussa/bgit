@@ -16,4 +16,4 @@ Differences from git:
 - Dates that git's C library formats by the locale are always those of the C locale.
 - `%<|(-N)` counts from column 80, whatever `COLUMNS` says.
 
-Tests: `pretty/test.py` (dates, against git), `history/test.py` (all else, through `log`, `show`, `archive`, `check-mailmap`).
+Tests: `bin/suite pretty` (dates, against git), `bin/suite history` (all else, through `log`, `show`, `archive`, `check-mailmap`).

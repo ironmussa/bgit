@@ -2,7 +2,7 @@
 
 All measurements below compare `bgit` (compiled with `blood build bgit.cli.main --opt 3 --lto thin`) against `git 2.43.0` on the `git` repository itself (`v2.43.0`, ~4,411 tracked files, ~70,000 commits), with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`.
 
-They are produced by the pure-Blood benchmark runner in [`bench/main.blood`](bench/main.blood) (no Python required), which checks byte-for-byte output and exit-code parity before timing each command.
+They are produced by the pure-Blood benchmark runner in [`bench/main.blood`](bench/main.blood), which checks byte-for-byte output and exit-code parity before timing each command.
 
 ## Environment
 
@@ -11,7 +11,7 @@ They are produced by the pure-Blood benchmark runner in [`bench/main.blood`](ben
 - **Toolchain:** Blood 0.0.24, Clang/LLD 18.1.3 (`--release`)
 - **Oracle:** `git version 2.43.0`
 
-## Reproduce (pure Blood, no Python)
+## Reproduce
 
 ```sh
 sh bench/repos.sh /tmp/bgit-repos

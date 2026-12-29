@@ -49,7 +49,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [ ] LFS propio, fsmonitor
 
 ## Rendimiento
-`python3 bench/run.py` compara con git y gitoxide; `bench/baseline.json` guarda la última medida.
+`bin/bench guard` compara con git y gitoxide; `bench/baseline.json` guarda la última medida.
 - [x] Casos para merge, switch, add, commit, repack, gc, archive, push, fetch, describe, for-each-ref, ls-files y diff
 - [ ] Ventaja más clara al clonar, que hoy va a la par de gitoxide
 

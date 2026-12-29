@@ -1,0 +1,397 @@
+/// Shallow clones, fetches and pushes, and bundles: git and bgit on copies of the same repositories.
+namespace bgit.suite
+
+const DEPTH_V0: [str; 2] = ["-c", "protocol.version=0"]
+
+pub fn depth_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.person("a", "a@example.com", "1700000000 +0000")
+    for x in ["HOME=${s.work}", "XDG_CONFIG_HOME=${s.work}/none", "TZ=UTC", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0"] { s.set(x) }
+    folder("${s.work}/x")?
+    s.rng = std.rand.seeded(11)
+    if s.section("shallow") { for i in 0..s.few(5, 10) { depth_shallow(mut s, i)?; depth_clear(s)? } }
+    if s.section("bundle") { for i in 0..s.few(6, 20) { depth_bundle(mut s, i)?; depth_clear(s)? } }
+    if s.section("damage") { for i in 0..s.few(6, 20) { depth_damage(mut s, i)?; depth_clear(s)? } }
+}
+priv fn depth_clear(s: Suite) needs { std.os.Libc } fails { bgit.Fault } { remove("${s.work}/x")?; folder("${s.work}/x")? }
+
+/// A log without its times and without the words of the program that wrote it.
+priv fn depth_log(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let e = i
+        for w in ["fetch", "clone", "bgit", "git"] { if e == i && bgit.starts(b, i, bytes(w)) { e = i + w.len() } }
+        let k = e
+        while e > i && k < b.len() && b[k] != ':' && b[k] != '\n' { k += 1 }
+        if e > i && k < b.len() && b[k] == ':' { out.push_bytes(b"W:"); i = k + 1 } else { out.push(b[i]); i += 1 }
+    }
+    net_times(out)
+}
+
+priv fn depth_state(s: Suite, d: str) -> Vec<NetFact> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let g = net_dir(d)
+    let logs: Vec<u8> = []
+    for x in plain_files("$g/logs")? { logs.push_bytes(x.path); logs.push('\n'); logs.push_bytes(depth_log(x.data)) }
+    let borders = if has("$g/shallow") { sorted_lines(net_join(net_words(read(bytes("$g/shallow"))?))) } else { [] }
+    borders.dedup_by { (a: Vec<u8>, b: Vec<u8>) -> bool => std.bytes.eq(a, b) }
+    let fetched = net_file("$g/FETCH_HEAD")?
+    let v = [net_fact("refs", s.theirs(d, ["for-each-ref", "--format=%(objectname) %(refname) %(symref)"], [], [])?.out.clone()), net_fact("HEAD", net_file("$g/HEAD")?), net_fact("shallow", net_join(borders)), net_fact("logs", move logs),
+        net_fact("fsck", bytes("${s.theirs(d, ["fsck", "--no-dangling", "--no-progress"], [], [])?.code}")), net_fact("history", net_sorted(s.theirs(d, ["rev-list", "--all"], [], [])?.out)),
+        net_fact("count", bytes("${sorted_lines(s.theirs(d, ["rev-list", "--objects", "--all"], [], [])?.out).len()}")), net_fact("litter", net_litter(g)?), net_fact("config", net_file("$g/config")?), net_fact("fetched", net_sorted(fetched))]
+    if g != d { v.push(net_fact("status", s.theirs(d, ["status", "--porcelain"], [], [])?.out.clone())) }
+    v
+}
+
+/// Whether two repositories, git's first, are the same. `tags`: both fetched from a shallow server without more words.
+priv fn depth_same(mut s: Suite, name: str, a: str, b: str, skip: [str], had: str, tags: bool) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let x = depth_state(s, a)?
+    let y = depth_state(s, b)?
+    let less = skip.to_vec()
+    // git takes a following tag though it ends at the border of a shallow server; bgit leaves it out like the branches.
+    let g = sorted_lines(x[0].data)
+    let o = sorted_lines(y[0].data)
+    let more = g.filter { l => !o.any({ k => std.bytes.eq(k, l) }) }
+    if tags && more.len() > 0 && !more.any({ l => !net_has(l, b" refs/tags/") }) && !o.any({ l => !g.any({ k => std.bytes.eq(k, l) }) }) { for w in ["refs", "history", "fetched", "count"] { less.push(w.clone()) } }
+    let why = net_differ(x, y, less)
+    s.check(name, why.len() == 0, "$why\n  before: $had")
+    why.len() == 0
+}
+
+priv fn depth_commit(mut s: Suite, d: str, i: u64, name: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let p = "$d/$name${s.below(5)}"
+    let text = if has(p) { bgit.text(read(bytes(p))?) } else { "" }
+    text.push(many("$i ${s.rng.next()}\n", pick_u64(mut s.rng, [1, 40])))
+    write(p, bytes(text))?
+    let _ = s.git(d, ["add", "-A"])?
+    let _ = net_git(s, d, ["commit", "-qm", "c$i\n\nbody"], net_dates(1600000000 + i * 1000), [])?
+}
+
+/// main with merges, side branches, tags of both kinds; dates one after the other.
+priv fn depth_make(mut s: Suite, d: str, size: u64, seed: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    s.rng = std.rand.seeded(seed)
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    let _ = s.git(d, ["config", "gc.auto", "0"])?
+    let _ = s.git(d, ["config", "uploadpack.allowAnySHA1InWant", "true"])?
+    let heads: Vec<str> = ["main"]
+    for i in 0..size {
+        depth_commit(mut s, d, i, "f")?
+        let t = net_dates(1600000000 + i * 1000 + 500)
+        match s.below(9) {
+            0 => { let _ = s.git(d, ["tag", "l$i"])? },
+            1 => { let _ = net_git(s, d, ["tag", "-a", "-m", "tag", "a$i"], t, [])? },
+            2 => { let _ = s.git(d, ["checkout", "-q", "-b", "s$i"])?; heads.push("s$i") },
+            3 => { let _ = s.git(d, ["checkout", "-q", pick(mut s.rng, heads)])? },
+            4 => {
+                let _ = s.theirs(d, ["merge", "-q", "-X", "ours", "-m", "m$i", pick(mut s.rng, heads)], t, [])?
+                if has("$d/.git/MERGE_HEAD") { let _ = s.theirs(d, ["merge", "--abort"], [], [])? }
+            },
+            _ => {},
+        }
+    }
+    let _ = s.git(d, ["reset", "-q", "--hard"])?
+    let _ = s.git(d, ["checkout", "-q", "main"])?
+}
+priv fn depth_count(s: Suite, d: str, args: [str]) -> u64 needs { std.sys.Process } fails { bgit.Fault } { std.num.parse_u64(s.git(d, with(["rev-list", "--count"], args))?) ?? 0 }
+
+/// The same command in a (by git) and in b (by bgit), which are copies. Gives whether git did it, and whether both are the same after it.
+priv fn depth_both(mut s: Suite, name: str, a: str, b: str, v: [str], args: [str], skip: [str], tags: bool) -> (bool, bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let had = "${net_dir(b)}/shallow"
+    let text = if has(had) { words([bgit.text(w) for w in net_words(read(bytes(had))?)]) } else { "" }
+    let x = s.theirs(a, with(v, args), [], [])?
+    let y = net_ours(s, b, with(v, args), [], [], 120)?
+    // git empties FETCH_HEAD first.
+    let less = if x.code != 0 { with(skip, ["fetched"]) } else { skip.to_vec() }
+    if !depth_code(mut s, name, args, x, y) { return (x.code == 0, false) }
+    (x.code == 0, depth_same(mut s, name, a, b, less, text, tags)?)
+}
+priv fn depth_code(mut s: Suite, name: str, args: [str], x: Ran, y: Ran) -> bool needs { std.sys.Stdio } {
+    s.check("$name code", x.code == y.code, "[${words(args)}]\n  git  ${net_tell(x)}\n  bgit ${net_tell(y)}")
+    x.code == y.code
+}
+
+/// The clones of both when they are good and the same.
+priv fn depth_clone(mut s: Suite, name: str, v: [str], args: [str]) -> Option<(str, str)> needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let a = net_fresh(s, "cg")
+    let b = net_fresh(s, "cb")
+    let x = s.theirs(s.work, with(v, with(["clone", "-q"], with(args, [a.clone()]))), [], [])?
+    let y = net_ours(s, s.work, with(v, with(["clone", "-q"], with(args, [b.clone()]))), [], [], 120)?
+    if depth_code(mut s, name, args, x, y) && x.code == 0 && depth_same(mut s, name, a, b, [], "", false)? { return .Some((a, b)) }
+    if y.code != 0 { s.check("$name leaves nothing", !has(b), "") }
+    .None
+}
+
+priv fn depth_shallow(mut s: Suite, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let src = "${s.work}/s$i"
+    let size = pick_u64(mut s.rng, [3, 12, 30])
+    depth_make(mut s, src, size, i)?
+    let url = "file://$src"
+    let nc = depth_count(s, src, ["HEAD"])?
+    let tags = net_lines(s.git(src, ["tag"])?)
+    let since = "--shallow-since=${1600000000 + s.below(30) * 1000} +0000"
+    let cuts: Vec<Vec<str>> = [["--depth=1"], ["--depth=3"], ["--depth=2", "--no-single-branch"], ["--depth=1000"], [since.clone()], ["--depth=1", "--no-tags"], ["--depth=1", "--bare"], ["--depth=2", "--mirror"], ["--single-branch"],
+        ["--single-branch", "--bare"], ["--depth=1", "-n"]]
+    if tags.len() > 0 {
+        cuts.push(["--depth=1", "-b", tags[0].clone()])
+        cuts.push(["--single-branch", "-b", tags[tags.len() - 1].clone()])
+        cuts.push(["--shallow-exclude=${pick(mut s.rng, tags)}"])
+    }
+    let versions: Vec<Vec<str>> = [[], DEPTH_V0.to_vec()]
+    let got: Vec<(Vec<str>, str, str)> = []
+    for c in cuts {
+        for v in versions {
+            let r = depth_clone(mut s, "$i clone [${words(c)}] (${words(v)})", v, with(c, [url.clone()]))?
+            if r is .Some(p) && !c.contains("--bare") && !c.contains("--mirror") { got.push((c.clone(), p.0.clone(), p.1.clone())) }
+        }
+    }
+    let t = net_fresh(s, "l")
+    let r = s.ours(s.work, ["clone", "-q", "--depth=1", src.clone(), t.clone()], [], [])?
+    s.check("$i local", r.code == 0 && net_has(r.err, b"--depth is ignored in local clones") && !has("$t/.git/shallow"), net_tell(r))
+    let _ = depth_clone(mut s, "$i bad depth", [], ["--depth=0", url.clone()])?
+    // The server moves on, and the clones fetch.
+    for j in 0..pick_u64(mut s.rng, [0, 1, 4]) { depth_commit(mut s, src, 100 + j, "f")? }
+    if chance(mut s.rng, 30) && nc > 3 { let _ = s.git(src, ["reset", "-q", "--hard", "HEAD~2"])?; depth_commit(mut s, src, 200, "f")? }
+    let _ = net_git(s, src, ["tag", "-a", "-m", "x", "new"], ["GIT_COMMITTER_DATE=1600200000 +0000"], [])?
+    if depth_count(s, src, ["HEAD"])? > 1 { let _ = s.git(src, ["branch", "fresh", "HEAD~1"])? }
+    let take: Vec<u64> = []
+    if s.quick { take = s.sample(got.len(), 4) } else { for k in 0..got.len() { take.push(k) } }
+    for k in take { let (c, a, b) = got[k].clone(); depth_moves(mut s, i, src, words(c), a, b, since, tags)? }
+    // A server that is shallow itself.
+    let s2 = net_fresh(s, "sh")
+    let _ = s.git(s.work, ["clone", "-q", "--bare", "--depth=2", "--no-single-branch", url.clone(), s2.clone()])?
+    let full = net_copy(s, src, "full")?
+    let _ = s.git(full, ["checkout", "-q", "-b", "mine"])?
+    depth_commit(mut s, full, 400, "f")?
+    let there = "file://$s2"
+    for v in versions {
+        let w = "(${words(v)})"
+        let _ = depth_clone(mut s, "$i from shallow $w", v, [there.clone()])?
+        let _ = depth_clone(mut s, "$i from shallow, less $w", v, ["--depth=1", there.clone()])?
+        let _ = depth_clone(mut s, "$i from shallow, more $w", v, ["--depth=9", there.clone()])?
+        let _ = depth_clone(mut s, "$i reject $w", v, ["--reject-shallow", there.clone()])?
+        let old = net_fresh(s, "old")
+        let _ = s.git(s.work, ["init", "-q", "-b", "main", old.clone()])?
+        depth_commit(mut s, old, 1, "f")?
+        for z in ["", "--update-shallow", "--depth=1"] {
+            for (name, d) in [("full", full.clone()), ("unrelated", old.clone())] {
+                let p = net_copy(s, d, "fg")?
+                let q = net_copy(s, d, "fb")?
+                let _ = depth_both(mut s, "$i $name fetches from shallow [$z] $w", p, q, v, with(with(["fetch", "-q"], cut(z)), [there.clone(), "refs/heads/*:refs/remotes/sh/*"]), ["count"], z == "")?
+            }
+        }
+    }
+    // To a shallow server.
+    let c1 = net_fresh(s, "w")
+    let _ = s.git(s.work, ["clone", "-q", there, c1.clone()])?
+    depth_commit(mut s, c1, 500, "f")?
+    let sa = net_copy(s, s2, "sg")?
+    let sb = net_copy(s, s2, "sb")?
+    let x = s.theirs(net_copy(s, c1, "g")?, ["push", "-q", "file://$sa", "HEAD:refs/heads/up"], [], [])?
+    let y = s.ours(net_copy(s, c1, "b")?, ["push", "-q", "file://$sb", "HEAD:refs/heads/up"], [], [])?
+    s.check("$i push to shallow", x.code == y.code, "${net_tell(x)}\n  ${net_tell(y)}")
+    let _ = depth_same(mut s, "$i push to shallow", sa, sb, [], "", false)?
+}
+
+/// Every way to fetch into a pair of clones, git's `a` and bgit's `b`, and pushes from one of them.
+priv fn depth_moves(mut s: Suite, i: u64, src: str, c: str, a: str, b: str, since: str, tags: Vec<str>) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let ways: Vec<Vec<str>> = [[], ["--depth=1"], ["--depth=2"], ["--deepen=1"], ["--deepen=3", "origin", "main"], ["--unshallow"], ["--unshallow", "--tags"], [since.clone()], ["--depth=5", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        ["--depth=2147483647"], ["--deepen=0"], ["-p", "--depth=4"]]
+    if tags.len() > 0 { ways.push(["--shallow-exclude=${tags[0]}"]) }
+    for z in ways {
+        if s.quick && chance(mut s.rng, 50) { continue }
+        let v: Vec<str> = if chance(mut s.rng, 50) { [] } else { DEPTH_V0.to_vec() }
+        let p = net_copy(s, a, "fg")?
+        let q = net_copy(s, b, "fb")?
+        let (good, eq) = depth_both(mut s, "$i [$c] fetch [${words(z)}] (${words(v)})", p, q, v, with(["fetch", "-q"], z), [], false)?
+        if good && eq {
+            let z2 = cut(pick(mut s.rng, ["--unshallow", "--deepen=2", "--depth=1", ""]))
+            let _ = depth_both(mut s, "$i [$c] fetch [${words(z)}] then [${words(z2)}]", p, q, [], with(["fetch", "-q"], z2), [], false)?
+        }
+        remove(p)?
+        remove(q)?
+    }
+    // Push from the shallow clone, to the server as it is and to an empty one.
+    let t = net_copy(s, a, "pc")?
+    let _ = s.git(t, ["config", "remote.pushdefault", "origin"])?
+    depth_commit(mut s, t, 300, "p")?
+    let _ = s.git(t, ["branch", "side", "HEAD"])?
+    let other = net_fresh(s, "e")
+    let _ = s.git(s.work, ["init", "-q", "--bare", other.clone()])?
+    for (name, to) in [("server", src.clone()), ("empty", other)] {
+        for spec in ["HEAD:refs/heads/pushed", "HEAD:refs/heads/main", "-f HEAD:refs/heads/fresh"] {
+            if name == "server" && spec == "HEAD:refs/heads/main" { continue }
+            for upd in ["false", "true"] {
+                let sa = net_copy(s, to, "sg")?
+                let sb = net_copy(s, to, "sb")?
+                for x in [sa.clone(), sb.clone()] { let _ = s.git(x, ["config", "receive.shallowUpdate", upd.clone()])? }
+                let ca = net_copy(s, t, "g")?
+                let cb = net_copy(s, t, "b")?
+                let x = s.theirs(ca, with(["push", "-q", "file://$sa"], cut(spec)), [], [])?
+                let y = net_ours(s, cb, with(["push", "-q", "file://$sb"], cut(spec)), [], [], 120)?
+                let what = "$i [$c] push $name [$spec] $upd"
+                let _ = depth_code(mut s, what, [], x, y)
+                let _ = depth_same(mut s, what, sa, sb, [], "", false)?
+                for d in [sa, sb, ca, cb] { remove(d)? }
+            }
+        }
+    }
+}
+/// The lines of what git said, none for nothing.
+pub fn net_lines(t: str) -> Vec<str> { if t.len() == 0 { [] } else { t.split("\n") } }
+
+/// The head of a bundle: up to the empty line.
+priv fn depth_head(p: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if !has(p) { return b"(none)".to_vec() }
+    let d = read(bytes(p))?
+    d[0..std.num.min<u64>(d.len(), std.bytes.find(d, 0, d.len(), b"\n\n") + 2)].to_vec()
+}
+/// With several prerequisites git's order is not always bgit's.
+priv fn depth_norm(h: [u8]) -> Vec<u8> {
+    let need: Vec<u8> = []
+    let rest: Vec<u8> = []
+    for l in parts(h, '\n') { if bgit.starts(l, 0, b"-") { need.push_bytes(l); need.push('\n') } else { rest.push_bytes(l); rest.push('\n') } }
+    let out = net_sorted(need)
+    out.push('\n')
+    out.push_bytes(rest)
+    out
+}
+
+/// A repository and what bundles are made of it.
+priv fn depth_source(mut s: Suite, i: u64) -> (str, u64, Vec<Vec<str>>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let src = "${s.work}/${if s.where == "damage" { "d" } else { "b" }}$i"
+    let size = pick_u64(mut s.rng, [1, 5, 12, 30])
+    depth_make(mut s, src, size, 500 + i)?
+    let nc = depth_count(s, src, ["HEAD"])?
+    let tags = net_lines(s.git(src, ["tag"])?)
+    let heads = net_lines(s.git(src, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?)
+    let v: Vec<Vec<str>> = [["--all"], ["main"], ["HEAD"], ["HEAD", "main"], ["--branches"], ["--branches", "--tags"], ["-1", "main"], ["--all", "-n", "3"], ["main", "^main"], ["nothing"], [], ["--since=1600005500 +0000", "--all"], ["refs/heads/main"],
+        ["--version=3", "--all"]]
+    if nc > 3 && depth_count(s, src, ["--first-parent", "HEAD"])? > nc / 2 { for x in ["main~${nc / 3}..main", "main ^main~${nc / 2}", "--all --not main~${nc / 2}", "HEAD~1.."] { v.push(cut(x)) } }
+    if tags.len() > 0 { v.push([tags[0].clone()]); v.push([tags[tags.len() - 1].clone(), "^${tags[0]}"]) }
+    if heads.len() > 1 { let h = heads[heads.len() - 1].clone(); v.push([h.clone(), "^main"]); v.push(["--branches", "^$h"]) }
+    (src, nc, v)
+}
+/// Bundles with these arguments, by git and by bgit, and what both said.
+priv fn depth_create(s: Suite, src: str, a: Vec<str>) -> (str, str, Ran, Ran) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let p = "${net_fresh(s, "g")}.bundle"
+    let q = "${net_fresh(s, "b")}.bundle"
+    remove(p)?
+    remove(q)?
+    let v = a.filter { x => x.starts_with("--version") }
+    let w = a.filter { x => !x.starts_with("--version") }
+    let first = with(["bundle", "create", "-q"], v)
+    let x = s.theirs(src, with(first, with([p.clone()], w)), [], [])?
+    let y = net_ours(s, src, with(first, with([q.clone()], w)), [], [], 120)?
+    (p, q, move x, move y)
+}
+
+priv fn depth_bundle(mut s: Suite, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (src, nc, sets) = depth_source(mut s, i)?
+    for set in sets {
+        let a = "[${words(set)}]"
+        let (p, q, x, y) = depth_create(s, src, set)?
+        let good = (x.code == 0) == (y.code == 0) && std.bytes.eq(depth_norm(depth_head(p)?), depth_norm(depth_head(q)?))
+        s.check("$i create $a", good, "${net_tell(x)} ${brief(depth_head(p)?)}\n  ${net_tell(y)} ${brief(depth_head(q)?)}")
+        if !good || x.code != 0 { continue }
+        let r = s.theirs(src, ["bundle", "verify", p.clone()], [], [])?
+        let t = s.theirs(src, ["bundle", "verify", q.clone()], [], [])?
+        s.check("$i git verifies $a", r.code == 0 && t.code == 0 && std.bytes.eq(net_sorted(r.out), net_sorted(t.out)), "${net_tell(r)}\n  ${net_tell(t)}")
+        let empty = net_fresh(s, "e")
+        let _ = s.git(s.work, ["init", "-q", "-b", "main", empty.clone()])?
+        let half = net_fresh(s, "h")
+        let _ = s.git(s.work, ["clone", "-q", "--no-local", src.clone(), half.clone()])?
+        if nc > 2 {
+            let _ = s.theirs(half, ["reset", "-q", "--hard", "HEAD~${nc / 4}"], [], [])?
+            for x in net_lines(s.git(half, ["for-each-ref", "--format=%(refname)"])?) { if x != "refs/heads/main" { let _ = s.theirs(half, ["update-ref", "-d", x.clone()], [], [])? } }
+            let _ = s.theirs(half, ["reflog", "expire", "--expire=now", "--all"], [], [])?
+            let _ = s.theirs(half, ["gc", "-q", "--prune=now"], [], [])?
+        }
+        for f in [p.clone(), q.clone()] {
+            for w in ["", "main", "refs/heads/main HEAD", "none"] { depth_ask(mut s, "$i list-heads $a [$w]", src, with(["bundle", "list-heads", f.clone()], cut(w)))? }
+            for (name, d) in [("empty", empty.clone()), ("half", half.clone()), ("source", src.clone())] { depth_unbundle(mut s, "$a $name", i, src, d, f)? }
+            depth_ask(mut s, "$i ls-remote $a", s.work.clone(), ["ls-remote", f.clone()])?
+            let _ = depth_clone(mut s, "$i clone from $a", [], [f.clone()])?
+            let _ = depth_clone(mut s, "$i clone --bare from $a", [], ["--bare", f.clone()])?
+        }
+    }
+}
+/// A command that only reads: code and output count.
+priv fn depth_ask(mut s: Suite, name: str, d: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let x = s.theirs(d, args, [], [])?
+    let y = net_ours(s, d, args, [], [], 120)?
+    s.check(name, x.code == y.code && std.bytes.eq(x.out, y.out), "${net_tell(x)}\n  ${net_tell(y)}")
+}
+/// The ids that begin the lines of a list.
+priv fn depth_ids(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in parts(b, '\n') { if l.len() > 0 { out.push_bytes(l[0..std.bytes.find_byte(l, 0, l.len(), ' ')]); out.push('\n') } }
+    out
+}
+/// Verifies, unbundles and fetches the bundle `f` in copies of `d`.
+priv fn depth_unbundle(mut s: Suite, name: str, i: u64, src: str, d: str, f: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    depth_ask(mut s, "$i verify $name", d, ["bundle", "verify", f.clone()])?
+    let da = net_copy(s, d, "ug")?
+    let db = net_copy(s, d, "ub")?
+    let x = s.theirs(da, ["bundle", "unbundle", f.clone()], [], [])?
+    let y = net_ours(s, db, ["bundle", "unbundle", f.clone()], [], [], 120)?
+    let list = ["rev-list", "--objects", "--stdin"]
+    // git takes a tag without its commit, and the repository is broken then; bgit refuses it.
+    if x.code == 0 && y.code == 128 && s.theirs(da, list, [], depth_ids(x.out))?.code != 0 {
+        let more = ["fetch", "-q", f.clone(), "refs/*:refs/x/*"]
+        let g = s.theirs(net_copy(s, d, "ux")?, more, [], [])?
+        let o = net_ours(s, net_copy(s, d, "ux")?, more, [], [], 120)?
+        s.check("$i incomplete $name", g.code != 0 && o.code != 0, "${net_tell(g)}\n  ${net_tell(o)}")
+        return
+    }
+    s.check("$i unbundle $name", (x.code == 0) == (y.code == 0) && std.bytes.eq(x.out, y.out), "${net_tell(x)}\n  ${net_tell(y)}")
+    if x.code == 0 {
+        let ids = depth_ids(s.theirs(src, ["bundle", "list-heads", f.clone()], [], [])?.out)
+        let g = s.theirs(da, list, [], ids)?
+        let o = s.theirs(db, list, [], ids)?
+        s.check("$i unbundled $name", g.code == 0 && o.code == 0 && std.bytes.eq(net_sorted_words(g.out), net_sorted_words(o.out)), brief(o.err))
+    }
+    let _ = depth_both(mut s, "$i fetch from $name", net_copy(s, d, "ug")?, net_copy(s, d, "ub")?, [], ["fetch", "-q", f.clone(), "refs/*:refs/x/*"], [], false)?
+}
+
+/// Bundles with damage: bgit may refuse them, but takes none that git refuses.
+priv fn depth_damage(mut s: Suite, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (src, _, sets) = depth_source(mut s, i)?
+    let empty = net_fresh(s, "e")
+    let _ = s.git(s.work, ["init", "-q", "-b", "main", empty.clone()])?
+    for set in sets {
+        let (_, q, x, y) = depth_create(s, src, set)?
+        if x.code != 0 || y.code != 0 { continue }
+        let good = read(bytes(q))?
+        let h = depth_head(q)?.len()
+        for j in 0..s.few(8, 40) {
+            let z = good.clone()
+            let k = s.below(4)
+            let bit = 1u8 << s.below(8).to_u8()
+            if k == 0 { z.truncate(s.below(good.len())) } else {
+                let at = if k == 1 { s.below(h) } else { h + s.below(good.len() - h) }
+                z[at] = z[at] ^ bit
+            }
+            let f = net_fresh(s, "d")
+            write(f, z)?
+            let da = net_copy(s, empty, "ug")?
+            let db = net_copy(s, empty, "ub")?
+            let sane = true
+            let took = false
+            let git_took = false
+            let tell = "kind $k of [${words(set)}]"
+            for c in ["list-heads", "verify", "unbundle"] {
+                let g = s.theirs(da, ["bundle", c.clone(), f.clone()], [], [])?
+                let o = net_ours(s, db, ["bundle", c.clone(), f.clone()], [], [], 120)?
+                if o.code != 0 && o.code != 1 && o.code != 128 { sane = false }
+                took = o.code == 0
+                git_took = g.code == 0
+                tell.push("\n  $c: git ${g.code}, bgit ${net_tell(o)}")
+            }
+            s.check("$i damage $j", sane && (!took || git_took), tell)
+            let t = net_fresh(s, "c")
+            let o = net_ours(s, s.work, ["clone", "-q", f.clone(), t.clone()], [], [], 120)?
+            s.check("$i damage $j clone", (o.code == 1 || o.code == 128) && !has(t) || o.code == 0, net_tell(o))
+            for x in [f, da, db, t] { remove(x)? }
+        }
+    }
+}

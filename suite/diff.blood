@@ -1,0 +1,782 @@
+/// The library `diff` and the commands that use it: the program bin/diff against `git diff-tree` on made trees and on git.git, and `bgit diff` with drivers, attributes, white space, words,
+/// colours, prefixes, binary patches and --no-index. The section gix needs the program that DIFFTEST names.
+namespace bgit.suite
+
+const DIFF_EMPTY: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const DIFF_ALGOS: [str; 4] = ["--myers", "--minimal", "--patience", "--histogram"]
+const DIFF_FORMS: [str; 21] = [
+    "--raw", "--name-status", "--numstat", "--stat", "--shortstat", "-p -U0", "-p -U1", "-p -U10", "-p -U3 --inter-hunk-context=4", "-p --full-index",
+    "-p --abbrev=5", "-p --text", "--stat=60", "--stat=40,20,5", "--stat --stat-graph-width=7", "--raw --no-r", "--raw -t", "--raw -z", "--numstat -z",
+    "--raw --abbrev=9", "--name-status --no-r",
+]
+const DIFF_FIND: [str; 11] = ["", "-M", "-C", "-C --harder", "-M90%", "-M20", "-C100%", "-M -l3", "-C -l2", "-C75 --harder -l30", "-M1%"]
+
+/// The program of the package, and what was left out by its reason.
+priv struct DiffWork { bin: str, known: Vec<(str, u64)> = [] }
+priv struct DiffFile { path: Vec<u8>, mode: str, data: Vec<u8> }
+
+priv fn DiffWork.leave(mut w: DiffWork, why: str) {
+    for k in mut w.known { if k.0 == why { k.1 += 1; return } }
+    w.known.push((why.clone(), 1))
+}
+
+/// One comparison of bin/diff with `git diff-tree`; `-` is the empty tree.
+priv fn diff_tree(mut s: Suite, w: DiffWork, d: str, line: str, a: str, b: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let opts = cut(line)
+    let theirs: Vec<str> = ["-C", d.clone(), "diff-tree"]
+    if !opts.any({ o => o == "--no-r" }) { theirs.push("-r") }
+    for o in opts { if o == "--harder" { theirs.push("--find-copies-harder") } else if o == "--myers" { theirs.push("--diff-algorithm=myers") } else if o != "--no-r" { theirs.push(o.clone()) } }
+    for x in [a.clone(), b.clone()] { theirs.push(if x == "-" { DIFF_EMPTY.clone() } else { x.clone() }) }
+    let x = s.theirs(s.work, theirs, [], [])?
+    let y = spawn(w.bin, with(with(["-C", d.clone(), "tree"], opts), [a.clone(), b.clone()]), s.work, s.env, [])?
+    let ok = x.code == y.code && std.bytes.eq(x.out, y.out)
+    s.check("$line $a $b in $d", ok, if ok { "" } else { "exit ${x.code} ${y.code} ${parted(x.out, y.out)} ${brief(y.err)}" })
+}
+
+pub fn diff_suite(mut s: Suite) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.person("A", "a@example.com", "1700000000 +0000")
+    s.set("LC_ALL=C")
+    s.set("GIT_ATTR_SOURCE=$DIFF_EMPTY")
+    let small = ["files", "snakes", "names", "renames", "damage", "gix", "commits"].any({ x => s.only.len() == 0 || s.only.contains(x) })
+    let w = DiffWork { bin: if small { s.program("diff")? } else { "" } }
+    if s.section("files") { diff_files(mut s, w)? }
+    if s.section("snakes") { diff_snakes(mut s, w)? }
+    if s.section("names") { diff_names(mut s, w, true)? }
+    if s.section("renames") { diff_renames(mut s, w)? }
+    if s.section("damage") { diff_damage(mut s, w)? }
+    if s.section("gix") { diff_gix(mut s, w)? }
+    if s.section("commits") { diff_commits(mut s, w)? }
+    s.set("GIT_ATTR_SOURCE")
+    if s.section("looks") { diff_looks(mut s, mut w)? }
+    if s.section("paths") { diff_paths(mut s, mut w)? }
+    for k in w.known { say("${k.1} left out: ${k.0}") }
+}
+
+priv fn diff_commits(mut s: Suite, w: DiffWork) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let big = "${s.repos}/git.git"
+    let revs = s.git(big, ["rev-list", "--all"])?.split("\n")
+    for i in s.sample(revs.len(), s.few(40, 400)) {
+        let c = revs[i].clone()
+        let p = s.git(big, ["rev-parse", "$c^@"])?.split("\n")[0].clone()
+        if p.len() == 0 { p = "-" }
+        for a in DIFF_ALGOS { diff_tree(mut s, w, big, "-p $a", p, c)? }
+        for a in ["-p -M", "-p -C"] { diff_tree(mut s, w, big, a, p, c)? }
+        diff_tree(mut s, w, big, "${pick(mut s.rng, DIFF_FORMS)} ${pick(mut s.rng, DIFF_FIND[0..4])} ${pick(mut s.rng, DIFF_ALGOS)}", p, c)?
+    }
+    let tags = s.git(big, ["tag"])?.split("\n")
+    for _ in 0..s.few(4, 40) {
+        let v = s.sample(tags.len(), 2)
+        if chance(mut s.rng, 50) { let i = s.below(tags.len() - 1); v = [i, i + 1] }
+        diff_tree(mut s, w, big, "${pick(mut s.rng, with(DIFF_FORMS, ["-p", "-p"]))} ${pick(mut s.rng, DIFF_FIND)} ${pick(mut s.rng, DIFF_ALGOS)}", "${tags[v[0]]}^{tree}", "${tags[v[1]]}^{tree}")?
+    }
+}
+
+/// Writes each tree as a commit, and returns their ids.
+priv fn diff_store(s: Suite, d: str, trees: Vec<Vec<DiffFile>>) -> Vec<str> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out = std.bytes.Bytes.new()
+    for t in trees {
+        out.push_str("commit refs/heads/x\ncommitter C <c@example.com> 1700000000 +0000\ndata 0\ndeleteall\n")
+        for f in t {
+            let q = std.bytes.Bytes.new()
+            q.push_str(" \"")
+            for c in f.path { if c >= 32 && c < 127 && c != '"' && c != '\\' { q.push_byte(c) } else { q.push_byte('\\'); for k in [6u8, 3, 0] { q.push_byte('0' + (c >> k & 7)) } } }
+            q.push_str("\"\n")
+            if f.mode == "160000" { out.push_str("M 160000 "); out.push_bytes(f.data); out.push_bytes(q); continue }
+            out.push_str("M ${f.mode} inline")
+            out.push_bytes(q)
+            out.push_str("data ${f.data.len()}\n")
+            out.push_bytes(f.data)
+            out.push_str("\n")
+        }
+    }
+    if !has(d) { let _ = s.git(s.work, ["init", "-q", "--bare", d.clone()])? }
+    let _ = s.git_with(d, ["-c", "fastimport.unpackLimit=1", "fast-import", "--quiet", "--force"], out)?
+    s.git(d, ["rev-list", "--reverse", "-n${trees.len()}", "refs/heads/x"])?.split("\n")
+}
+
+priv fn diff_words() -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for x in ["int main(void)", "return 0;", "if (x) {", "} else {", "a", "b", "c", "_under", "$$dollar", "1digit", "for (;;)", "été", many("x", 90), "${many("y", 78)}€ end", "label:", "/* c */", "zz  ",
+        many("fn long_name(a: u64)", 5)] { v.push(bytes(x)) }
+    v.push(b"\xff\xfe bad".to_vec())
+    v.push(b"function f() { \xe2\x82".to_vec())
+    v
+}
+/// The usual words and `n` more.
+priv fn diff_more_words(n: u64) -> Vec<Vec<u8>> {
+    let v = diff_words()
+    for i in 0..n { v.push(bytes("w$i")) }
+    v
+}
+priv fn diff_text(mut r: std.rand.Rng, n: u64, words: Vec<Vec<u8>>, style: str) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for i in 0..n {
+        let k = r.below(100)
+        if style == "code" {
+            if k < 26 { v.push(bytes(pick(mut r, ["", "", "}", "{", "\t}", "  ", "\x0c", "\t", " \x0b"]))); continue }
+            let x = bytes(many("\t", pick_u64(mut r, [0, 0, 1, 1, 2])))
+            x.push_bytes(bytes(many(" ", pick_u64(mut r, [0, 0, 0, 4]))))
+            x.push_bytes(any_of<Vec<u8>>(mut r, words))
+            v.push(x)
+        }
+        else if style == "few" { v.push(any_of(mut r, words.view_of()[0..4])) }
+        else if style == "unique" { v.push(if k > 10 { bytes("line $i") } else { any_of(mut r, words) }) }
+        else { v.push(if k > 30 { any_of(mut r, words) } else { bytes("${r.below(50)}") }) }
+    }
+    v
+}
+priv fn diff_edit(mut r: std.rand.Rng, lines: Vec<Vec<u8>>, words: Vec<Vec<u8>>, k: u64) -> Vec<Vec<u8>> {
+    let v = lines.clone()
+    for _ in 0..k {
+        let i = r.below(v.len() + 1)
+        let m = pick_u64(mut r, [1, 1, 2, 5, 30])
+        let what = r.below(6)
+        let end = std.num.min<u64>(i + m, v.len())
+        if what == 0 { splice(mut v, i, m, []) }
+        else if what == 1 { let new: Vec<Vec<u8>> = []; for _ in 0..m { new.push(any_of(mut r, words)) }; splice(mut v, i, 0, new) }
+        else if what == 2 { let new = v.slice(i, end); splice(mut v, i, 0, new) }
+        else if what == 3 && v.len() > 0 {
+            let j = r.below(v.len())
+            let new = v.slice(j, std.num.min<u64>(j + m, v.len()))
+            splice(mut v, j, m, [])
+            splice(mut v, std.num.min<u64>(i, v.len()), 0, new)
+        }
+        else if what == 4 { if i < v.len() { let x = b"x ".to_vec(); x.push_bytes(v[i]); v[i] = x } }
+        else { let x = b"\t".to_vec(); x.push_bytes(any_of<Vec<u8>>(mut r, words)); splice(mut v, i, 0, [[], any_of(mut r, words), x]) }
+    }
+    v
+}
+priv fn diff_join(lines: Vec<Vec<u8>>, end: str, last: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..lines.len() { if i > 0 { out.push_bytes(bytes(end)) }; out.push_bytes(lines[i]) }
+    if last && lines.len() > 0 { out.push_bytes(bytes(end)) }
+    out
+}
+
+priv fn diff_files(mut s: Suite, w: DiffWork) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let words = diff_words()
+    let d = "${s.work}/files"
+    for k in 0..s.few(6, 60) {
+        let old: Vec<DiffFile> = []
+        let new: Vec<DiffFile> = []
+        for i in 0..60u64 {
+            let style = pick(mut s.rng, ["code", "code", "few", "mixed", "unique"])
+            let n = pick_u64(mut s.rng, [0, 1, 2, 5, 20, 60, 200, 700])
+            let a = diff_text(mut s.rng, n, words, style)
+            let b = if chance(mut s.rng, 85) { let k = pick_u64(mut s.rng, [0, 1, 2, 5, 20]); diff_edit(mut s.rng, a, words, k) } else { diff_text(mut s.rng, n, words, style) }
+            let e = pick(mut s.rng, ["\n", "\n", "\n", "\r\n"])
+            let f = if chance(mut s.rng, 10) { "\n" } else { e.clone() }
+            let x = diff_join(a, e, chance(mut s.rng, 80))
+            let y = diff_join(b, f, chance(mut s.rng, 80))
+            if chance(mut s.rng, 4) { x.push(0) }
+            if chance(mut s.rng, 4) { let z: Vec<u8> = Vec.filled(5, 0); z.push_bytes(y); y = z }
+            if chance(mut s.rng, 4) { y.push_bytes(bytes(many("\n", 8000))); y.push(0) }
+            if chance(mut s.rng, 93) { old.push(DiffFile { path: bytes("f$i"), mode: diff_mode(mut s.rng), data: x }) }
+            if chance(mut s.rng, 93) { new.push(DiffFile { path: bytes("f$i"), mode: diff_mode(mut s.rng), data: y }) }
+        }
+        if k % 6 == 5 {
+            // Large and very different, for the shortcuts of the search.
+            for i in 0..3u64 {
+                let a = diff_text(mut s.rng, 4000, diff_more_words(pick_u64(mut s.rng, [20, 300, 3000])), "mixed")
+                let way = s.below(3)
+                let b = if way == 0 { diff_edit(mut s.rng, a, words, 900) } else if way == 1 { diff_text(mut s.rng, 4000, diff_more_words(300), "mixed") } else { let v: Vec<Vec<u8>> = []; for j in 0..a.len() { v.push(a[a.len() - 1 - j].clone()) }; v }
+                old.push(DiffFile { path: bytes("big$i"), mode: "100644", data: diff_join(a, "\n", true) })
+                new.push(DiffFile { path: bytes("big$i"), mode: "100644", data: diff_join(b, "\n", true) })
+            }
+        }
+        let ids = diff_store(s, d, [old, new])?
+        for (x, y) in [(0u64, 1u64), (1u64, 0u64)] {
+            for g in DIFF_ALGOS {
+                diff_tree(mut s, w, d, "-p $g", ids[x], ids[y])?
+                diff_tree(mut s, w, d, "-p $g ${pick(mut s.rng, ["-U0", "-U1", "-U7", "-U100", "--text"])}", ids[x], ids[y])?
+            }
+            diff_tree(mut s, w, d, "${pick(mut s.rng, DIFF_FORMS)} ${pick(mut s.rng, DIFF_FIND)} ${pick(mut s.rng, DIFF_ALGOS)}", ids[x], ids[y])?
+        }
+    }
+}
+/// The mode of a file, one of nine that can be run.
+priv fn diff_mode(mut r: std.rand.Rng) -> str { if r.below(9) == 0 { "100755" } else { "100644" } }
+
+/// Texts so long (65536 lines) that the search stops at long snakes: a short text, with about so many changes as rounds before that, in a long one.
+priv fn diff_snakes(mut s: Suite, w: DiffWork) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/snakes"
+    for _ in 0..s.few(1, 12) {
+        let old: Vec<DiffFile> = []
+        let new: Vec<DiffFile> = []
+        for i in 0..12u64 {
+            let m = pick_u64(mut s.rng, [1500, 3000])
+            let z: Vec<Vec<u8>> = []
+            for j in 0..m { z.push(bytes("w$j")) }
+            let c = z.clone()
+            let at = s.sample((m - 120) / 3, pick_u64(mut s.rng, [100, 200, 255, 256, 257, 258, 259]))
+            at.sort()
+            for q in 0..at.len() {
+                let j = 60 + 3 * at[at.len() - 1 - q]
+                if chance(mut s.rng, 50) { splice(mut c, j, 1, []) } else { splice(mut c, j, 0, [any_of(mut s.rng, z)]) }
+            }
+            let rest: Vec<Vec<u8>> = []
+            for _ in 0..70000u64 { rest.push(any_of(mut s.rng, z)) }
+            for _ in 0..pick_u64(mut s.rng, [0, 4, 12]) {
+                let p = pick_u64(mut s.rng, [0, 0, s.below(rest.len())])
+                let e = diff_edit(mut s.rng, z, z, pick_u64(mut s.rng, [3, 100, 300]))
+                let from = std.num.min<u64>(e.len(), pick_u64(mut s.rng, [0, 0, s.below(m)]))
+                splice(mut rest, p, 0, e.view_of()[from..e.len()])
+            }
+            let x = z
+            let y = c
+            if chance(mut s.rng, 50) { let k = x; x = y; y = k }
+            if chance(mut s.rng, 50) { y.append_move(move rest) } else { splice(mut y, 0, 0, rest) }
+            if chance(mut s.rng, 50) { let k = x; x = y; y = k }
+            old.push(DiffFile { path: bytes("f$i"), mode: "100644", data: diff_join(x, "\n", true) })
+            new.push(DiffFile { path: bytes("f$i"), mode: "100644", data: diff_join(y, "\n", true) })
+        }
+        let ids = diff_store(s, d, [old, new])?
+        diff_tree(mut s, w, d, "-p --myers", ids[0], ids[1])?
+        diff_tree(mut s, w, d, "-p --myers", ids[1], ids[0])?
+    }
+}
+
+priv fn diff_below(p: [u8], q: [u8]) -> bool { p.len() > q.len() && p[q.len()] == '/' && std.bytes.starts_with(p, q) }
+
+/// Paths that have to be quoted. Without `compare` only the repository is made.
+priv fn diff_names(mut s: Suite, w: DiffWork, compare: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/names"
+    let paths: Vec<Vec<u8>> = [b"\xff\x01".to_vec(), b"\x07\x08\x0b\x0c\r\x7f".to_vec()]
+    for x in ["plain", "with space", "tab\there", "quo\"te", "back\\slash", "new\nline", "é", "dir/a", "dir/a b/c", "dir.x", "dir0", "dir/sub/deep/er", "-dash", many("z", 120), "dir/${many("y", 90)}/end"] { paths.push(bytes(x)) }
+    for _ in 0..s.few(10, 80) {
+        let trees: Vec<Vec<DiffFile>> = []
+        for _ in 0..2 {
+            let t: Vec<DiffFile> = []
+            for i in s.sample(paths.len(), s.rng.below(paths.len() + 1)) {
+                let mode = pick(mut s.rng, ["100644", "100644", "100644", "100755", "120000", "160000"])
+                let data = if mode == "160000" { bytes("${many("0", 39)}${between(mut s.rng, 1, 3)}") } else { bytes(pick(mut s.rng, ["", "one\n", "two\n", "one", "a\nb\nc\n", "\0bin", "\0bin2", "target/x"])) }
+                t.push(DiffFile { path: paths[i].clone(), mode, data })
+            }
+            let kept: Vec<DiffFile> = []
+            for f in t { if !t.any({ g => diff_below(f.path, g.path) }) { kept.push(f.clone()) } }
+            trees.push(kept)
+        }
+        let ids = diff_store(s, d, trees)?
+        if !compare { continue }
+        for f in with(DIFF_FORMS, ["-p"]) { diff_tree(mut s, w, d, "$f ${pick(mut s.rng, DIFF_FIND)}", ids[0], ids[1])? }
+        diff_tree(mut s, w, d, "-p", "-", ids[1])?
+        diff_tree(mut s, w, d, "--raw", ids[0], "-")?
+        for f in ["--raw -C --harder --no-r", "--raw -M -t"] { diff_tree(mut s, w, d, f, ids[0], ids[1])? }
+    }
+}
+
+/// Puts a file into a tree, in place of one with that path.
+priv fn diff_put(mut t: Vec<DiffFile>, move f: DiffFile) { t.retain { g => !std.bytes.eq(g.path, f.path) }; t.push(f) }
+
+priv fn diff_similar(mut r: std.rand.Rng, n: u64, base: Vec<Vec<Vec<u8>>>, words: Vec<Vec<u8>>) -> Vec<DiffFile> {
+    let t: Vec<DiffFile> = []
+    for _ in 0..n {
+        let p = bytes("${pick(mut r, ["", "d1/", "d2/", "d2/e/"])}${pick(mut r, ["a", "b", "c", "d", "e", "f${r.below(20)}"])}${pick(mut r, ["", ".c"])}")
+        if t.any({ g => diff_below(g.path, p) || diff_below(p, g.path) }) { continue }
+        let b = diff_edit(mut r, any_of(mut r, base), words, pick_u64(mut r, [0, 0, 1, 2, 5]))
+        let k = r.below(11)
+        let mode: str = if k == 9 { "100755" } else if k == 10 { "120000" } else { "100644" }
+        if chance(mut r, 95) { diff_put(mut t, DiffFile { path: p, mode, data: diff_join(b, pick(mut r, ["\n", "\n", "\r\n"]), chance(mut r, 80)) }); continue }
+        let times = pick_u64(mut r, [0, 30, 31])
+        let data = bytes(many("\0\x01\x02", times))
+        if times == 31 { data.push('\n') }
+        diff_put(mut t, DiffFile { path: p, mode: "100644", data })
+    }
+    t
+}
+
+priv fn diff_renames(mut s: Suite, w: DiffWork) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let words = diff_words()
+    let d = "${s.work}/renames"
+    for _ in 0..s.few(15, 150) {
+        let base: Vec<Vec<Vec<u8>>> = []
+        for _ in 0..pick_u64(mut s.rng, [1, 3, 6]) { let n = pick_u64(mut s.rng, [1, 3, 10, 40, 150]); let style = pick(mut s.rng, ["unique", "mixed", "few"]); base.push(diff_text(mut s.rng, n, words, style)) }
+        let n = pick_u64(mut s.rng, [2, 8, 30])
+        let old = diff_similar(mut s.rng, n, base, words)
+        let all: Vec<DiffFile> = []
+        for f in old { if chance(mut s.rng, 50) { all.push(f.clone()) } }
+        let n = pick_u64(mut s.rng, [1, 5, 25])
+        for f in diff_similar(mut s.rng, n, base, words) { diff_put(mut all, f.clone()) }
+        let new: Vec<DiffFile> = []
+        for f in all { if !all.any({ g => diff_below(g.path, f.path) }) { new.push(f.clone()) } }
+        let ids = diff_store(s, d, [old, new])?
+        for f in DIFF_FIND[1..11] {
+            diff_tree(mut s, w, d, "--raw $f", ids[0], ids[1])?
+            diff_tree(mut s, w, d, "${pick(mut s.rng, ["-p", "--stat", "--numstat", "--raw --no-r"])} $f", ids[1], ids[0])?
+        }
+    }
+}
+
+/// Damaged packs and trees: an answer or a message, never a crash.
+priv fn diff_damage(mut s: Suite, w: DiffWork) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/names"
+    if !has(d) { diff_names(mut s, w, false)? }
+    let c = "${s.work}/copy"
+    let commits: Vec<str> = []
+    for l in s.git(d, ["cat-file", "--batch-check=%(objectname) %(objecttype)", "--batch-all-objects"])?.split("\n") { if l.ends_with(" commit") { commits.push(cut(l)[0].clone()) } }
+    for i in 0..s.few(40, 300) {
+        remove(c)?
+        s.twin(d, c)?
+        let two = s.sample(commits.len(), 2)
+        let a = commits[two[0]].clone()
+        let b = commits[two[1]].clone()
+        if i % 3 == 0 {
+            let all = names_in(bytes("$c/objects/pack"))?.filter { n => std.bytes.ends_with(n, b".pack") || std.bytes.ends_with(n, b".idx") }
+            let p = "$c/objects/pack/${bgit.text(any_of<Vec<u8>>(mut s.rng, all))}"
+            let x = read(bytes(p))?
+            for _ in 0..pick_u64(mut s.rng, [1, 5, 50]) { x[s.rng.below(x.len())] = s.rng.below(256).to_u8() }
+            unlink(p)
+            write(p, x)?
+        } else {
+            // Trees that are wrong in themselves, but whose ids are right.
+            let x = s.theirs(d, ["cat-file", "tree", "$a^{tree}"], [], [])?.out.clone()
+            if x.len() == 0 { continue }
+            for _ in 0..pick_u64(mut s.rng, [1, 3]) { x[s.rng.below(x.len())] = s.rng.below(256).to_u8() }
+            if chance(mut s.rng, 30) { x.truncate(s.below(x.len())) }
+            b = s.git_with(c, ["hash-object", "-w", "--stdin", "-t", "tree", "--literally"], x)?
+        }
+        for o in ["--raw", "-p -C --harder", "--stat -M"] {
+            let r = spawn(w.bin, with(with(["-C", c.clone(), "tree"], cut(o)), [a.clone(), b.clone()]), s.work, s.env, [])?
+            s.check("damage $i $o", r.code == 0 || r.code == 128 && std.bytes.starts_with(r.err, b"diff: "), "exit ${r.code} ${brief(r.err)}")
+        }
+    }
+}
+
+/// The rules of gix, against gix-imara-diff through the Rust control.
+priv fn diff_gix(mut s: Suite, w: DiffWork) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let control = std.sys.Env.var("DIFFTEST") ?? "/home/claude/spike/blame/rust/t3/release/difftest"
+    if !has(control) { say("gix rules: skipped, there is no DIFFTEST"); return }
+    let seeds: Vec<str> = if s.quick { ["5"] } else { ["11", "22", "33"] }
+    for seed in seeds {
+        let x = spawn(control, [if s.quick { "300" } else { "1500" }, seed.clone(), "${s.work}/d"], s.work, s.env, [])?
+        let y = spawn(w.bin, ["check", "${s.work}/d"], s.work, s.env, [])?
+        let p = parts(x.out, '\n')
+        let q = parts(y.out, '\n')
+        s.check("gix $seed", q.len() > 1 && std.bytes.eq(p[0], q[0]) && std.bytes.find(q[1], 0, q[1].len(), b", 0 bad") < q[1].len(), "${brief(x.out)}\n  ${brief(y.out)}")
+    }
+}
+
+/// How many bytes of colour stand at `i`.
+priv fn diff_paint(b: [u8], i: u64) -> u64 {
+    let at = i
+    loop {
+        if at + 1 >= b.len() || b[at] != 0x1b || b[at + 1] != '[' { break at - i }
+        let e = at + 2
+        while e < b.len() && (b[e] == ';' || b[e] >= '0' && b[e] <= '9') { e += 1 }
+        if e == b.len() || b[e] != 'm' { break at - i }
+        at = e + 1
+    }
+}
+priv fn diff_bare(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() { let k = diff_paint(b, i); if k > 0 { i += k } else { v.push(b[i]); i += 1 } }
+    v
+}
+/// The head of a hunk: its colour, where it begins and how long it is on both sides, and what stands behind.
+priv struct DiffHead { paint: Vec<u8>, a: u64, n: u64, b: u64, k: u64, title: Vec<u8> }
+priv fn diff_range(l: [u8], from: u64) -> Option<(u64, u64, u64)> {
+    let e = from
+    while e < l.len() && l[e] >= '0' && l[e] <= '9' { e += 1 }
+    if e == from { return .None }
+    let a = std.num.parse_u64(bgit.text(l[from..e])) catch { _ => return .None }
+    if e == l.len() || l[e] != ',' { return .Some((a, 1, e)) }
+    let f = e + 1
+    while f < l.len() && l[f] >= '0' && l[f] <= '9' { f += 1 }
+    let n = std.num.parse_u64(bgit.text(l[e + 1..f])) catch { _ => return .None }
+    .Some((a, n, f))
+}
+priv fn diff_head(l: [u8]) -> Option<DiffHead> {
+    let p = diff_paint(l, 0)
+    if !std.bytes.starts_with(l[p..l.len()], b"@@ -") { return .None }
+    let .Some((a, n, e)) = diff_range(l, p + 4) else { return .None }
+    if !std.bytes.starts_with(l[e..l.len()], b" +") { return .None }
+    let .Some((b, k, f)) = diff_range(l, e + 2) else { return .None }
+    if !std.bytes.starts_with(l[f..l.len()], b" @@") { return .None }
+    .Some(DiffHead { paint: l[0..p].to_vec(), a, n, b, k, title: l[f + 3..l.len()].to_vec() })
+}
+/// The patch in pieces of lines, with the ends of the ranges in the heads of its hunks, where hunks that touch or show the same lines are made into one; and whether there were such. A line
+/// that did not change takes `unit` lines of output.
+priv fn diff_joined(patch: [u8], unit: u64) -> (Vec<Vec<Vec<u8>>>, bool) {
+    let pieces: Vec<Vec<Vec<u8>>> = [[]]
+    for l in parts(patch, '\n') {
+        let rest = l.view_of()[diff_paint(l, 0)..l.len()]
+        let first = pieces.len() == 1 && pieces[0].len() == 0
+        if !first && (std.bytes.starts_with(rest, b"diff --git ") || std.bytes.starts_with(rest, b"@@ -") && rest.len() > 4 && rest[4] >= '0' && rest[4] <= '9') { pieces.push([]) }
+        pieces[pieces.len() - 1].push(l.clone())
+    }
+    let out: Vec<Vec<Vec<u8>>> = []
+    let seen = false
+    // Where the last hunk in `out` begins and, as `n` and `k`, ends in both files.
+    let last: Option<DiffHead> = .None
+    for p in pieces {
+        let .Some(h) = diff_head(p[0]) else { out.push(p.clone()); last = .None; continue }
+        let whole = h.clone()
+        let body = p.slice(1, p.len())
+        whole.n = h.a + h.n
+        whole.k = h.b + h.k
+        let all = body.clone()
+        if last is .Some(z) && h.n > 0 && h.k > 0 && h.a <= z.n && h.b <= z.k && z.n - h.a == z.k - h.b && z.n - h.a < std.num.min<u64>(h.n, h.k) {
+            let same = (z.n - h.a) * unit
+            let at = out.len() - 1
+            let old = out[at].slice(1, out[at].len())
+            let title = diff_bare(h.title)
+            // The second is named after a line that the first shows, or as the first; and what both show is the same.
+            let named = std.bytes.eq(h.title, z.title) || title.len() > 0 && title[0] == ' ' && old.any({ x => diff_shows(x, title.view_of()[1..title.len()]) })
+            let tail = old.slice(old.len() - std.num.min<u64>(same, old.len()), old.len())
+            if std.bytes.eq(h.paint, z.paint) && named && same_lines(tail, body.slice(0, std.num.min<u64>(same, body.len()))) {
+                whole.a = z.a
+                whole.b = z.b
+                whole.title = z.title.clone()
+                all = old
+                for x in body.view_of()[std.num.min<u64>(same, body.len())..body.len()] { all.push(x.clone()) }
+                let _ = out.pop() ?? []
+                seen = true
+            }
+        }
+        let piece: Vec<Vec<u8>> = [whole.paint.clone(), bytes("@@ ${whole.a}-${whole.n} ${whole.b}-${whole.k} @@"), whole.title.clone()]
+        for x in all { piece.push(x.clone()) }
+        // The head takes three places here, the lines the rest.
+        let head = piece[0].clone()
+        head.push_bytes(piece[1])
+        head.push_bytes(piece[2])
+        splice(mut piece, 0, 3, [head])
+        out.push(piece)
+        last = .Some(whole)
+    }
+    (out, seen)
+}
+/// Whether a line of a hunk, with or without its sign, begins with `name`.
+priv fn diff_shows(line: [u8], name: [u8]) -> bool {
+    let l = diff_bare(line)
+    [0u64, 1].any({ z => std.bytes.starts_with(std.bytes.trim_ascii_start(l.view_of()[std.num.min<u64>(z, l.len())..l.len()]), name) })
+}
+priv fn diff_by_word(c: [str]) -> bool { c.any({ x => x.starts_with("--word-diff") || x.starts_with("--color-words") }) }
+
+/// With `-W`, where a function ends right before the next, git prints one hunk or two, by rules of its own that are not followed here (diff/NOTES.md, Differences). Only then, and only if all
+/// lines and the ends of what is shown are the same, that is no failure.
+priv fn diff_touching(c: [str], g: Ran, o: Ran) -> bool {
+    if !c.any({ x => x == "-W" }) || g.code != o.code { return false }
+    let unit: u64 = if c.any({ x => x == "--word-diff=porcelain" }) { 2 } else { 1 }
+    let (x, p) = diff_joined(g.out, unit)
+    let (y, q) = diff_joined(o.out, unit)
+    if !(p || q) || x.len() != y.len() { return false }
+    for i in 0..x.len() { if !same_lines(x[i], y[i]) { return false } }
+    true
+}
+/// With words, git forgets what follows a NUL up to the end of that piece of a word, with the mark, colour or line end that closes it; here it is written (diff/NOTES.md, Differences).
+/// Nothing else may differ.
+priv fn diff_cut_at_nul(c: [str], g: Ran, o: Ran) -> bool {
+    if g.code != o.code || !diff_by_word(c) || std.bytes.find_byte(g.out, 0, g.out.len(), 0) < g.out.len() { return false }
+    let rest = parts(o.out, 0)
+    if rest.len() < 2 || !std.bytes.starts_with(g.out, rest[0]) { return false }
+    // How much of git's output may be used up so far.
+    let ends: Vec<u64> = [rest[0].len()]
+    for i in 1..rest.len() {
+        let x = rest[i].clone()
+        let line = std.bytes.find_byte(x, 0, x.len(), '\n')
+        let cuts: Vec<u64> = [line]
+        if line < x.len() { cuts.push(line + 1) }
+        for j in 0..line {
+            for m in ["-]", "+}", "\x1b[m"] { if j + m.len() <= line && std.bytes.eq(x.view_of()[j..j + m.len()], bytes(m)) { cuts.push(j + m.len()) } }
+        }
+        let next: Vec<u64> = []
+        for e in ends {
+            // Another NUL in what is lost.
+            if line == x.len() && !next.contains(e) { next.push(e) }
+            for k in cuts { let to = e + x.len() - k; if to <= g.out.len() && std.bytes.eq(g.out.view_of()[e..to], x.view_of()[k..x.len()]) && !next.contains(to) { next.push(to) } }
+        }
+        ends = next
+    }
+    ends.contains(g.out.len())
+}
+
+priv fn diff_look(mut s: Suite, mut w: DiffWork, kind: str, d: str, args: [str], more: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = s.theirs(d, args, more, [])?
+    let o = s.ours(d, args, more, [])?
+    let same = std.bytes.eq(g.out, o.out)
+    let why = ""
+    if std.bytes.find(o.err, 0, std.num.min<u64>(o.err.len(), 40), b"unsupported:") < std.num.min<u64>(o.err.len(), 40) { why = "$kind refused" }
+    else if !same && diff_cut_at_nul(args, g, o) { why = "words with a NUL" }
+    else if !same && diff_touching(args, g, o) { why = "-W, functions that touch" }
+    if why.len() > 0 { w.leave(why); s.check(kind, true, ""); return }
+    let ok = same && g.code == o.code
+    s.check("$kind [${words(args)}]", ok, if ok { "" } else { "exit ${g.code} ${o.code} ${parted(g.out, o.out)}\n  git  ${brief(g.err)}\n  bgit ${brief(o.err)}" })
+}
+
+/// A repository with two commits. What is not in `new` stays as it was.
+priv fn diff_repo(s: Suite, name: str, old: Vec<(str, Vec<u8>)>, new: Vec<(str, Vec<u8>)>, attrs: str, config: Vec<(str, str)>) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    remove(d)?
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    for (k, v) in config { let _ = s.git(d, ["config", "--add", k.clone(), v.clone()])? }
+    for i in 0..2 {
+        for (p, b) in (if i == 0 { old.clone() } else { new.clone() }) { write("$d/$p", b)? }
+        write("$d/.gitattributes", bytes(attrs))?
+        let _ = s.git(d, ["add", "-A"])?
+        let _ = s.git(d, ["commit", "-q", "--allow-empty", "-m", "x"])?
+    }
+    d
+}
+
+const DIFF_LANGS: [str; 25] = [
+    "ada", "bash", "bibtex", "cpp", "csharp", "css", "dts", "elixir", "fortran", "fountain", "golang", "html", "java", "kotlin", "markdown", "matlab", "objc",
+    "pascal", "perl", "php", "python", "ruby", "rust", "scheme", "tex",
+]
+const DIFF_CONFIG: [(str, str); 27] = [
+    ("diff.context", "1"), ("diff.interhunkcontext", "2"), ("diff.algorithm", "histogram"), ("diff.noprefix", "true"), ("diff.suppressblankempty", "true"),
+    ("core.whitespace", "-blank-at-eof,tabwidth=4,indent-with-non-tab"), ("core.whitespace", "cr-at-eol,tab-in-indent"),
+    ("core.whitespace", "-trailing-space,-space-before-tab"), ("diff.wserrorhighlight", "all"), ("color.diff.new", "bold blue"), ("color.diff.whitespace", ""),
+    ("color.diff.context", "yellow"), ("color.diff.frag", "red reverse"), ("color.diff.func", "magenta"), ("diff.wordregex", "[A-Za-z]+"),
+    ("diff.default.xfuncname", "^([a-z].*)$$"), ("diff.mine.xfuncname", "!^ *(if|for)\n^ *([a-z]+ .*)$$"), ("diff.mine.wordregex", "[^ ]"),
+    ("diff.mine.algorithm", "patience"), ("diff.basic.funcname", "^\\(func\\|def\\) *\\([a-z]*\\)"), ("diff.basic.binary", "auto"), ("diff.bin.binary", "true"),
+    ("diff.python.xfuncname", "^(def.*)$$"), ("diff.conv.textconv", "tr a-z A-Z <"), ("diff.conv.binary", "true"), ("diff.default.algorithm", "minimal"),
+    ("color.ui", "always"),
+]
+const DIFF_ATTRS: [str; 13] = [
+    "diff=mine", "diff=basic", "diff=bin", "diff=conv", "diff", "-diff", "binary", "!diff", "diff=nothing", "whitespace", "-whitespace",
+    "whitespace=tab-in-indent,-blank-at-eol", "diff=python whitespace=trailing-space",
+]
+
+/// A line with other white space.
+priv fn diff_spaces(mut r: std.rand.Rng, l: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let at = std.bytes.find_byte(l, 0, l.len(), ' ')
+    match r.below(9) {
+        0 => { v.push_bytes(l); v.push(' ') }
+        1 => { v.push_bytes(l); v.push('\r') }
+        2 => { v.push(' '); v.push_bytes(l) }
+        3 => { v.push_bytes(l[0..at]); if at < l.len() { v.push(' ') }; v.push_bytes(l[at..l.len()]) }
+        4 => { v.push_bytes(l[0..at]); if at < l.len() { v.push_bytes(l[at + 1..l.len()]) } }
+        5 => v = swap(l, b"\t", b"        "),
+        6 => { v.push_bytes(b"  \t"); v.push_bytes(l) }
+        7 => { v = swap(l, b"\t", b" \t"); v.push_bytes(b"\t ") }
+        _ => { v.push_bytes(l); v.push_bytes(b"\r\r") }
+    }
+    v
+}
+
+/// Drivers, attributes, white space, whole functions, words and colours, through `bgit diff` and `diff-tree`.
+priv fn diff_looks(mut s: Suite, mut w: DiffWork) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let big = "${s.repos}/git.git"
+    let old: Vec<(str, Vec<u8>)> = []
+    let new: Vec<(str, Vec<u8>)> = []
+    // The lines of the samples of each language, and some without anything.
+    let every: Vec<(str, Vec<Vec<u8>>)> = []
+    for l in with(DIFF_LANGS, ["default"]) { every.push((l.clone(), [[], [], b"  ".to_vec(), b"\t".to_vec()])) }
+    for n in s.git(big, ["ls-tree", "--name-only", "v2.43.0:t/t4018"])?.split("\n") {
+        if n == "README" { continue }
+        let l: str = if n.starts_with("java") { "java" } else { "default" }
+        for x in DIFF_LANGS { if n.starts_with("$x-") { l = x.clone() } }
+        let r = s.theirs(big, ["show", "v2.43.0:t/t4018/$n"], [], [])?
+        for e in mut every { if e.0 == l { for x in parts(r.out, '\n') { e.1.push(x.clone()) } } }
+        new.push(("$l/$n", swap(r.out, b"ChangeMe", b"IWasChanged")))
+        old.push(("$l/$n", r.out))
+    }
+    for l in s.git(big, ["ls-tree", "--name-only", "v2.43.0:t/t4034"])?.split("\n") {
+        let x = s.theirs(big, ["show", "v2.43.0:t/t4034/$l/pre"], [], [])?
+        let y = s.theirs(big, ["show", "v2.43.0:t/t4034/$l/post"], [], [])?
+        old.push(("$l/words", x.out))
+        new.push(("$l/words", y.out))
+    }
+    let attrs = ""
+    for l in DIFF_LANGS { attrs.push("/$l/** diff=$l\n") }
+    let d = diff_repo(s, "languages", old, new, attrs, [])?
+    for o in [
+        "-U1", "-U0", "", "-W", "-W -U0", "--word-diff", "--word-diff=color", "--word-diff=porcelain", "--color-words", "--color", "-w --color=always",
+        "--word-diff -U0", "--word-diff-regex=[a-z]+", "--word-diff-regex=. --word-diff=porcelain", "--word-diff-regex=^a|b$$ -U1", "--stat",
+    ] {
+        diff_look(mut s, mut w, "languages", d, with(with(["diff"], cut(o)), ["HEAD^", "HEAD"]), [])?
+        diff_look(mut s, mut w, "languages", d, with(with(["diff-tree", "-r", "-p"], cut(o)), ["HEAD^", "HEAD"]), [])?
+    }
+    // Random mixtures of those lines, with random changes of white space.
+    let forms: Vec<Vec<str>> = [[], [], [], [], [], ["--stat"], ["--numstat"], ["--shortstat"], ["--name-status"], ["--raw"], ["--quiet"], ["--name-only"]]
+    let more: Vec<Vec<str>> = [
+        [], [], ["-U0"], ["-U1"], ["-U2", "--inter-hunk-context=3"], ["-U20"], ["-W"], ["--color"], ["--word-diff"], ["--color-words"],
+        ["--word-diff=porcelain"], ["--ws-error-highlight=all", "--color"], ["--ws-error-highlight=old,context", "--color"], ["--patience"], ["--histogram"],
+        ["--minimal"], ["--no-indent-heuristic"], ["--no-prefix"], ["--src-prefix=x y/", "--dst-prefix=z/"], ["--no-textconv"], ["-a"],
+    ]
+    let space: Vec<Vec<str>> = [
+        ["-w"], ["-b"], ["--ignore-space-at-eol"], ["--ignore-cr-at-eol"], ["--ignore-blank-lines"], ["-w", "--ignore-blank-lines"],
+        ["-b", "--ignore-space-at-eol"], ["--ignore-blank-lines", "--ignore-cr-at-eol"],
+    ]
+    for _ in 0..s.few(12, 150) { diff_mixture(mut s, mut w, every, forms, more, space)? }
+    let bare = "${s.work}/bare.git"
+    let _ = s.git(s.work, ["clone", "-q", "--bare", d, bare.clone()])?
+    let ends: Vec<str> = ["diff", "HEAD^", "HEAD"]
+    diff_look(mut s, mut w, "bare", bare, ends, [])?
+    for x in ["HEAD^{tree}", DIFF_EMPTY.clone()] { diff_look(mut s, mut w, "bare", bare, ends, ["GIT_ATTR_SOURCE=$x"])? }
+    let tags = s.git(big, ["tag"])?.split("\n")
+    for _ in 0..s.few(4, 40) {
+        let i = s.below(tags.len() - 1)
+        let o = with(any_of<Vec<str>>(mut s.rng, more), cut(pick(mut s.rng, ["", "", "-w", "-b", "--stat"])))
+        diff_look(mut s, mut w, "git.git", big, with(with(["diff"], o), [tags[i].clone(), tags[i + 1].clone()]), ["GIT_ATTR_SOURCE=v2.43.0"])?
+    }
+}
+
+priv fn diff_mixture(mut s: Suite, mut w: DiffWork, every: Vec<(str, Vec<Vec<u8>>)>, forms: Vec<Vec<str>>, more: Vec<Vec<str>>, space: Vec<Vec<str>>) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let old: Vec<(str, Vec<u8>)> = []
+    let new: Vec<(str, Vec<u8>)> = []
+    let attrs = "*.none -diff\n"
+    for i in 0..12u64 {
+        let which = s.below(every.len())
+        let l = every[which].0.clone()
+        let a: Vec<Vec<u8>> = []
+        for _ in 0..pick_u64(mut s.rng, [0, 1, 4, 10, 30, 90]) { a.push(any_of(mut s.rng, every[which].1)) }
+        let k = pick_u64(mut s.rng, [0, 1, 3, 8])
+        let b: Vec<Vec<u8>> = []
+        for x in diff_edit(mut s.rng, a, every[which].1, k) { b.push(if chance(mut s.rng, 15) { diff_spaces(mut s.rng, x) } else { x.clone() }) }
+        if chance(mut s.rng, 30) {
+            let v: Vec<Vec<u8>> = []
+            for x in b { v.push(x.clone()); if chance(mut s.rng, 10) { v.push([]) } }
+            b = v
+        }
+        if chance(mut s.rng, 20) { for _ in 0..s.rng.below(4) { b.push([]) } }
+        let p = "$l$i${if chance(mut s.rng, 3) { ".none" } else { "" }}"
+        let y = diff_join(b, "\n", chance(mut s.rng, 85))
+        if chance(mut s.rng, 5) { y.push(0) }
+        if chance(mut s.rng, 95) { old.push((p.clone(), diff_join(a, "\n", chance(mut s.rng, 85)))) }
+        new.push((p.clone(), y))
+        attrs.push(if chance(mut s.rng, 70) { "$p diff=$l\n" } else { "$p ${pick(mut s.rng, DIFF_ATTRS)}\n" })
+    }
+    let config: Vec<(str, str)> = []
+    for i in s.sample(DIFF_CONFIG.len(), pick_u64(mut s.rng, [0, 0, 2, 5])) { config.push((DIFF_CONFIG[i].0.clone(), DIFF_CONFIG[i].1.clone())) }
+    let d = diff_repo(s, "looks", old, new, attrs, config)?
+    if chance(mut s.rng, 30) { write("$d/.git/info/attributes", bytes("*1 ${pick(mut s.rng, DIFF_ATTRS)}\n"))? }
+    if chance(mut s.rng, 20) { unlink("$d/.gitattributes") }
+    for _ in 0..12 {
+        let o = with(any_of<Vec<str>>(mut s.rng, forms), with(any_of<Vec<str>>(mut s.rng, more), any_of<Vec<str>>(mut s.rng, more)))
+        if chance(mut s.rng, 50) { o = with(o, any_of<Vec<str>>(mut s.rng, space)) }
+        if chance(mut s.rng, 20) { o.push("--exit-code") }
+        // In a word that holds a NUL git stops writing, here it goes on; so no binary file is shown word by word.
+        if diff_by_word(o) { o.retain { x => x != "-a" } }
+        let ends: Vec<str> = if chance(mut s.rng, 50) { ["HEAD^", "HEAD"] } else { ["HEAD", "HEAD^"] }
+        if chance(mut s.rng, 15) && !o.any({ x => x == "--quiet" }) { diff_look(mut s, mut w, "looks", d, with(with(["diff-tree", "-r"], o), ends), [])? }
+        else if chance(mut s.rng, 30) { diff_look(mut s, mut w, "looks", d, with(with(["diff"], o), ["HEAD^"]), [])? }
+        else { diff_look(mut s, mut w, "looks", d, with(with(["diff"], o), ends), [])? }
+    }
+}
+
+/// `packed`: the packed bytes are not those of zlib, so they do not count. `given`: standard input, for which git shows no id.
+priv struct DiffHow { packed: bool = false, given: Option<Vec<u8>> = .None }
+
+/// The output without packed bytes, or without ids.
+priv fn diff_plain(b: [u8], how: DiffHow) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let inside = false
+    for l in parts(b, '\n') {
+        if how.packed && inside && l.len() > 1 && (l[0] | 32) >= 'a' && (l[0] | 32) <= 'z' && !l.any({ c => c < '!' || c > '~' }) { continue }
+        inside = false
+        if how.packed && (std.bytes.starts_with(l, b"literal ") || std.bytes.starts_with(l, b"delta ")) { out.push_bytes(b"<packed>\n"); inside = true; continue }
+        if how.given.is_some() && std.bytes.starts_with(l, b"index ") { out.push_bytes(b"index"); out.push_bytes(l.view_of()[std.bytes.find_byte(l, 6, l.len(), ' ')..l.len()]) } else { out.push_bytes(l) }
+        out.push('\n')
+    }
+    out
+}
+
+priv fn diff_path(mut s: Suite, mut w: DiffWork, d: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { diff_path_with(mut s, mut w, d, args, DiffHow {})? }
+priv fn diff_path_with(mut s: Suite, mut w: DiffWork, d: str, args: [str], how: DiffHow) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let input = how.given ?? []
+    let g = s.theirs(d, args, [], input)?
+    let o = s.ours(d, args, [], input)?
+    let title = "[${words(args)}] in $d"
+    if std.bytes.starts_with(o.err, b"fatal: unsupported:") { w.leave("paths refused"); s.check(title, true, ""); return }
+    let x = diff_plain(g.out, how)
+    let y = diff_plain(o.out, how)
+    let ok = g.code == o.code && std.bytes.eq(x, y) && (std.bytes.eq(g.err, o.err) || g.code == 129)
+    s.check(title, ok, if ok { "" } else { "exit ${g.code} ${o.code} ${parted(x, y)}\n  git  ${brief(g.err)}\n  bgit ${brief(o.err)}" })
+}
+priv fn diff_random(mut r: std.rand.Rng, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push(r.below(256).to_u8()) }
+    v
+}
+/// Pieces one after another.
+priv fn diff_cat(v: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_bytes(x) }
+    out
+}
+/// Adds to the end of a file.
+priv fn diff_append(p: str, x: str) needs { std.os.Libc } fails { bgit.Fault } { let b = read(bytes(p))?; b.push_bytes(bytes(x)); write(p, b)? }
+
+/// Prefixes, quoted paths, `--binary` (the patch must give the new files back) and `--no-index`.
+priv fn diff_paths(mut s: Suite, mut w: DiffWork) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/repo"
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    let big = diff_random(mut s.rng, 3000)
+    let fresh = diff_random(mut s.rng, 200)
+    let first: Vec<(str, Vec<u8>)> = [("plain", bytes("a\nb\n")), ("dir/sp ace", bytes("1\n")), ("grünß", bytes(many("x\n", 30))), ("qu\"oteä", bytes("q\n")), ("bin", big.clone()), ("gone.bin", bytes("\0gone")), ("small.bin", bytes("\0a")),
+        ("moved.bin", diff_cat([big.clone(), bytes(many("m", 500))])), ("tab\there", bytes("t\n"))]
+    let second: Vec<(str, Vec<u8>)> = [("plain", bytes("a\nB\n")), ("dir/sp ace", bytes("2\n")), ("grünß 2", bytes("${many("x\n", 30)}y\n")), ("qu\"oteä", bytes("Q\n")), ("bin", diff_cat([big.slice(0, 1000), bytes("new"), big.slice(1100, 3000)])),
+        ("new.bin", fresh), ("small.bin", bytes("\0b")), ("dir/moved.bin", diff_cat([big.clone(), bytes("${many("m", 400)}!")])), ("tab\there", bytes("T\n")), ("empty", [])]
+    for t in [first.clone(), second.clone()] {
+        for f in parts(s.theirs(d, ["ls-files", "-z"], [], [])?.out, 0) { if f.len() > 0 { unlink("$d/${bgit.text(f)}") } }
+        for (f, b) in t { write("$d/$f", b)? }
+        let _ = s.git(d, ["add", "-A"])?
+        let _ = s.git(d, ["commit", "-q", "-m", "x"])?
+    }
+    let ends: Vec<str> = ["HEAD^", "HEAD"]
+    let forms = [
+        "", "--stat", "--numstat", "--raw", "--name-status", "--name-only", "--summary", "--no-renames", "--stat -p", "--numstat -z", "-U0 --full-index",
+        "--color",
+    ]
+    for c in ["", "core.quotepath=false", "diff.mnemonicprefix=true", "diff.mnemonicprefix=true diff.noprefix=true"] {
+        for x in cut(c) { let _ = s.git(d, with(["config"], x.split("=")))? }
+        for f in forms { diff_path(mut s, mut w, d, with(with(["diff"], cut(f)), ends))? }
+        if c.len() > 0 {
+            diff_append("$d/plain", "w\n")?
+            diff_append("$d/dir/sp ace", "i\n")?
+            let _ = s.git(d, ["add", "dir"])?
+        }
+        for a in [
+            "diff", "diff --cached", "diff HEAD", "diff --src-prefix=x/", "diff --no-prefix HEAD", "diff --default-prefix", "diff-files -p",
+            "diff-index -p HEAD", "diff HEAD^", "diff --stat HEAD^", "diff --name-only HEAD^",
+        ] { diff_path(mut s, mut w, d, cut(a))? }
+        let _ = s.git(d, ["reset", "-q", "--hard"])?
+        for x in ["core.quotepath", "diff.mnemonicprefix", "diff.noprefix"] { let _ = s.theirs(d, ["config", "--unset", x.clone()], [], [])? }
+    }
+    for f in ["", "--no-renames", "--stat", "--color", "--abbrev=10", "--full-index"] {
+        for e in ["HEAD^ HEAD", "HEAD HEAD^"] {
+            for a in ["diff --binary", "diff-tree -r --binary"] { diff_path_with(mut s, mut w, d, cut("$a $f $e"), DiffHow { packed: true })? }
+        }
+    }
+    let top: Vec<str> = [s.git(d, ["rev-parse", "HEAD^"])?, s.git(d, ["rev-parse", "HEAD"])?]
+    for (i, f) in [(0u64, ""), (1u64, ""), (0u64, "--no-renames"), (1u64, "--no-renames")] {
+        let text = s.ours(d, with(with(["diff", "--binary"], cut(f)), [top[i].clone(), top[1 - i].clone()]), [], [])?.out.clone()
+        for (start, back) in [(i, ""), (1 - i, "-R")] {
+            let _ = s.git(d, ["checkout", "-q", "-f", "--detach", top[start].clone()])?
+            let r = s.theirs(d, with(["apply", "--index"], cut(back)), [], text)?
+            let left = s.theirs(d, ["diff", "--quiet", top[1 - start].clone()], [], [])?
+            s.check("apply of --binary $f from $i $back", r.code == 0 && left.code == 0, brief(r.err))
+        }
+    }
+    let _ = s.git(d, ["checkout", "-q", "-f", "--detach", top[1].clone()])?
+    // bgit would find the repository around the folder of the suite.
+    let made = spawn("mktemp", ["-d", "/tmp/bgit-diff-test-XXXXXX"], s.work, s.env, [])?
+    if made.code != 0 { fail bgit.fault("setup: mktemp: ${bgit.text(made.err)}") }
+    let out = bgit.text(made.out).trim().clone()
+    for (f, b) in first { write("$out/one/$f", b)? }
+    for (f, b) in second { write("$out/two/$f", b)? }
+    link("plain", "$out/one/link")?
+    link("bin", "$out/two/link")?
+    write("$out/one/x/y", b"y\n")?
+    write("$out/two/x", b"x\n")?
+    write_mode(bytes("$out/two/plain"), bytes("a\nB\n"), 0o755)?
+    write("$out/loose", b"loose\n")?
+    for l in ["one two", "one/ two/", "one/plain two/plain", "one/plain two", "one loose", "one one", "one/plain nowhere", "/dev/null loose", "loose /dev/null", "one /dev/null", "$out/one $out/two", "$out/loose one/plain",
+        "one/bin two/bin", "one/link two/link", "one", "one two loose", "./one/../loose two/plain", "one/x two/x"] {
+        let v = cut(l)
+        let all = v.len() == 2 && (v[0] == "one" || v[0] == "one/plain")
+        for f in with(forms[0..(if all { forms.len() } else { 4 })], ["-w --exit-code", "--quiet", "--no-renames --name-status"]) { diff_path(mut s, mut w, out, with(with(["diff", "--no-index"], cut(f)), v))? }
+        diff_path(mut s, mut w, out, with(["diff"], v))?
+        diff_path_with(mut s, mut w, out, with(["diff", "--no-index", "--binary"], v), DiffHow { packed: true })?
+    }
+    for (a, x) in [("- loose", "loose\nstdin\n"), ("loose -", "\0"), ("- one", "")] { diff_path_with(mut s, mut w, out, with(["diff", "--no-index"], cut(a)), DiffHow { given: .Some(bytes(x)) })? }
+    diff_path(mut s, mut w, d, ["diff", "plain", "$out/loose"])?
+    diff_path(mut s, mut w, d, ["diff", "--no-index", "plain", "dir/sp ace"])?
+    diff_path(mut s, mut w, "$d/dir", ["diff", "--no-index", "../plain", "sp ace"])?
+    let _ = s.git(d, ["config", "diff.mnemonicprefix", "true"])?
+    diff_path(mut s, mut w, d, ["diff", "--no-index", "plain", "dir/sp ace"])?
+    remove(out)?
+}

@@ -17,7 +17,7 @@ Two searches over the same parts: `Blame` (blame.blood, main.blood) gives what `
 ## Where the rules come from
 Git's source was not opened. But who wrote this (a language model) knew from its training something of how git works inside, and some of the rules began as guesses from that memory: the order in which a commit
 asks its parents (1 to 3), and what is not committed as something on top of HEAD and MERGE_HEAD (4). An earlier form also modelled how git keeps contents and lists of lines; that is taken out.
-The rules below are what git 2.43 shows in its output, and the search is written from them. For 1 to 4 section `rules` of cli/blame_test.py has for each a history in which another rule would name other commits, and
+The rules below are what git 2.43 shows in its output, and the search is written from them. For 1 to 4 section `rules` of `bin/suite blame-cli` has for each a history in which another rule would name other commits, and
 checks first what git shows. For moved lines and ignored commits the writer also remembered some of git's way: for `-M` and `-C` a line diff of what is left against each source, and for ignored commits prints of the pairs of bytes
 in a line, of which what was used is taken off. Neither is used: moves.blood and guess.blood work from an index, by the rules below, and those are from the manual, from outputs, or our own. The other rules were found by comparing outputs and are covered by the rest of the test.
 
@@ -36,7 +36,7 @@ Others:
 
 ## Lines that moved: `-M`, `-C` (moves.blood)
 The method is our own. From git's manual come the aim, the thresholds (20 and 40 letters and digits) and the files that each `-C` looks in; which files those are exactly, that the threshold itself is enough, and rules 2, 4 and
-5 were seen in what git 2.43 prints for small histories (sections `moves` and `blocks` of cli/blame_test.py). The case is always a commit whose lines no parent took by the diff.
+5 were seen in what git 2.43 prints for small histories (sections `moves` and `blocks` of `bin/suite blame-cli`). The case is always a commit whose lines no parent took by the diff.
 1. Lines that follow each other in the blamed file and in the commit are one run. Of all blocks (equal lines that follow each other in the run and in the source) the one with the most letters and digits (`[A-Za-z0-9]`) goes to the
    parent, if it has as many as the threshold; then the same for what is left of the run before and after it.
 2. Of equally heavy blocks the one with more lines wins, then the one in the later file by path, then the one that begins first in its file, then the one that begins first in the blamed file.
@@ -58,7 +58,7 @@ The manual only says that the lines go to the commit that changed "that line or 
 An old line can be taken by any number of new ones, but for rule 2. Of lines that share a word with more than 2000, and by rule 2, only the 1000 before and behind the place in rule 1 count.
 
 ## How often `-M`, `-C` and `--ignore-rev` differ from git
-Measured by cli/blame_test.py; the second number counts only lines that the option gives another origin, in git or here.
+Measured by `bin/suite blame-cli`; the second number counts only lines that the option gives another origin, in git or here.
 | | all lines equal to git's | of the lines that the option changes |
 |---|---|---|
 | `-M`, path.c, builtin/blame.c, wt-status.c and revision.c of git (and once more with `--reverse`) | 99.6% of 20244 | 84.4% of 552 |
@@ -92,7 +92,7 @@ Paths are relative to the root of the worktree; the working directory is the wor
     /home/claude/spike/blame/b3 .git revision.c   # Blood, x86-64-v3; b4 for v4
     /home/claude/spike/blame/r3 .git revision.c   # Rust control, v3; r4 for v4
 
-`./test.sh` rebuilds everything and runs all comparisons (`SEEDS=`, `FILES=` change the amount). It needs about 10 minutes.
+`bin/suite blame` rebuilds everything and runs all comparisons (`SEEDS=`, `FILES=` change the amount). It needs about 10 minutes.
 
 ## Files
 Each `blood/X.blood` has a twin `rust/src/X.rs` with the same design:
@@ -117,15 +117,15 @@ The control has its own line diff, because the design below cannot be had throug
   are skipped by binary search.
 - Dates of parents are read only when the parent enters the queue. Order for equal dates is that of Rust's BinaryHeap.
 
-## Tests (last run of `test.sh`: all equal; stdout byte for byte, and success or failure)
+## Tests (`bin/suite blame`; last run: all equal; stdout byte for byte, and success or failure)
 Each count is over b3, b4, r3 and r4 together.
 - git repository: 120 files (28 chosen by hand, 92 with a fixed seed), 480 comparisons; 30 files again in a clone with a commit-graph, 120 comparisons.
 - 29 hand-made repositories with 71 files: conflicting, evil and octopus merges, renames with edits and on both sides of a merge,
   ambiguous rename candidates, deleted and added again, equal and decreasing dates, single root commit, CRLF with attributes and
   configuration, dirty worktree, binary, bytes that are not UTF-8, symbolic links, shallow, detached, bare.
-- 200 random histories (`tests/fuzzrepo.py`; loose, packed, commit-graph, split commit-graph), 3104 comparisons.
+- 200 random histories (loose, packed, commit-graph, split commit-graph), 3104 comparisons.
 - Line diff: 108000 diffs of random edits, Rust against gix-imara-diff (Myers and minimal), then Blood against Rust.
-- `tests/refuse.sh`: configurations and paths that must end in an error.
+- Section `refuse`: configurations and paths that must end in an error.
 
 ## Not supported: ends with an error (exit 1, nothing on stdout)
 `diff.algorithm` histogram or patience (myers, default and minimal work), SHA-256, alternates, linked worktrees, replacement objects, reftable,

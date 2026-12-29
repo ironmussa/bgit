@@ -1,0 +1,612 @@
+/// The servers and programs that the suites of the network give to git and bgit. The servers listen on 127.0.0.1 only, on a free port that they say on their first line.
+namespace bgit.suite
+
+/// A server that runs beside a suite. Its input is a pipe: it ends when that closes, so also when the suite fails or is killed.
+pub struct NetServer { port: str, child: std.sys.IoChild }
+
+/// Starts `suite tool args` and waits for the port that it says.
+pub fn net_start(s: Suite, args: [str], more: [str]) -> NetServer needs { std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command(s.me)
+    cmd.args = with(["tool"], args)
+    cmd.cwd = s.work.clone()
+    let env = s.dated()
+    for x in more { set(mut env, x) }
+    cmd.env = .Some(env)
+    let o = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run ${s.me}: ${e.kind}") }
+    let out = std.bytes.Bytes.new()
+    while !net_has(out, b"\n") {
+        let n = child.read_stdout_within(mut out, 20_000_000_000) catch { _ => 0 }
+        if n == 0 { child.abort(); fail bgit.fault("the server ${words(args)} did not start") }
+    }
+    NetServer { port: bgit.text(out).trim().clone(), child }
+}
+/// The end of its input first, so that a program it runs ends too.
+pub fn NetServer.stop(move x: NetServer) needs { std.sys.Process } {
+    let NetServer { child, .. } = move x
+    child.close_stdin()
+    let _ = child.wait_within(5_000_000_000) catch { _ => .None }
+    child.abort()
+}
+
+/// What a server or a proxy was asked, as it notes it.
+pub struct NetSeen { method: str, target: str, port: str, size: u64, heads: Vec<(str, str)> }
+/// The value of a header, by its name in small letters.
+pub fn NetSeen.head(x: NetSeen, name: str) -> Option<str> { net_head(x.heads, name) }
+priv fn net_head(heads: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in heads { if k.eq_ignore_ascii_case(name) { return .Some(v.clone()) } }
+    .None
+}
+/// Reads a log and empties it.
+pub fn net_log(p: str) -> Vec<NetSeen> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<NetSeen> = []
+    if !has(p) { return out }
+    for l in parts(read(bytes(p))?, '\n') {
+        if l.len() == 0 { continue }
+        let v = [bgit.text(x) for x in parts(l, 1)]
+        let heads: Vec<(str, str)> = []
+        for x in v.slice(4, v.len()) { heads.push(net_pair(x)) }
+        out.push(NetSeen { method: v[0].clone(), target: v[1].clone(), port: v[2].clone(), size: std.num.parse_u64(v[3]) ?? 0, heads })
+    }
+    write(p, b"")?
+    out
+}
+priv fn net_note(log: str, method: str, target: str, port: str, size: u64, heads: Vec<(str, str)>) needs { std.os.Libc } {
+    let l = "$method\x01$target\x01$port\x01$size"
+    for (k, v) in heads { l.push("\x01$k: $v") }
+    l.push("\n")
+    let _ = try { let fd = std.os.open(log, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o644)?; let r = try bgit.write_fd(fd, bytes(l)); std.os.close_quiet(move fd); r? }
+}
+/// `name: value`.
+priv fn net_pair(l: str) -> (str, str) {
+    let i = l.find(":") ?? l.len()
+    (l[0..i].clone(), if i < l.len() { l[i + 1..l.len()].trim().clone() } else { "" })
+}
+/// A line and what is behind its first `sep`.
+pub fn net_cut(l: str, sep: str) -> (str, str) {
+    let i = l.find(sep) ?? l.len()
+    (l[0..i].clone(), if i < l.len() { l[i + sep.len()..l.len()].clone() } else { "" })
+}
+pub fn net_has(b: [u8], word: [u8]) -> bool { std.bytes.find(b, 0, b.len(), word) < b.len() || word.len() == 0 }
+
+/// A connection, plain or with TLS.
+linear enum NetWire { Plain { fd: std.os.Fd }, Safe { s: tls.io.Stream } }
+struct NetPeer { wire: Option<NetWire>, rx: std.bytes.Bytes }
+
+/// Takes another connection, or none, in place of the one that is there. The end of TLS is told before that closes.
+priv fn NetPeer.put(mut p: NetPeer, move w: Option<NetWire>) needs { std.sys.Net } {
+    let old = std.mem.replace(mut p.wire, move w)
+    net_drop(move old)
+}
+priv fn net_drop(move old: Option<NetWire>) needs { std.sys.Net } {
+    match move old { .None => {}, .Some(x) => match move x { .Plain { fd } => std.sys.Net.close_quiet(move fd), .Safe { s } => { let _ = s.shutdown_write().close() } } }
+}
+/// Reads some more; 0 at the end.
+priv fn NetPeer.more(mut p: NetPeer) -> u64 needs { std.sys.Net } {
+    let w = std.mem.replace(mut p.wire, .None)
+    match move w {
+        .None => 0,
+        .Some(x) => match move x {
+            .Plain { fd } => { let n = std.sys.Net.recv(fd, mut p.rx) ?? 0; p.put(.Some(NetWire.Plain { fd })); n },
+            .Safe { s } => { let (t, f) = s.read(mut p.rx); p.put(.Some(NetWire.Safe { s: t })); if f is .Moved { n } { n } else { 0 } },
+        },
+    }
+}
+priv fn NetPeer.send(mut p: NetPeer, d: [u8]) -> bool needs { std.sys.Net } {
+    let w = std.mem.replace(mut p.wire, .None)
+    match move w {
+        .None => false,
+        .Some(x) => match move x {
+            .Plain { fd } => { let ok = (try std.sys.Net.send(fd, d)).is_ok(); p.put(.Some(NetWire.Plain { fd })); ok },
+            .Safe { s } => {
+                let at: u64 = 0
+                let ok = true
+                while ok && at < d.len() {
+                    let (t, f) = s.write(d[at..d.len()])
+                    s = t
+                    match f { .Moved { n } => { at += n }, .Blocked => {}, _ => { ok = false } }
+                    if ok && !(s.flush() is .Done) { ok = false }
+                }
+                p.put(.Some(NetWire.Safe { s }))
+                ok
+            },
+        },
+    }
+}
+
+/// A request.
+struct NetAsk { method: str, target: str, path: str, query: str, heads: Vec<(str, str)>, body: Vec<u8> }
+priv fn NetAsk.head(a: NetAsk, name: str) -> Option<str> { net_head(a.heads, name) }
+
+/// The bytes up to `mark`, which is taken away too.
+priv fn NetPeer.until(mut p: NetPeer, mark: [u8]) -> Option<Vec<u8>> needs { std.sys.Net } {
+    loop {
+        let at = std.bytes.find(p.rx, 0, p.rx.len(), mark)
+        if at < p.rx.len() { let v = p.rx.view_range(0, at).to_vec(); p.rx.consume(at + mark.len()); return .Some(v) }
+        if p.more() == 0 { return .None }
+    }
+}
+priv fn NetPeer.exactly(mut p: NetPeer, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    while p.rx.len() < n { if p.more() == 0 { return .None } }
+    let v = p.rx.view_range(0, n).to_vec()
+    p.rx.consume(n)
+    .Some(v)
+}
+priv fn NetPeer.ask(mut p: NetPeer) -> Option<NetAsk> needs { std.sys.Net } {
+    let .Some(h) = p.until(b"\r\n\r\n") else { return .None }
+    let lines = bgit.text(h).split("\r\n")
+    let w = lines[0].split(" ")
+    if w.len() != 3 { return .None }
+    let heads: Vec<(str, str)> = []
+    for l in lines.slice(1, lines.len()) { heads.push(net_pair(l)) }
+    let (path, query) = net_cut(w[1], "?")
+    let a = NetAsk { method: w[0].clone(), target: w[1].clone(), path, query, heads, body: [] }
+    if a.head("expect").is_some() { let _ = p.send(b"HTTP/1.1 100 Continue\r\n\r\n") }
+    if a.head("transfer-encoding") is .Some(_) {
+        loop {
+            let .Some(l) = p.until(b"\r\n") else { return .None }
+            let n = net_hex(l)
+            let .Some(d) = p.exactly(n + 2) else { return .None }
+            a.body.push_bytes(d[0..n])
+            if n == 0 { break }
+        }
+    } else {
+        let .Some(d) = p.exactly(std.num.parse_u64(a.head("content-length") ?? "0") ?? 0) else { return .None }
+        a.body = d
+    }
+    .Some(a)
+}
+/// A number in hex, up to what is no digit.
+pub fn net_hex(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b { let .Some(k) = std.enc.hex_nibble(c) else { break }; n = n * 16 + k.to_u64() }
+    n
+}
+
+/// An answer.
+struct NetSay { code: u64, heads: Vec<(str, str)>, body: Vec<u8> }
+priv fn net_say(code: u64, heads: Vec<(str, str)>) -> NetSay { NetSay { code, heads: heads.clone(), body: [] } }
+priv fn NetSay.top(a: NetSay) -> Vec<u8> {
+    let why = match a.code { 200 => "OK", 301 => "Moved Permanently", 302 => "Found", 307 => "Temporary Redirect", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 500 => "Internal Server Error", _ => "Other" }
+    let t = "HTTP/1.1 ${a.code} $why\r\n"
+    for (k, v) in a.heads { t.push("$k: $v\r\n") }
+    bytes(t)
+}
+/// Says all of it with its length. With `close` nothing more comes on this connection.
+priv fn NetPeer.say(mut p: NetPeer, a: NetSay, close: bool) -> bool needs { std.sys.Net } {
+    let t = a.top()
+    t.push_bytes(bytes("Content-Length: ${a.body.len()}\r\n${if close { "Connection: close\r\n" } else { "" }}\r\n"))
+    t.push_bytes(a.body)
+    p.send(t) && !close
+}
+
+/// What the threads of a server share.
+struct NetHost { listener: std.os.Fd, kind: str, root: str, log: str, port: str, modes: Vec<str>, env: Vec<str>, cert: Vec<u8>, key: Vec<u8> }
+
+/// `git http-backend` run as a CGI program for this request.
+priv fn net_cgi(h: NetHost, rest: str, a: NetAsk, receive: bool, protocol: bool) -> NetSay needs { std.sys.Process } {
+    let env = h.env.clone()
+    for x in ["GIT_PROJECT_ROOT=${h.root}", "GIT_HTTP_EXPORT_ALL=1", "PATH_INFO=/$rest", "QUERY_STRING=${a.query}", "REQUEST_METHOD=${a.method}", "CONTENT_TYPE=${a.head("content-type") ?? ""}", "CONTENT_LENGTH=${a.body.len()}",
+        "REMOTE_ADDR=127.0.0.1", "REMOTE_USER=u"] { set(mut env, x) }
+    if protocol && a.head("git-protocol") is .Some(v) { set(mut env, "GIT_PROTOCOL=$v") }
+    if a.head("content-encoding") is .Some(v) { set(mut env, "HTTP_CONTENT_ENCODING=$v") }
+    let args: Vec<str> = if receive { ["-c", "http.receivepack=true", "http-backend"] } else { ["http-backend"] }
+    let r = spawn("git", args, "", env, a.body) catch { _ => return net_say(500, []) }
+    let end = std.bytes.find(r.out, 0, r.out.len(), b"\r\n\r\n")
+    let s = net_say(200, [])
+    for l in bgit.text(r.out[0..end]).split("\r\n") {
+        let (k, v) = net_pair(l)
+        if k == "Status" { s.code = std.num.parse_u64(v.split(" ")[0]) ?? 500 } else if k.len() > 0 { s.heads.push((k, v)) }
+    }
+    if end < r.out.len() { s.body = r.out[end + 4..r.out.len()].to_vec() }
+    s
+}
+
+/// The server with ways to misbehave: /MODE/repo... Gives whether the connection goes on.
+priv fn net_odd(h: NetHost, mut p: NetPeer, a: NetAsk) -> bool needs { std.sys.Net, std.sys.Process } {
+    let (mode, rest) = net_cut(a.path[1..a.path.len()], "/")
+    let get = a.method == "GET"
+    let q = "$rest?${a.query}"
+    let simple: Option<NetSay> = match mode {
+        "redir" if get => .Some(net_say(302, [("Location", "/plain/$q")])),
+        "redirabs" if get => .Some(net_say(301, [("Location", "http://127.0.0.1:${h.port}/redir/$q")])),
+        "redirpost" if !get => .Some(net_say(307, [("Location", "/plain/$rest")])),
+        "redirhttps" => .Some(net_say(302, [("Location", "https://127.0.0.1:1/$q")])),
+        "redirloop" => .Some(net_say(302, [("Location", a.target.clone())])),
+        "redirodd" => .Some(net_say(302, [("Location", "/somewhere/else")])),
+        "auth" => .Some(net_say(401, [("WWW-Authenticate", "Basic realm=\"x\"")])),
+        "notfound" => .Some(net_say(404, [])),
+        "dumb" => .Some(NetSay { code: 200, heads: [("Content-Type", "text/plain")], body: b"abc\trefs/heads/main\n".to_vec() }),
+        "badtype" if !get => .Some(NetSay { code: 200, heads: [("Content-Type", "text/html")], body: b"0000".to_vec() }),
+        _ => .None,
+    }
+    if simple is .Some(x) { return p.say(x, true) }
+    let r = net_cgi(h, rest, a, false, mode != "old")
+    if mode == "sized" { return p.say(r, false) }
+    let t = r.top()
+    if mode.starts_with("cut") {
+        // cutN breaks the answer to a POST off after N bytes, cut-N that to a GET.
+        let of_get = mode.starts_with("cut-")
+        let n = std.num.parse_u64(mode[(if of_get { 4u64 } else { 3 })..mode.len()]) ?? 0
+        t.push_bytes(bytes("Content-Length: ${r.body.len()}\r\n\r\n"))
+        t.push_bytes(if get == of_get { r.body[0..std.num.min<u64>(n, r.body.len())] } else { r.body.view_of() })
+        let _ = p.send(t)
+        return false
+    }
+    t.push_bytes(b"Transfer-Encoding: chunked\r\n\r\n")
+    let at: u64 = 0
+    while at < r.body.len() {
+        let e = std.num.min<u64>(at + 7001, r.body.len())
+        t.push_bytes(bytes("${std.text.fmt_hex_u64(e - at, 1)}\r\n"))
+        t.push_bytes(r.body[at..e])
+        t.push_bytes(b"\r\n")
+        at = e
+    }
+    t.push_bytes(b"0\r\n\r\n")
+    p.send(t)
+}
+
+/// The server with logins, gzip and redirects: /FLAGS/repo... where FLAGS are joined by `+`: auth (user bob, password s3:cr et), gz, gzbad, gzcut, other=PORT (redirect
+/// to another port, on GET), moved, userredir, digest, plain, err500.
+priv fn net_flags(h: NetHost, mut p: NetPeer, a: NetAsk) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Process } {
+    net_note(h.log, a.method, a.target, h.port, a.body.len(), a.heads)
+    let (word, rest) = net_cut(a.path[1..a.path.len()], "/")
+    let flags = word.split("+")
+    let get = a.method == "GET"
+    let q = "$rest?${a.query}"
+    for x in flags {
+        if x.starts_with("other=") && get { return p.say(net_say(302, [("Location", "http://localhost:${x[6..x.len()]}/${std.text.join(flags.filter { y => !y.starts_with("other=") }, "+")}/$q")]), true) }
+        if x == "moved" && get { return p.say(net_say(301, [("Location", "/${std.text.join(flags.filter { y => y != "moved" }, "+")}/$q")]), true) }
+        if x == "userredir" { return p.say(net_say(302, [("Location", "http://eve:x@127.0.0.1:${h.port}/plain/$q")]), true) }
+    }
+    if flags.contains("err500") { return p.say(net_say(500, []), true) }
+    if flags.contains("digest") { return p.say(net_say(401, [("WWW-Authenticate", "Digest realm=\"x\", nonce=\"y\"")]), true) }
+    let want = "Basic ${std.enc.base64_str("bob:s3:cr et", .Standard)}"
+    if flags.contains("auth") && (a.head("authorization") ?? "") != want { return p.say(net_say(401, [("WWW-Authenticate", "Negotiate"), ("WWW-Authenticate", "Basic realm=\"a b\"")]), true) }
+    let r = net_cgi(h, rest, a, true, true)
+    if flags.contains("gz") || flags.contains("gzbad") || flags.contains("gzcut") {
+        r.body = std.compress.gzip.compress(r.body)
+        let n = r.body.len()
+        if flags.contains("gzbad") { r.body[n / 2] = 0; r.body[n / 2 + 1] = 0 }
+        if flags.contains("gzcut") { r.body.truncate(n - 9) }
+        r.heads.push(("Content-Encoding", "gzip"))
+    }
+    p.say(r, false)
+}
+
+/// The proxy. Modes: auth (user al, password p:w), no (CONNECT is refused), early (bytes behind the answer), endless, junk, to=PORT (every server is 127.0.0.1:PORT).
+priv fn net_through(h: NetHost, mut p: NetPeer, a: NetAsk) needs { std.os.Libc, std.sys.Net, std.sys.Threads } {
+    net_note(h.log, a.method, a.target, h.port, 0, a.heads)
+    if h.modes.contains("endless") {
+        let _ = p.send(b"HTTP/1.1 200 OK\r\n")
+        let l = bytes("X-A: ${many("b", 1000)}\r\n")
+        while p.send(l) {}
+        return
+    }
+    if h.modes.contains("junk") { let _ = p.send(b"\x15\x03\x01 what?\r\n\r\n"); return }
+    if h.modes.contains("auth") && (a.head("proxy-authorization") ?? "") != "Basic ${std.enc.base64_str("al:p:w", .Standard)}" {
+        let _ = p.send(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    }
+    let tunnel = a.method == "CONNECT"
+    if tunnel && h.modes.contains("no") { let _ = p.send(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"); return }
+    if !tunnel && !a.target.starts_with("http://") { let _ = p.send(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"); return }
+    let (host, path) = if tunnel { (a.target.clone(), "") } else { net_cut(a.target[7..a.target.len()], "/") }
+    let port = if host.contains(":") { host.split(":")[1].clone() } else { "80" }
+    for m in h.modes { if m.starts_with("to=") { port = m[3..m.len()].clone() } }
+    let to = std.sys.Net.connect(std.sys.SocketAddr.localhost((std.num.parse_u64(port) ?? 0).to_u16()), .None) catch { _ => return }
+    let first: Vec<u8> = []
+    if tunnel { let _ = p.send(bytes("HTTP/1.1 200 Connection established\r\nVia: me\r\n\r\n${if h.modes.contains("early") { "x" } else { "" }}")) } else {
+        let t = "${a.method} /$path HTTP/1.1\r\n"
+        for (k, v) in a.heads { if !k.lower().starts_with("proxy-") && !k.eq_ignore_ascii_case("connection") { t.push("$k: $v\r\n") } }
+        t.push("Connection: close\r\n\r\n")
+        first = bytes(t)
+        first.push_bytes(a.body)
+    }
+    first.push_bytes(p.rx.view_of())
+    let _ = try std.sys.Net.send(to, first)
+    if !tunnel {
+        // One request for each connection: the client has to know that it ends.
+        let b = std.bytes.Bytes.new()
+        while !net_has(b, b"\r\n\r\n") && (std.sys.Net.recv(to, mut b) ?? 0) > 0 {}
+        let e = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        let t = b.view_range(0, e).to_vec()
+        t.push_bytes(b"\r\nConnection: close\r\n\r\n")
+        t.push_bytes(b.view_range(std.num.min<u64>(e + 4, b.len()), b.len()))
+        let _ = p.send(t)
+    }
+    let w = std.mem.replace(mut p.wire, .None)
+    match move w {
+        .Some(x) => match move x {
+            .Plain { fd } => {
+                let two = std.sync.Shared.new(NetTwo { a: move fd, b: move to })
+                let r = std.sys.Thread.spawn(two.share(), { move q => q.with { x => net_pump(x.a, x.b) }; std.sync.Shared.release_with(move q) { move x => net_shut(move x) } })
+                two.with { x => net_pump(x.b, x.a) }
+                std.sync.Shared.release_with(move two) { move x => net_shut(move x) }
+                match move r { .Ok(t) => std.sys.Thread.join(move t), .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release_with(move arg) { move x => net_shut(move x) } } }
+            },
+            .Safe { s } => { s.close(); std.sys.Net.close_quiet(move to) },
+        },
+        .None => std.sys.Net.close_quiet(move to),
+    }
+}
+struct NetTwo { a: std.os.Fd, b: std.os.Fd }
+priv fn net_shut(move x: NetTwo) needs { std.sys.Net } {
+    let NetTwo { a, b } = move x
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+}
+priv fn net_pump(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(from, mut b) ?? 0) > 0 {
+        if (try std.sys.Net.send(to, b)).is_err() { break }
+        b.clear()
+    }
+    let _ = try std.sys.Net.shutdown_write(to)
+}
+
+/// Takes connections, one after the other, for ever.
+priv fn net_serve(h: NetHost) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Threads } {
+    let id: Option<tls.TlsServer> = if h.cert.len() > 0 { match move (try net_identity(h.cert, h.key)) { .Ok(x) => .Some(x), .Err(_) => return } } else { .None }
+    while true {
+        let fd = std.sys.Net.accept(h.listener) catch { _ => continue }
+        let w: NetWire = if id is .Some(x) {
+            let seed = tls.array32(std.sys.Random.bytes(32) catch { _ => { std.sys.Net.close_quiet(move fd); continue } })
+            let hs = tls.io.Handshake.server(x, move fd, seed, std.sys.Clock.now() / 1_000_000, 20_000)
+            NetWire.Safe { s: net_shake(move hs) catch { _ => continue } }
+        } else { NetWire.Plain { fd } }
+        let p = NetPeer { wire: .Some(move w), rx: std.bytes.Bytes.new() }
+        while p.ask() is .Some(a) {
+            let on = match h.kind { "odd" => net_odd(h, mut p, a), "flags" => net_flags(h, mut p, a), _ => { net_through(h, mut p, a); false } }
+            if !on { break }
+        }
+        let NetPeer { wire, .. } = move p
+        net_drop(move wire)
+    }
+    match move id { .Some(x) => x.close(), .None => {} }
+}
+priv fn net_shake(move hs: tls.io.Handshake) -> tls.io.Stream needs { std.sys.Clock, std.sys.Net } fails { tls.io.HandshakeError } {
+    loop { match move hs.drive(std.sys.Clock.now() / 1_000_000)? { .Open { stream } => return stream, .Waiting { hs: next } => { hs = next } } }
+}
+
+/// usage: suite tool net-httpd ROOT | net-server ROOT LOG [CERT KEY] | net-proxy LOG [MODE...]
+pub fn net_server(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { bgit.Fault } {
+    let kind = match args[0] { "net-httpd" => "odd", "net-server" => "flags", _ => "proxy" }
+    let proxy = kind == "proxy"
+    let safe = kind == "flags" && args.len() > 4
+    let cert = if safe { read(bytes(args[3]))? } else { [] }
+    let key = if safe { read(bytes(args[4]))? } else { [] }
+    if safe { net_identity(cert, key)?.close() }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) catch { e => fail bgit.fault("cannot listen: ${e.kind}") }
+    let port = "${std.sys.Net.local_port(listener) ?? 0}"
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { env.push("$k=$v") }
+    let host = NetHost { listener, kind, root: if proxy { "" } else { args[1].clone() }, log: if proxy { args[1].clone() } else if args.len() > 2 { args[2].clone() } else { "" }, port: port.clone(), modes: if proxy { args.slice(2, args.len()) } else { [] }, env, cert, key }
+    let all = std.sync.Shared.new(move host)
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..16 {
+        match std.sys.Thread.spawn(all.share(), { move q => q.with { x => net_serve(x) }; std.sync.Shared.release_with(move q) { move x => net_free(move x) } }) {
+            .Ok(t) => Vec.push_linear(mut threads, move t),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release_with(move arg) { move x => net_free(move x) } },
+        }
+    }
+    say(port)
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut b) ?? 0) > 0 { b.clear() }
+    // The threads never end by themselves.
+    std.os.exit(0)
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    std.sync.Shared.release_with(move all) { move x => net_free(move x) }
+    0
+}
+priv fn net_free(move h: NetHost) needs { std.sys.Net } {
+    let NetHost { listener, .. } = move h
+    std.sys.Net.close_quiet(move listener)
+}
+priv fn net_identity(cert: [u8], key: [u8]) -> tls.TlsServer fails { bgit.Fault } {
+    let r = try {
+        let one = tls.ServerIdentity.from_pem(cert, key, [])?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [one], fallback: .Some(0), alpn: [], suites: [], groups: [] })?
+    }
+    match move r { .Ok(x) => x, .Err(e) => fail bgit.fault("cannot use the certificate: $e") }
+}
+
+/// `suite tool net-keep LOG PROGRAM ARGS...`: a server that is not ours, such as `openssl s_server`, which writes to LOG and says there where it listens. It ends with
+/// the input of this program.
+pub fn net_keep(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let cmd = std.sys.command(args[2])
+    cmd.args = args.slice(3, args.len())
+    let o = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: args[1].clone() }, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run ${args[2]}: ${e.kind}") }
+    let port = ""
+    for _ in 0..1000 {
+        for l in bgit.text(bgit.read_file(bytes(args[1])) catch { _ => { let none: Vec<u8> = []; none } }).split("\n") { if l.starts_with("ACCEPT ") { port = l.split(":")[l.split(":").len() - 1].clone() } }
+        if port.len() > 0 { break }
+        if (k.wait_within(10_000_000) catch { _ => .None }).is_some() { break }
+    }
+    if port.len() > 0 {
+        say(port)
+        let b = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut b) ?? 0) > 0 { b.clear() }
+    }
+    k.abort()
+    if port.len() > 0 { 0 } else { 1 }
+}
+
+/// A program of git that hands on its input but whose answers are damaged. `kind`: whole (their length and content go to `log`), cut, flip or insert at byte `at`;
+/// `hit` is made when that byte was reached. Cut answers end the program with `end`.
+priv fn net_break(program: str, args: [str], kind: str, at: u64, data: [u8], hit: str, log: str, end: u8) -> u8 needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    let o = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run $program: ${e.kind}") }
+    let all: Vec<u8> = []
+    let seen: u64 = 0
+    let b = std.bytes.Bytes.new()
+    while (k.read_stdout_some(mut b) catch { _ => 0u64 }) > 0 {
+        let d = b.view_of().to_vec()
+        b.clear()
+        let here = kind != "whole" && seen <= at && at < seen + d.len()
+        let n = seen + d.len()
+        if kind == "whole" { all.push_bytes(d) }
+        if here {
+            let i = at - seen
+            if hit.len() > 0 { let _ = try write(hit, b"") }
+            if kind == "cut" { d.truncate(i) } else if kind == "flip" { d[i] = d[i] ^ data[0] } else {
+                let v = d[0..i].to_vec()
+                v.push_bytes(data)
+                v.push_bytes(d[i..d.len()])
+                d = v
+            }
+        }
+        let r = try std.os.write_raw_all(1, d)
+        if r.is_err() || here && kind == "cut" { k.abort(); return end }
+        seen = n
+    }
+    let e = std.sys.IoChild.close_exit(move k) catch { _ => return 1 }
+    if kind == "whole" && log.len() > 0 { write(log, all)? }
+    match e { .Code(x) => x, _ => 1 }
+}
+
+/// `suite tool net-broken DIR`: `git-upload-pack` whose output is damaged: BREAK=cut:N | flip:N:X | insert:N:HEX | whole (and note it in BREAKLOG).
+pub fn net_broken(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let w = (std.sys.Env.var("BREAK") ?? "whole").split(":")
+    let data: Vec<u8> = if w.len() < 3 { [] } else if w[0] == "flip" { [(std.num.parse_u64(w[2]) ?? 0).to_u8()] } else { std.enc.hex_decode_vec(w[2]) ?? [] }
+    net_break("git-upload-pack", args.slice(1, args.len()), w[0], if w.len() > 1 { std.num.parse_u64(w[1]) ?? 0 } else { 0 }, data, std.sys.Env.var("BREAKHIT") ?? "", std.sys.Env.var("BREAKLOG") ?? "", 1)?
+}
+
+/// `suite tool push-broken cut|flip N X DIR`: `git receive-pack` whose answer ends before byte N, or has the bits X of it changed.
+pub fn push_broken(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    net_break("git", ["receive-pack", args[4].clone()], args[1], std.num.parse_u64(args[2]) ?? 0, [(std.num.parse_u64(args[3]) ?? 0).to_u8()], "", "", 0)?
+}
+
+/// `suite tool push-proc-receive`: the hook proc-receive that takes every order for refs/pull/7/head.
+pub fn push_proc_receive() -> u8 needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let b = std.bytes.Bytes.new()
+    while net_line(mut b)?.is_some() {}
+    push_say(b"version=1\x00push-options atomic")?
+    push_end()?
+    let orders: Vec<Vec<str>> = []
+    while net_line(mut b)? is .Some(l) { orders.push(cut(bgit.text(l))) }
+    for o in orders { push_say(bytes("ok ${o[2]}"))?; push_say(b"option refname refs/pull/7/head")?; push_say(bytes("option new-oid ${o[1]}"))? }
+    push_end()?
+    0
+}
+priv fn push_say(d: [u8]) needs { std.os.Libc } fails { bgit.Fault } { std.os.write_raw_all(1, net_packet(d)) catch { _ => fail bgit.fault("nobody listens") } }
+priv fn push_end() needs { std.os.Libc } fails { bgit.Fault } { std.os.write_raw_all(1, b"0000") catch { _ => fail bgit.fault("nobody listens") } }
+/// The next packet of the input; none for a flush.
+priv fn net_line(mut b: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Fault } {
+    let need: u64 = 4
+    loop {
+        if b.len() >= 4 { need = std.num.max<u64>(net_hex(b.view_range(0, 4)), 4) }
+        if b.len() >= need && b.len() >= 4 { break }
+        if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { fail bgit.fault("the input ends too early") }
+    }
+    let v = b.view_range(4, need).to_vec()
+    b.consume(need)
+    if need == 4 { .None } else { .Some(v) }
+}
+pub fn net_packet(d: [u8]) -> Vec<u8> {
+    let v = bytes(std.text.fmt_hex_u64(d.len() + 4, 4))
+    v.push_bytes(d)
+    v
+}
+
+/// `suite tool serve-watch FILE PROGRAM ARGS...`: runs the program with the same input and output and writes to FILE how many KiB of memory it had at most. The
+/// kernel keeps that number (VmHWM) only while the program lives, so it is read again and again; what is taken in the last milliseconds may be missed.
+pub fn serve_watch(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command(args[2])
+    cmd.args = args.slice(3, args.len())
+    let o = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run ${args[2]}: ${e.kind}") }
+    let f = bytes("/proc/${k.pid()}/status")
+    let most: u64 = 0
+    let step: u64 = 200_000
+    while true {
+        let v = bgit.read_file(f) catch { _ => [] }
+        for l in parts(v, '\n') { if bgit.starts(l, 0, b"VmHWM:") { most = std.num.parse_u64(cut(bgit.text(l[6..l.len()]).replace("\t", " "))[0]) ?? most } }
+        let e = k.wait_within(step) catch { _ => break }
+        if e.is_some() { break }
+        if step < 4_000_000 { step += 200_000 }
+    }
+    let e = std.sys.IoChild.close_exit(move k) catch { _ => return 200 }
+    write(args[1], bytes("$most"))?
+    match e { .Code(x) => x, .Signal(x) => (200 + x.to_u64()).to_u8(), _ => 200 }
+}
+
+/// git in `dir` with more variables; it has to succeed.
+pub fn net_git(s: Suite, dir: str, args: [str], more: [str], input: [u8]) -> str needs { std.sys.Process } fails { bgit.Fault } {
+    let r = s.theirs(dir, args, more, input)?
+    if r.code != 0 { fail bgit.fault("setup: git ${words(args)} in $dir: ${bgit.text(r.err)}") }
+    bgit.text(r.out).trim().clone()
+}
+/// The program under test with so many seconds to end in.
+pub fn net_ours(s: Suite, dir: str, args: [str], more: [str], input: [u8], seconds: u64) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
+    let env = s.dated()
+    for x in more { set(mut env, x) }
+    spawn_for(seconds, s.bgit, args, dir, env, input)?
+}
+/// The variables that give a commit its date.
+pub fn net_dates(t: u64) -> Vec<str> { ["GIT_AUTHOR_DATE=$t +0000", "GIT_COMMITTER_DATE=$t +0000"] }
+
+/// A path below x/ that is not there yet.
+pub fn net_fresh(s: Suite, p: str) -> str needs { std.os.Libc } {
+    let k: u64 = 1
+    while has("${s.work}/x/$p$k") { k += 1 }
+    "${s.work}/x/$p$k"
+}
+pub fn net_copy(s: Suite, from: str, p: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let to = net_fresh(s, p)
+    s.twin(from, to)?
+    to
+}
+/// The git directory of a repository.
+pub fn net_dir(d: str) -> str needs { std.os.Libc } { if has("$d/.git") { "$d/.git" } else { d.clone() } }
+/// What a file holds, or that it is missing.
+pub fn net_file(p: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } { if has(p) { read(bytes(p))? } else { b"(none)".to_vec() } }
+
+/// One thing that is known about a repository.
+pub struct NetFact { name: str, data: Vec<u8> }
+pub fn net_fact(name: str, move data: Vec<u8>) -> NetFact { NetFact { name: name.clone(), data } }
+/// What differs between two repositories, or nothing. The words go to messages.
+pub fn net_differ(a: Vec<NetFact>, b: Vec<NetFact>, skip: [str]) -> str {
+    let out = ""
+    if a.len() != b.len() { return "${a.len()} facts and ${b.len()}" }
+    for i in 0..a.len() { if !skip.any({ x => x == a[i].name }) && !std.bytes.eq(a[i].data, b[i].data) { out.push("\n  ${a[i].name}: ${parted(a[i].data, b[i].data)}") } }
+    out
+}
+/// Every `> 1700000000 ` made `> T `: a log without its times.
+pub fn net_times(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let k = i + 2
+        while b[i] == '>' && k < b.len() && b[k] >= '0' && b[k] <= '9' { k += 1 }
+        if b[i] == '>' && k > i + 2 && b[i + 1] == ' ' && k < b.len() && b[k] == ' ' { out.push_bytes(b"> T "); i = k + 1 } else { out.push(b[i]); i += 1 }
+    }
+    out
+}
+/// Lines or words as one text again.
+pub fn net_join(v: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_bytes(x); out.push('\n') }
+    out
+}
+pub fn net_words(b: [u8]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for i in 0..b.len() + 1 { if i == b.len() || b[i] == ' ' || b[i] == '\n' { if i > at { v.push(b[at..i].to_vec()) }; at = i + 1 } }
+    v
+}
+pub fn net_sorted(b: [u8]) -> Vec<u8> { net_join(sorted_lines(b)) }
+/// The words of a text, sorted.
+pub fn net_sorted_words(b: [u8]) -> Vec<u8> { net_sorted(net_join(net_words(b))) }
+/// The files below a folder that some command forgot.
+pub fn net_litter(d: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<u8> = []
+    for x in tree(d)? {
+        let name = bgit.text(x.path)
+        if name[(match name.split("/").len() { 1 => 0u64, _ => bgit.parent(x.path).len() })..name.len()].contains("tmp_") || name.ends_with(".lock") || name.ends_with(".keep") { out.push_bytes(bytes("$name\n")) }
+    }
+    out
+}

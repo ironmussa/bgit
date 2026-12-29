@@ -1,0 +1,505 @@
+/// status and commit against git, and what they leave behind: random states, and the middle of merges, rebases and the like. Much of it is for `mail` too.
+namespace bgit.suite
+
+const REPORT_NAMES: [str; 15] = [
+    "a", "b.c", "dir/a", "dir/b", "dir/sub/deep", "dir.x", "other/z", "w w", "zü", "q\"t", "other/log.o", "new/one", "new/two", "build/x.o", "tab\tx",
+]
+const REPORT_FORMS: [str; 12] = [
+    "", "-s", "--porcelain", "--porcelain=v2", "-z", "--porcelain=v2 -z", "-sb", "--porcelain -b", "--porcelain=v2 --branch", "-v", "-vv", "--long",
+]
+const REPORT_MORE: [str; 16] = [
+    "", "", "-uno", "-uall", "-unormal", "--ignored", "--ignored=matching", "--ignored -uall", "--ignored=matching -uall", "--no-renames", "--renames",
+    "--find-renames=20", "-M90%", "--show-stash", "--ignored -uno", "--no-ahead-behind",
+]
+const REPORT_PATHS: [str; 11] = ["", "", "", "", "dir", "a", "*.c", ":!dir", "new/one other", "nothing", "build"]
+const REPORT_MESSAGES: [str; 9] = [
+    "m", "subject\n\nbody\n\n\nmore  \n", "# x\n", "", " \n", "x\n\nSigned-off-by: A <a@b.c>", "x\n\nSigned-off-by: C O Mitter <committer@example.com>\n",
+    "fix\n\nKey: v\nOther: w", "\n\nlate\n#c\n",
+]
+/// What the editor does: a script for sed, or nothing, `empty` or `fail`.
+const REPORT_EDITS: [str; 7] = ["", "1s/^/new /", "1i edited subject\\n\\nedited body", "empty", "fail", "/^#/d", "$$a last\\n# comment"]
+/// Settings for a commit; most have none.
+const REPORT_SETS: [str; 15] = [
+    "", "", "", "", "commit.cleanup=scissors", "commit.verbose=true", "core.commentChar=;", "core.commentChar=auto", "commit.status=false",
+    "status.renames=false", "commit.template=../template", "commit.gpgSign=false", "advice.statusHints=false", "color.ui=always", "status.short=true",
+]
+const REPORT_EDITOR: [str; 5] = [
+    "#!/bin/sh",
+    "# Keeps what it was given, then changes it as ED says.",
+    "d=$$(basename \"$$(git rev-parse --show-toplevel)\")",
+    "{ echo \"== $$(basename \"$$1\") GIT_INDEX_FILE=$${GIT_INDEX_FILE##*/}\"; cat \"$$1\"; } | sed 's/next-index-[0-9]*[.]lock/index.lock/' >> \"$$SEEN/$$d.seen\"",
+    "case \"$$ED\" in fail) exit 3;; empty) : > \"$$1\";; '') ;; *) sed -i \"$$ED\" \"$$1\";; esac",
+]
+
+pub fn report_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.for_pairs()
+    write(report_editor(s), bytes("${std.text.join(REPORT_EDITOR.to_vec(), "\n")}\n"))?
+    if s.section("random_states") { report_random_states(mut s)? }
+    if s.section("in_the_middle") { report_in_the_middle(mut s)? }
+    if s.section("submodules") { report_submodules(mut s)? }
+    if s.section("commits") { report_commits(mut s)? }
+    if s.section("conclusions") { report_conclusions(mut s)? }
+    if s.section("commit_words") { report_commit_words(mut s)? }
+    if s.section("tags_and_notes") { report_tags_and_notes(mut s)? }
+}
+
+priv fn report_editor(s: Suite) -> str { "${s.work}/editor.sh" }
+
+priv fn report_same(mut s: Suite, q: str, cwd: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let _ = s.both("${q[s.work.len() + 1..q.len()]} $cwd", "$q/$cwd", args, [], [])?
+}
+
+/// Whether there is a folder, not a link to one.
+pub fn report_is_dir(p: str) -> bool needs { std.os.Libc } { bgit.lstat(bytes(p)) is .Some(m) && m.mode & bgit.FMT == bgit.DIR }
+/// Whether there is a file, not a link to one.
+pub fn report_is_file(p: str) -> bool needs { std.os.Libc } { bgit.lstat(bytes(p)) is .Some(m) && m.mode & bgit.FMT == bgit.REG }
+
+/// Writes a file, unless a folder is in the way.
+pub fn report_put(q: str, path: str, d: str) needs { std.os.Libc } fails { bgit.Fault } {
+    let p = "$q/$path"
+    if report_is_dir(p) { return }
+    unlink(p)
+    write(p, bytes(d))?
+}
+
+/// Changes only the mode of a file.
+pub fn report_mode(p: str, mode: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let fd = std.os.open_bytes(bytes(p), std.os.O_RDONLY, 0) catch { e => fail bgit.fault_io("cannot open", bytes(p), e) }
+    let r = try { std.os.fchmod(fd.borrow().raw_fd(), mode)? }
+    std.os.close_quiet(move fd)
+    if r is .Err(e) { fail bgit.fault_io("cannot change the mode of", bytes(p), e) }
+}
+
+priv fn report_append(p: str, d: str) needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(m) = bgit.lstat(bytes(p)) else { fail bgit.fault("gone: $p") }
+    let all = read(bytes(p))?
+    all.push_bytes(bytes(d))
+    write_mode(bytes(p), all, m.mode & 0o777)?
+}
+
+/// A git command that may fail.
+pub fn report_try(s: Suite, q: str, args: [str]) needs { std.sys.Process } fails { bgit.Fault } { let _ = s.theirs(q, args, [], [])? }
+
+pub fn report_body(mut r: std.rand.Rng) -> str {
+    let out = ""
+    for _ in 0..between(mut r, 3, 25) { out.push("${history_letters(mut r, 9)}\n") }
+    out
+}
+
+/// Changes of all kinds in the index and the files.
+priv fn report_mess(s: Suite, q: str, mut r: std.rand.Rng, n: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for _ in 0..n {
+        let f = pick(mut r, REPORT_NAMES)
+        let p = "$q/$f"
+        let x = r.below(100)
+        let there = report_is_file(p)
+        if x < 30 { report_put(q, f, report_body(mut r))? }
+        else if x < 42 && there { report_append(p, report_body(mut r))? }
+        else if x < 50 && there { unlink(p) }
+        else if x < 56 && there {
+            let g = pick(mut r, REPORT_NAMES)
+            if g != f && !report_is_dir("$q/$g") {
+                let d = bgit.text(read(bytes(p))?)
+                unlink(p)
+                report_put(q, g, "$d${pick(mut r, ["", "more\n"])}")?
+            }
+        }
+        else if x < 60 && there { report_mode(p, if bgit.lstat(bytes(p)) is .Some(m) && m.mode & 0o100 == 0 { 0o755 } else { 0o644 })? }
+        else if x < 63 && there { unlink(p); link("a", p)? }
+        else if x < 80 { report_try(s, q, ["add", "-A", "--", f])? }
+        else if x < 84 { report_try(s, q, ["add", "-N", "--", f])? }
+        else if x < 88 { report_try(s, q, ["rm", "-q", "--cached", "--", f])? }
+        else if x < 92 { report_try(s, q, ["add", "-A"])? }
+        else if x < 94 { folder("$q/empty/in")? }
+        else { report_try(s, q, ["reset", "-q", "--", f])? }
+    }
+}
+
+/// `git a b c` in `q`, for words without blanks. It has to succeed.
+pub fn report_git(s: Suite, q: str, line: str) needs { std.sys.Process } fails { bgit.Fault } { let _ = s.git(q, cut(line))? }
+
+priv fn report_random_states(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(1)
+    let settings: Vec<Vec<str>> = [
+        [], [], [], ["status.renames=copies"], ["diff.renames=false"], ["status.relativePaths=false"], ["core.quotePath=false"], ["advice.statusHints=false"],
+        ["color.ui=always"], ["color.status=always", "color.status.header=blue", "color.status.branch=bold green"],
+        ["status.short=true", "status.branch=true"], ["status.showUntrackedFiles=all"], ["status.showUntrackedFiles=no"], ["status.displayCommentPrefix=true"],
+        ["status.showStash=true"], ["status.aheadBehind=false"], ["core.commentChar=;", "status.displayCommentPrefix=true"], ["diff.noprefix=true"],
+    ]
+    for i in 0..s.few(14, 150) {
+        let q = history_empty(s, "s${i % 20}")?
+        report_put(q, ".gitignore", "*.o\nbuild/\n")?
+        if chance(mut r, 85) {
+            report_mess(s, q, mut r, 25)?
+            report_git(s, q, "add -A")?
+            report_git(s, q, "commit -qm one --allow-empty")?
+            if chance(mut r, 50) {
+                report_git(s, q, "branch up")?
+                report_git(s, q, "branch -q -u up")?
+                for _ in 0..r.below(3) { report_git(s, q, "commit -qm x --allow-empty")? }
+                if chance(mut r, 50) { for x in ["checkout -q up", "commit -qm y --allow-empty", "checkout -q main"] { report_git(s, q, x)? } }
+                if chance(mut r, 15) { report_git(s, q, "branch -qD up")? }
+            }
+            if chance(mut r, 20) { report_put(q, "a", "stash me\n")?; report_git(s, q, "add a")?; report_git(s, q, "stash -q")? }
+        }
+        let n = pick_u64(mut r, [0, 2, 6, 15])
+        report_mess(s, q, mut r, n)?
+        for _ in 0..s.few(16, 30) {
+            let args: Vec<str> = []
+            for x in history_one(mut r, settings) { args.push("-c"); args.push(x.clone()) }
+            let cwd = pick(mut r, ["", "", "", "dir", "other"])
+            if !report_is_dir("$q/$cwd") { cwd = "" }
+            let p = pick(mut r, REPORT_PATHS)
+            args = with(args, cut("status ${pick(mut r, REPORT_FORMS)} ${pick(mut r, REPORT_MORE)} ${if p.len() > 0 { "-- $p" } else { "" }}"))
+            report_same(mut s, q, cwd, args)?
+        }
+    }
+}
+
+/// Two branches that do not merge by themselves.
+priv fn report_base(s: Suite, mut r: std.rand.Rng, name: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let q = history_empty(s, name)?
+    for i in 0..6u64 { report_put(q, "f$i", report_body(mut r))?; report_put(q, "c", "$i\n")?; history_commit(s, q, "commit $i")? }
+    report_git(s, q, "tag v1 HEAD~2")?
+    report_git(s, q, "checkout -qb side HEAD~3")?
+    report_put(q, "c", "side\n")?
+    report_put(q, "f0", "x\n")?
+    report_git(s, q, "rm -q f1")?
+    report_put(q, "both", "s\n")?
+    history_commit(s, q, "side one")?
+    report_put(q, "g", "g\n")?
+    history_commit(s, q, "side two")?
+    report_git(s, q, "checkout -q main")?
+    report_put(q, "f1", "changed\n")?
+    report_put(q, "both", "m\n")?
+    history_commit(s, q, "main last")?
+    q
+}
+
+priv fn report_look(mut s: Suite, q: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for f in ["", "-s", "-sb", "--porcelain=v2 -b", "-v", "-vv", "-uno", "--porcelain"] { report_same(mut s, q, "", cut("status $f"))? }
+    report_same(mut s, q, "", ["-c", "advice.statusHints=false", "status"])?
+    report_same(mut s, q, "", ["-c", "color.ui=always", "status"])?
+}
+
+/// Commands of git that may fail, and a look after the last.
+priv fn report_then(mut s: Suite, q: str, lines: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in lines { report_try(s, q, cut(x))? }
+    report_look(mut s, q)?
+}
+/// The same for commands that have to succeed.
+priv fn report_do(mut s: Suite, q: str, lines: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in lines { report_git(s, q, x)? }
+    report_look(mut s, q)?
+}
+
+/// Merges, rebases, cherry-picks, reverts, bisections, am, detached heads, sparse checkouts.
+priv fn report_in_the_middle(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(2)
+    let q = report_base(s, mut r, "merge")?
+    report_then(mut s, q, ["merge side"])?
+    report_put(q, "c", "done\n")?
+    report_do(mut s, q, ["add c"])?
+    report_try(s, q, ["rm", "-qf", "f1"])?
+    report_do(mut s, q, ["add -A"])?
+    q = report_base(s, mut r, "pick")?
+    report_then(mut s, q, ["cherry-pick side~1 side"])?
+    report_do(mut s, q, ["add -A"])?
+    report_do(mut s, q, ["commit -qm x"])?
+    q = report_base(s, mut r, "revert")?
+    report_then(mut s, q, ["revert --no-edit HEAD~2 HEAD~1"])?
+    report_do(mut s, q, ["add -A"])?
+    q = report_base(s, mut r, "rebase")?
+    report_git(s, q, "checkout -q side")?
+    report_then(mut s, q, ["rebase main"])?
+    report_do(mut s, q, ["add -A"])?
+    q = report_base(s, mut r, "apply")?
+    report_git(s, q, "checkout -q side")?
+    report_then(mut s, q, ["rebase --apply main"])?
+    report_do(mut s, q, ["add -A"])?
+    for (name, todo) in [("edit", "s/^pick/edit/"), ("break", "2s/^/break\\n/"), ("exec", "2s/^/exec false\\n/"), ("label", "1s/^/label x\\n/;2s/^/edit /;s/edit pick/edit/")] {
+        q = report_base(s, mut r, name)?
+        let _ = s.theirs(q, ["rebase", "-i", "HEAD~4"], ["GIT_SEQUENCE_EDITOR=sed -i '$todo'"], [])?
+        report_look(mut s, q)?
+        report_put(q, "c", "more\n")?
+        report_look(mut s, q)?
+        report_do(mut s, q, ["reset -q HEAD~1"])?
+        report_do(mut s, q, ["commit -qam part"])?
+        let _ = s.theirs(q, ["rebase", "--continue"], ["GIT_EDITOR=:"], [])?
+        report_look(mut s, q)?
+    }
+    q = report_base(s, mut r, "bisect")?
+    report_do(mut s, q, ["bisect start HEAD HEAD~5"])?
+    q = report_base(s, mut r, "detached")?
+    for x in ["checkout -q v1", "commit -qm x --allow-empty", "checkout -q side~1", "checkout -q HEAD~1", "checkout -q --detach main"] { report_do(mut s, q, [x.clone()])? }
+    remove("$q/.git/logs")?
+    report_look(mut s, q)?
+    q = report_base(s, mut r, "am")?
+    report_git(s, q, "format-patch -q -2 side -o ../am-patches")?
+    let args: Vec<str> = ["am"]
+    for x in names_in(bytes("${s.work}/am-patches"))? { args.push("../am-patches/${bgit.text(x)}") }
+    report_try(s, q, args)?
+    report_look(mut s, q)?
+    write("$q/.git/rebase-apply/patch", [])?
+    report_look(mut s, q)?
+    q = report_base(s, mut r, "sparse")?
+    report_do(mut s, q, ["sparse-checkout set --no-cone /f* !/f3"])?
+    q = history_empty(s, "unborn")?
+    report_look(mut s, q)?
+    report_put(q, "n", "n")?
+    report_look(mut s, q)?
+    report_do(mut s, q, ["add n"])?
+    report_put(q, "n", "m")?
+    report_look(mut s, q)?
+    report_do(mut s, q, ["config branch.main.remote .", "config branch.main.merge refs/heads/gone"])?
+}
+
+priv fn report_submodules(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let up = history_empty(s, "up")?
+    report_put(up, "a", "a\n")?
+    history_commit(s, up, "one")?
+    let inner = history_empty(s, "inner")?
+    report_put(inner, "i", "i\n")?
+    history_commit(s, inner, "i")?
+    let add: Vec<str> = ["-c", "protocol.file.allow=always", "submodule", "--quiet"]
+    let _ = s.git(up, with(add, ["add", inner, "in"]))?
+    report_git(s, up, "commit -qm two")?
+    let q = history_empty(s, "super")?
+    let _ = s.git(q, with(add, ["add", up, "s"]))?
+    let _ = s.git(q, with(add, ["update", "--init", "--recursive"]))?
+    report_same(mut s, q, "", ["status"])?
+    report_git(s, q, "commit -qm sub")?
+    report_subs(mut s, q)?
+    report_put(q, "s/new", "x")?
+    report_subs(mut s, q)?
+    report_put(q, "s/a", "changed\n")?
+    report_subs(mut s, q)?
+    unlink("$q/s/new")
+    report_subs(mut s, q)?
+    report_git(s, "$q/s", "commit -qam three")?
+    report_subs(mut s, q)?
+    report_put(q, "s/new", "x")?
+    report_subs(mut s, q)?
+    report_git(s, q, "add s")?
+    report_subs(mut s, q)?
+    report_git(s, q, "commit -qm moved")?
+    unlink("$q/s/new")
+    report_put(q, "s/in/n", "n")?
+    report_subs(mut s, q)?
+    report_put(q, "s/in/i", "nn")?
+    report_subs(mut s, q)?
+}
+priv fn report_subs(mut s: Suite, q: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for f in [
+        "", "-s", "--porcelain", "--porcelain=v2", "-uno", "--ignore-submodules", "--ignore-submodules=dirty", "--ignore-submodules=untracked -s",
+        "--ignore-submodules=none --porcelain=v2",
+    ] { report_same(mut s, q, "", cut("status $f"))? }
+    for c in ["all", "dirty", "untracked", "none"] {
+        for k in ["diff.ignoreSubmodules", "submodule.s.ignore"] { report_same(mut s, q, "", cut("-c $k=$c status --porcelain=v2"))? }
+    }
+}
+
+/// All that a commit leaves behind.
+pub fn report_state(s: Suite, q: str) -> Vec<Item> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v: Vec<Item> = []
+    for x in ["rev-list --all --parents", "cat-file commit HEAD", "ls-files -s", "status --porcelain", "reflog --format=%H_%gs", "for-each-ref", "diff"] {
+        v.push(Item { path: bytes(x), mode: 0, data: s.theirs(q, cut(x), [], [])?.out })
+    }
+    for f in ["COMMIT_EDITMSG", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "TAG_EDITMSG", "NOTES_EDITMSG"] {
+        if has("$q/.git/$f") { v.push(Item { path: bytes(f), mode: 0, data: read(bytes("$q/.git/$f"))? }) }
+    }
+    for x in names_in(bytes("$q/.git"))? { if history_in(x, b"lock") { v.push(Item { path: x.clone(), mode: 0, data: [] }) } }
+    v
+}
+
+/// Puts a copy of `q` where bgit works on it, and gives its path.
+pub fn report_twin(s: Suite, q: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let b = "${s.work}/twin/${q[s.work.len() + 1..q.len()]}"
+    remove(b)?
+    folder("${s.work}/twin")?
+    s.twin(q, b)?
+    report_try(s, b, ["update-index", "-q", "--refresh"])?
+    b
+}
+
+/// Runs a command in `q` with git and in a copy with bgit. Leaves what git did. `edit` is what the editor does, `more` has variables besides.
+priv fn report_both(mut s: Suite, q: str, cwd: str, args: [str], edit: str, more: [str], input: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let env = with(["GIT_EDITOR=sh ${report_editor(s)}", "SEEN=${s.work}", "ED=$edit"], more)
+    let name = q[s.work.len() + 1..q.len()].clone()
+    let b = report_twin(s, q)?
+    let seen = "${s.work}/$name.seen"
+    let v: Vec<Vec<Item>> = []
+    let told = ""
+    for d in [q.clone(), b] {
+        unlink(seen)
+        let x = if d == q { s.theirs("$d/$cwd", args, env, input)? } else { s.ours("$d/$cwd", args, env, input)? }
+        told = brief(x.err)
+        let err = swap(swap(x.err, b"/twin/", b"/"), b"next-index-", b"")
+        if history_in(err[0..std.num.min<u64>(6, err.len())], b"usage:") { err = b"usage:".to_vec() }
+        let all = [Item { path: b"code".to_vec(), mode: 0, data: bytes("${x.code}") }, Item { path: b"out".to_vec(), mode: 0, data: x.out.clone() },
+            Item { path: b"err".to_vec(), mode: 0, data: err }].to_vec()
+        if has(seen) { all.push(Item { path: b"seen".to_vec(), mode: 0, data: read(bytes(seen))? }) }
+        all.append_move(report_state(s, d)?)
+        v.push(move all)
+    }
+    let why = tree_diff(v[0], v[1])
+    s.check("both $name [${words(args)}] ED=$edit", why.is_none(), if why is .Some(w) { "$w\n  bgit $told" } else { "" })
+}
+priv fn report_run(mut s: Suite, q: str, args: [str], edit: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    report_both(mut s, q, "", args, edit, [], [])?
+}
+
+/// Random commits: options, messages, what is in the index and the files.
+priv fn report_commits(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(3)
+    let q = ""
+    for i in 0..s.few(60, 900) {
+        if i % 12 == 0 { q = report_start(s, "c${i / 12 % 10}", mut r)? }
+        let n = pick_u64(mut r, [0, 1, 3, 6])
+        report_mess(s, q, mut r, n)?
+        if chance(mut r, 15) { report_git(s, q, "reset -q --hard")? }
+        let set = pick(mut r, REPORT_SETS)
+        let a: Vec<str> = if set.len() > 0 { ["-c", set, "commit"] } else { ["commit"] }
+        let x = r.below(100)
+        if x < 45 { for _ in 0..pick_u64(mut r, [1, 1, 2]) { a.push("-m"); a.push(pick(mut r, REPORT_MESSAGES)) } }
+        else if x < 52 { a.push("-F"); a.push("-") }
+        else if x < 60 { a.push(pick(mut r, ["-C", "-c"])); a.push(pick(mut r, ["HEAD", "HEAD~1", "none"])) }
+        else if x < 68 { a.push("${pick(mut r, ["--fixup=", "--fixup=amend:", "--fixup=reword:", "--squash="])}${pick(mut r, ["HEAD", "HEAD~1"])}") }
+        else if x < 72 {
+            let t = bytes("${pick(mut r, REPORT_MESSAGES)}\n")
+            write("${s.work}/template", t)?
+            write("${s.work}/twin/template", t)?
+            a.push("-t")
+            a.push("${s.work}/template")
+        }
+        for (o, p) in [("--amend", 25u64), ("-s", 20), ("-a", 25), ("-e", 12), ("--no-edit", 6), ("-v", 10), ("--allow-empty", 20), ("--allow-empty-message", 10),
+            ("-q", 15), ("--dry-run", 5), ("--short", 4), ("--porcelain", 4),
+            ("--long", 3), ("-z", 2), ("--branch", 3), ("--author=New One <new@one>", 8), ("--author=Some", 5), ("--author=nobody", 2),
+            ("--date=2010-01-01T00:00:00Z", 8), ("--date=yesterday-ish", 1), ("--reset-author", 7),
+            ("--no-status", 3), ("-uno", 5), ("-i", 4), ("-o", 4), ("-n", 3), ("--no-signoff", 2)] {
+            if chance(mut r, p) { a.push(o.clone()) }
+        }
+        if chance(mut r, 20) { a.push("--cleanup=${pick(mut r, ["strip", "whitespace", "verbatim", "scissors", "default", "bad"])}") }
+        if chance(mut r, 22) {
+            a.push("--")
+            let k = pick_u64(mut r, [1, 1, 2])
+            a = with(a, some_of(mut r, with(REPORT_NAMES[0..6], ["dir", "*.c", "none"]), k))
+        }
+        let edit = pick(mut r, REPORT_EDITS)
+        let input = bytes(pick(mut r, REPORT_MESSAGES))
+        let cwd = if report_is_dir("$q/dir") { pick(mut r, ["", "", "dir"]) } else { "" }
+        report_both(mut s, q, cwd, a, edit, [], input)?
+    }
+}
+priv fn report_start(s: Suite, name: str, mut r: std.rand.Rng) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let q = history_empty(s, name)?
+    for f in ["a", "b", "dir/c", "dir/d", "w w"] { report_put(q, f, report_body(mut r))? }
+    history_commit(s, q, "one\n\nbody one")?
+    report_put(q, "a", report_body(mut r))?
+    report_put(q, "e", "e\n")?
+    report_git(s, q, "add -A")?
+    let _ = s.git(q, ["commit", "-qm", "two", "--author=Some One <some@one.org>", "--date=2001-02-03 04:05:06 +0700"])?
+    q
+}
+
+/// Commits that end a merge, a squash, a cherry-pick, a revert or a step of a rebase.
+priv fn report_conclusions(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(4)
+    let ways = ["merge side", "merge --no-commit --no-ff clean", "merge --squash clean", "merge --squash side", "cherry-pick side", "cherry-pick -n clean",
+        "cherry-pick clean side", "revert --no-edit HEAD~1", "rebase side"]
+    let ends: Vec<Vec<str>> = [
+        [], ["--no-edit"], ["-m", "mine"], ["-a"], ["-a", "--no-edit"], ["-a", "-s", "-e"], ["--amend", "-m", "x"], ["-m", "x", "c"], ["-i", "-m", "x", "c"],
+        ["--cleanup=scissors"], ["--cleanup=verbatim"], ["--dry-run"], ["--allow-empty", "-C", "HEAD"], ["-v", "-a"], ["--author=New One <n@o>", "-am", "z"],
+    ]
+    for w in 0..ways.len() { for e in 0..ends.len() {
+        if s.quick && (w + e) % 3 != 0 { continue }
+        for solve in ["none", "add", "same"] {
+            if s.quick && chance(mut r, 50) { continue }
+            let q = history_empty(s, "e$w")?
+            report_put(q, "c", "c\n")?
+            report_put(q, "d", report_body(mut r))?
+            history_commit(s, q, "base")?
+            report_git(s, q, "branch side")?
+            report_git(s, q, "checkout -qb clean")?
+            report_put(q, "new", "n\n")?
+            history_commit(s, q, "clean one\n\nbody")?
+            report_git(s, q, "checkout -q side")?
+            report_put(q, "c", "side\n")?
+            let _ = s.git(q, ["commit", "-qam", "side one", "--author=S <s@s>"])?
+            report_git(s, q, "checkout -q main")?
+            for (x, m) in [("main\n", "main one"), ("main two\n", "main two")] { report_put(q, "c", x)?; let _ = s.git(q, ["commit", "-qam", m.clone()])? }
+            let _ = s.theirs(q, cut(ways[w]), ["GIT_EDITOR=:"], [])?
+            if solve == "add" { report_put(q, "c", "solved\n")?; report_git(s, q, "add -A")? }
+            if solve == "same" { report_try(s, q, ["checkout", "-q", "HEAD", "--", "c"])? }
+            report_run(mut s, q, with(["commit"], ends[e]), pick(mut r, REPORT_EDITS[0..3]))?
+        }
+    } }
+}
+
+/// Editors, hooks, templates and the first commit.
+priv fn report_commit_words(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(5)
+    let q = report_start(s, "w", mut r)?
+    let mine = "sh ${report_editor(s)}"
+    report_put(q, "a", "x\n")?
+    for (e, edit) in [("", ""), ("GIT_EDITOR=false", ""), ("GIT_EDITOR=:", ""), ("GIT_EDITOR=true", ""), ("", "1i one \"two\" $$x")] {
+        let more: Vec<str> = if e.len() > 0 { [e.clone()] } else { [] }
+        report_both(mut s, q, "", ["commit", "-a"], edit, more, [])?
+        report_both(mut s, q, "", ["commit", "-a", "--amend"], edit, more, [])?
+    }
+    let envs: Vec<(Vec<str>, str)> = [(["EDITOR=false"], ""), (["EDITOR=$mine"], "1i by EDITOR"), (["VISUAL=false", "EDITOR=$mine"], "1i by EDITOR"),
+        (["TERM=xterm", "VISUAL=$mine", "EDITOR=false"], "1i by VISUAL"), ([], "")]
+    for (e, edit) in envs {
+        let more = with(["GIT_EDITOR", "TERM=dumb"], e)
+        report_both(mut s, q, "", ["commit", "--allow-empty"], edit, more, [])?
+        report_both(mut s, q, "", ["-c", "core.editor=$mine", "commit", "--allow-empty"], if edit.len() > 0 { edit } else { "1i by core.editor" }, more, [])?
+    }
+    let hook = "$q/.git/hooks"
+    for (h, text) in [("prepare-commit-msg", "echo \"hook $$# $$1 $$2 $$3 $${GIT_EDITOR-none}\" >> \"$$1\""), ("commit-msg", "echo \"last $$1\" >> \"$$1\""),
+        ("post-commit", "echo post >&2"), ("post-rewrite", "echo \"$$@\" >&2; cat >&2"),
+        ("pre-commit", "echo pre >&2; echo hooked > hooked; git add hooked")] {
+        write_mode(bytes("$hook/$h"), bytes("#!/bin/sh\n$text\n"), 0o755)?
+        for o in ["-m x", "-C HEAD~1", "--amend", "--amend --no-edit", "--amend -m y --no-post-rewrite", "--squash=HEAD --no-edit", "--fixup=HEAD", ""] {
+            report_put(q, "b", report_body(mut r))?
+            report_run(mut s, q, cut("commit -a $o"), "1s/^/e /")?
+        }
+        report_put(q, "dir/c", report_body(mut r))?
+        report_run(mut s, q, ["commit", "-m", "part", "dir"], "")?
+    }
+    for h in ["pre-commit", "prepare-commit-msg", "commit-msg"] {
+        write_mode(bytes("$hook/$h"), b"#!/bin/sh\necho no >&2; exit 1\n", 0o755)?
+        report_put(q, "b", report_body(mut r))?
+        for x in ["commit -am x", "commit -n -am x", "commit -m x dir/d"] { report_run(mut s, q, cut(x), "")? }
+        unlink("$hook/$h")
+    }
+    q = history_empty(s, "first")?
+    for o in ["", "-m x", "--amend", "--dry-run", "-C HEAD", "--fixup=HEAD", "--allow-empty -m none"] {
+        report_run(mut s, q, cut("commit $o"), "")?
+        report_try(s, q, ["update-ref", "-d", "HEAD"])?
+    }
+    report_put(q, "n", "n\n")?
+    report_run(mut s, q, ["commit", "-m", "x"], "")?
+    report_git(s, q, "add n")?
+    report_run(mut s, q, ["commit"], "1i first")?
+}
+
+priv fn report_tags_and_notes(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(6)
+    let q = report_start(s, "tn", mut r)?
+    for a in [
+        "-a t1", "-a t2 HEAD~1 --cleanup=whitespace", "-a t3 --cleanup=verbatim", "-am text -e t4", "-af t1", "-af t1 t2", "-a bad --cleanup=x",
+        "-a blob HEAD:a", "-F - t5", "-a nest t1", "light", "-af light",
+    ] {
+        for e in ["", "1i new\\n\\nbody", "fail", "empty", "1i x"] { report_both(mut s, q, "", cut("tag $a"), e, [], b"from\n# file\n")? }
+    }
+    report_run(mut s, q, cut("-c core.commentChar=; tag -a c1"), "1i x\\n#y\\n;z")?
+    report_run(mut s, q, cut("-c advice.nestedTag=false tag -am x c2 t1"), "")?
+    let notes: Vec<Vec<str>> = [
+        ["add"], ["add"], ["add", "-f"], ["append"], ["append", "-m", "x"], ["edit"], ["add", "-f", "-m", "one", "-m", "two"], ["add", "-f", "-c", "HEAD:a"],
+        ["add", "-f", "-C", "HEAD:a", "-m", "z"], ["append", "--separator=--", "-m", "q"], ["append", "--no-separator", "-m", "q"],
+        ["add", "-f", "--stripspace", "-C", "HEAD:a"], ["add", "-f", "--no-stripspace", "-m", " a \n\n\n b "], ["add", "HEAD^{tree}"], ["add", "HEAD:a"],
+        ["edit", "-m", "old"], ["append", "HEAD~1"], ["add", "-f", "--allow-empty"], ["edit", "--allow-empty", "HEAD~1"], ["remove"],
+    ]
+    for a in notes { for e in ["", "1i note\\n\\n\\nbody", "fail", "empty"] { report_run(mut s, q, with(["notes"], a), e)? } }
+    report_run(mut s, q, cut("-c core.commentChar=; notes add -f"), "1i x\\n#y\\n;z")?
+}

@@ -1,0 +1,716 @@
+/// add -p, -i, -e; checkout, restore, reset, stash and commit with -p; commit --interactive: the same answers for git and for bgit. Output, exit code, index, files, HEAD and stash count.
+namespace bgit.suite
+
+/// What is left out: cases where git itself breaks, and those where bgit differs on purpose.
+priv struct PatchLeft { known: u64 = 0, chosen: u64 = 0 }
+
+/// The editor: its nth call runs the nth script, on the file as $1, in the repository.
+const PATCH_EDITOR: str = "#!/bin/sh\nn=$$(cat \"$$ED/n\" 2>/dev/null || echo 0); n=$$((n+1)); echo $$n >\"$$ED/n\"; cat \"$$1\" >>\"$$ED/seen\"; [ -f \"$$ED/$$n\" ] || exit 0; cp \"$$1\" \"$$ED/was$$n\"; sh \"$$ED/$$n\" \"$$1\"; r=$$?; cp \"$$1\" \"$$ED/made$$n\" 2>/dev/null; exit $$r\n"
+
+const PATCH_WAYS: [str; 20] = [
+    "add -p", "checkout -p", "checkout -p HEAD", "checkout -p HEAD~1", "checkout -p @", "restore -p", "restore -p -S", "restore -p -s HEAD",
+    "restore -p -s HEAD~1", "restore -p -S -W", "restore -p -S -s HEAD~1", "restore -p -S -W -s HEAD~1", "reset -p", "reset -p HEAD~1", "reset -p @",
+    "stash -p", "stash push -p --no-keep-index", "stash push -p -m m", "stash save -p word", "commit -p -m x",
+]
+const PATCH_EDITS: [str; 26] = [
+    "true", "sed -i 's/^+five/+FIVE\\n+more/' $$1", "sed -i 's/^-/ /;/^+/d' $$1", "sed -i '/^+/d' $$1", "sed -i 's/^-/ /' $$1", ": >$$1",
+    "sed -i '/^[ +-]/d' $$1", "sed -i '/^@/d;/^[ +-]/d' $$1", "sed -i 's/^ 6/-6/' $$1", "sed -i 's/^ 6/ 66/' $$1", "sed -i '0,/^ /{/^ /d}' $$1",
+    "sed -i '/^ 1/d' $$1", "sed -i '/^@@/d' $$1", "sed -i 's/^@@.*/@@ x/' $$1", "sed -i 's/^@@.*/@@ -3,1 +9 @@ foo/' $$1", "echo >>$$1", "echo '+last' >>$$1",
+    "echo '# no' >>$$1", "false", "rm $$1", "printf 'junk\\n' >$$1", "sed -i 's/$$/\\r/' $$1", "sed -i 's/^+\\(.*\\)/+\\1!/' $$1", "sed -i 's/^ $$//' $$1",
+    "sed -i 's/^+five/#five/' $$1", "printf '@@ -1 +1 @@\\n-1\\n+x' >$$1",
+]
+/// More of them for the random cases.
+const PATCH_EDITS_MORE: [str; 4] = ["sed -i '0,/^+/{/^+/d}' $$1", "sed -i '0,/^-/s/^-/ /' $$1", "sed -i 's/^+/+q/' $$1", "sed -i '0,/^+/s/^+/+k\\n+/' $$1"]
+
+/// Where a question stands in the output. `keys` are the letters of a question about a hunk. One line of the answers belongs to each.
+priv struct PatchAsk { from: u64, to: u64, keys: Option<Vec<Vec<u8>>> }
+
+priv fn patch_at(b: [u8], i: u64, x: str) -> bool { i + x.len() <= b.len() && std.bytes.eq(b[i..i + x.len()], bytes(x)) }
+priv fn patch_digits(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    i
+}
+/// A question at `i`, if there is one.
+priv fn patch_ask_at(b: [u8], i: u64) -> Option<PatchAsk> {
+    let line = std.bytes.find_byte(b, i, b.len(), '\n')
+    if b[i] == '(' {
+        let k = patch_digits(b, i + 1)
+        if k == i + 1 || !patch_at(b, k, "/") { return .None }
+        let e = patch_digits(b, k + 1)
+        if e == k + 1 || !patch_at(b, e, ") ") { return .None }
+        for j in e + 2..line {
+            if !patch_at(b, j, " [") { continue }
+            let end = std.bytes.find_byte(b, j + 2, line, ']')
+            if end >= j + 4 && patch_at(b, end - 2, ",?]? ") { return .Some(PatchAsk { from: i, to: end + 3, keys: .Some(parts(b[j + 2..end - 2], ',')) }) }
+        }
+        return .None
+    }
+    for x in ["go to which hunk (<ret> to see more)? ", "go to which hunk? ", "search for regex? ", "Apply them to the worktree anyway? ", "What now> "] { if patch_at(b, i, x) { return .Some(PatchAsk { from: i, to: i + x.len(), keys: .None }) } }
+    if patch_at(b, i, "Your edited hunk does not apply.") {
+        let e = std.bytes.find(b, i, line, b"[y/n]? ")
+        if e < line { return .Some(PatchAsk { from: i, to: e + 7, keys: .None }) }
+    }
+    if b[i] >= 'A' && b[i] <= 'Z' {
+        let k = i + 1
+        while k < b.len() && (b[k] == ' ' || b[k] >= 'a' && b[k] <= 'z') { k += 1 }
+        if patch_at(b, k, ">> ") { return .Some(PatchAsk { from: i, to: k + 3, keys: .None }) }
+    }
+    .None
+}
+priv fn patch_asks(b: [u8]) -> Vec<PatchAsk> {
+    let v: Vec<PatchAsk> = []
+    let i: u64 = 0
+    while i < b.len() { if patch_ask_at(b, i) is .Some(m) { i = m.to; v.push(m) } else { i += 1 } }
+    v
+}
+
+priv fn patch_holds(b: [u8], x: str) -> bool { std.bytes.find(b, 0, b.len(), bytes(x)) < b.len() }
+priv fn patch_times(b: [u8], x: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.len() { if patch_at(b, i, x) { n += 1; i += x.len() } else { i += 1 } }
+    n
+}
+priv fn patch_begins(b: [u8], x: str) -> bool { patch_at(b, 0, x) }
+priv fn patch_first(line: [u8]) -> u8 { if line.len() > 0 { line[0] } else { 0 } }
+priv fn patch_strip(b: [u8]) -> Vec<u8> {
+    let blank: fn(u8) -> bool = { c => c == ' ' || c >= 9 && c <= 13 }
+    let i: u64 = 0
+    let e = b.len()
+    while i < e && blank(b[i]) { i += 1 }
+    while e > i && blank(b[e - 1]) { e -= 1 }
+    b[i..e].to_vec()
+}
+priv fn patch_join(v: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..v.len() { if i > 0 { out.push('\n') }; out.push_bytes(v[i]) }
+    out
+}
+
+/// What a letter is told that makes no sense for this hunk, or nothing.
+priv fn patch_senseless(c: u8) -> str {
+    match c {
+        'k' => "No previous hunk", 'K' => "No previous hunk", 'j' => "No next hunk", 'J' => "No next hunk", 'g' => "No other hunks to goto", '/' => "No other hunks to search",
+        's' => "Sorry, cannot split this hunk", 'e' => "Sorry, cannot edit this hunk", _ => "",
+    }
+}
+/// The first answer whose letter is not in its question, but was in an earlier one about the same file. git does something for it; here, on purpose, it gets the message that a letter
+/// gets which was never there.
+priv fn patch_outdated(out: [u8], lines: Vec<Vec<u8>>) -> Option<(u64, str)> {
+    let offered: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let asks = patch_asks(out)
+    for i in 0..std.num.min<u64>(asks.len(), lines.len()) {
+        if patch_holds(out[at..asks[i].from], "diff --git ") { offered.clear() }
+        at = asks[i].to
+        let .Some(now) = asks[i].keys.clone() else { continue }
+        let c = patch_first(lines[i])
+        if c == 'G' || c == 'S' || c == 'E' { c = c | 32 }
+        let word = patch_senseless(c)
+        if word.len() > 0 && !now.any({ x => x.eq([c]) }) && offered.any({ x => x.eq([c]) }) { return .Some((i, word)) }
+        for x in now { offered.push(x.clone()) }
+    }
+    .None
+}
+/// Whether something was looked for that the question itself has: git finds that, too, and bgit on purpose does not.
+priv fn patch_asked_text(s: Suite, out: [u8], lines: Vec<Vec<u8>>) -> bool needs { std.sys.Process } fails { bgit.Fault } {
+    let was: Vec<u8> = []
+    let asks = patch_asks(out)
+    for i in 0..std.num.min<u64>(asks.len(), lines.len()) {
+        let m = out[asks[i].from..asks[i].to]
+        let l = lines[i].clone()
+        let x: Vec<u8> = []
+        if patch_begins(m, "search") { x = patch_strip(l) } else if asks[i].keys.is_some() && patch_first(l) == '/' { x = patch_strip(l[1..l.len()]) }
+        if asks[i].keys.is_some() { was = m.to_vec() }
+        // An expression that starts so is none.
+        if x.len() == 0 || was.len() == 0 || x[0] == '?' || x[0] == '*' || x[0] == '+' { continue }
+        if spawn("grep", ["-qE", "-e", bgit.text(x)], s.work, s.env, was)?.code == 0 { return true }
+    }
+    false
+}
+
+/// The lines of an edited part without comments, and its head.
+priv fn patch_text_of(p: str) -> (Vec<Vec<u8>>, Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
+    let v = parts(read(bytes(p))?, '\n')
+    let _ = v.pop() ?? []
+    v.retain { l => patch_first(l) != '#' }
+    if v.len() == 0 { return (v, []) }
+    let h = v[0].clone()
+    if patch_begins(h, "@@") { splice(mut v, 0, 1, []) }
+    (v, h)
+}
+priv fn patch_number(b: [u8], from: u64) -> (u64, u64) {
+    let e = patch_digits(b, from)
+    (std.num.parse_u64(bgit.text(b[from..e])) catch { _ => 0 }, e)
+}
+/// Where a hunk begins on both sides.
+priv fn patch_head(h: [u8]) -> Option<(u64, u64)> {
+    if !patch_begins(h, "@@ -") || patch_digits(h, 4) == 4 { return .None }
+    let (old, _) = patch_number(h, 4)
+    let p = std.bytes.find(h, 4, h.len(), b" +")
+    if p == h.len() { return .None }
+    let (new, _) = patch_number(h, p + 2)
+    .Some((old, new))
+}
+/// How many lines belong to the side that `sign` changes.
+priv fn patch_count(v: [Vec<u8>], sign: u8) -> u64 {
+    let n: u64 = 0
+    for l in v { if l.len() == 0 || l[0] == ' ' || l[0] == sign { n += 1 } }
+    n
+}
+
+/// Whether git refused an edit of a part, and bgit did not, though `git apply` takes the hunk with the edited part in its place: git writes parts that belong together as hunks of their
+/// own. Not where another edit in the same file was taken before.
+priv fn patch_fair_edit(s: Suite, from: str, args: [str], git_out: [u8], our_out: [u8], lines: Vec<Vec<u8>>) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let n: u64 = 0
+    while n < git_out.len() && n < our_out.len() && git_out[n] == our_out[n] { n += 1 }
+    let ms = patch_asks(git_out)
+    let i: u64 = 0
+    while i < ms.len() && ms[i].to <= n { i += 1 }
+    if i == 0 || i >= ms.len() || i > lines.len() || !patch_at(git_out, ms[i].from, "Your edited") || !["e", "E", "y", "Y"].any({ x => x.byte(0) == patch_first(lines[i - 1]) }) { return false }
+    // Which call of the editor it was, and whether an earlier one in this file was taken.
+    let .Some(begin) = std.bytes.rfind(git_out[0..n], b"diff --git ") else { return false }
+    let calls: u64 = 0
+    let q: Vec<u8> = []
+    for j in 0..i {
+        if ms[j].keys.is_some() { q = git_out[ms[j].from..ms[j].to].to_vec() }
+        if j >= lines.len() { continue }
+        let c = patch_first(lines[j]) | 32
+        let edits = if ms[j].keys is .Some(k) { c == 'e' && k.any({ x => x.eq(b"e") }) } else { c == 'y' && patch_at(git_out, ms[j].from, "Your edited") }
+        if !edits { continue }
+        calls += 1
+        if j + 1 < i && ms[j].from > begin && !patch_at(git_out, ms[j + 1].from, "Your edited") { return false }
+    }
+    if q.len() == 0 { return false }
+    let head = git_out[begin..std.bytes.find_byte(git_out, begin, git_out.len(), '\n')].to_vec()
+    // The hunks before any was split, from a run that says no to all; and where the patch goes, by the words of the question.
+    let d = "${s.work}/plain"
+    remove(d)?
+    s.twin(from, d)?
+    let all = spawn_for(30, "git", args, d, s.env, bytes(many("n\n", 300)))?.out.clone()
+    let whole: Vec<u8> = []
+    let at: u64 = 0
+    for m in patch_asks(all) { whole.push_bytes(all[at..m.from]); at = m.to }
+    whole.push_bytes(all[at..all.len()])
+    let back = patch_holds(q, ") Discard ") || patch_holds(q, ") Unstage ")
+    let how: Vec<str> = ["apply", "--check"]
+    if !patch_holds(q, "worktree [") { how.push("--cached") }
+    if back { how.push("-R") }
+    let rows = parts(whole, '\n')
+    let k: u64 = 0
+    while k < rows.len() && !std.bytes.eq(rows[k], head) { k += 1 }
+    let ed = "${s.work}/g/ed"
+    if k == rows.len() || !has("$ed/made$calls") { return false }
+    let (was, h) = patch_text_of("$ed/was$calls")?
+    let (made, _) = patch_text_of("$ed/made$calls")?
+    let .Some((first, _)) = patch_head(h) else { return false }
+    let out: Vec<Vec<u8>> = [head]
+    k += 1
+    while k < rows.len() && !patch_begins(rows[k], "@@") && !patch_begins(rows[k], "diff --git ") {
+        if !patch_begins(rows[k], "old mode") && !patch_begins(rows[k], "new mode") { out.push(rows[k].clone()) }
+        k += 1
+    }
+    let more: i64 = 0
+    let done = false
+    while k < rows.len() && patch_begins(rows[k], "@@") {
+        let .Some((old, new)) = patch_head(rows[k]) else { return false }
+        let v: Vec<Vec<u8>> = []
+        k += 1
+        while k < rows.len() && !patch_begins(rows[k], "@@") && !patch_begins(rows[k], "diff --git ") { if rows[k].len() > 0 { v.push(rows[k].clone()) }; k += 1 }
+        for j in 0..v.len() {
+            if done || j + was.len() > v.len() || !same_lines(v.slice(j, j + was.len()), was) || old + patch_count(v.view_of()[0..j], '-') != first { continue }
+            if v.len() == was.len() { return false }
+            splice(mut v, j, was.len(), made)
+            done = true
+            break
+        }
+        let a = patch_count(v, '-')
+        let b = patch_count(v, '+')
+        let left = if back { new.to_i64() - more } else { old.to_i64() }
+        let right = if back { new.to_i64() } else { old.to_i64() + more }
+        out.push(bytes("@@ -$left,$a +$right,$b @@"))
+        for l in v { out.push(l.clone()) }
+        more += b.to_i64() - a.to_i64()
+    }
+    out.push([])
+    done && s.theirs(from, how, [], patch_join(out))?.code == 0
+}
+
+/// Everything that counts of a repository.
+priv fn patch_state(s: Suite, d: str) -> Vec<Item> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v: Vec<Item> = []
+    apply_files(bytes(d), [], mut v)?
+    let index: Vec<u8> = []
+    for l in parts(s.theirs(d, ["ls-files", "--debug", "-s"], [], [])?.out, '\n') {
+        let at = std.bytes.find(l, 0, l.len(), b"flags:")
+        if at < l.len() { index.push_bytes(l[at + 6..l.len()]) } else if !patch_begins(l, "  ") { index.push_bytes(l) } else { continue }
+        index.push('\n')
+    }
+    v.push(Item { path: bytes("(index)"), mode: 0, data: index })
+    for (n, a) in [("log", "log --format=%H -5"), ("stash", "log -g --format=%H~%T~%gs refs/stash"), ("parts", "rev-parse -q --verify refs/stash^2^{tree}")] {
+        let r = s.theirs(d, cut(a), [], [])?
+        v.push(Item { path: bytes("($n)"), mode: 0, data: r.out })
+    }
+    for n in names_in(bytes("$d/.git"))? {
+        let x = bgit.text(n)
+        if x.ends_with(".lock") || x.ends_with(".diff") || x.ends_with(".patch") || x.starts_with("index") && !x.contains("stash") { v.push(Item { path: bytes("(left) $x"), mode: 0, data: [] }) }
+    }
+    v
+}
+
+/// What a program did, what its editor saw, and what it left.
+priv struct PatchRun { r: Ran, seen: Vec<u8>, state: Vec<Item> }
+/// `edits` are the scripts of the editor; `cwd` is below the repository; `err`: whether the messages count; `tag` is told before the command.
+priv struct PatchHow { edits: Vec<str> = [], cwd: str = ".", err: bool = false, tag: str = "" }
+
+priv fn patch_side(s: Suite, side: str, from: str, args: [str], input: [u8], how: PatchHow) -> PatchRun needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let base = "${s.work}/$side"
+    remove(base)?
+    let ed = "$base/ed"
+    folder(ed)?
+    let d = "$base/r"
+    s.twin(from, d)?
+    let _ = s.theirs(d, ["update-index", "-q", "--refresh"], [], [])?
+    for i in 0..how.edits.len() { write("$ed/${i + 1}", bytes("${how.edits[i]}\n"))? }
+    let env = s.env.clone()
+    set(mut env, "ED=$ed")
+    let r = spawn_for(30, if side == "g" { "git" } else { s.bgit }, args, "$d/${how.cwd}", env, input)?
+    if r.code == 999 { return PatchRun { r, seen: [], state: [] } }
+    PatchRun { r, seen: if has("$ed/seen") { read(bytes("$ed/seen"))? } else { [] }, state: patch_state(s, d)? }
+}
+
+/// Both programs, each in its copy of the repository `from`.
+priv fn patch_both(mut s: Suite, mut left: PatchLeft, from: str, args: [str], answers: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { patch_with(mut s, mut left, from, args, answers, PatchHow {})? }
+/// The same where the messages count.
+priv fn patch_err(mut s: Suite, mut left: PatchLeft, from: str, args: [str], answers: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { patch_with(mut s, mut left, from, args, answers, PatchHow { err: true })? }
+
+priv fn patch_with(mut s: Suite, mut left: PatchLeft, from: str, args: [str], answers: str, how: PatchHow) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let data = bytes(answers)
+    let name = "${how.tag}[${words(args)}] answers «${answers.replace("\n", "|")}» edits «${words(how.edits)}»"
+    let g = patch_side(s, "g", from, args, data, how)?
+    // With some answers git 2.43 asks the same thing for ever.
+    if g.r.code == 999 { left.known += 1; return }
+    let b = patch_side(s, "b", from, args, data, how)?
+    if b.r.code == 999 { s.check(name, false, "no end"); return }
+    // An answer that is out of date is taken out for git: an empty one asks again, too. All else has to be the same then, and the message has to be there.
+    let told: Vec<str> = []
+    while patch_outdated(g.r.out, parts(data, '\n')) is .Some((at, word)) {
+        let lines = parts(data, '\n')
+        lines[at] = []
+        told.push(word)
+        data = patch_join(lines)
+        g = patch_side(s, "g", from, args, data, how)?
+        if g.r.code == 999 { left.known += 1; return }
+    }
+    // git breaks here, one way or the other, when it is asked to edit a change of mode, or when an edit leaves a part empty; these are faults of its own.
+    if patch_holds(g.r.err, "way too much memory") || patch_holds(g.r.err, "BUG: ") || patch_times(b.r.err, "cannot edit") > patch_times(g.r.err, "cannot edit") { left.known += 1; return }
+    let state = tree_diff(g.state, b.state)
+    let what = if g.r.code != b.r.code { "exit ${g.r.code} ${b.r.code}" } else if !std.bytes.eq(g.r.out, b.r.out) { "output ${parted(g.r.out, b.r.out)}" } else if !std.bytes.eq(g.seen, b.seen) { "editor ${parted(g.seen, b.seen)}" } else { state ?? "" }
+    if what.len() > 0 {
+        let lines = parts(data, '\n')
+        if patch_fair_edit(s, from, args, g.r.out, b.r.out, lines)? || patch_asked_text(s, g.r.out, lines)? { left.chosen += 1; return }
+        // git's own patch of parts that belong together failed at the end, after the same questions and answers; see choose/NOTES.md.
+        let same = g.r.code == b.r.code && std.bytes.eq(g.r.out, b.r.out) && std.bytes.eq(g.seen, b.seen)
+        if same && patch_times(g.r.err, "error: 'git apply' failed") > patch_times(b.r.err, "error: 'git apply' failed") { left.chosen += 1; return }
+        s.check(name, false, "$what\n  git  ${brief(g.r.err)}\n  bgit ${brief(b.r.err)}")
+        return
+    }
+    let ok = true
+    for x in told {
+        let times: u64 = 0
+        for y in told { if x == y { times += 1 } }
+        if patch_times(b.r.err, x) != patch_times(g.r.err, x) + times { ok = false }
+    }
+    if how.err && told.len() == 0 && !std.bytes.eq(g.r.err, b.r.err) { ok = false }
+    if how.err && told.len() > 0 {
+        let e = g.r.err.clone()
+        for x in told { e.push_bytes(bytes("$x\n")) }
+        if !same_lines(sorted_lines(e), sorted_lines(b.r.err)) { ok = false }
+    }
+    s.check(name, ok, if ok { "" } else { "messages, for git «${brief(data)}»\n  git  ${brief(g.r.err)}\n  bgit ${brief(b.r.err)}" })
+}
+
+/// The numbers from `a` to `b` as lines, where some are other text; one that is empty is left out.
+priv fn patch_seq(a: u64, b: u64, other: [(u64, str)]) -> str {
+    let out = ""
+    for i in a..b + 1 {
+        let x = "$i\n"
+        for (k, y) in other { if k == i { x = if y.len() > 0 { "$y\n" } else { "" } } }
+        out.push(x)
+    }
+    out
+}
+/// Writes a file, in place of what was there.
+priv fn patch_put(d: str, p: str, x: str) needs { std.os.Libc } fails { bgit.Fault } { unlink("$d/$p"); write("$d/$p", bytes(x))? }
+priv fn patch_puts(d: str, files: [(str, str)]) needs { std.os.Libc } fails { bgit.Fault } { for (p, x) in files { patch_put(d, p, x)? } }
+/// Git commands for the preparation, one a line.
+priv fn patch_git(s: Suite, d: str, lines: [str]) needs { std.sys.Process } fails { bgit.Fault } { for a in lines { let _ = s.git(d, cut(a))? } }
+
+/// A repository with these files in a commit.
+priv fn patch_repo(s: Suite, name: str, files: [(str, str)]) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    remove(d)?
+    folder(d)?
+    patch_git(s, d, ["init -q -b main ."])?
+    patch_puts(d, files)?
+    patch_git(s, d, ["add .", "commit -q --allow-empty -m one"])?
+    d
+}
+priv fn patch_base() -> Vec<(str, str)> { [("a", "func()\n${patch_seq(1, 40, [])}"), ("b", patch_seq(1, 5, [])), ("c", "x\n"), ("d/e", patch_seq(1, 9, []))] }
+priv fn patch_next() -> Vec<(str, str)> { [("a", "func()\n${patch_seq(1, 40, [(5, "five\nfive"), (7, "seven"), (9, ""), (30, "thirty")])}"), ("b", patch_seq(1, 5, [(3, "three")]))] }
+/// The usual repository with its changes.
+priv fn patch_usual(s: Suite, name: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = patch_repo(s, name, patch_base())?
+    patch_puts(d, patch_next())?
+    d
+}
+/// Changes of all kinds.
+priv fn patch_kinds(s: Suite, d: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    patch_puts(d, [("n", "new\nfile\n"), ("e", "")])?
+    link("a", "$d/l")?
+    patch_git(s, d, ["add -N n e l"])?
+    unlink("$d/b")
+    for x in ["a", "d/e"] { patch_mode(d, x)? }
+    patch_puts(d, [("c", "a\0b"), ("u1", "u\n"), ("d/u2", "u\n")])?
+}
+/// Makes a file one that can be run.
+priv fn patch_mode(d: str, x: str) needs { std.os.Libc } fails { bgit.Fault } { write_mode(bytes("$d/$x"), read(bytes("$d/$x"))?, 0o755)? }
+/// A second commit, with changes in the index and besides.
+priv fn patch_second(s: Suite, d: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    patch_git(s, d, ["commit -qam two"])?
+    patch_puts(d, [("a", "func()\n${patch_seq(1, 42, [(5, "V"), (8, "VIII"), (20, "xx")])}"), ("b", patch_seq(0, 5, []))])?
+    patch_git(s, d, ["add b"])?
+    patch_put(d, "b", patch_seq(0, 7, [(4, "four")]))?
+}
+
+pub fn patch_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let path = s.value("PATH")
+    let w = s.work.clone()
+    s.env = ["PATH=$path", "HOME=$w", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=A", "GIT_AUTHOR_EMAIL=a@x", "GIT_COMMITTER_NAME=C", "GIT_COMMITTER_EMAIL=c@x", "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000000 +0000", "TERM=xterm", "LC_ALL=C", "GIT_CEILING_DIRECTORIES=$w", "ED=$w/ed", "GIT_EDITOR=$w/edit.sh"]
+    write_mode(bytes("$w/edit.sh"), bytes(PATCH_EDITOR), 0o755)?
+    let left = PatchLeft {}
+    if s.section("answers") { patch_answers(mut s, mut left)? }
+    if s.section("ways") { patch_ways(mut s, mut left)? }
+    if s.section("edit") { patch_edit(mut s, mut left)? }
+    if s.section("between") { patch_between(mut s, mut left)? }
+    if s.section("settings") { patch_settings(mut s, mut left)? }
+    if s.section("menu") { patch_menu(mut s, mut left)? }
+    if s.section("whole") { patch_whole(mut s, mut left)? }
+    if s.section("random") { for n in 0..s.few(250, 3000) { patch_random(mut s, mut left, n)? } }
+    if left.known + left.chosen > 0 { say("${left.known} left out where git itself breaks, ${left.chosen} where bgit differs on purpose") }
+}
+
+priv fn patch_answers(mut s: Suite, mut left: PatchLeft) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let add: Vec<str> = ["add", "-p"]
+    let t = patch_usual(s, "t")?
+    for x in [
+        "", "\n", "?\n", "y\ny\ny\n", "y", "n\ny\nn\n", "a\n", "a\na\na\n", "d\ny\n", "q\n", "y\nq\n", "s\ny\nn\ny\ny\n", "s\nn\ny\nn\ny\n", "s\ny\nn\nd\ny\n",
+        "J\nK\nK\ns\n", "J\nJ\nJ\nj\nj\nk\nk\nk\ny\ny\ny\n", "j\ny\ny\n", "K\nk\nj\nJ\nn\nJ\nn\nJ\n", "g\n1\ny\n", "g2\ny\ny\n", "g 2\ns\ny\ny\ny\n",
+        "g9\ng0\ng-1\ngx\ng\n\n\n2\ny\n", "/thirty\ny\n", "/\nseven\ny\n", "/zzz\n/\n\n/^func\n/x{\n/(five|thirty)$$\ny\n", "Y\nN\nA\nQ\n", "yes\nno\n",
+        " y\nx\n1\n-\n", "y\r\nn\r\n", "s\ns\ns\ny\nK\nK\nn\n", "s\nJ\nJ\nJ\na\nq\n", "y\nK\ns\nn\n", "n\nK\ns\nJ\nd\n", "s\n?\ng\n3\nn\nd\n",
+        "d\ns\ne\ng\n/\nk\nJ\ny\n", "J\ny\nK\nJ\nJ\nn\n",
+    ] { patch_with(mut s, mut left, t, add, x, PatchHow { err: !x.contains("(") && !x.contains("{") })? }
+    let t = patch_usual(s, "t")?
+    patch_kinds(s, t)?
+    for x in [
+        "y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n", "n\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\n", "?\n?\nJ\n?\nq\n", "y\nd\ny\nn\ny\ny\ny\n", "n\na\nn\ny\nn\ny\nn\n",
+        "s\ne\ng\n1\n/five\nJ\nK\ns\ns\nd\ns\ne\nn\ns\nn\n", "J\ny\nn\ng\n2\nd\n", "a\na\na\na\na\na\na\na\na\n",
+    ] { patch_err(mut s, mut left, t, add, x)? }
+    for a in ["b", "d", ".", "nope", "*e", ":!a", ":(glob)*", "c", "c b"] { patch_err(mut s, mut left, t, with(add, cut(a)), "y\ny\ny\ny\n")? }
+    for a in [".", "", "e", "../b", ":/b"] { patch_with(mut s, mut left, t, with(add, cut(a)), "y\ny\ny\ny\n", PatchHow { cwd: "d", err: true })? }
+    let large = patch_repo(s, "t", [("a", patch_seq(1, 460, []))])?
+    let other: Vec<(u64, str)> = []
+    for i in 0..46u64 { other.push((5 + 10 * i, "${5 + 10 * i} ${many("long ", 20)}")) }
+    patch_put(large, "a", patch_seq(1, 460, other))?
+    for x in [
+        "g\n\n\n\n4\nq\n", "g30\ng\n\n\n2\nq\n", "g12\ng\n\n5\ng\n46\ny\ng\n3\nn\ng\n1\n", "y\nn\nJ\ng\nx\ng\n",
+    ] { patch_err(mut s, mut left, large, add, x)? }
+    // The repository of before is gone here.
+    for a in [
+        "-p -n", "-p -v -A -f b", "-p -e b", "-p -i b", "-p -u", "-p --pathspec-from-file=x",
+    ] { patch_err(mut s, mut left, t, with(["add"], cut(a)), "y\n")? }
+}
+
+priv fn patch_ways(mut s: Suite, mut left: PatchLeft) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = patch_usual(s, "t")?
+    patch_second(s, t)?
+    for w in PATCH_WAYS {
+        for x in [
+            "y\ny\ny\ny\ny\ny\ny\ny\ny\n", "?\nn\n?\nn\n?\nn\n?\nn\n?\nn\n", "s\ny\nn\ny\nn\ny\nn\ny\nn\n", "n\ny\nn\ny\nn\ny\n", "a\nn\ny\ny\na\n", "q\n", "",
+            "d\n\na\nx\nn\n", "J\ny\ny\ny\ny\nn\n", "a\ny\na\ny\na\ny\na\ny\n",
+        ] { patch_both(mut s, mut left, t, cut(w), x)? }
+    }
+    let u = patch_usual(s, "t")?
+    patch_second(s, u)?
+    patch_kinds(s, u)?
+    for w in PATCH_WAYS { for x in [
+        "y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n", "n\ny\nn\ny\nn\ny\nn\ny\nn\ny\nn\ny\nn\ny\n", "y\nn\ny\nn\ny\nn\ny\nn\ny\nn\ny\nn\ny\nn\n",
+        "a\ny\nn\na\ny\nn\na\ny\nn\na\ny\nn\na\ny\nn\n",
+    ] { patch_both(mut s, mut left, u, cut(w), x)? } }
+    for w in PATCH_WAYS { if !w.contains("save") { patch_both(mut s, mut left, u, with(cut(w), ["--", "d", "b"]), many("y\n", 9))? } }
+    let odd: Vec<Vec<str>> = [
+        ["checkout", "-p", "-f"], ["checkout", "-p", "-b", "x"], ["checkout", "-p", "--detach"], ["reset", "-p", "--hard"], ["reset", "-p", "nope"],
+        ["restore", "-p", "--overlay"], ["stash", "-p", "-u"], ["stash", "-p", "-q"], ["stash", "-p", "-S"], ["stash", "push", "-p", "nope"],
+        ["checkout", "-p", "nope", "a"], ["commit", "-p", "-a", "-m", "x"], ["commit", "-p", "-o", "-m", "x", "a"], ["commit", "-p", "-i", "-m", "x", "a"],
+        ["commit", "-p", "-q", "-m", "x"], ["commit", "-p", "--amend", "--no-edit"], ["commit", "-p", "--dry-run"], ["commit", "-p", "-m", "", "a"],
+        ["commit", "-p", "--interactive", "-m", "x"], ["commit", "-p"],
+    ]
+    for w in odd { patch_both(mut s, mut left, t, w, "y\nn\ny\n")? }
+    let n = "${s.work}/t"
+    remove(n)?
+    folder(n)?
+    patch_git(s, n, ["init -q -b main ."])?
+    patch_put(n, "a", "a\nb\n")?
+    patch_git(s, n, ["add a"])?
+    patch_put(n, "a", "a\nc\n")?
+    for w in ["add -p", "reset -p", "checkout -p", "stash -p", "commit -p -m x", "add -i"] { patch_both(mut s, mut left, n, cut(w), "y\n")? }
+    let m = patch_repo(s, "t", patch_base())?
+    patch_git(s, m, ["checkout -q -b o"])?
+    patch_put(m, "b", "o\n")?
+    patch_git(s, m, ["commit -qam o", "checkout -q main"])?
+    patch_put(m, "b", "m\n")?
+    patch_git(s, m, ["commit -qam m"])?
+    let _ = s.theirs(m, ["merge", "-q", "o"], [], [])?
+    patch_put(m, "c", "cc\n")?
+    for w in ["add -p", "checkout -p", "reset -p", "stash -p", "commit -p -m x", "add -i", "commit --interactive -m x"] { patch_both(mut s, mut left, m, cut(w), "y\nq\n")? }
+    // A submodule.
+    let t = patch_usual(s, "t")?
+    patch_git(s, t, ["init -q s"])?
+    patch_git(s, "$t/s", ["commit -q --allow-empty -m 1"])?
+    patch_git(s, t, ["add s", "commit -qm s"])?
+    patch_git(s, "$t/s", ["commit -q --allow-empty -m 2"])?
+    for x in ["y\ny\ny\ny\n", "n\nn\nn\ny\n", "a\na\nn\n"] { for w in ["add -p", "commit -p -m x", "add -p s"] { patch_both(mut s, mut left, t, cut(w), x)? } }
+    patch_both(mut s, mut left, t, ["checkout", "-p"], "n\nn\nn\nn\n")?
+    patch_git(s, t, ["add s"])?
+    for w in ["reset -p", "restore -p -S", "reset -p HEAD~1"] { patch_both(mut s, mut left, t, cut(w), "y\ny\ny\ny\n")? }
+    // Line ends.
+    let files = patch_base()
+    files.push((".gitattributes", "*.t text eol=crlf\n*.i ident\n"))
+    files.push(("x.t", patch_seq(1, 9, [])))
+    files.push(("y.i", "$$Id$$\n${patch_seq(1, 9, [])}"))
+    let c = patch_repo(s, "t", files)?
+    let next = patch_next()
+    patch_puts(c, [("x.t", patch_seq(1, 9, [(3, "iii")]).replace("\n", "\r\n")), ("y.i", "$$Id: 1234 $$\n${patch_seq(1, 9, [(4, "iv")])}"), ("a", next[0].1.replace("\n", "\r\n"))])?
+    for w in PATCH_WAYS { for a in ["", "-c core.autocrlf=true "] { if !w.contains("HEAD~1") { patch_both(mut s, mut left, c, cut("$a$w"), many("y\n", 9))? } } }
+    // Other folders.
+    for a in ["-C d add -p ..", "--git-dir=.git --work-tree=. add -p"] { patch_both(mut s, mut left, t, cut(a), "s\ny\ne\ny\ny\n")? }
+}
+
+priv fn patch_edit(mut s: Suite, mut left: PatchLeft) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let add: Vec<str> = ["add", "-p"]
+    let t = patch_usual(s, "t")?
+    for e in PATCH_EDITS {
+        for x in [
+            "e\nn\nK\ns\ny\nn\ny\ny\n", "s\ne\nn\ny\ny\ny\n", "s\nn\ne\nn\ny\n", "s\ny\nn\ne\nn\ny\ny\n",
+        ] { patch_with(mut s, mut left, t, add, x, PatchHow { edits: [e.clone()] })? }
+    }
+    // Parts whose neighbours git writes as hunks of their own, so that they do not apply; and what is looked for only in the hunks. What is right is written down here.
+    let parts_of: Vec<(u64, str, (u64, str))> = [(10, "s\ne\nn\nn\nn\n", (5, "five\nfive")), (14, "s\ne\nn\nn\nn\n", (5, "five\nfive")), (14, "s\nn\ne\nn\nn\n", (7, "seven")), (14, "s\nn\nn\ne\nn\n", (9, ""))]
+    for (e, x, want) in parts_of {
+        let d = "${s.work}/one"
+        remove(d)?
+        s.twin(t, d)?
+        let ed = "${s.work}/ed1"
+        remove(ed)?
+        write("$ed/1", bytes("${PATCH_EDITS[e]}\n"))?
+        let r = s.ours(d, ["add", "-p", "a"], ["ED=$ed"], bytes(x))?
+        let got = s.theirs(d, ["show", ":a"], [], [])?.out.clone()
+        let p: Vec<Item> = []
+        let q: Vec<Item> = []
+        apply_files(bytes(d), [], mut p)?
+        apply_files(bytes(t), [], mut q)?
+        let right = bytes("func()\n${patch_seq(1, 40, [want.clone()])}")
+        s.check("edit of a part: ${PATCH_EDITS[e]} «$x»", r.code == 0 && r.err.len() == 0 && std.bytes.eq(got, right) && tree_diff(q, p).is_none(), "exit ${r.code} ${brief(r.err)} ${parted(right, got)}")
+    }
+    for (f, m) in [("b", "No other hunks to search\n"), ("a", "No hunk matches the given pattern\n")] {
+        let r = s.ours(t, ["add", "-p", f.clone()], [], b"/Stage\nq\n")?
+        s.check("look for the question in $f", r.code == 0 && std.bytes.eq(r.err, bytes(m)), "exit ${r.code} ${brief(r.err)}")
+    }
+    patch_with(mut s, mut left, t, add, "e\nx\n\ny\ny\ny\n", PatchHow { edits: [PATCH_EDITS[9].clone(), PATCH_EDITS[6].clone(), PATCH_EDITS[1].clone()] })?
+    let u = patch_usual(s, "t")?
+    patch_second(s, u)?
+    for w in PATCH_WAYS { for e in PATCH_EDITS[0..s.few(6, PATCH_EDITS.len())] { patch_with(mut s, mut left, u, cut(w), "e\nn\ny\ne\nn\nn\n", PatchHow { edits: [e.clone(), e.clone()] })? } }
+    // Files without a line end at the end.
+    let files = patch_base()
+    files.push(("z", "1\n2\n3"))
+    let k = patch_repo(s, "t", files)?
+    patch_puts(k, patch_next())?
+    patch_put(k, "z", "1\n2\n4")?
+    patch_kinds(s, k)?
+    for e in ["true", "sed -i 's/^+4/+5/' $$1", "sed -i '/^.4/,/^.No/d' $$1", "sed -i '/^\\\\/d' $$1", "sed -i '/^+new/d' $$1"] {
+        for w in ["add -p z n", "checkout -p z n"] { patch_with(mut s, mut left, k, cut(w), "e\nn\ne\nn\n", PatchHow { edits: [e.clone(), e.clone()] })? }
+    }
+    for x in ["core.commentChar=;", "core.commentChar=auto"] { patch_with(mut s, mut left, k, ["-c", x.clone(), "add", "-p"], "e\nn\n", PatchHow { edits: ["sed -i 's/^+five/;five/' $$1"] })? }
+}
+
+priv fn patch_between(mut s: Suite, mut left: PatchLeft) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = patch_usual(s, "t")?
+    patch_second(s, t)?
+    let swap_a = "h=$$(printf '%s\\n' zz | git hash-object -w --stdin); git update-index --cacheinfo 100644,$$h,a"
+    for w in PATCH_WAYS {
+        for e in ["seq 1 3 >a", "rm a", "seq 0 60 >a", swap_a.clone(), "git rm -q --cached a", "sed -i '1d' b", "git update-index b"] {
+            // What the editor does to the index with stash and commit meets another file in git: a copy, which here is in memory.
+            if (w.starts_with("stash") || w.starts_with("commit")) && e.contains("git ") { continue }
+            patch_with(mut s, mut left, t, cut(w), "n\ne\nn\ny\ny\ny\ny\n", PatchHow { edits: ["$e; true"] })?
+        }
+    }
+}
+
+priv fn patch_settings(mut s: Suite, mut left: PatchLeft) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let files = patch_base()
+    for (p, x) in [("w", "x\n \ny\n\nz\n"), ("ä b", "1\n"), ("f.py", "def f():\n${patch_seq(1, 20, [])}")] { files.push((p.clone(), x.clone())) }
+    let t = patch_repo(s, "t", files)?
+    patch_puts(t, patch_next())?
+    patch_puts(t, [("w", "x \n \nyy\t\n\nz\n"), ("ä b", "2\n"), ("f.py", "def f():\n${patch_seq(1, 20, [(17, "17x")])}"), (".gitattributes", "*.py diff=python\nc diff=foo\n")])?
+    for x in [
+        "diff.context=1", "diff.interHunkContext=30", "diff.noprefix=true", "diff.mnemonicPrefix=true", "diff.algorithm=patience", "diff.algorithm=foo",
+        "diff.suppressBlankEmpty=true", "core.quotePath=false", "diff.external=false", "diff.colorMoved=true", "diff.orderFile=/nope", "color.ui=always",
+        "color.diff=always", "color.interactive=always", "apply.whitespace=fix", "apply.whitespace=error", "diff.foo.textconv=false", "color.interactive=foo",
+        "diff.submodule=log", "core.whitespace=tab-in-indent",
+    ] {
+        for w in ["add -p", "checkout -p", "reset -p HEAD", "stash -p"] {
+            if x.ends_with("=fix") && w == "stash -p" { continue }
+            patch_both(mut s, mut left, t, with(["-c", x.clone()], cut(w)), "?\ns\ny\nn\ny\n${many("y\n", 9)}")?
+        }
+    }
+    let colours: Vec<Vec<str>> = [["color.diff.frag=blue", "color.diff.new=yellow"], ["color.interactive=false"], ["color.interactive.prompt=green", "color.interactive.header=red", "color.interactive.help=yellow", "color.interactive.error=blue"],
+        ["color.diff.context=red"], ["diff.wsErrorHighlight=all"], ["color.diff=false"], ["interactive.diffFilter=cat; false"], ["interactive.diffFilter=sed s/five/FIVE/"], ["interactive.diffFilter=sed 3d"],
+        ["interactive.diffFilter=sed 's/^/>/;s/@@.*@@/HUNK/'"]]
+    for c in colours {
+        let a: Vec<str> = ["-c", "color.ui=always"]
+        for x in c { a.push("-c"); a.push(x.clone()) }
+        for x in ["?\nK\ns\nJ\nK\ny\nn\nq\n", "e\nK\ns\nJ\nn\ng\n2\nq\n", "s\nJ\nK\ne\nK\n/seven\n"] {
+            if c[0].contains("HUNK") && x.contains("e") { continue }
+            patch_with(mut s, mut left, t, with(a, ["add", "-p"]), x, PatchHow { edits: ["sed -i 's/^+five/+FIVE/' $$1"], err: true })?
+        }
+    }
+    let r = s.ours(t, ["-c", "interactive.singleKey=true", "add", "-p"], [], b"y\n")?
+    s.check("single keys", r.code == 128 && patch_holds(r.err, "unsupported:"), "exit ${r.code} ${brief(r.err)}")
+}
+
+priv fn patch_menu(mut s: Suite, mut left: PatchLeft) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let add: Vec<str> = ["add", "-i"]
+    let t = patch_usual(s, "t")?
+    patch_second(s, t)?
+    patch_kinds(s, t)?
+    for x in [
+        "", "q\n", "h\n?\n\nhelp\n8\nx\n9\n0\n1 2\n*\n1-\ns\nst\nsta x\nq\n", "u\n\nu\n1\n\nu\n*\n\ns\nq\n", "u\n1-2\n-1\n9\nb\nx y\n1,3\n2-\n-2-3\n?\n\ns\n",
+        "r\n*\nr\ns\n", "r\n1\n\ns\n", "a\n*\na\ns\n", "a\nu\n\na\n1", "p\n\np\n1\n\ny\nn\ns\nq\n", "p\n*\nn\ny\ny\ns\nd\n*\n", "p\n1 2\n\nq\ns\n",
+        "d\n1\n\nd\n*\nd\n\nq\n", "u\n3*\n2*4\n-*\n1;2\n*-3\n-3-\n3-*\n6-2\n0-2\n1-99\n-?\n?1\n,*\n1 *\n\ns\n", "2\n1", "5\n2\n",
+        "upd\n1\n\nrev\n1\n\nadd\n1\n\npatch\n1\n\ns\nd\n1\n\nquit\n",
+    ] {
+        patch_err(mut s, mut left, t, add, x)?
+        patch_both(mut s, mut left, t, ["commit", "--interactive", "-m", "x"], x)?
+    }
+    for a in ["b", "d u1", "nope", ":!a"] { patch_err(mut s, mut left, t, with(add, cut(a)), "s\nu\n*\na\n*\np\n*\ny\nd\n*\nr\n1\n\ns\n")? }
+    patch_with(mut s, mut left, t, add, "s\na\n*\nu\n1\n\ns\n", PatchHow { cwd: "d", err: true })?
+    for x in [
+        "color.ui=always", "color.interactive=always", "diff.noprefix=true", "diff.context=1", "core.quotePath=false",
+    ] { patch_err(mut s, mut left, t, with(["-c", x.clone()], add), "?\nh\ns\nu\n1 zz\n?\n\nd\n1\n\nzz\np\n1\n\ny\nq\n")? }
+    let n = patch_repo(s, "t", patch_base())?
+    for p in [
+        "$$x", "+p", "-dash", "-dog", "12", "1x", "?m", "Zed", "ab", "ab1", "abc", "abcd", "abce", "apple", "apply", "co lon", "dir/one", "dir/sub/x",
+        "dir/two", "f-g", "f-h", "g;h", "g;i", "k.", "k..", "longname1", "longname22222222222", "m", "mm", "mmm", "n*a", "n*b", "q*", "r?s", "r?t", "sp ace",
+        "sp acf", "sq ace", "t\tb", "w*", "x,y", "x,z", "z", "ä", "wxyz", "wxy",
+    ] { patch_put(n, p, "1\n")? }
+    for x in [
+        "a\n\n", "a\n1-3,-2 z\nlongname2\nlongname\n-z,ab\nzz ab\nm\nmmm\nabc,\n,,\n   \n\ns\n", "a\n12\n1x\n-12\n20-\n-30-40\n\ns\nr\nab\napple\n\ns\n",
+    ] { patch_err(mut s, mut left, n, add, x)? }
+    let c = patch_repo(s, "t", patch_base())?
+    patch_err(mut s, mut left, c, add, "s\nu\nr\na\np\nd\nq\n")?
+}
+
+priv fn patch_whole(mut s: Suite, mut left: PatchLeft) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = patch_usual(s, "t")?
+    let k = patch_usual(s, "t2")?
+    patch_kinds(s, k)?
+    let n = patch_usual(s, "t3")?
+    patch_second(s, n)?
+    for e in PATCH_EDITS { for d in [t.clone(), n.clone()] { patch_with(mut s, mut left, d, ["add", "-e"], "", PatchHow { edits: [e.clone()] })? } }
+    for a in [
+        "add -e a", "add -e nope", "add -e b n", "-c diff.context=1 -c diff.noprefix=true add -e", "add -e -n",
+    ] { patch_with(mut s, mut left, k, cut(a), "", PatchHow { edits: ["sed -i 's/^+five/+5/' $$1"] })? }
+    for a in ["add -e .", "add -e"] { patch_with(mut s, mut left, n, cut(a), "", PatchHow { cwd: "d" })? }
+}
+
+priv fn patch_words(mut r: std.rand.Rng, n: u64, words: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = []
+    for _ in 0..n { v.push(pick(mut r, words)) }
+    v
+}
+priv fn patch_change(mut r: std.rand.Rng, old: Vec<str>, words: Vec<str>) -> Vec<str> {
+    let v = old.clone()
+    for _ in 0..pick_u64(mut r, [1, 1, 2, 3, 5, 8]) {
+        let i = r.below(v.len() + 1)
+        let k = pick(mut r, ["i", "i", "d", "r", "r", "r", "b"])
+        if k == "i" { let n = pick_u64(mut r, [1, 1, 2, 4]); splice(mut v, i, 0, patch_words(mut r, n, words)) }
+        else if k == "d" { splice(mut v, i, pick_u64(mut r, [1, 1, 2, 5]), []) }
+        else if k == "r" { splice(mut v, i, 1, patch_words(mut r, 1, words)) }
+        else { splice(mut v, i, 2, patch_words(mut r, 2, words)) }
+    }
+    v
+}
+priv fn patch_body(mut r: std.rand.Rng, v: Vec<str>) -> str {
+    let x = std.text.join(v, "\n")
+    if v.len() > 0 && chance(mut r, 90) { x.push("\n") }
+    x
+}
+const PATCH_KEYS: [str; 28] = ["y", "y", "y", "n", "n", "n", "s", "s", "s", "a", "d", "J", "K", "j", "k", "g", "g1", "g2", "g3", "/x", "/", "e", "e", "?", "", "1", "2", "q or y"]
+
+priv fn patch_random(mut s: Suite, mut left: PatchLeft, seed: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(seed)
+    let numbers: Vec<str> = []
+    for i in 0..60u64 { numbers.push("x$i") }
+    let kinds: Vec<Vec<str>> = [["a", "b", "c", ""], numbers, ["int f(void)", "{", "}", "\tx;", "\ty;", "", "// z", "g()"], ["0", "1", "2", "3", "4", "5", "6", "7", "8"]]
+    let words = any_of(mut r, kinds)
+    let count = between(mut r, 1, 3)
+    let names = some_of(mut r, ["a", "b", "d/x", "d/y", "e e", "ü", "zz", "m.c"], count)
+    let one: Vec<(str, str)> = []
+    let mid: Vec<(str, str)> = []
+    let new: Vec<(str, str)> = []
+    for k in names {
+        let n = pick_u64(mut r, [0, 1, 5, 20, 50])
+        let v = patch_words(mut r, n, words)
+        one.push((k.clone(), patch_body(mut r, v)))
+        if chance(mut r, 50) { v = patch_change(mut r, v, words) }
+        mid.push((k.clone(), patch_body(mut r, v)))
+        v = patch_change(mut r, v, words)
+        new.push((k.clone(), patch_body(mut r, v)))
+    }
+    let t = patch_repo(s, "t", one)?
+    patch_puts(t, mid)?
+    patch_git(s, t, [if chance(mut r, 70) { "add ." } else { "commit -qam two --allow-empty" }])?
+    if chance(mut r, 50) { patch_git(s, t, ["commit -qm mid --allow-empty"])? }
+    patch_puts(t, new)?
+    for k in names {
+        let x = r.below(100)
+        let p = "$t/$k"
+        if x < 6 { unlink(p) }
+        else if x < 14 { patch_mode(t, k)? }
+        else if x < 18 { unlink(p); link("to", p)? }
+        else if x < 21 { let b = read(bytes(p))?; b.push_bytes(b"\0\n"); write(p, b)? }
+        else if x < 25 { write(p, [])? }
+    }
+    if chance(mut r, 20) {
+        let n = pick_u64(mut r, [0, 1, 5])
+        let v = patch_words(mut r, n, words)
+        patch_put(t, "new", patch_body(mut r, v))?
+        patch_git(s, t, ["add -N new"])?
+    }
+    let two = s.git(t, ["log", "--format=%h"])?.contains("\n")
+    let ways: Vec<str> = []
+    for w in PATCH_WAYS { if two || !w.contains("~1") { ways.push(w.clone()) } }
+    let w = if chance(mut r, 70) { pick(mut r, ways) } else { PATCH_WAYS[0].clone() }
+    let x = ""
+    for _ in 0..pick_u64(mut r, [2, 6, 15, 40]) {
+        let k = pick(mut r, PATCH_KEYS)
+        x.push(if k != "q or y" { k } else if chance(mut r, 30) { "q" } else { "y" })
+        x.push("\n")
+    }
+    let every = with(PATCH_EDITS, PATCH_EDITS_MORE)
+    let edits: Vec<str> = []
+    for _ in 0..8 { edits.push(pick(mut r, every)) }
+    patch_with(mut s, mut left, t, cut(w), x, PatchHow { edits, tag: "seed $seed: " })?
+}

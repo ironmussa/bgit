@@ -19,4 +19,4 @@ neighbours become one hunk again and what both have comes once. `replace` answer
 - `/` looks in the text of the hunks only. Git also finds the question in front of them, such as its letters.
 - Parts of a hunk that follow each other are always written as one hunk. Git writes some as hunks of their own (when they begin at the same line of the new side, or the numbers in the `@@` line were changed); its patch then fails, at an edit or at the end, also without any edit. Here it applies.
 - An edit that takes away or changes a line that two parts share does not apply, and that is said at once, without the messages of `git apply` on standard error. Mostly git's patch fails there, too; but git takes some of these edits, as when the line is only taken out of
-  one part and the other still has it (`cli/patch_test.py --only random --count 1 --seed 2962`).
+  one part and the other still has it (random cases of `bin/suite patch` show it).

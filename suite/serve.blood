@@ -1,0 +1,720 @@
+/// upload-pack and receive-pack: talked to packet by packet, and with git and bgit on both sides, over local processes, `git http-backend` and proxies. SEED=N takes one
+/// seed for the section `pairs`. What follows `hidden` is in `serve_more.blood`.
+namespace bgit.suite
+
+const SERVE_CAPS: str = "multi_ack_detailed side-band-64k thin-pack ofs-delta no-progress"
+const SERVE_RC: str = "report-status side-band-64k object-format=sha1 agent=x"
+
+/// Words like {m} and what they stand for: the ids of the repository all start from.
+pub struct ServeIds { v: Vec<(str, str)> }
+pub fn ServeIds.fill(c: ServeIds, t: str) -> str {
+    let out = t.clone()
+    for (k, x) in c.v { if out.contains("{") { out = out.replace("{$k}", x) } }
+    out
+}
+pub fn ServeIds.id(c: ServeIds, k: str) -> str { c.fill("{$k}") }
+
+pub fn serve_suite(mut s: Suite) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    net_unset(mut s)
+    s.env.retain { x => !x.starts_with("BGIT") }
+    s.person("a", "a@x", "1700000000 +0000")
+    for x in ["HOME=${s.work}", "XDG_CONFIG_HOME=${s.work}/none", "TZ=UTC", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0"] { s.set(x) }
+    folder("${s.work}/x")?
+    let r = serve_base(s)?
+    let c = ServeIds { v: [("Z", many("0", 40)), ("ONE", many("1", 40)), ("C", SERVE_CAPS.clone())] }
+    for (k, x) in [("m", "main"), ("a", "main~1"), ("b", "main~2"), ("c", "main~3"), ("s", "side"), ("t", "t"), ("tt", "tt"), ("tree", "main:"), ("blob", "main:f"), ("oldtree", "main~4:"), ("oldt", "old")] { c.v.push((k.clone(), s.git(r, ["rev-parse", x.clone()])?)) }
+    if s.section("wire") { serve_wire(mut s, r, c)? }
+    if s.section("push") { serve_push(mut s, r, mut c)? }
+    if s.section("hidden") { serve_hidden(mut s, r, c)? }
+    if s.section("hostile") { serve_hostile(mut s, r, c)? }
+    if s.section("bitmaps") { serve_bitmaps(mut s)? }
+    if s.section("pairs") { serve_pairs(mut s)? }
+    if s.section("http") { serve_http(mut s)? }
+    if s.section("proxy") { serve_proxy(mut s, r)? }
+}
+
+priv fn serve_at(t: str) -> str { "GIT_COMMITTER_DATE=$t +0000" }
+
+priv fn serve_commit(t: str, author: str, parent: str) -> Vec<u8> {
+    bytes("tree $t\nparent $parent\nauthor $author\ncommitter a <a@x> 1 +0000\n\nm\n")
+}
+
+/// Five commits, a side branch that is merged, tags of every kind and a branch that is a symbolic ref.
+priv fn serve_base(s: Suite) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = "${s.work}/base"
+    let _ = s.git(s.work, ["init", "-q", "-b", "main", r.clone()])?
+    for i in 1u64..6 {
+        let t = ""
+        for j in 0u64..60 { t.push("line $j of ${if i == j { i } else { 0 }}\n") }
+        write("$r/f", bytes(t))?
+        write("$r/d${i % 2}/g", bytes("$i\n"))?
+        let _ = s.git(r, ["add", "-A"])?
+        let _ = net_git(s, r, ["commit", "-qm", "c$i"], [serve_at("${1600000000 + i * 1000}")], [])?
+    }
+    let _ = s.git(r, ["checkout", "-q", "-b", "side", "main~2"])?
+    write("$r/s", b"s\n")?
+    let _ = s.git(r, ["add", "-A"])?
+    let _ = net_git(s, r, ["commit", "-qm", "s"], [serve_at("1600009000")], [])?
+    let _ = s.git(r, ["checkout", "-q", "main"])?
+    let _ = net_git(s, r, ["merge", "-q", "-m", "merge", "side"], [serve_at("1600010000")], [])?
+    for l in ["tag -am t t main~1", "tag -am tt tt t", "tag l main~2", "symbolic-ref refs/heads/sym refs/heads/main", "branch old main~3"] { let _ = s.git(r, cut(l))? }
+    r
+}
+
+// ---- packets
+/// Lines between `|`, each a packet; 0 and 1 are a flush and a delimiter. Nothing is nothing.
+pub fn serve_lines(t: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if t == "" { return out }
+    for l in t.split("|") { if l == "0" || l == "1" { out.push_bytes(bytes("000$l")) } else { out.push_bytes(net_packet(bytes("$l\n"))) } }
+    out
+}
+/// A part of an answer: a line, a mark such as 0000, the ids of a pack, a report, or what was said beside it.
+pub struct ServeItem { kind: str, data: Vec<u8>, ids: Vec<str> = [] }
+pub fn serve_split(d: [u8]) -> Vec<ServeItem> {
+    let out: Vec<ServeItem> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let e = std.num.min<u64>(i + 4, d.len())
+        let digits = e > i
+        for c in d[i..e] { if std.enc.hex_nibble(c).is_none() { digits = false } }
+        if !digits { out.push(ServeItem { kind: "raw", data: d[i..d.len()].to_vec() }); break }
+        let k = net_hex(d[i..e])
+        if k < 4 { out.push(ServeItem { kind: "000$k", data: [] }); i += 4 } else { out.push(ServeItem { kind: "line", data: d[e..std.num.max<u64>(e, std.num.min<u64>(i + k, d.len()))].to_vec() }); i += k }
+    }
+    out
+}
+priv fn serve_flat(v: Vec<ServeItem>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_bytes(bytes("${x.kind} ")); out.push_bytes(x.data); out.push('\n') }
+    out
+}
+pub fn serve_equal(a: Vec<ServeItem>, b: Vec<ServeItem>) -> bool { a.len() == b.len() && std.bytes.eq(serve_flat(a), serve_flat(b)) }
+
+/// The ids in a pack that may be thin.
+priv fn serve_objects(s: Suite, pack: [u8], repo: str) -> Vec<str> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = net_copy(s, repo, "ids")?
+    let r = s.theirs(d, ["index-pack", "--stdin", "--fix-thin"], [], pack)?
+    if r.code != 0 { remove(d)?; return ["bad pack ${bgit.text(r.err)}"] }
+    let id = cut(bgit.text(r.out).trim().replace("\t", " "))
+    let list = s.theirs(s.work, ["show-index"], [], read(bytes("${net_dir(d)}/objects/pack/pack-${id[id.len() - 1]}.idx"))?)?
+    let v: Vec<str> = []
+    for l in net_lines(bgit.text(list.out).trim()) { let w = cut(l); if (std.num.parse_u64(w[0]) ?? 0) + 20 < pack.len() { v.push(w[1].clone()) } }
+    v.sort()
+    remove(d)?
+    v
+}
+/// Whether a line begins with one of git's words for progress and one of `ends`.
+priv fn serve_progress(l: [u8], ends: [u8]) -> bool {
+    for w in ["Enumerating", "Counting", "Compressing", "Total", "Unpacking", "Resolving"] { if bgit.starts(l, 0, bytes(w)) && l.len() > w.len() && std.bytes.find_byte(ends, 0, ends.len(), l[w.len()]) < ends.len() { return true } }
+    false
+}
+/// Side band 2 without progress.
+priv fn serve_said(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for i in 0..b.len() { if b[i] == '\n' || b[i] == '\r' || i + 1 == b.len() { if !serve_progress(b[at..i + 1], b" :") { out.push_bytes(b[at..i + 1]) }; at = i + 1 } }
+    out
+}
+priv fn serve_pack(s: Suite, d: [u8], repo: str) -> ServeItem needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let ids = if repo != "" { serve_objects(s, d, repo)? } else { [] }
+    ServeItem { kind: "pack", data: bytes(words(ids)), ids }
+}
+/// The answer without what may differ: the server's name, progress, and how the pack is cut. The bytes of side band 2 come back joined.
+pub fn serve_norm(s: Suite, d: [u8], repo: str) -> Vec<ServeItem> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<ServeItem> = []
+    let one: Vec<u8> = []
+    let two: Vec<u8> = []
+    let v = serve_split(d)
+    v.push(ServeItem { kind: "end", data: [] })
+    for x in v {
+        let first: u8 = if x.kind == "line" && x.data.len() > 0 { x.data[0] } else { 0 }
+        if first == 1 { one.push_bytes(x.data[1..x.data.len()]); continue }
+        if first == 2 { two.push_bytes(x.data[1..x.data.len()]); continue }
+        if first == 3 { out.push(x.clone()); continue }
+        let said = serve_said(two)
+        if said.len() > 0 { out.push(ServeItem { kind: "said", data: said }) }
+        if bgit.starts(one, 0, b"PACK") { out.push(serve_pack(s, one, repo)?) } else if one.len() > 0 { out.push(ServeItem { kind: "report", data: serve_flat(serve_split(one)) }) }
+        one = []
+        two = []
+        if x.kind == "end" || x.kind == "line" && x.data.eq(b"object-info\n") { continue }
+        if x.kind == "raw" && bgit.starts(x.data, 0, b"PACK") { out.push(serve_pack(s, x.data, repo)?); continue }
+        out.push(ServeItem { kind: x.kind.clone(), data: serve_agent(x.data) })
+    }
+    out
+}
+/// `agent=` without the name behind it.
+priv fn serve_agent(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if bgit.starts(b, i, b"agent=") { out.push_bytes(b"agent="); i += 6; while i < b.len() && b[i] > ' ' { i += 1 } } else { out.push(b[i]); i += 1 }
+    }
+    out
+}
+/// Where two answers part.
+pub fn serve_gap(x: Vec<ServeItem>, y: Vec<ServeItem>) -> str {
+    for i in 0..std.num.max<u64>(x.len(), y.len()) {
+        if i >= x.len() { return "only bgit: ${y[i].kind} ${brief(y[i].data)}" }
+        if i >= y.len() { return "only git: ${x[i].kind} ${brief(x[i].data)}" }
+        let (a, b) = (x[i].clone(), y[i].clone())
+        if a.kind == b.kind && std.bytes.eq(a.data, b.data) { continue }
+        if a.kind == "pack" && b.kind == "pack" { return "pack: git also has ${words(a.ids.filter { z => !b.ids.contains(z) })}, bgit also has ${words(b.ids.filter { z => !a.ids.contains(z) })}" }
+        return "git ${a.kind} ${brief(a.data)}, bgit ${b.kind} ${brief(b.data)}"
+    }
+    ""
+}
+/// `y` with the pack of `x` if it only lacks trees and files, which the client has already: bgit looks at more of them than git.
+priv fn serve_fewer(s: Suite, x: Vec<ServeItem>, y: Vec<ServeItem>, repo: str) -> Vec<ServeItem> needs { std.sys.Process } fails { bgit.Fault } {
+    let a = x.filter { i => i.kind == "pack" }
+    let b = y.filter { i => i.kind == "pack" }
+    if a.len() != 1 || b.len() != 1 || b[0].ids.any({ i => !a[0].ids.contains(i) }) { return y.clone() }
+    for i in a[0].ids { if !b[0].ids.contains(i) && s.git(repo, ["cat-file", "-t", i.clone()])? == "commit" { return y.clone() } }
+    [if i.kind == "pack" { a[0].clone() } else { i.clone() } for i in y]
+}
+
+/// How a server is asked. `v` is the version of the protocol, when one is named.
+pub struct ServeHow { v: str = "", opts: Vec<str> = [], cfg: Vec<str> = [], secs: u64 = 30 }
+pub fn serve_words(svc: str, repo: str, how: ServeHow) -> Vec<str> {
+    let a: Vec<str> = []
+    for k in how.cfg { a.push("-c"); a.push(k.clone()) }
+    with(with(a, [svc.clone()]), with(how.opts, [repo.clone()]))
+}
+/// One of the services of bgit, or of git, with this input.
+pub fn serve_run(s: Suite, ours: bool, svc: str, repo: str, data: [u8], how: ServeHow) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
+    let more: Vec<str> = if how.v != "" { ["GIT_PROTOCOL=version=${how.v}"] } else { [""] }
+    if how.v == "" { more.clear() }
+    let a = serve_words(svc, repo, how)
+    if ours { net_ours(s, s.work, a, more, data, how.secs)? } else { s.theirs(s.work, a, more, data)? }
+}
+/// Messages without progress, and without how git and bgit differ in them.
+priv fn serve_errors(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let e = std.num.min<u64>(std.bytes.find_byte(b, at, b.len(), '\n') + 1, b.len())
+        let l = b[at..e]
+        at = e
+        if serve_progress(l, b" ") && !bgit.starts(l, 0, b"Unpacking") && !bgit.starts(l, 0, b"Resolving") { continue }
+        let k: u64 = 0
+        for i in 0..l.len() { if l[i] == '\r' { k = i + 1 } }
+        let rest = l[k..l.len()].to_vec()
+        for w in ["error", "fatal"] { let t = bytes("$w: git upload-pack: not our ref"); if bgit.starts(rest, 0, t) { let n = b"X: not our ref".to_vec(); n.push_bytes(rest[t.len()..rest.len()]); rest = n } }
+        out.push_bytes(rest)
+    }
+    swap(swap(swap(out, b"line length character: ", b"line length "), b"line length 0003", b"line length 3"), b"\n\n", b"\n")
+}
+
+// ---- upload-pack
+priv struct ServeCase { repo: str = "", name: str, data: Vec<u8>, how: ServeHow = ServeHow {} }
+
+priv fn serve_wire(mut s: Suite, r: str, c: ServeIds) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let v: Vec<ServeCase> = []
+    let tip = "uploadpack.allowTipSHA1InWant=1"
+    let many_ = "uploadpack.allowReachableSHA1InWant=1"
+    let any = "uploadpack.allowAnySHA1InWant=1"
+    let hid = ["uploadpack.hideRefs=refs/heads/old", "transfer.hideRefs=refs/tags"]
+    for (name, t) in [("adv", "0"), ("clone", "want {m} {C}|0|done"), ("two wants", "want {m} {C}|want {s}|0|done"), ("twice", "want {m} {C}|want {m}|0|done"), ("old side band", "want {m} side-band|0|done"), ("no side band", "want {m} ofs-delta|0|done"),
+        ("tag", "want {tt} {C}|0|done"), ("with tags", "want {m} {C} include-tag|0|done"), ("tags of old", "want {c} {C} include-tag|0|done"), ("not a tip", "want {a} {C}|0|done"), ("missing", "want {ONE} {C}|0|done"),
+        ("junk instead of have", "want {m} {C}|0|hello|done"), ("bad have", "want {m} {C}|0|have xx|done"), ("ends early", "want {m} {C}|0"), ("ends in wants", "want {m} {C}"), ("nothing", ""), ("delim", "1"), ("deepen twice", "want {m} {C}|deepen 1|deepen-not l|0|done")] {
+        v.push(ServeCase { name: name.clone(), data: serve_lines(c.fill(t)) })
+    }
+    for (name, i, cfg) in [("missing, any", "ONE", "$any"), ("not a tip, reachable", "a", "$many_"), ("tree, reachable", "tree", "$many_"), ("old tree, reachable", "oldtree", "$many_"), ("blob, any", "blob", "$any"), ("any off again", "a", "$many_ uploadpack.allowAnySHA1InWant=0"),
+        ("hidden", "tt", words(hid)), ("hidden, tip", "tt", "${words(hid)} $tip"), ("adv, tip", "", "${words(hid)} $tip"), ("adv, shown again", "", "transfer.hideRefs=refs/heads/ transfer.hideRefs=!refs/heads/main transfer.hideRefs=^refs/tags/t")] {
+        v.push(ServeCase { name: name.clone(), data: serve_lines(if i == "" { "0" } else { c.fill("want {$i} {C}|0|done") }), how: ServeHow { cfg: cut(cfg) } })
+    }
+    for a in ["want xx", "hello", "filter blob:none", "deepen 0", "deepen -1", "deepen x", "deepen", "deepen-since x", "deepen-not nope", "deepen-not main", "shallow xx", "shallow {tree}", "shallow {ONE}"] { v.push(ServeCase { name: "line $a", data: serve_lines(c.fill("want {m} {C}|$a|0|done")) }) }
+    for a in ["want xx", "hello", "have {m}"] { v.push(ServeCase { name: "first $a", data: serve_lines(c.fill("$a|0")) }) }
+    for (name, t) in [("cut", "0032want"), ("bad length", "zzzz"), ("length 3", "0003")] { v.push(ServeCase { name: name.clone(), data: bytes(t) }) }
+    for mode in ["", "multi_ack", "multi_ack_detailed", "multi_ack_detailed no-done"] {
+        let w = "want {m} $mode side-band-64k ofs-delta no-progress|0"
+        for (name, t) in [("a", "have {ONE}|0|have {c}|have {b}|0|have ${many("2", 40)}|have {c}|0|done"), ("b", "have {ONE}|done"), ("c", "have {b}|have {ONE}|have {s}|0|done"), ("d", "have {c}|have {c}|0|have {ONE}|0|done"), ("e", "have {t}|0|done")] {
+            v.push(ServeCase { name: "haves $name $mode", data: serve_lines(c.fill("$w|$t")) })
+        }
+        for (name, t) in [("", "have {ONE}|have {b}|have {a}|0"), ("none ", "have {ONE}|0"), ("all ", "have {b}|have {a}|0"), ("done ", "have {b}|have {a}|done")] {
+            v.push(ServeCase { name: "stateless $name$mode", data: serve_lines(c.fill("$w|$t")), how: ServeHow { opts: ["--stateless-rpc"] } })
+        }
+    }
+    let old: Vec<Vec<str>> = [[], ["{m}"], ["{a}", "{s}"], ["{b}"], ["{c}"]]
+    for x in ["deepen 1", "deepen 2", "deepen 3", "deepen 7", "deepen 2147483647", "deepen-since 1600003500", "deepen-since 5", "deepen-not l", "deepen-not side", "deepen-not t|deepen-since 1600000500", "deepen-since 1600004500|deepen-not old"] {
+        for k in 0..s.few(3, 5) {
+            let t = "want {m} {C}|"
+            for i in old[k] { t.push("shallow $i|") }
+            t.push("$x|0|${if k == 0 || k == 3 { "" } else { "have {m}|" }}done")
+            v.push(ServeCase { name: "$x from ${words(old[k])}", data: serve_lines(c.fill(t)) })
+        }
+    }
+    for by in [1u64, 2, 5] {
+        for o in old {
+            let t = "want {m} {C} deepen-relative|"
+            for i in o { t.push("shallow $i|") }
+            t.push("deepen $by|0|${if o.len() == 0 { "" } else { "have {m}|" }}done")
+            v.push(ServeCase { name: "deeper by $by from ${words(o)}", data: serve_lines(c.fill(t)) })
+        }
+    }
+    for k in 1u64..5 {
+        let (a, b) = ("", "")
+        for i in old[k] { a.push("shallow $i|"); b.push("have $i|") }
+        v.push(ServeCase { name: "shallow client ${words(old[k])}", data: serve_lines(c.fill("want {m} {C}|${a}0|${b}done")) })
+    }
+    serve_wire_two(mut v, c, words(hid))
+    for x in mut v { x.repo = r.clone() }
+    let t = s.work.clone()
+    let e = "$t/empty"
+    let sh = "$t/shallow"
+    let det = "$t/detached"
+    let _ = s.git(t, ["init", "-q", "--bare", "-b", "trunk", e.clone()])?
+    let _ = s.git(t, ["clone", "-q", "--bare", "--depth=2", "file://$r", sh.clone()])?
+    let _ = s.git(t, ["clone", "-q", r.clone(), det.clone()])?
+    let _ = s.git(det, ["checkout", "-q", "--detach", "main~1"])?
+    for (repo, name, ask, ver, opt) in [(e.clone(), "empty adv", "0", "", ""), (e.clone(), "empty ls", "command=ls-refs|1|symrefs|unborn|0", "2", ""), (e.clone(), "empty ls, no HEAD", "command=ls-refs|1|unborn|ref-prefix refs/|0", "2", ""), (det.clone(), "detached", "0", "", ""),
+        (sh.clone(), "shallow server", "0", "", ""), (sh.clone(), "shallow server, clone", "command=fetch|1|want {m}|no-progress|done|0", "2", ""), (sh.clone(), "shallow server, deeper", "command=fetch|1|want {m}|no-progress|deepen 9|done|0", "2", ""),
+        (sh.clone(), "shallow server, deeper", "want {m} {C}|deepen 9|0|done", "", ""), (r.clone(), "only refs", "", "", "--http-backend-info-refs"), (r.clone(), "only refs v2", "", "2", "--advertise-refs"), ("$t/nope", "no repository", "", "", ""),
+        (r.clone(), "strict", "", "", "--strict"), ("$r/.git", "strict on .git", "0", "", "--strict"), ("$r/.git/refs", "inside", "0", "", ""), ("$r/d1", "folder", "0", "", "")] {
+        v.push(ServeCase { repo: "$repo", name: name.clone(), data: serve_lines(c.fill(ask)), how: ServeHow { v: ver.clone(), opts: cut(opt) } })
+    }
+    for x in v {
+        let g = serve_run(s, false, "upload-pack", x.repo, x.data, x.how)?
+        let b = serve_run(s, true, "upload-pack", x.repo, x.data, x.how)?
+        let p = serve_norm(s, g.out, if has(x.repo) { x.repo } else { "" })?
+        let q = serve_norm(s, b.out, if has(x.repo) { x.repo } else { "" })?
+        // What is refused when some is sent already: git has begun the answer.
+        if x.name.contains("deepe") && x.name.contains("from") || x.name == "v2 relative" { q = serve_fewer(s, p, q, x.repo)? }
+        if g.code == 128 { p.retain { i => !(i.kind == "line" && i.data.eq(b"shallow-info\n")) } }
+        let ok = g.code == b.code && serve_equal(p, q)
+        s.check(x.name, ok, if ok { "" } else { "exit ${g.code} ${b.code} ${serve_gap(p, q)}\n  asked ${brief(x.data)}\n  git  ${brief(g.err)}\n  bgit ${brief(b.err)}" })
+        s.check("words ${x.name}", std.bytes.eq(serve_errors(g.err), serve_errors(b.err)), "\n  git  ${brief(g.err)}\n  bgit ${brief(b.err)}")
+    }
+    // Here bgit is stricter: version 2 of git gives any object to anyone.
+    let h = words(hid)
+    for ver in ["", "2"] {
+        for (w, cfg, good) in [("a", "", false), ("tree", "", false), ("tt", h.clone(), false), ("tt", "$h $tip", true), ("a", "$tip", false), ("a", "$many_", true), ("tt", "$h $many_", false), ("tt", "$any $h", true)] {
+            let p = serve_run(s, true, "upload-pack", r, serve_lines(c.fill(if ver == "2" { "command=fetch|1|want {$w}|done|0" } else { "want {$w} {C}|0|done" })), ServeHow { v: ver.clone(), cfg: cut(cfg) })?
+            s.check("allowed v$ver $w [$cfg]", (p.code == 0) == good && net_has(p.out, b"PACK") == good, net_tell(p))
+        }
+    }
+    // git serves these all the same.
+    for (name, x) in [("sha256", "want {m} object-format=sha256|0|done"), ("letters behind an id", "want {m}x|0|done")] {
+        let p = serve_run(s, true, "upload-pack", r, serve_lines(c.fill(x)), ServeHow {})?
+        s.check("refused, $name", p.code == 128 && !net_has(p.out, b"PACK"), net_tell(p))
+    }
+    let k = serve_open(s, ["upload-pack", "--timeout=1", r.clone()], 60)?
+    let early = k.wait_within(900_000_000) catch { _ => .None }
+    let late = k.wait_within(4_100_000_000) catch { _ => .None }
+    k.abort()
+    s.check("timeout", early.is_none() && serve_code(late) == 128, "exit ${serve_code(late)}")
+    if bgit.text(spawn("id", ["-u"], t, s.env, [])?.out).trim() == "0" {
+        let o = "$t/other"
+        let _ = s.git(t, ["clone", "-q", "--bare", r.clone(), o.clone()])?
+        let q = spawn("chown", ["-R", "1234", o.clone()], t, s.env, [])?
+        if q.code != 0 { fail bgit.fault("setup: ${net_tell(q)}") }
+        for cfg in ["", "safe.directory=$o", "safe.directory=*", "safe.directory=* safe.directory="] {
+            for svc in ["upload-pack", "receive-pack"] {
+                let how = ServeHow { cfg: cut(cfg) }
+                let g = serve_run(s, false, svc, o, b"0000", how)?
+                let b = serve_run(s, true, svc, o, b"0000", how)?
+                s.check("owner $svc [$cfg]", g.code == b.code && std.bytes.eq(g.err, b.err), "${net_tell(g)}\n  bgit ${net_tell(b)}")
+            }
+        }
+    }
+}
+/// bgit with an open input, for what happens while a client still waits. After `secs` it is stopped.
+pub fn serve_open(s: Suite, args: [str], secs: u64) -> std.sys.IoChild needs { std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command(s.bgit)
+    cmd.args = args.to_vec()
+    cmd.cwd = s.work.clone()
+    cmd.env = .Some(s.dated())
+    cmd.timeout_ns = secs * 1_000_000_000
+    let o = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run ${s.bgit}: ${e.kind}") }
+}
+/// The exit code, or 999 when it did not end.
+pub fn serve_code(e: Option<std.sys.Exit>) -> i32 { match e { .Some(.Code(x)) => x.to_i32(), .Some(.Signal(x)) => 128 + x.to_i32(), _ => 999 } }
+
+/// The cases of version 2 of the protocol, and of versions that are only named.
+priv fn serve_wire_two(mut v: Vec<ServeCase>, c: ServeIds, hid: str) {
+    for (name, t, ver, opt) in [("v1 adv", "0", "1", ""), ("v2 adv", "0", "2", ""), ("v9", "0", "9", ""), ("v2 no command", "agent=x|0", "2", ""), ("v2 bad capability", "command=ls-refs|foo|0", "2", ""), ("v2 two commands", "command=ls-refs|command=fetch|0", "2", ""),
+        ("v2 sha256", "command=ls-refs|object-format=sha256|0", "2", ""), ("v2 no delim", "command=ls-refs|0", "2", ""), ("v2 cut", "command=ls-refs|1|peel", "2", ""), ("v2 nothing", "", "2", ""),
+        ("v2 twice", "command=ls-refs|1|ref-prefix HEAD|0|command=ls-refs|1|ref-prefix HEAD|0|0", "2", ""), ("v2 stateless", "command=ls-refs|1|ref-prefix HEAD|0|command=ls-refs|1|ref-prefix HEAD|0", "2", "--stateless-rpc")] {
+        v.push(ServeCase { name: name.clone(), data: serve_lines(t), how: ServeHow { v: ver.clone(), opts: cut(opt) } })
+    }
+    v.push(ServeCase { name: "v2 bad length", data: b"zzzz".to_vec(), how: ServeHow { v: "2" } })
+    let named = "uploadpack.allowRefInWant=1"
+    for (name, cmd, t, cfg) in [("ls", "ls-refs", "", ""), ("ls all", "ls-refs", "peel|symrefs|unborn", ""), ("ls some", "ls-refs", "peel|symrefs|ref-prefix HEAD|ref-prefix refs/tags/t", ""), ("ls bad", "ls-refs", "foo", ""),
+        ("bad command", "foo", "", ""), ("ls hidden", "ls-refs", "peel", hid.clone()), ("clone", "fetch", "{w}|done", ""), ("nothing", "fetch", "", ""), ("only done", "fetch", "done", ""), ("no want", "fetch", "have {m}|no-progress", ""),
+        ("no have", "fetch", "{w}", ""), ("have", "fetch", "{w}|have {b}", ""), ("have none", "fetch", "{w}|have {ONE}", ""), ("have some", "fetch", "{w}|have {ONE}|have {b}|have {a}|have {s}", ""),
+        ("have other", "fetch", "{w}|want {s}|have {a}", ""), ("have done", "fetch", "{w}|have {a}|done", ""), ("thin", "fetch", "{w}|thin-pack|ofs-delta|have {c}|done", ""), ("wait", "fetch", "{w}|have {a}|wait-for-done", ""),
+        ("missing", "fetch", "want {ONE}|no-progress|done", ""), ("bad want", "fetch", "want x|no-progress|done", ""), ("bad line", "fetch", "foo|no-progress|done", ""), ("bad have", "fetch", "{w}|have x", ""),
+        ("deepen", "fetch", "{w}|deepen 1|done", ""), ("deepen, haves", "fetch", "{w}|shallow {b}|deepen 9|have {b}", ""), ("shallow", "fetch", "{w}|shallow {b}|have {b}|done", ""),
+        ("no change", "fetch", "{w}|shallow {m}|deepen 1|have {m}|done", ""), ("deepen 0", "fetch", "{w}|deepen 0|done", ""), ("relative", "fetch", "{w}|shallow {m}|deepen-relative|deepen 1|done", ""),
+        ("since", "fetch", "{w}|deepen-since 1600003500|done", ""), ("not", "fetch", "{w}|deepen-not l|done", ""), ("tags", "fetch", "{w}|include-tag|done", ""), ("filter", "fetch", "{w}|filter blob:none|done", ""),
+        ("by name", "fetch", "want-ref refs/heads/main|no-progress|done", ""), ("by name, on", "fetch", "want-ref refs/heads/main|no-progress|want-ref refs/heads/side|done", named.clone()),
+        ("by name, missing", "fetch", "want-ref refs/heads/nope|no-progress|done", named.clone()), ("reachable", "fetch", "want {a}|no-progress|done", "uploadpack.allowReachableSHA1InWant=1"), ("any", "fetch", "want {blob}|no-progress|done", "uploadpack.allowAnySHA1InWant=1")] {
+        let a = c.fill(t.replace("{w}", "want {m}|no-progress"))
+        v.push(ServeCase { name: "v2 $name", data: serve_lines("command=$cmd|agent=x|object-format=sha1|1|${if a == "" { "" } else { "$a|" }}0"), how: ServeHow { v: "2", cfg: cut(cfg) } })
+    }
+}
+
+// ---- receive-pack
+/// A push. `orders` go out with `caps` behind the first, then a flush, `after` and a pack, which is empty unless `raw` is given. `pre` is an sh script that prepares the
+/// repository $D with the git directory $G. Without `send` only `raw` goes out.
+priv struct ServePush { name: str, orders: Vec<str> = [], caps: str = "", raw: Option<Vec<u8>> = .None, cfg: Vec<str> = [], bare: bool = true, pre: str = "", after: Vec<str> = [], send: bool = true }
+
+pub fn serve_packed(s: Suite, r: str, revs: [str], opts: [str]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Fault } {
+    let p = s.theirs(r, with(["pack-objects", "--stdout", "-q"], opts), [], bytes("${std.text.join(revs.to_vec(), "\n")}\n"))?
+    if p.code != 0 { fail bgit.fault("setup: ${net_tell(p)}") }
+    p.out.clone()
+}
+priv fn serve_object(s: Suite, w: str, kind: str, data: [u8]) -> str needs { std.sys.Process } fails { bgit.Fault } { s.git_with(w, ["hash-object", "-t", kind.clone(), "-w", "--stdin", "--literally"], data)? }
+priv fn serve_entry(mode: str, name: str, id: str) -> Vec<u8> fails { bgit.Fault } {
+    let v = bytes("$mode $name\0")
+    v.push_bytes(std.enc.hex_decode_vec(id) ?? fail bgit.fault("no id $id"))
+    v
+}
+/// The words of sh that make a hook.
+priv fn serve_hook(name: str, body: str) -> str { "cat > \"$$G/hooks/$name\" <<'EOF'\n#!/bin/sh\n$body\nEOF\nchmod +x \"$$G/hooks/$name\"\n" }
+const SERVE_SHOW: str = "env | grep -E '^GIT_(DIR|QUAR|OBJ|ALT|PUSH|PREFIX)' | sed 's/incoming-[^ ]*/X/;s/bgit-[^ ]*/X/;s,/[^ ]*x/[a-z]*[0-9]*,R,;s,/\\./,/,g' | sort; pwd | sed 's,.*x/[a-z]*[0-9]*,R,'; "
+
+/// The packs that pushes bring: nothing, two commits, those with all behind them.
+priv struct ServePacks { empty: Vec<u8>, some: Vec<u8>, all: Vec<u8> }
+
+priv fn serve_push(mut s: Suite, r: str, mut c: ServeIds) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // Objects that break rules, in a repository of their own.
+    let w = "${s.work}/bad"
+    let _ = s.git(s.work, ["clone", "-q", r.clone(), w.clone()])?
+    let m = c.id("m")
+    let who = "a <a@x> 1 +0000"
+    let x = serve_object(s, w, "blob", b"x")?
+    let gm = serve_object(s, w, "blob", b"[submodule \"a\"]\n\tpath = a\n\turl = -evil\n")?
+    let bad: Vec<(str, str)> = []
+    for (name, e, author) in [("dot git", serve_entry("100644", ".git", x)?, who.clone()), ("author", [], "a <a@x 1 +0000"), ("modules", serve_entry("100644", ".gitmodules", gm)?, who.clone()), ("zero", serve_entry("0100644", "q", x)?, who.clone()), ("new", serve_entry("100644", "new", x)?, "$who")] {
+        let t = if e.len() > 0 { serve_object(s, w, "tree", e)? } else { c.id("tree") }
+        bad.push((name.clone(), serve_object(s, w, "commit", serve_commit(t, author, m))?))
+    }
+    let new = (bad.pop() ?? fail bgit.fault("no commit")).1.clone()
+    bad.push(("tag name", serve_object(s, w, "tag", bytes("object $m\ntype commit\ntag b ad\ntagger a <a@x> 1 +0000\n\nx\n"))?))
+    let newer = serve_object(s, w, "commit", bytes("tree ${c.id("tree")}\nparent $new\nauthor $who\ncommitter $who\n\nnewer\n"))?
+    let revs = ["--revs"]
+    let packs = ServePacks { empty: serve_packed(s, w, ["HEAD", "^HEAD"], revs)?, some: serve_packed(s, w, [newer.clone(), "^$m"], ["--revs", "--thin"])?, all: serve_packed(s, w, [newer.clone()], revs)? }
+    let last = m.clone()
+    for i in 0u64..130 { last = s.git(w, ["commit-tree", "-p", last.clone(), "-m", "big $i", c.id("tree")])? }
+    let big = serve_packed(s, w, [last.clone(), "^$m"], revs)?
+    for (k, v) in [("new", new.clone()), ("newer", newer.clone()), ("last", last)] { c.v.push((k.clone(), v.clone())) }
+    let news = serve_packed(s, w, [new.clone(), "^$m"], revs)?
+    let v = serve_push_orders(packs, big, serve_packed(s, w, [newer], [])?, serve_packed(s, w, [new], [])?)
+    serve_push_rules(mut v)
+    serve_push_follow(mut v, news)
+    serve_push_hooks(mut v, packs)
+    serve_push_odd(mut v, c, packs)
+    let zero = ""
+    for lim in ["100", "1"] {
+        for (k, i) in bad {
+            if k == "zero" { zero = i.clone() }
+            v.push(ServePush { name: "fsck $k $lim", orders: ["{Z} $i ${if k == "tag name" { "refs/tags/x" } else { "refs/heads/n" }}"], raw: .Some(serve_packed(s, w, [i.clone(), "^$m"], revs)?), cfg: ["receive.fsckObjects=true", "receive.unpackLimit=$lim"] })
+        }
+    }
+    v.push(ServePush { name: "fsck, good", orders: ["{m} {newer} refs/heads/main"], raw: .Some(packs.some.clone()), cfg: ["transfer.fsckObjects=true"] })
+    let z = serve_packed(s, w, [zero.clone(), "^$m"], revs)?
+    v.push(ServePush { name: "fsck off", orders: ["{Z} $zero refs/heads/n"], raw: .Some(z.clone()), cfg: ["transfer.fsckObjects=true", "receive.fsckObjects=false"] })
+    for k in ["warn", "ignore", "error"] { v.push(ServePush { name: "fsck, $k", orders: ["{Z} $zero refs/heads/n"], raw: .Some(z.clone()), cfg: ["receive.fsckObjects=true", "receive.fsck.zeroPaddedFilemode=$k"] }) }
+    for x in v { serve_push_case(mut s, r, c, x, packs.empty)? }
+    // Stricter than git: atomic means all.
+    for (name, o, cfg) in [("missing object", "{Z} {ONE} refs/heads/o", ""), ("hidden", "{Z} {m} refs/x/a", "receive.hideRefs=refs/x")] {
+        let d = serve_bare(s, r, "p")?
+        let a = plain_files(d)?
+        let q = serve_run(s, true, "receive-pack", d, serve_orders(c, ["{Z} {m} refs/heads/n", o.clone()], "$SERVE_RC atomic", [], packs.empty), ServeHow { cfg: cut(cfg) })?
+        s.check("atomic, $name", tree_diff(a, plain_files(d)?).is_none() && net_has(q.out, b"ng refs/heads/n atomic push failure"), net_tell(q))
+    }
+    // Objects end up where git would put them.
+    for (lim, loose) in [("100", true), ("2", false)] {
+        let d = serve_bare(s, r, "p")?
+        let q = serve_run(s, true, "receive-pack", d, serve_orders(c, ["{m} {newer} refs/heads/main"], SERVE_RC, [], packs.some), ServeHow { cfg: ["receive.unpackLimit=$lim"] })?
+        s.check("limit $lim", net_has(q.out, b"unpack ok") && (plain_files(d)?.filter({ f => std.bytes.ends_with(f.path, b".pack") }).len() == 1) == loose, net_tell(q))
+    }
+}
+pub fn serve_bare(s: Suite, r: str, p: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = net_fresh(s, p)
+    let _ = s.git(s.work, ["clone", "-q", "--bare", "--no-local", r.clone(), d.clone()])?
+    d
+}
+/// A packet with these words filled in, without a line end.
+pub fn ServeIds.line(c: ServeIds, t: str) -> Vec<u8> { net_packet(bytes(c.fill(t))) }
+/// The bytes of a push.
+priv fn serve_orders(c: ServeIds, orders: Vec<str>, caps: str, after: Vec<str>, pack: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let first = true
+    for o in orders {
+        let t = c.fill(o)
+        if first && !t.starts_with("shallow ") { t.push("\0$caps"); first = false }
+        out.push_bytes(net_packet(bytes(t)))
+    }
+    out.push_bytes(b"0000")
+    for a in after { out.push_bytes(if a == "0" { b"0000".to_vec() } else { net_packet(bytes(a)) }) }
+    out.push_bytes(pack)
+    out
+}
+
+priv fn serve_push_orders(p: ServePacks, big: Vec<u8>, only_newer: Vec<u8>, only_new: Vec<u8>) -> Vec<ServePush> {
+    let n1 = "{Z} {m} refs/heads/n"
+    let up = "{m} {newer} refs/heads/main"
+    let some: Option<Vec<u8>> = .Some(p.some.clone())
+    let all: Option<Vec<u8>> = .Some(p.all.clone())
+    let v: Vec<ServePush> = [ServePush { name: "create", orders: ["$n1"] }, ServePush { name: "create v2", orders: ["$n1"], caps: "report-status-v2 side-band-64k" }, ServePush { name: "no side band", orders: ["$n1"], caps: "report-status" },
+        ServePush { name: "no report", orders: ["$n1"], caps: "x" }, ServePush { name: "no report, side band", orders: ["$n1"], caps: "side-band-64k" }, ServePush { name: "forward", orders: ["$up"], raw: some.clone() }, ServePush { name: "whole pack", orders: ["$up"], raw: all.clone() },
+        ServePush { name: "large", orders: ["{m} {last} refs/heads/main"], raw: .Some(big.clone()) }, ServePush { name: "keep", orders: ["$up"], raw: some.clone(), cfg: ["receive.unpackLimit=1"] }, ServePush { name: "keep all", orders: ["$up"], raw: all, cfg: ["transfer.unpackLimit=1"] },
+        ServePush { name: "missing parts", orders: ["{Z} {newer} refs/heads/n"], raw: .Some(only_newer.clone()) }, ServePush { name: "commit without tree", orders: ["{Z} {new} refs/heads/n"], raw: .Some(only_new.clone()) },
+        ServePush { name: "two, one missing", orders: ["$n1", "{Z} {ONE} refs/heads/o"] }, ServePush { name: "twice", orders: ["$n1", "{Z} {a} refs/heads/n"] }]
+    for (name, o) in [("wrong old", "{a} {b} refs/heads/main"), ("rewind", "{m} {b} refs/heads/main"), ("exists", "{Z} {b} refs/heads/main"), ("same", "{m} {m} refs/heads/main"), ("update missing", "{m} {a} refs/heads/nope"), ("missing object", "{Z} {ONE} refs/heads/n"),
+        ("tree to a branch", "{Z} {tree} refs/heads/n"), ("tree to a tag", "{Z} {tree} refs/tags/tree")] { v.push(ServePush { name: name.clone(), orders: [o.clone()] }) }
+    for (name, o) in [("delete", "{oldt} {Z} refs/heads/old"), ("delete symref", "{m} {Z} refs/heads/sym"), ("delete tag", "{t} {Z} refs/tags/t"), ("delete current", "{m} {Z} refs/heads/main"), ("delete, wrong old", "{a} {Z} refs/heads/old"), ("delete missing", "{m} {Z} refs/heads/zip"),
+        ("delete nothing", "{Z} {Z} refs/heads/zip"), ("delete from nothing", "{Z} {Z} refs/heads/old"), ("delete from unknown", "{ONE} {Z} refs/heads/old")] { v.push(ServePush { name: name.clone(), orders: [o.clone()], raw: .Some([]) }) }
+    for name in ["refs/heads/../x", "HEAD", "refs/heads/a..b", "refs/heads/.a", "foo", "refs/x", "refs/heads/", "../../x", "refs/heads/a b", "refs/heads/x.lock", "refs/heads/main/x", "refs/heads", "refs/tags/HEAD", "refs/heads/HEAD", "refs/heads/a\tb", "refs/heads/é",
+        "/etc/passwd", "refs/../HEAD", "refs/heads//x", "refs/heads/a\x01", "refs/heads/@{u}"] { v.push(ServePush { name: "name $name", orders: ["{Z} {m} $name"] }) }
+    v
+}
+
+/// atomic, and the settings that deny something.
+priv fn serve_push_rules(mut v: Vec<ServePush>) {
+    let n1 = "{Z} {m} refs/heads/n"
+    let mv = "{m} {b} refs/heads/main"
+    let wrong = "{a} {b} refs/heads/main"
+    let at = "$SERVE_RC atomic"
+    let calm = "receive.denyNonFastForwards=true"
+    let stay = "receive.denyDeletes=true"
+    for (name, o, caps, cfg) in [("atomic", ["$n1", "{m} {Z} refs/heads/sym"], "$at", ""), ("atomic, wrong old", ["$n1", "$wrong"], "$at", ""), ("atomic, denied", ["$n1", "$mv"], "$at", "$calm"), ("atomic, conflict", ["{Z} {m} refs/heads/z", "{Z} {m} refs/heads/z/y"], "$at", ""),
+        ("conflict", ["{Z} {m} refs/heads/z", "{Z} {m} refs/heads/z/y"], "", ""), ("atomic is off", ["$n1", "$wrong"], "$at", "receive.advertiseAtomic=false")] { v.push(ServePush { name: name.clone(), orders: o.to_vec(), caps: caps.clone(), cfg: cut(cfg) }) }
+    for (name, o, cfg) in [("no rewinds", "$mv", "$calm"), ("no rewinds, forward", "{oldt} {m} refs/heads/old", "$calm"), ("no rewinds, tag", "{t} {b} refs/tags/t", "$calm")] { v.push(ServePush { name: name.clone(), orders: [o.clone()], cfg: [cfg.clone()] }) }
+    for (name, o) in [("no deletes", "{oldt} {Z} refs/heads/old"), ("no deletes, tag", "{t} {Z} refs/tags/t")] { v.push(ServePush { name: name.clone(), orders: [o.clone()], raw: .Some([]), cfg: [stay.clone()] }) }
+    for k in ["ignore", "warn", "refuse", "true", "false"] { for bare in [true, false] { v.push(ServePush { name: "delete current, $k $bare", orders: ["{m} {Z} refs/heads/main"], raw: .Some([]), bare, cfg: ["receive.denyDeleteCurrent=$k"] }) } }
+    for k in ["", "true", "refuse", "false", "ignore", "warn", "updateInstead"] { v.push(ServePush { name: "current, $k", orders: ["$mv"], bare: false, cfg: cut(if k == "" { "" } else { "receive.denyCurrentBranch=$k" }) }) }
+    v.push(ServePush { name: "symref to current", orders: ["{m} {a} refs/heads/sym"], bare: false, pre: "git symbolic-ref refs/heads/sym refs/heads/main" })
+}
+
+/// Pushes to the branch that is checked out, here or in another worktree.
+priv fn serve_push_follow(mut v: Vec<ServePush>, news: Vec<u8>) {
+    let up = "receive.denyCurrentBranch=updateInstead"
+    for (name, pre) in [("clean", ""), ("dirty", "printf dirt > f"), ("staged", "printf dirt > f; git add f"), ("new file staged", "printf dirt > z; git add z"), ("untracked", "printf dirt > u"), ("in the way", "printf dirt > new"), ("touched", "touch -d @5 f"),
+        ("hook", serve_hook("push-to-checkout", "echo $$# $$1; git read-tree -u -m HEAD $$1")), ("hook, no", serve_hook("push-to-checkout", "exit 1"))] {
+        v.push(ServePush { name: "follow, $name", orders: ["{m} {new} refs/heads/main"], raw: .Some(news.clone()), bare: false, cfg: ["$up"], pre: pre.clone() })
+    }
+    let head = "git symbolic-ref HEAD refs/heads/new"
+    let un = "$head; git rm -rfq --cached .; rm -rf ./*"
+    let more: Vec<ServePush> = [ServePush { name: "follow, unborn", orders: ["{Z} {m} refs/heads/new"], bare: false, cfg: ["$up"], pre: un.clone() }, ServePush { name: "follow, not empty", orders: ["{Z} {m} refs/heads/new"], bare: false, cfg: ["$up"], pre: head.clone() },
+        ServePush { name: "unborn", orders: ["{Z} {m} refs/heads/new"], bare: false, pre: un.clone() }, ServePush { name: "follow, wrong old", orders: ["{a} {b} refs/heads/main"], bare: false, cfg: ["$up"] }]
+    for x in more { v.push(x.clone()) }
+    for (k, o, cfg, bare) in [("current", "{m} {b} refs/heads/wt", "", false), ("bare", "{m} {b} refs/heads/wt", "", true), ("delete", "{m} {Z} refs/heads/wt", "", false), ("follow", "{m} {b} refs/heads/wt", "$up", false), ("follow, bare", "{m} {b} refs/heads/wt", "$up", true)] {
+        v.push(ServePush { name: "worktree, $k", orders: [o.clone()], raw: if k == "delete" { .Some([]) } else { .None }, bare, pre: "git branch wt; git worktree add -q \"$$D-wt\" wt", cfg: cut(cfg) })
+    }
+}
+
+priv fn serve_push_hooks(mut v: Vec<ServePush>, p: ServePacks) {
+    let n1 = "{Z} {m} refs/heads/n"
+    let o2 = "{Z} {m} refs/heads/o"
+    let up = "{m} {newer} refs/heads/main"
+    let at = "$SERVE_RC atomic"
+    let show = SERVE_SHOW
+    let some: Option<Vec<u8>> = .Some(p.some.clone())
+    let all: Option<Vec<u8>> = .Some(p.all.clone())
+    let tell = "echo \"$$@\"; cat"
+    let one = "echo $$1; [ $$1 = refs/heads/o ]"
+    let options = "receive.advertisePushOptions=true"
+    let three: Vec<str> = ["$n1", "{a} {b} refs/heads/main", "{oldt} {Z} refs/heads/old"]
+    let two: Vec<str> = ["$n1", "$o2"]
+    let more: Vec<ServePush> = [ServePush { name: "pre-receive", orders: three.clone(), pre: serve_hook("pre-receive", "${show}cat") },
+        ServePush { name: "pre-receive sees objects", orders: ["$up"], raw: some, pre: serve_hook("pre-receive", "git cat-file -t {newer}; git log --oneline -3 {newer}") }, ServePush { name: "pre-receive, no", orders: three.clone(), pre: serve_hook("pre-receive", "echo nope; echo err >&2; exit 1") },
+        ServePush { name: "pre-receive, no, new", orders: ["$up"], raw: all, pre: serve_hook("pre-receive", "exit 1") }, ServePush { name: "pre-receive dies", orders: ["$n1"], pre: serve_hook("pre-receive", "kill -9 $$$$") },
+        ServePush { name: "pre-receive reads nothing", orders: ["$n1"], pre: serve_hook("pre-receive", "exec 0<&-; exit 0") }, ServePush { name: "update", orders: three.clone(), pre: serve_hook("update", "${show}echo \"$$@\"") },
+        ServePush { name: "update, no", orders: two.clone(), pre: serve_hook("update", one) }, ServePush { name: "update, no, atomic", orders: two.clone(), caps: "$at", pre: serve_hook("update", one) },
+        ServePush { name: "post", orders: three.clone(), pre: "${serve_hook("post-receive", "${show}cat; exit 3")}${serve_hook("post-update", "${show}echo \"$$@\"; exit 4")}" },
+        ServePush { name: "post, nothing done", orders: [three[1].clone()], pre: "${serve_hook("post-receive", "echo a")}${serve_hook("post-update", "echo b")}" },
+        ServePush { name: "post, no side band", orders: three.clone(), caps: "report-status", pre: "${serve_hook("post-receive", "echo a; cat")}${serve_hook("post-update", "echo b")}" },
+        ServePush { name: "transaction", orders: two.clone(), pre: serve_hook("reference-transaction", tell) }, ServePush { name: "transaction, atomic", orders: two.clone(), caps: "$at", pre: serve_hook("reference-transaction", tell) },
+        ServePush { name: "transaction, no", orders: two.clone(), pre: serve_hook("reference-transaction", "echo \"$$@\"; exit 1") }, ServePush { name: "hook that can't run", orders: ["$n1"], pre: "printf x > \"$$G/hooks/update\"" },
+        ServePush { name: "hooksPath", orders: ["$n1"], pre: "mkdir h; printf '#!/bin/sh\\necho here' > h/update; chmod +x h/update", cfg: ["core.hooksPath=h"] },
+        ServePush { name: "options", orders: ["$n1"], caps: "$SERVE_RC push-options", cfg: ["$options"], after: ["one", "two words\n", "", "0"], pre: serve_hook("pre-receive", show) },
+        ServePush { name: "no options", orders: ["$n1"], cfg: ["$options"], pre: serve_hook("post-receive", show) }, ServePush { name: "options, off", orders: ["$n1"], caps: "$SERVE_RC push-options", after: ["one", "0"] },
+        ServePush { name: "hidden", orders: ["{Z} {m} refs/x/a", "{oldt} {Z} refs/heads/old", "$n1"], cfg: ["receive.hideRefs=refs/x", "transfer.hideRefs=refs/heads/old"], pre: serve_hook("pre-receive", "cat") },
+        ServePush { name: "alias", orders: ["{m} {a} refs/heads/main", "{m} {a} refs/heads/sym"] }, ServePush { name: "alias, two values", orders: ["{m} {a} refs/heads/main", "{m} {b} refs/heads/sym"] },
+        ServePush { name: "reflog", orders: ["{m} {b} refs/heads/main"], cfg: ["core.logAllRefUpdates=true"] }, ServePush { name: "server info", orders: ["$n1"], cfg: ["receive.updateServerInfo=true"] }]
+    for x in more { v.push(x.clone()) }
+}
+
+/// Damaged input and lines that are no orders.
+priv fn serve_push_odd(mut v: Vec<ServePush>, c: ServeIds, p: ServePacks) {
+    let n1 = "{Z} {m} refs/heads/n"
+    let up = "{m} {newer} refs/heads/main"
+    let nine = b"PACK\0\0\0\x09\0\0\0\0".to_vec()
+    nine.push_bytes(bytes(many("x", 20)))
+    let more: Vec<ServePush> = [ServePush { name: "no pack", orders: ["$n1"], raw: .Some([]) }, ServePush { name: "garbage", orders: ["$n1"], raw: .Some(b"garbagegarbagegarbage".to_vec()) }, ServePush { name: "version 9", orders: ["$n1"], raw: .Some(nine) },
+        ServePush { name: "too large", orders: ["$up"], raw: .Some(p.all.clone()), cfg: ["receive.maxInputSize=300"] }, ServePush { name: "not too large", orders: ["$up"], raw: .Some(p.some.clone()), cfg: ["receive.maxInputSize=3000"] }]
+    for x in more { v.push(x.clone()) }
+    for o in ["hello", "{Z} zz refs/heads/n", "{Z} {m}", "{Z}  {m} refs/heads/n", ""] { v.push(ServePush { name: "order [$o]", orders: [o.clone()] }) }
+    let last: Vec<ServePush> = [ServePush { name: "nothing" }, ServePush { name: "no flush", send: false, raw: .Some(net_packet(bytes(c.fill("$n1\0$SERVE_RC")))) }, ServePush { name: "bad shallow", orders: ["shallow xx", "$n1"] },
+        ServePush { name: "sha256", orders: ["$n1"], caps: "report-status object-format=sha256" }, ServePush { name: "useless shallow", orders: ["shallow {m}", "$n1"] }]
+    for x in last { v.push(x.clone()) }
+}
+
+/// What a push left behind, and what it said.
+priv struct ServeDone { facts: Vec<NetFact>, said: Vec<ServeItem>, changed: str, run: Ran }
+
+priv fn serve_push_one(s: Suite, r: str, c: ServeIds, x: ServePush, ours: bool, empty: [u8]) -> ServeDone needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = net_fresh(s, "p")
+    let _ = s.git(s.work, with(with(["clone", "-q"], cut(if x.bare { "--bare" } else { "" })), ["--no-local", r.clone(), d.clone()]))?
+    if !x.bare { for l in ["fetch -q origin refs/heads/*:refs/heads/* --update-head-ok", "tag x0"] { let _ = s.git(d, cut(l))? } }
+    if x.name.starts_with("alias") { let _ = s.git(d, ["symbolic-ref", "refs/heads/sym", "refs/heads/main"])? }
+    let g = net_dir(d)
+    if x.pre != "" {
+        let q = spawn("sh", ["-ec", c.fill(x.pre)], d, with(with(s.dated(), s.git_env), ["D=$d", "G=$g"]), [])?
+        if q.code != 0 { fail bgit.fault("setup: ${x.name}: ${net_tell(q)}") }
+    }
+    let before = plain_files(g)?
+    let raw: Vec<u8> = match x.raw { .Some(b) => b.clone(), .None => empty.to_vec() }
+    let q = serve_run(s, ours, "receive-pack", d, if x.send { serve_orders(c, x.orders, if x.caps == "" { SERVE_RC } else { x.caps }, x.after, raw) } else { raw }, ServeHow { cfg: x.cfg.clone() })?
+    let after = plain_files(g)?
+    // The answer behind the list of refs.
+    let k = std.bytes.find(q.out, 0, q.out.len(), b"0000")
+    let said = serve_norm(s, if k < q.out.len() { q.out[k + 4..q.out.len()] } else { q.out.view_of() }, "")?
+    let fs = s.theirs(d, ["fsck", "--no-dangling"], [], [])?
+    let fsck = bytes("${fs.code}\n")
+    fsck.push_bytes(fs.out)
+    let err: Vec<u8> = []
+    for l in parts(swap(q.err, bytes(d), b"R"), '\n') { if !bgit.starts(l, 0, b"fatal: bad object ") && !bgit.starts(l, 0, b"git: ") { err.push_bytes(l); err.push('\n') } }
+    let info: Vec<u8> = []
+    let logs: Vec<u8> = []
+    let litter = ""
+    let packs: u64 = 0
+    for f in after {
+        let n = bgit.text(f.path)
+        if n == "info/refs" || n == "shallow" { info.push_bytes(bytes("$n\n")); info.push_bytes(f.data) }
+        if n.starts_with("logs/refs/heads/") { logs.push_bytes(bytes("$n\n")); logs.push_bytes(net_times(f.data)) }
+        if n.contains("tmp_") || n.ends_with(".lock") || n.ends_with(".keep") { litter.push("$n ") }
+        if n.ends_with(".pack") { packs += 1 }
+    }
+    let status: Vec<u8> = []
+    let files: Vec<u8> = []
+    if g != d {
+        status = s.theirs(d, ["status", "--short"], [], [])?.out.clone()
+        for n in names_in(bytes(d))? { let p = bgit.join(bytes(d), n); if bgit.lstat(p) is .Some(m) && m.mode & bgit.FMT == bgit.REG { files.push_bytes(n); files.push('\n'); files.push_bytes(read(p)?) } }
+    }
+    let tree_ = "$d-wt"
+    let other: Vec<u8> = []
+    if has(tree_) {
+        for a in ["status --short", "ls-files -s"] { other.push_bytes(s.theirs(tree_, cut(a), [], [])?.out) }
+        for n in names_in(bytes(tree_))? { other.push_bytes(n); other.push('\n') }
+    }
+    let facts = [net_fact("code", bytes("${q.code}")), net_fact("refs", s.theirs(d, ["for-each-ref", "--format=%(refname) %(objectname) %(symref)"], [], [])?.out.clone()), net_fact("fsck", move fsck), net_fact("err", move err), net_fact("info", move info),
+        net_fact("logs", move logs), net_fact("objects", s.theirs(d, ["rev-list", "--objects", "--all"], [], [])?.out.clone()), net_fact("status", move status), net_fact("tree", move files), net_fact("wt", move other), net_fact("litter", bytes(litter)), net_fact("packs", bytes("$packs"))]
+    // A push that changes no ref leaves everything as it was, unless a hook of its turn or a lock said no.
+    let quiet: fn(Vec<Item>) -> Vec<Item> = { v => v.filter { f => !net_has(f.path, b"hooks") } }
+    let changed = tree_diff(quiet(before), quiet(after)) ?? ""
+    remove(d)?
+    remove(tree_)?
+    ServeDone { facts: facts.to_vec(), said, changed, run: q }
+}
+
+priv fn serve_push_case(mut s: Suite, r: str, c: ServeIds, x: ServePush, empty: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = serve_push_one(s, r, c, x, false, empty)?
+    let b = serve_push_one(s, r, c, x, true, empty)?
+    let n = x.name.clone()
+    let skip: Vec<str> = []
+    if n == "too large" || n == "garbage" || n.starts_with("fsck modules") || n.starts_with("missing") || n.starts_with("commit without") {
+        // The words for what is wrong inside a pack.
+        for i in mut g.said { if i.kind == "said" { i.data = serve_fsck_words(i.data) } }
+        for i in mut b.said { if i.kind == "said" { i.data = serve_fsck_words(i.data) } }
+    }
+    // No control characters for the terminal.
+    if n.starts_with("name") { for i in mut g.said { if i.kind == "said" { i.data = [if z == '\t' { ' ' } else if z <= 8 || z >= 14 && z < 32 { '?' } else { z } for z in i.data] } } }
+    if n == "missing parts" || n == "commit without tree" { g.said.retain { i => i.kind != "said" }; b.said.retain { i => i.kind != "said" }; skip.push("err") }
+    if n == "follow, in the way" { skip.push("err") }
+    if n == "follow, wrong old" {
+        // git changes them.
+        for w in ["status", "tree"] { skip.push(w.clone()) }
+        for f in b.facts { if f.name == "status" { s.check("a push in vain leaves the files", f.data.len() == 0, brief(f.data)) } }
+    }
+    let why = net_differ(g.facts, b.facts, skip)
+    if !serve_equal(g.said, b.said) { why.push("\n  answer: ${serve_gap(g.said, b.said)}") }
+    s.check(n, why == "", why)
+    let kept = !["update", "transaction", "follow", "hooksPath"].any({ w => n.starts_with(w) })
+    if std.bytes.eq(g.facts[1].data, b.facts[1].data) && b.facts[1].data.len() > 0 && net_has(b.run.out, b"ng refs") && !net_has(b.run.out, b"ok refs") && kept { s.check("nothing changed: $n", b.changed == "" || net_has(b.run.out, b"failed to"), b.changed) }
+}
+priv fn serve_fsck_words(b: [u8]) -> Vec<u8> {
+    let v = b.to_vec()
+    for w in ["fsck error in packed objects", "fsck error in packed object", "fsck error in pack objects", "fsck error in pack object"] { v = swap(v, bytes(w), b"fsck error") }
+    v
+}
+
+// ---- what is hidden stays so
+priv fn serve_want(v: str, id: str) -> str { if v == "2" { "command=fetch|1|want $id|done|0" } else { "want $id $SERVE_CAPS|0|done" } }
+priv fn serve_hidden(mut s: Suite, r: str, c: ServeIds) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/secret"
+    let w = "${s.work}/secretw"
+    let _ = s.git(s.work, ["clone", "-q", "--bare", r.clone(), d.clone()])?
+    let _ = s.git(s.work, ["clone", "-q", r.clone(), w.clone()])?
+    write("$w/k", b"a secret\n")?
+    for l in ["add k", "commit -qm hush", "tag -am x hushtag", "push -q $d HEAD:refs/heads/hush hushtag:refs/heads-up/hushtag"] { let _ = s.git(w, cut(l))? }
+    for l in ["symbolic-ref refs/heads/alias refs/heads/hush", "config --add transfer.hideRefs refs/heads/hush", "config --add transfer.hideRefs refs/heads-up"] { let _ = s.git(d, cut(l))? }
+    let ids: Vec<str> = []
+    for x in ["HEAD", "hushtag", "HEAD:", "HEAD:k"] { ids.push(s.git(w, ["rev-parse", x.clone()])?) }
+    let bads = with(["hush", "secret\n", "alias"], ids)
+    let up = "upload-pack"
+    let asks: Vec<(str, str, str, ServeHow)> = []
+    for v in ["", "1", "2"] {
+        for svc in ["$up", "receive-pack"] { asks.push(("adv $svc v$v", svc.clone(), "0", ServeHow { v: v.clone() })); asks.push(("info $svc v$v", svc.clone(), "", ServeHow { v: v.clone(), opts: ["--http-backend-info-refs"] })) }
+    }
+    asks.push(("ls", "$up", "command=ls-refs|1|peel|symrefs|unborn|0", ServeHow { v: "2" }))
+    asks.push(("ls by name", "$up", "command=ls-refs|1|peel|symrefs|ref-prefix refs/heads/hu|ref-prefix refs/heads/a|ref-prefix refs/heads-up|0", ServeHow { v: "2" }))
+    for (name, svc, t, how) in asks {
+        let p = serve_run(s, true, svc, d, serve_lines(t), how)?
+        let e = swap(p.err, bytes(d), b"")
+        s.check(name, !bads.any({ b => net_has(p.out, bytes(b)) || net_has(e, bytes(b)) }), net_tell(p))
+    }
+    let one = c.id("ONE")
+    let i: u64 = 0
+    for name in ["commit", "tag", "tree", "blob"] {
+        for v in ["", "2"] {
+            let how = ServeHow { v: v.clone() }
+            let p = serve_run(s, true, up, d, serve_lines(serve_want(v, ids[i])), how)?
+            let q = serve_run(s, true, up, d, serve_lines(serve_want(v, one)), how)?
+            let same = std.bytes.eq(swap(p.out, bytes(ids[i]), b"I"), swap(q.out, bytes(one), b"I")) && std.bytes.eq(swap(p.err, bytes(ids[i]), b"I"), swap(q.err, bytes(one), b"I"))
+            s.check("$name v$v: as if it were not there", p.code == 128 && q.code == 128 && same, "${net_tell(p)}\n  ${net_tell(q)}")
+        }
+        i += 1
+    }
+    for a in ["deepen-not hush", "deepen-not refs/heads/hush", "deepen-not refs/heads/alias"] {
+        let p = serve_run(s, true, up, d, serve_lines(c.fill("want {m} {C}|$a|0|done")), ServeHow {})?
+        let g = serve_run(s, true, up, d, serve_lines(c.fill("want {m} {C}|deepen-not nope|0|done")), ServeHow {})?
+        s.check(a, p.code == g.code && std.bytes.eq(p.out, g.out), net_tell(p))
+    }
+    // Who names a secret commit as his last one does not get what is below it, and learns nothing.
+    let allowed = net_lines(s.git(d, ["rev-list", "--objects", "--no-object-names", "old"])?)
+    for v in ["", "2"] {
+        for a in ["deepen 2147483647", "deepen 1", "deepen-since 5", "deepen-relative"] {
+            let rel = a == "deepen-relative"
+            let x = "shallow ${ids[0]}|${if !rel { a } else if v == "2" { "$a|deepen 2147483647" } else { "deepen 2147483647" }}"
+            let t = if v == "2" { "command=fetch|1|want {oldt}|$x|done|0" } else { "want {oldt} {C}${if rel { " $a" } else { "" }}|$x|0|done" }
+            let p = serve_run(s, true, up, d, serve_lines(c.fill(t)), ServeHow { v: v.clone() })?
+            let packs = serve_norm(s, p.out, d)?.filter { i => i.kind == "pack" }
+            s.check("shallow $a v$v", p.code == 0 && packs.len() > 0 && !packs[0].ids.any({ i => !allowed.contains(i) }) && !net_has(p.out, b"unshallow"), net_tell(p))
+        }
+    }
+    let empty = serve_packed(s, r, ["main", "^main"], ["--revs"])?
+    for l in ["update-ref refs/heads/top/hush main", "config --add receive.hideRefs refs/heads/top/hush"] { let _ = s.git(d, cut(l))? }
+    let before = plain_files(d)?
+    for name in ["refs/heads/hush", "refs/heads/hush/x", "refs/heads/alias", "refs/heads/top", "refs/heads-up/hushtag", "refs/heads-up/y"] {
+        for (old, new) in [("ONE", "m"), ("Z", "m"), ("m", "Z"), ("ONE", "Z")] {
+            let p = serve_run(s, true, "receive-pack", d, serve_orders(c, ["{$old} {$new} $name"], SERVE_RC, [], if new == "Z" { empty[0..0] } else { empty.view_of() }), ServeHow {})?
+            let said = swap(p.out, bytes(name), b"NAME")
+            let free = name == "refs/heads/top" && old == "ONE" && new == "Z"
+            s.check("push $name $old $new", (net_has(said, b"ng NAME") || free) && net_has(said, b"unpack ok") && tree_diff(before, plain_files(d)?).is_none() && !ids.any({ i => net_has(said, bytes(i)) }) && !net_has(said, b"hush"), "${brief(said)} ${brief(p.err)}")
+        }
+    }
+    let _ = s.git(d, ["update-ref", "-d", "refs/heads/top/hush"])?
+    for ours in [false, true] {
+        let m = net_fresh(s, "mirror")
+        folder(m)?
+        let a = ["clone", "-q", "--mirror", "--upload-pack", "${s.bgit} upload-pack", "file://$d", m.clone()]
+        let p = if ours { s.ours(s.work, a, [], [])? } else { s.theirs(s.work, a, [], [])? }
+        let have = s.theirs(m, ["cat-file", "--batch-all-objects", "--batch-check"], [], [])?.out.clone()
+        s.check("mirror", p.code == 0 && have.len() > 0 && !ids.any({ i => net_has(have, bytes(i)) }) && !net_has(s.theirs(m, ["for-each-ref"], [], [])?.out, b"hush"), "${net_tell(p)} ${brief(have)}")
+    }
+}

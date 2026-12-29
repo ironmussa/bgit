@@ -1,0 +1,784 @@
+/// bgit.refs against git: the same commands in two copies of a repository, compared by output and by every file of refs, logs and packed-refs.
+namespace bgit.suite
+
+const REFS_ZERO: str = "0000000000000000000000000000000000000000"
+/// The message of most changes, which git has to tidy.
+const REFS_WHY: str = "why  not\n\tnow "
+
+/// One step on both sides: an edit by `update-ref --stdin -z`, `symbolic-ref`, `pack-refs --all`, or a script that is the same for both.
+/// In an edit `update a c1 c0` names objects by the names of `RefsWorld`; `-` leaves the old value out, and `no-deref` is an option for the next line.
+pub enum RefsOp { Edit { lines: Vec<str>, opts: Vec<str> }, Sym { args: Vec<str> }, Pack { args: Vec<str> }, Sh { text: str } }
+
+priv fn refs_edit(lines: [str], opts: [str]) -> RefsOp { RefsOp.Edit { lines: lines.to_vec(), opts: opts.to_vec() } }
+priv fn refs_un(lines: [str]) -> RefsOp { refs_edit(lines, ["-m", REFS_WHY]) }
+priv fn refs_sym(args: [str]) -> RefsOp { RefsOp.Sym { args: args.to_vec() } }
+priv fn refs_pack(args: [str]) -> RefsOp { RefsOp.Pack { args: args.to_vec() } }
+
+/// A step as text, for messages.
+priv fn RefsOp.told(o: RefsOp) -> str {
+    match o { .Edit { lines, opts } => "update-ref ${words(opts)} {${std.text.join(lines, "; ")}}", .Sym { args } => "symbolic-ref ${words(args)}", .Pack { args } => "pack-refs ${words(args)}", .Sh { text } => "sh $text" }
+}
+
+/// The ids of the objects by their names, and the time of the next step.
+pub struct RefsWorld { ids: Map<str, str>, clock: i64 = 1700000000 }
+
+/// The id of an object, or the word itself.
+priv fn RefsWorld.id(w: RefsWorld, name: str) -> str { w.ids.lookup(name) ?? name.clone() }
+/// The id of commit c0 to c4.
+priv fn RefsWorld.c(w: RefsWorld, i: u64) -> str { w.id("c$i") }
+/// `text` with the ids for `{c1}` and the like.
+priv fn RefsWorld.fill(w: RefsWorld, text: str) -> str {
+    let out = text.clone()
+    for k in w.ids.keys() { out = out.replace("{$k}", w.id(k)) }
+    out
+}
+
+pub fn refs_suite(mut s: Suite) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.bgit = s.program("refs")?
+    let path = s.value("PATH")
+    s.env = ["PATH=$path", "HOME=${s.work}/home", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "LC_ALL=C", "GIT_CEILING_DIRECTORIES=${s.work}", "GIT_AUTHOR_NAME=A U Thor", "GIT_AUTHOR_EMAIL=a@x",
+        "GIT_COMMITTER_NAME= C. O'Mitter, ", "GIT_COMMITTER_EMAIL=c@<x>", "GIT_AUTHOR_DATE=1700000000 +0100", "GIT_COMMITTER_DATE=1700000000 -0330"]
+    folder("${s.work}/home")?
+    let w = refs_template(s)?
+    if s.section("scenarios") { refs_scenarios(mut s, mut w)? }
+    if s.section("messages") { refs_messages(mut s, mut w)? }
+    if s.section("damaged") { refs_damaged(mut s, w)? }
+    if s.section("names") { refs_names(mut s)? }
+    if s.section("reflogs") { refs_reflogs(mut s, mut w)? }
+    if s.section("worktrees") { refs_worktrees(mut s, mut w)? }
+    if s.section("sequences") { refs_sequences(mut s, mut w)? }
+    if s.section("races") { refs_races(mut s, w)? }
+    if s.section("refusals") { refs_refusals(mut s)? }
+}
+
+/// The repository that every case starts from: main at the first of five commits, and tags without a ref.
+priv fn refs_template(s: Suite) -> RefsWorld needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/template"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main", "."])?
+    let w = RefsWorld { ids: Map.new() }
+    let tree = s.git(d, ["mktree"])?
+    let last = ""
+    for i in 0..5u64 {
+        let args: Vec<str> = ["commit-tree", tree.clone()]
+        if i > 0 { args.push("-p"); args.push(last.clone()) }
+        last = s.git(d, with(args, ["-m", "c$i"]))?
+        w.ids.insert("c$i", last.clone())
+    }
+    w.ids.insert("tree", tree.clone())
+    w.ids.insert("blob", s.git_with(d, ["hash-object", "-w", "--stdin"], b"x")?)
+    for (n, t) in [("t1", "c1"), ("t2", "t1"), ("t3", "blob")] {
+        let _ = s.git(d, ["tag", "-a", "-m", n.clone(), n.clone(), w.id(t)])?
+        w.ids.insert(n.clone(), s.git(d, ["rev-parse", "refs/tags/$n"])?)
+        let _ = s.git(d, ["update-ref", "-d", "refs/tags/$n"])?
+    }
+    w.ids.insert("none", many("1", 40))
+    w.ids.insert("0", many("0", 40))
+    let _ = s.git(d, ["update-ref", "-m", "first", "refs/heads/main", w.c(0)])?
+    w
+}
+
+/// Two copies of the template, git's and bgit's.
+priv fn refs_fresh(s: Suite, name: str) -> Vec<str> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<str> = []
+    folder("${s.work}/$name")?
+    for who in ["git", "bgit"] {
+        let d = "${s.work}/$name/$who"
+        remove(d)?
+        s.twin("${s.work}/template", d)?
+        out.push(d)
+    }
+    out
+}
+
+/// Every file of refs, logs and the like; with `dirs` also the empty folders among refs and logs.
+priv fn refs_snap(d: str, dirs: bool) -> Vec<Item> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    refs_walk(bytes("$d/.git"), "", dirs, mut out)?
+    out
+}
+priv fn refs_walk(dir: [u8], below: str, dirs: bool, mut out: Vec<Item>) needs { std.os.Libc } fails { bgit.Fault } {
+    let names = names_in(dir)?
+    if names.len() == 0 && dirs && (below == "refs" || below == "logs" || below.starts_with("refs/") || below.starts_with("logs/")) { out.push(Item { path: bytes("$below/"), mode: 0, data: b"empty" }) }
+    for n in names {
+        let p = bgit.join(dir, n)
+        let name = bgit.text(n)
+        let .Some(m) = bgit.lstat(p) else { fail bgit.fault("gone: ${bgit.text(p)}") }
+        let path = if below == "" { name.clone() } else { "$below/$name" }
+        if m.mode & bgit.FMT == bgit.DIR {
+            if below != "" || !["objects", "hooks", "info", "branches"].any({ x => x == name }) { refs_walk(p, path, dirs, mut out)? }
+        } else if m.mode & bgit.FMT == bgit.LNK {
+            // A link to a folder counts as a folder, into which nobody looks.
+            if bgit.stat(p) is .Some(t) && t.mode & bgit.FMT == bgit.DIR { continue }
+            let to = bgit.read_link_at(p) catch { e => fail bgit.fault_io("cannot read", p, e) }
+            out.push(Item { path: bytes(path), mode: 0, data: bytes("-> ${bgit.text(to)}") })
+        } else if !["index", "config", "description", "COMMIT_EDITMSG", "gitdir", "commondir"].any({ x => x == name }) { out.push(Item { path: bytes(path), mode: 0, data: read(p)? }) }
+    }
+}
+priv fn refs_find(v: Vec<Item>, path: [u8]) -> Option<Vec<u8>> {
+    for x in v { if std.bytes.eq(x.path, path) { return .Some(x.data.clone()) } }
+    .None
+}
+
+/// Whether a program ended by itself, in one way or another.
+priv fn refs_fine(code: i32) -> bool { code == 0 || code == 1 || code == 128 }
+priv fn refs_told(x: Ran, y: Ran) -> str { "\n  git  ${x.code} ${brief(x.out)} ${brief(x.err)}\n  bgit ${y.code} ${brief(y.out)} ${brief(y.err)}" }
+
+/// What bgit reads must be what git reads, in the same repository. Gives what is wrong, or nothing.
+priv fn refs_listing(s: Suite, d: str) -> str needs { std.sys.Process } fails { bgit.Fault } {
+    let bad = ""
+    let g = s.theirs(d, ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"], [], [])?
+    let b = s.ours(d, ["for-each-ref"], [], [])?
+    if (g.code == 0) != (b.code == 0) || g.code == 0 && !std.bytes.eq(g.out, b.out) { bad.push(refs_told(g, b)) }
+    g = s.theirs(d, ["show-ref", "--head"], [], [])?
+    b = s.ours(d, ["show-ref", "--head"], [], [])?
+    // git gives up at the first broken ref here; bgit passes over it as `for-each-ref` does.
+    if (g.code == 0 || g.code == 1) && (b.code != 0 && b.code != 1 || !std.bytes.eq(g.out, b.out)) { bad.push(refs_told(g, b)) }
+    g = s.theirs(d, ["symbolic-ref", "HEAD"], [], [])?
+    b = s.ours(d, ["symbolic-ref", "HEAD"], [], [])?
+    if refs_fine(g.code) && ((g.code == 0) != (b.code == 0) || !std.bytes.eq(g.out, b.out)) { bad.push(refs_told(g, b)) }
+    bad
+}
+
+/// The input for `update-ref --stdin -z`.
+priv fn refs_payload(w: RefsWorld, lines: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in lines {
+        if l == "no-deref" { out.push_bytes(b"option no-deref\0"); continue }
+        let f = l.split(" ")
+        out.push_bytes(bytes("${f[0]} ${f[1]}\0"))
+        for i in 2..std.num.max<u64>(f.len(), if f[0] == "update" { 4 } else { 3 }) {
+            if i < f.len() && f[i] != "-" { out.push_bytes(bytes(w.id(f[i]))) }
+            out.push(0)
+        }
+    }
+    out
+}
+
+/// git 2.43 logs a change to the null id for HEAD, and for other symbolic refs, when their branch is only verified. bgit does not.
+priv fn refs_drop_bogus(dirs: Vec<str>) needs { std.os.Libc } fails { bgit.Fault } {
+    let b = refs_snap(dirs[1], false)?
+    for x in refs_snap(dirs[0], false)? {
+        if !std.bytes.starts_with(x.path, b"logs/") { continue }
+        let ours = refs_find(b, x.path)
+        let y = ours.clone() ?? []
+        if x.data.len() <= y.len() || !std.bytes.starts_with(x.data, y) { continue }
+        let more = x.data[y.len()..x.data.len()].to_vec()
+        if parts(more, '\n').len() != 2 || more.len() < 81 || !std.bytes.eq(more[41..81], bytes(REFS_ZERO)) { continue }
+        let p = "${dirs[0]}/.git/${bgit.text(x.path)}"
+        if ours.is_some() { write(p, y)? } else { unlink(p) }
+    }
+}
+
+/// One step on both sides. The answers and all files have to agree, with `empty` the empty folders too, and what bgit refuses changes nothing. Tells whether they do.
+priv fn refs_both(mut s: Suite, mut w: RefsWorld, name: str, dirs: Vec<str>, op: RefsOp, empty: bool, sub: str) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    w.clock += 1
+    s.set("GIT_COMMITTER_DATE=${w.clock} -0330")
+    let (theirs, ours, input): (Vec<str>, Vec<str>, Vec<u8>) = match op {
+        .Edit { lines, opts } => { let a = with(with(["update-ref"], opts), ["--stdin", "-z"]); (a.clone(), a, refs_payload(w, lines)) },
+        .Sym { args } => (with(["symbolic-ref"], args), with(["symbolic-ref"], args), []),
+        .Pack { args } => (with(["pack-refs", "--all"], args), with(["pack-refs"], args), []),
+        .Sh { text } => (["-c", w.fill(text)], ["-c", w.fill(text)], []),
+    }
+    let script = op is .Sh(_)
+    let at: Vec<str> = ["${dirs[0]}/$sub", "${dirs[1]}/$sub"]
+    let g = if script { spawn("sh", theirs, at[0], s.env, [])? } else { s.theirs(at[0], theirs, [], input)? }
+    let old = refs_snap(dirs[1], true)?
+    let b = if script { spawn("sh", ours, at[1], s.env, [])? } else { s.ours(at[1], ours, [], input)? }
+    let told = "$name ${op.told()}"
+    if b.code == 128 && !script {
+        let new = refs_snap(dirs[1], true)?
+        let why = ""
+        for x in new {
+            // A folder just below refs may appear.
+            let f = bgit.text(x.path).split("/")
+            let top = std.bytes.eq(x.data, b"empty") && f.len() <= 4 && f.len() >= 3 && f[f.len() - 3] == "refs"
+            if !top && !(refs_find(old, x.path) is .Some(y) && std.bytes.eq(y, x.data)) { why.push(" ${bgit.text(x.path)}") }
+        }
+        for x in old { if !std.bytes.eq(x.data, b"empty") && refs_find(new, x.path).is_none() { why.push(" gone: ${bgit.text(x.path)}") } }
+        s.check("$told changes nothing", why == "", why)
+    }
+    if op is .Edit { lines, .. } && lines.any({ l => l.starts_with("verify") }) { refs_drop_bogus(dirs)? }
+    let folders = empty && g.code == 0
+    let why = tree_diff(refs_snap(dirs[0], folders)?, refs_snap(dirs[1], folders)?)
+    let ok = (g.code == 0) == (b.code == 0) && why.is_none() && refs_fine(b.code)
+    s.check(told, ok, if ok { "" } else { "${refs_told(g, b)}\n  ${why ?? ""}" })
+    ok
+}
+
+priv fn refs_scenarios(mut s: Suite, mut w: RefsWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for (name, ops) in refs_cases() {
+        let dirs = refs_fresh(s, "s")?
+        let locked = false
+        for op in ops {
+            // git leaves an empty folder where it made a lock file and wrote nothing.
+            let differs = name == "update a packed ref to the same" || name == "many"
+            if !refs_both(mut s, mut w, name, dirs, op, !locked && !differs, ".")? { break }
+            if refs_snap(dirs[1], false)?.any({ x => std.bytes.ends_with(x.path, b".lock") }) { locked = true }
+            let bad = refs_listing(s, dirs[1])?
+            s.check("listing after $name ${op.told()}", bad == "", bad)
+        }
+    }
+}
+
+priv fn refs_cases() -> Vec<(str, Vec<RefsOp>)> {
+    let long: Vec<RefsOp> = []
+    for i in 0..8u64 { long.push(refs_sym(["refs/heads/k${i + 1}", if i == 0 { "refs/heads/main" } else { "refs/heads/k$i" }])) }
+    long.push(refs_un(["update refs/heads/k8 c1 c0"]))
+    long.push(refs_un(["update refs/heads/k5 c2 c0"]))
+    long.push(refs_un(["delete refs/heads/k6 c1"]))
+    let all: Vec<str> = []
+    let even: Vec<str> = []
+    let odd: Vec<str> = []
+    for i in 0..120u64 {
+        let n = "refs/heads/n${i % 10}/b$i"
+        all.push("create $n c${i % 5}")
+        if i % 2 == 0 { even.push("delete $n") } else { odd.push("update $n c0") }
+    }
+    let v: Vec<(str, Vec<RefsOp>)> = [
+        ("create", [refs_un(["create refs/heads/a c1"])]),
+        ("create without message", [refs_edit(["create refs/heads/a c1"], [])]),
+        ("create existing", [refs_un(["create refs/heads/main c1"])]),
+        ("create nested", [refs_un(["create refs/heads/a/b/c c1", "create refs/heads/a/b/d c2"])]),
+        ("update", [refs_un(["update refs/heads/main c1"]), refs_un(["update refs/heads/main c2 c1"]), refs_un(["update refs/heads/main c3 c1"])]),
+        ("update to the same", [refs_un(["update refs/heads/main c0"]), refs_un(["update HEAD c0"]), refs_un(["update refs/heads/main c0 c0"])]),
+        ("update other to the same", [refs_un(["create refs/heads/a c1"]), refs_un(["update refs/heads/a c1"])]),
+        ("update must not exist", [refs_un(["update refs/heads/main c1 0"]), refs_un(["update refs/heads/new c1 0"])]),
+        ("update missing with old", [refs_un(["update refs/heads/new c1 c0"])]),
+        ("update to nothing deletes", [refs_un(["create refs/heads/a c1"]), refs_un(["update refs/heads/a 0 c1"])]),
+        ("delete", [refs_un(["create refs/heads/a c1"]), refs_un(["delete refs/heads/a"])]),
+        ("delete with old", [refs_un(["create refs/heads/a c1"]), refs_un(["delete refs/heads/a c2"]), refs_un(["delete refs/heads/a c1"])]),
+        ("delete missing", [refs_un(["delete refs/heads/none"])]),
+        ("delete missing with old", [refs_un(["delete refs/heads/none c1"])]),
+        ("delete nested leaves no folder", [refs_un(["create refs/heads/a/b/c c1"]), refs_un(["delete refs/heads/a/b/c"])]),
+        ("delete nested leaves the other", [refs_un(["create refs/heads/a/b/c c1", "create refs/heads/a/d c1"]), refs_un(["delete refs/heads/a/b/c"])]),
+        ("delete the current branch", [refs_un(["delete refs/heads/main c0"])]),
+        ("delete through HEAD", [refs_un(["delete HEAD"])]),
+        ("write through HEAD", [refs_un(["update HEAD c1 c0"])]),
+        ("write HEAD and its branch", [refs_un(["update HEAD c1", "update refs/heads/main c2"])]),
+        ("write HEAD and its branch, other order", [refs_un(["update refs/heads/main c2", "update HEAD c1"])]),
+        ("write through unborn HEAD", [refs_sym(["HEAD", "refs/heads/new/born"]), refs_un(["create HEAD c1"]), refs_un(["update HEAD c2 c1"])]),
+        ("detach", [refs_edit(["no-deref", "update HEAD c1 c0"], ["-m", "detach"]), refs_un(["update HEAD c2"]), refs_un(["update refs/heads/main c3"])]),
+        ("delete detached HEAD", [refs_edit(["no-deref", "update HEAD c1"], ["-m", "x"]), refs_sym(["HEAD", "refs/heads/main"])]),
+        ("no-deref option", [refs_edit(["update HEAD c1"], ["--no-deref", "-m", "x"])]),
+        ("verify", [
+            refs_un(["verify refs/heads/main c0"]), refs_un(["verify refs/heads/main c1"]), refs_un(["verify refs/heads/none"]),
+            refs_un(["verify refs/heads/none 0"]), refs_un(["verify refs/heads/main 0"])
+        ]),
+        ("verify and update", [refs_un(["verify refs/heads/main c0", "create refs/heads/a c1"]), refs_un(["verify refs/heads/main c3", "create refs/heads/b c1"])]),
+        ("all or none", [refs_un(["create refs/heads/a c1", "create refs/heads/b c1", "create refs/heads/main c1"])]),
+        ("same ref twice", [refs_un(["create refs/heads/a c1", "create refs/heads/a c1"])]),
+        ("bad object", [refs_un(["create refs/heads/a none"])]),
+        ("tag on a branch", [refs_un(["create refs/heads/a t1"])]),
+        ("blob on a branch", [refs_un(["update refs/heads/main blob"])]),
+        ("blob on a tag", [refs_un(["create refs/tags/a blob", "create refs/tags/b tree", "create refs/tags/t1 t1"])]),
+        ("file in the way", [refs_un(["create refs/heads/a c1"]), refs_un(["create refs/heads/a/b c1"])]),
+        ("folder in the way", [refs_un(["create refs/heads/a/b c1"]), refs_un(["create refs/heads/a c1"])]),
+        ("packed file in the way", [refs_un(["create refs/heads/a c1"]), refs_pack([]), refs_un(["create refs/heads/a/b c1"])]),
+        ("packed folder in the way", [refs_un(["create refs/heads/a/b c1"]), refs_pack([]), refs_un(["create refs/heads/a c1"])]),
+        ("file and folder at once", [refs_un(["create refs/heads/a c1", "create refs/heads/a/b c1"])]),
+        ("folder and file at once", [refs_un(["create refs/heads/a/b c1", "create refs/heads/a c1"])]),
+        ("delete file and create folder", [refs_un(["create refs/heads/a c1"]), refs_un(["delete refs/heads/a", "create refs/heads/a/b c1"])]),
+        ("delete folder and create file", [refs_un(["create refs/heads/a/b c1"]), refs_un(["delete refs/heads/a/b", "create refs/heads/a c1"])]),
+        ("file after folder", [
+            refs_un(["create refs/heads/a/b c1"]), refs_un(["delete refs/heads/a/b"]), refs_un(["create refs/heads/a c1"]),
+            refs_un(["delete refs/heads/a"]), refs_un(["create refs/heads/a/b/c c1"])
+        ]),
+        ("empty folders in the way", [.Sh("mkdir -p .git/refs/heads/a/b/c .git/logs/refs/heads/a/x"), refs_un(["create refs/heads/a c1"])]),
+        ("log folder in the way", [
+            .Sh("mkdir -p .git/logs/refs/heads/a; echo x > .git/logs/refs/heads/a/x"), refs_un(["create refs/heads/a c1", "create refs/heads/z c1"])
+        ]),
+        ("log file in the way", [.Sh("echo x > .git/logs/refs/heads/a"), refs_un(["create refs/heads/a/b c1", "create refs/heads/z c1"])]),
+        ("locked", [.Sh("touch .git/refs/heads/a.lock"), refs_un(["create refs/heads/z c1", "create refs/heads/a c1"])]),
+        ("locked HEAD", [.Sh("touch .git/HEAD.lock"), refs_un(["update refs/heads/main c1"])]),
+        ("locked packed-refs", [
+            .Sh("touch .git/packed-refs.lock"), refs_un(["update refs/heads/main c1"]), refs_un(["create refs/heads/z c1", "delete refs/heads/main"])
+        ]),
+        ("bad names", [
+            refs_un(["create refs/heads/a..b c1"]), refs_un(["create refs/heads/.a c1"]), refs_un(["create refs/heads/a.lock c1"]),
+            refs_un(["create nothing c1"]), refs_un(["create FOO_HEAD c1"]), refs_un(["create refs/heads/a b"])
+        ]),
+        ("bad old names", [refs_un(["delete refs/heads/a..b"])]),
+        ("pack", [
+            refs_un(["create refs/heads/a c1", "create refs/tags/t1 t1", "create refs/tags/t2 t2", "create refs/tags/t3 t3", "create refs/tags/b blob", "create refs/remotes/o/m c2"]),
+            refs_pack([]), refs_pack([])
+        ]),
+        ("pack nothing", [refs_un(["delete refs/heads/main"]), refs_pack([])]),
+        ("pack without prune", [refs_un(["create refs/heads/a c1"]), refs_pack(["--no-prune"]), refs_un(["update refs/heads/a c2"]), refs_pack([])]),
+        ("pack skips own refs", [
+            refs_un(["create refs/bisect/bad c1", "create refs/worktree/x c1", "create refs/rewritten/y c1", "create refs/zz/a/b c2", "create refs/stash c1"]),
+            refs_pack([])
+        ]),
+        ("pack skips symbolic and broken", [
+            refs_sym(["refs/heads/sym", "refs/heads/main"]),
+            .Sh("echo bad > .git/refs/heads/bad; echo 1111111111111111111111111111111111111111 > .git/refs/heads/gone; : > .git/refs/heads/empty"),
+            refs_pack([])
+        ]),
+        ("update a packed ref", [refs_pack([]), refs_un(["update refs/heads/main c1 c0"]), refs_un(["update refs/heads/main c2 c0"]), refs_pack([])]),
+        ("update a packed ref to the same", [refs_un(["create refs/heads/a/b c1"]), refs_pack([]), refs_un(["update refs/heads/a/b c1"])]),
+        ("delete a packed ref", [
+            refs_un(["create refs/heads/a c1", "create refs/tags/t1 t1", "create refs/tags/t2 t2"]), refs_pack([]), refs_un(["delete refs/tags/t1"]),
+            refs_un(["delete refs/heads/a c1"])
+        ]),
+        ("delete a ref packed and loose", [
+            refs_un(["create refs/heads/a c1"]), refs_pack([]), refs_un(["update refs/heads/a c2"]), refs_un(["delete refs/heads/a c1"]),
+            refs_un(["delete refs/heads/a c2"])
+        ]),
+        ("delete the last packed ref", [refs_pack([]), refs_un(["delete refs/heads/main"])]),
+        ("delete a nested packed ref", [refs_un(["create refs/heads/a/b/c c1"]), refs_pack([]), refs_un(["delete refs/heads/a/b/c"])]),
+        ("old packed-refs", [.Sh("printf '%s refs/tags/z\\n%s refs/heads/k\\n%s refs/tags/t1\\n' {c1} {c2} {t1} > .git/packed-refs"), refs_un(["delete refs/tags/z"])]),
+        ("half peeled packed-refs", [
+            .Sh("printf '# pack-refs with: peeled \\n%s refs/foo/t\\n%s refs/tags/t1\\n^%s\\n%s refs/tags/z\\n' {t1} {t1} {c1} {c2} > .git/packed-refs"),
+            refs_un(["delete refs/tags/z"])
+        ]),
+        ("symbolic ref", [
+            refs_sym(["HEAD", "refs/heads/b"]), refs_sym(["-m", "to main", "HEAD", "refs/heads/main"]),
+            refs_sym(["-m", "to nothing", "HEAD", "refs/heads/none"]), refs_sym(["-m", "back", "HEAD", "refs/heads/main"])
+        ]),
+        ("symbolic branch", [
+            refs_sym(["-m", "x", "refs/heads/sym", "refs/heads/main"]), refs_un(["update refs/heads/sym c1 c0"]), refs_un(["delete refs/heads/sym"]),
+            refs_sym(["-d", "refs/heads/sym"])
+        ]),
+        ("symbolic remote", [
+            refs_un(["create refs/remotes/o/main c1"]), refs_sym(["refs/remotes/o/HEAD", "refs/remotes/o/main"]), refs_pack([]),
+            refs_sym(["-d", "refs/remotes/o/HEAD"])
+        ]),
+        ("symbolic over a branch", [
+            refs_un(["create refs/heads/a c1"]), refs_sym(["-m", "m", "refs/heads/a", "refs/heads/main"]),
+            refs_edit(["no-deref", "update refs/heads/a c2"], ["-m", "y"])
+        ]),
+        ("symbolic folder conflict", [refs_sym(["refs/heads/main/x", "refs/heads/main"]), refs_sym(["refs/heads", "refs/heads/main"])]),
+        ("symbolic bad targets", [
+            refs_sym(["HEAD", "foo"]), refs_sym(["HEAD", "refs/heads/a..b"]), refs_sym(["refs/heads/q", "FOO"]), refs_sym(["-d", "HEAD"]),
+            refs_sym(["-d", "refs/heads/main"])
+        ]),
+        ("chain through HEAD", [
+            refs_sym(["refs/heads/s1", "refs/heads/s2"]), refs_sym(["refs/heads/s2", "refs/heads/main"]), refs_sym(["HEAD", "refs/heads/s1"]),
+            refs_un(["update HEAD c1"]), refs_un(["update refs/heads/s1 c2"]), refs_un(["update refs/heads/s2 c3"]),
+            refs_un(["update refs/heads/main c4"])
+        ]),
+        ("chain and its end", [refs_sym(["refs/heads/s1", "refs/heads/main"]), refs_un(["update refs/heads/s1 c1", "update refs/heads/main c1"])]),
+        ("symbolic to the same without deref", [refs_sym(["refs/heads/s1", "refs/heads/main"]), refs_edit(["no-deref", "update refs/heads/s1 c0"], ["-m", "y"])]),
+        ("delete an unborn branch", [
+            refs_sym(["HEAD", "refs/heads/un"]), refs_un(["delete HEAD"]), refs_sym(["refs/heads/s1", "refs/heads/no"]),
+            refs_un(["delete refs/heads/s1"]), refs_edit(["no-deref", "create refs/heads/s1 c1"], ["-m", "y"])
+        ]),
+        ("junk in the way", [
+            .Sh("mkdir -p .git/refs/heads/a/b; touch .git/refs/heads/a/b/.x"), refs_un(["create refs/heads/a c1"]), refs_un(["create refs/heads/a/c c1"])
+        ]),
+        ("delete and create around a folder", [
+            refs_un(["delete refs/heads/none/x", "create refs/heads/none c1"]), refs_un(["verify refs/heads/main/x 0"]),
+            refs_un(["delete refs/heads/main/x"])
+        ]),
+        ("loop", [refs_sym(["refs/heads/s1", "refs/heads/s2"]), refs_sym(["refs/heads/s2", "refs/heads/s1"]), refs_un(["update refs/heads/s1 c1"])]),
+        ("delete a symbolic ref without deref", [refs_sym(["refs/heads/s1", "refs/heads/main"]), refs_edit(["no-deref", "delete refs/heads/s1 c0"], ["-m", "x"])]),
+        ("no-deref with old", [
+            refs_sym(["refs/heads/s1", "refs/heads/main"]), refs_edit(["no-deref", "update refs/heads/s1 c1 c2"], []),
+            refs_edit(["no-deref", "update refs/heads/s1 c1 c0"], [])
+        ]),
+        ("logs off", [
+            .Sh("git config core.logAllRefUpdates false"), refs_un(["create refs/heads/a c1", "update refs/heads/main c1"]),
+            refs_edit(["create refs/tags/a c1"], ["--create-reflog", "-m", "x"]), refs_un(["update refs/tags/a c2"])
+        ]),
+        ("logs always", [.Sh("git config core.logAllRefUpdates always"), refs_un(["create refs/tags/a c1", "create refs/x/y c1"]), refs_un(["delete refs/tags/a"])]),
+        ("logs of a bare repository", [
+            .Sh("git config core.bare true; git config --unset core.logAllRefUpdates"), refs_un(["create refs/heads/a c1", "update refs/heads/main c1"])
+        ]),
+        ("logs only some", [
+            refs_un(["create refs/tags/a c1", "create refs/remotes/o/a c1", "create refs/notes/commits c1", "create refs/x/a c1", "create refs/stash c1"])
+        ]),
+        ("message", [refs_edit(["create refs/heads/a c1"], ["-m", " \n\t a\nb  c \r\n"]), refs_edit(["create refs/heads/b c1"], ["-m", " "])]),
+        ("broken ref", [
+            .Sh("echo junk > .git/refs/heads/bad; printf '%sx' {c1} > .git/refs/heads/bad2; printf 'ref:   refs/heads/main  \\n\\n' > .git/refs/heads/odd; printf '%s and more' {c1} > .git/refs/heads/more"),
+            refs_un(["update refs/heads/bad c1"]), refs_un(["delete refs/heads/bad"]), refs_un(["delete refs/heads/more c1"]),
+            refs_un(["update refs/heads/odd c1"])
+        ]),
+        ("upper case id", [
+            .Sh("printf '%s\\n' {c1} | tr a-f A-F > .git/refs/heads/up; printf '%s refs/heads/up2\\n' {c2} | tr a-f A-F | tr EH eh | sed 's/.*/&/' > /dev/null"),
+            refs_un(["update refs/heads/up c2 c1"])
+        ]),
+        ("link as symbolic ref", [.Sh("ln -sf refs/heads/main .git/HEAD"), refs_un(["update HEAD c1"]), refs_sym(["HEAD", "refs/heads/x"])]),
+        ("names between", [
+            refs_un(["create refs/heads/a-b c1", "create refs/heads/a.b c1", "create refs/heads/a/b c1", "create refs/heads/a0 c1", "create refs/heads/ab c2"]),
+            refs_pack([]), refs_un(["update refs/heads/a.b c2", "create refs/heads/a/a c1"]), refs_pack([])
+        ]),
+        ("bytes", [refs_un(["create refs/heads/café/日 c1"]), refs_pack([]), refs_un(["delete refs/heads/café/日"])]),
+    ]
+    v.push(("long chain", long))
+    v.push(("many", [refs_un(all), refs_pack([]), refs_un(even), refs_un(odd)]))
+    v
+}
+
+/// What git says, word for word: steps that lead there, then the edit that fails.
+priv fn refs_said() -> Vec<(Vec<RefsOp>, Vec<str>)> {
+    [
+        ([], ["update HEAD c1", "update refs/heads/main c2"]),
+        ([], ["update refs/heads/main c2", "update HEAD c1"]),
+        ([refs_sym(["refs/heads/s1", "refs/heads/main"])], ["update refs/heads/s1 c1", "update HEAD c2"]),
+        ([refs_sym(["refs/heads/s1", "refs/heads/main"])], ["update HEAD c2", "update refs/heads/s1 c1"]),
+        ([], ["no-deref", "update HEAD c1", "update refs/heads/main c2"]),
+        ([refs_sym(["refs/heads/s1", "refs/heads/s2"]), refs_sym(["refs/heads/s2", "refs/heads/s1"])], ["update refs/heads/s1 c1"]),
+        ([], ["create refs/heads/a c1", "create refs/heads/a/b c1"]),
+        ([], ["create refs/heads/a/b c1", "create refs/heads/a c1"]),
+        ([], ["create refs/heads/k-x c1", "create refs/heads/k c1", "create refs/heads/k/b c1"]),
+        ([refs_un(["create refs/heads/a/c c1", "create refs/heads/a/b c1"])], ["create refs/heads/a c1"]),
+        ([refs_un(["create refs/heads/a/b c1"]), refs_pack([])], ["create refs/heads/a c1"]),
+        ([refs_un(["create refs/heads/a c1"]), refs_pack([])], ["create refs/heads/a/b/c c1"]),
+        ([], ["create refs/heads/main/x c1"]),
+        ([], ["update refs/heads/none c1 c2"]),
+        ([], ["update refs/heads/main c1 c2"]),
+        ([], ["create refs/heads/main c1"]),
+        ([], ["update HEAD c1 c2"]),
+        ([refs_sym(["refs/heads/s", "refs/heads/gone"])], ["update refs/heads/s c1 c2"]),
+        ([refs_sym(["refs/heads/s", "refs/heads/gone"])], ["no-deref", "update refs/heads/s c1 c2"]),
+        ([.Sh("echo bad > .git/refs/heads/bad")], ["update refs/heads/bad c1"]),
+        ([], ["create refs/heads/q none"]),
+        ([], ["create refs/heads/q tree"]),
+        ([], ["no-deref", "update HEAD t1"]),
+    ]
+}
+priv fn refs_messages(mut s: Suite, mut w: RefsWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for (ops, lines) in refs_said() {
+        let dirs = refs_fresh(s, "m")?
+        for op in ops { let _ = refs_both(mut s, mut w, "setup", dirs, op, false, ".")? }
+        let g = s.theirs(dirs[0], ["update-ref", "--stdin", "-z"], [], refs_payload(w, lines))?.err
+        let b = s.ours(dirs[1], ["update-ref", "--stdin", "-z"], [], refs_payload(w, lines))?.err
+        // The one begins with "fatal: ", the other with "refs: ".
+        let ok = std.bytes.starts_with(g, b"fatal: ") && b.len() > 6 && std.bytes.eq(g[7..g.len()], b[6..b.len()])
+        s.check("message of ${std.text.join(lines, "; ")}", ok, "\n  git  ${brief(g)}\n  bgit ${brief(b)}")
+    }
+}
+
+const REFS_PACKED: [str; 25] = ["", "\n", "# pack-refs with: peeled fully-peeled sorted \n", "# pack-refs with:\n", "# other\n", "junk\n", "{c1} refs/heads/a", "{c1} refs/heads/a\n", "{c1}  refs/heads/a\n", "{c1}\trefs/heads/a\n", "{c1}\n",
+    "^{c1}\n", "{c1} refs/heads/a\n^{c0}\n^{c0}\n", "{t1} refs/tags/a\n^{c1}x\n", "{t1} refs/tags/a\n^{c1}\n", "{c1} refs/heads/a..b\n{c1} refs/heads/c\n", "{c1} ../../x\n", "{c1} refs/../../x\n",
+    "{c1} refs/heads/z\n{c2} refs/heads/a\n", "# pack-refs with: sorted \n{c1} refs/heads/a\n{c2} refs/heads/b\n{c3} refs/heads/c\n", "{0} refs/heads/a\n", "{none} refs/heads/a\n", "{c1} refs/heads/a\r\n",
+    "{c1} refs/heads/a\n\n{c1} refs/heads/b\n", "{c1} HEAD\n{c1} refs/heads/b\n"]
+const REFS_LOOSE: [str; 20] = ["", "\n", "ref:", "ref: ", "ref: \n", "ref: ../../etc/passwd\n", "ref: refs/heads/a..b\n", "ref: refs/heads/none\n", "ref: refs/heads/x\n", "ref:refs/heads/main", "ref: refs/heads/main extra\n", "{c1}",
+    "{c1}\n\n", "{c1} x", "{c1}x", " {c1}", "{0}", "{none}\n", "ref: HEAD\n", "ref: main-worktree/HEAD\n"]
+
+priv fn refs_damaged(mut s: Suite, w: RefsWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = ""
+    for x in REFS_PACKED {
+        d = refs_fresh(s, "d")?[1].clone()
+        write("$d/.git/packed-refs", bytes(w.fill(x)))?
+        let bad = refs_listing(s, d)?
+        s.check("packed-refs ${brief(bytes(x))}", bad == "", bad)
+    }
+    let r = std.rand.seeded(5)
+    let base = bytes(w.fill("# pack-refs with: peeled fully-peeled sorted \n{c1} refs/heads/a\n{c2} refs/heads/b\n{t1} refs/tags/t1\n^{c1}\n"))
+    let odd: Vec<u8> = b"\0 \n^#/.xF\xff"
+    let edit = refs_payload(w, ["delete refs/tags/t1"])
+    for _ in 0..s.few(20, 150) {
+        let x = base.clone()
+        for _ in 0..between(mut r, 1, 3) {
+            let k = r.below(x.len())
+            match r.below(3) {
+                0 => { x[k] = odd[r.below(odd.len())] },
+                1 => {
+                    let rest = x[std.num.min<u64>(x.len(), k + between(mut r, 1, 49))..x.len()].to_vec()
+                    x.truncate(k)
+                    x.push_bytes(rest)
+                },
+                _ => {
+                    let rest = x[k..x.len()].to_vec()
+                    x.truncate(k)
+                    x.push_bytes(bytes(pick(mut r, ["\n", " ", "^", "0", "refs/"])))
+                    x.push_bytes(rest)
+                },
+            }
+            if x.len() == 0 { break }
+        }
+        write("$d/.git/packed-refs", x)?
+        for (a, input) in [("for-each-ref", Vec.new<u8>()), ("show-ref", []), ("pack-refs", []), ("update-ref --stdin -z", edit.clone())] {
+            let before = refs_snap(d, false)?
+            let b = s.ours(d, cut(a), [], input)?
+            let ok = refs_fine(b.code) && (b.code != 128 || tree_diff(before, refs_snap(d, false)?).is_none())
+            s.check("no crash [$a] of ${bgit.text(x)}", ok, "exit ${b.code} ${brief(b.err)}")
+            write("$d/.git/packed-refs", x)?
+        }
+    }
+    unlink("$d/.git/packed-refs")
+    let loose: Vec<Vec<u8>> = [Vec.filled<u8>(50, 255)]
+    for x in REFS_LOOSE { loose.push(bytes(w.fill(x))) }
+    for x in loose {
+        write("$d/.git/refs/heads/x", x)?
+        let bad = refs_listing(s, d)?
+        s.check("loose ${brief(x)}", bad == "", bad)
+    }
+    unlink("$d/.git/refs/heads/x")
+    write("$d/.git/refs/heads/a..b", bytes(w.c(1)))?
+    write("$d/.git/refs/heads/.hidden", bytes(w.c(1)))?
+    link("nowhere", "$d/.git/refs/heads/dangling")?
+    link("main", "$d/.git/refs/heads/filelink")?
+    link("refs/heads/main", "$d/.git/refs/heads/symlink")?
+    link("../heads", "$d/.git/refs/dirlink")?
+    let bad = refs_listing(s, d)?
+    s.check("odd files", bad == "", bad)
+    for x in ["ref: refs/heads/a..b", "junk", "", "ref: refs/heads/none"] {
+        write("$d/.git/HEAD", bytes(x))?
+        let g = s.theirs(d, ["symbolic-ref", "HEAD"], [], [])?
+        let b = s.ours(d, ["symbolic-ref", "HEAD"], [], [])?
+        s.check("HEAD $x", (g.code == 0) == (b.code == 0) && std.bytes.eq(g.out, b.out) && refs_fine(b.code), refs_told(g, b))
+    }
+}
+
+const REFS_BITS: [str; 26] = ["refs", "/", "/", "//", "a", "b.", ".", "..", "@", "{", "@{", "*", "~", "^", ":", "?", "[", "\\", " ", ".lock", "lock", "\x01", "\x7f", "é", "HEAD", "-"]
+
+priv fn refs_names(mut s: Suite) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all: Vec<str> = ["@", "a", "a/", "/a", "a//b", "refs/heads/*", "refs/*/*", "a/@", "@/a", "a/b.lock/c", "a/b.lockx", "refs/heads/a*b"]
+    let r = std.rand.seeded(1)
+    for _ in 0..s.few(60, 500) {
+        let n = ""
+        for _ in 0..between(mut r, 1, 6) { n.push(pick(mut r, REFS_BITS)) }
+        // That would be an option.
+        if !n.starts_with("-") { all.push(n) }
+    }
+    for n in all {
+        for f in ["", "--allow-onelevel", "--refspec-pattern", "--normalize --allow-onelevel"] {
+            let a = with(with(["check-ref-format"], cut(f)), [n.clone()])
+            let g = s.theirs("/", a, [], [])?
+            let b = s.ours("/", a, [], [])?
+            s.check("name $n $f", (g.code == 0) == (b.code == 0) && std.bytes.eq(g.out, b.out), refs_told(g, b))
+        }
+    }
+}
+
+/// A time zone as git writes it: a sign and four digits.
+priv fn refs_zone(z: str) -> str fails { bgit.Fault } {
+    let minus = z.starts_with("-")
+    let n = std.num.parse_i64(if minus || z.starts_with("+") { z[1..z.len()].clone() } else { z.clone() }) catch { _ => fail bgit.fault("bad zone $z") }
+    let t = "$n"
+    "${if minus && n != 0 { "-" } else { "+" }}${many("0", if t.len() < 4 { 4 - t.len() } else { 0 })}$t"
+}
+
+/// Whether bgit reads the log of main as git does, in both directions.
+priv fn refs_same_log(mut s: Suite, d: str, name: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = s.theirs(d, ["log", "-g", "--date=raw", "--format=%H%x00%gn <%ge>%x00%gd%x00%gs", "refs/heads/main"], [], [])?
+    let b = s.ours(d, ["reflog", "refs/heads/main"], [], [])?
+    let want = ""
+    for l in bgit.text(g.out).split("\n") {
+        if l == "" { continue }
+        let f = l.split("\0")
+        let date = f[2].split("{")[1].clone()
+        want.push("${f[0]}|${f[1].trim()}|${date[0..date.len() - 1]}|${f[3]}\n")
+    }
+    let got = ""
+    let lines = bgit.text(b.out).split("\n")
+    lines.truncate(lines.len() - 1)
+    for l in lines {
+        let f = l.split("\0")
+        let t = if f.len() > 2 { f[2].split(" ") } else { [] }
+        if f.len() < 4 || t.len() != 2 { got.push("odd line $l\n"); continue }
+        let why = f[3].clone()
+        while why.len() > 0 && why.byte(why.len() - 1) <= ' ' { why = why[0..why.len() - 1].clone() }
+        got.push("${f[0]}|${f[1]}|${t[0]} ${refs_zone(t[1])?}|$why\n")
+    }
+    s.check(name, b.code == 0 && want == got, "exit ${b.code} ${brief(b.err)} ${parted(bytes(want), bytes(got))}")
+    let fw = bgit.text(s.ours(d, ["reflog", "refs/heads/main", "--forward"], [], [])?.out).split("\n")
+    fw.truncate(fw.len() - 1)
+    fw.reverse()
+    s.check("$name forward", fw == lines, "${fw.len()} lines and ${lines.len()}")
+}
+
+priv fn refs_reflogs(mut s: Suite, mut w: RefsWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let dirs = refs_fresh(s, "l")?
+    let d = dirs[1].clone()
+    for i in 0..30u64 { let _ = refs_both(mut s, mut w, "write", dirs, refs_edit(["update refs/heads/main c${i % 5}"], ["-m", "m $i\t${many("x", i * 7)}"]), true, ".")? }
+    let p = "$d/.git/logs/refs/heads/main"
+    let good = read(bytes(p))?
+    refs_same_log(mut s, d, "plain")?
+    let line = "${w.c(1)} ${w.c(2)} N <m@x> 1700000000 +0100"
+    let odd: Vec<str> = ["junk", "", line.clone(), "$line\t", "$line\tmessage", "${line.replace("+0100", "-1130")}\tx\ty", line.replace("+0100", "0100"), line.replace("+0100", "+01"), line.replace("1700000000", ""), line.replace("1700000000", "0"),
+        line.replace(">", ""), line.replace(" N ", " "), line[1..line.len()].clone(), "${line[0..40]}\t${line[41..line.len()]}"]
+    for x in odd {
+        let b = good.clone()
+        b.push_bytes(bytes("$x\n"))
+        b.push_bytes(parts(good, '\n')[0])
+        b.push('\n')
+        write(p, b)?
+        refs_same_log(mut s, d, "line $x")?
+    }
+    let b = s.ours(d, ["reflog", "refs/heads/none"], [], [])?
+    s.check("missing", b.code == 1, "exit ${b.code}")
+    write(p, good[0..good.len() - 30])?
+    b = s.ours(d, ["reflog", "refs/heads/main"], [], [])?
+    s.check("cut", b.code == 0 && parts(b.out, '\n').len() == parts(good, '\n').len() - 1, "exit ${b.code} ${brief(b.err)}")
+}
+
+/// Refs of a linked worktree and of the main one, seen and written from both.
+priv fn refs_worktrees(mut s: Suite, mut w: RefsWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let dirs = refs_fresh(s, "w")?
+    for d in dirs {
+        let _ = s.git(d, ["worktree", "add", "-q", "-b", "side", "wt", w.c(1)])?
+        let _ = s.git(d, ["update-ref", "refs/bisect/bad", w.c(2)])?
+        let _ = s.git("$d/wt", ["update-ref", "refs/bisect/good", w.c(3)])?
+        let _ = s.git("$d/wt", ["update-ref", "refs/worktree/a/b", w.c(3)])?
+    }
+    let ops: Vec<(str, RefsOp)> = [
+        (".", refs_un(["update refs/heads/side c2"])), ("wt", refs_un(["update refs/heads/side c3"])), ("wt", refs_un(["update HEAD c4"])),
+        ("wt", refs_un(["create refs/bisect/bad c1", "create refs/heads/x c1", "create refs/rewritten/q c1"])), ("wt", refs_pack([])), (".", refs_pack([])),
+        ("wt", refs_un(["delete refs/bisect/bad", "delete refs/worktree/a/b"])), ("wt", refs_un(["delete refs/heads/side"])), ("wt", refs_sym(["HEAD", "refs/heads/main"])),
+        (".", refs_un(["update worktrees/wt/refs/bisect/good c1"])), ("wt", refs_un(["update main-worktree/refs/bisect/bad c4"])), ("wt", refs_edit(["no-deref", "update HEAD c2"], ["-m", "z"])),
+        (".", refs_un(["create FOO_HEAD c1"])), ("wt", refs_un(["create FOO_HEAD c2"])), (".", refs_un(["create foo c1"])), ("wt", refs_un(["update foo c2 c1"])),
+    ]
+    for (sub, op) in ops {
+        if !refs_both(mut s, mut w, sub, dirs, op, true, sub)? { break }
+        for x in [".", "wt"] {
+            let bad = refs_listing(s, "${dirs[1]}/$x")?
+            s.check("list in $x after ${op.told()}", bad == "", bad)
+        }
+    }
+}
+
+const REFS_POOL: [str; 12] = ["refs/heads/a", "refs/heads/a/b", "refs/heads/a/b/c", "refs/heads/b", "refs/heads/b/a", "refs/heads/main", "refs/heads/s", "refs/heads/a-x", "refs/tags/t", "refs/tags/t/u", "refs/remotes/o/a", "HEAD"]
+
+/// Random steps, one after the other.
+priv fn refs_sequences(mut s: Suite, mut w: RefsWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for seed in 0..s.few(8, 60) {
+        let r = std.rand.seeded(seed)
+        let dirs = refs_fresh(s, "r")?
+        for n in 0..25u64 {
+            let k = r.below(100)
+            let op = if k < 72 {
+                let lines: Vec<str> = []
+                for _ in 0..pick_u64(mut r, [1, 1, 1, 2, 3]) {
+                    let name = pick(mut r, REFS_POOL)
+                    let new = if name.starts_with("refs/tags/") { pick(mut r, ["t1", "t2", "c1", "blob"]) } else { "c${r.below(5)}" }
+                    let old = pick(mut r, ["-", "-", "-", "0", "c0", "c1", "c2"])
+                    if chance(mut r, 20) { lines.push("no-deref") }
+                    lines.push(pick(mut r, ["update $name $new $old", "update $name $new $old", "create $name $new", "delete $name ${if old == "0" { "-" } else { old.clone() }}", "delete $name", "verify $name $old"]))
+                }
+                refs_edit(lines, ["-m", "step $n"])
+            } else if k < 85 { refs_pack([]) } else {
+                let from = pick(mut r, ["HEAD", "HEAD", "refs/heads/s", "refs/heads/a"])
+                let to = pick(mut r, REFS_POOL[0..8])
+                if from == to { continue }
+                refs_sym(["-m", "sym", from, to])
+            }
+            if !refs_both(mut s, mut w, "seed $seed step $n", dirs, op, false, ".")? { break }
+            // Both let a detached HEAD be deleted, and then it is no repository.
+            if !has("${dirs[1]}/.git/HEAD") { break }
+            let bad = refs_listing(s, dirs[1])?
+            s.check("seed $seed step $n listing after ${op.told()}", bad == "", bad)
+            if bad != "" { break }
+        }
+    }
+}
+
+/// `prog update-ref --stdin -z` with this input, again while the ref is locked, but not for ever.
+priv fn refs_until(text: str, prog: str, more: str, err: str) -> str {
+    "t=0; until printf '$text' | $prog update-ref $more --stdin -z 2>>$err; do t=$$((t+1)); [ $$t -gt 50 ] && echo gave up >> gave-up && break; done\n"
+}
+
+/// The words of a file that may be missing.
+priv fn refs_words(p: str) -> Vec<str> needs { std.os.Libc } fails { bgit.Fault } { if has(p) { cut(bgit.text(read(bytes(p))?).replace("\n", " ")) } else { [] } }
+
+/// Writers at once: every success stays, no file is damaged, no lock is left.
+priv fn refs_races(mut s: Suite, w: RefsWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = refs_fresh(s, "c")?[1].clone()
+    let n = s.few(25, 80)
+    let ours = s.bgit.clone()
+    s.set("GIT_COMMITTER_DATE=1700005000 +0000")
+    let _ = s.git(d, ["update-ref", "refs/heads/race", w.c(0)])?
+    for round in 0..4u64 {
+        let jobs: Vec<str> = []
+        if round < 2 {
+            for (name, prog) in [("p", ours.clone()), ("q", if round == 0 { ours.clone() } else { "git" })] {
+                let j = ""
+                for i in 0..n { j.push(refs_until("update refs/heads/$name${i % 7}\\000${w.c(i % 5)}\\000\\000", prog, "-m m$i", "err-$name")) }
+                jobs.push(j)
+            }
+            // With git as the packer the same id twice in a row can lose the ref: git deletes the loose file of the second one.
+            let j = ""
+            for i in 0..n / 2 {
+                let id = w.c(if round == 0 { 1 } else { i % 5 })
+                for verb in ["create", "delete"] { j.push(refs_until("$verb refs/heads/del/x\\000$id\\000", ours, "", "err-del")) }
+            }
+            jobs.push(j)
+        } else {
+            // Only one of two may win each step of a counter kept by expected old values.
+            for (who, prog) in [("one", ours.clone()), ("two", if round == 2 { ours.clone() } else { "git" })] {
+                let j = ""
+                for i in 0..n { j.push("printf 'update refs/heads/race\\000${w.c((i + 1) % 5)}\\000${w.c(i % 5)}\\000' | $prog update-ref -m $who$i --stdin -z 2>/dev/null && echo $i >> won-$who\n") }
+                jobs.push(j)
+            }
+        }
+        jobs.push("for i in $$(seq ${n / 3}); do ${if round == 1 { "git pack-refs --all" } else { "$ours pack-refs" }} 2>/dev/null; done; :\n")
+        for f in ["won-one", "won-two", "gave-up"] { unlink("$d/$f") }
+        let _ = s.git(d, ["update-ref", "refs/heads/race", w.c(0)])?
+        let log = "$d/.git/logs/refs/heads/race"
+        let before = sorted_lines(read(bytes(log))?).len()
+        let err = refs_at_once(jobs, d, s.env)?
+        let bad = ""
+        for x in refs_snap(d, false)? { if std.bytes.ends_with(x.path, b".lock") || std.bytes.ends_with(x.path, b".new") { bad.push(" left: ${bgit.text(x.path)}") } }
+        if has("$d/gave-up") { bad.push(" gave up") }
+        let refs: Map<str, str> = Map.new()
+        for l in s.git(d, ["for-each-ref", "--format=%(objectname) %(refname)"])?.split("\n") { let f = l.split(" "); refs.insert(f[1].clone(), f[0].clone()) }
+        if round < 2 {
+            for name in ["p", "q"] {
+                for k in 0..7u64 {
+                    let last = k
+                    while last + 7 < n { last += 7 }
+                    if refs.lookup("refs/heads/$name$k") != .Some(w.c(last % 5)) { bad.push(" $name$k is ${refs.lookup("refs/heads/$name$k") ?? "gone"}") }
+                }
+            }
+            if refs.contains("refs/heads/del/x") { bad.push(" del/x is there") }
+        } else {
+            let won = refs_words("$d/won-one")?.len() + refs_words("$d/won-two")?.len()
+            let lines = parts(read(bytes(log))?, '\n')
+            lines.truncate(lines.len() - 1)
+            if lines.len() != before + won { bad.push(" $won won and ${lines.len() - before} logged") }
+            for i in before + 1..lines.len() { if !std.bytes.eq(lines[i][0..40], lines[i - 1][41..81]) { bad.push(" the chain breaks at $i") } }
+            if won > 0 && refs.lookup("refs/heads/race") != .Some(bgit.text(lines[lines.len() - 1][41..81])) { bad.push(" the last is not the value") }
+        }
+        s.check("round $round", bad == "", "$bad $err")
+        if round < 2 {
+            let strange = ""
+            for x in ["p", "q", "del"] {
+                if !has("$d/err-$x") { continue }
+                for l in bgit.text(read(bytes("$d/err-$x"))?).split("\n") { if l.starts_with("refs:") && !l.contains("locked by another process") && !l.contains("cannot create") { strange.push("\n    $l") } }
+            }
+            s.check("round $round errors", strange == "", strange)
+        }
+    }
+}
+
+/// Runs scripts side by side in `d`, and gives what they say on standard error.
+priv fn refs_at_once(jobs: Vec<str>, d: str, env: Vec<str>) -> str needs { std.sys.Process } fails { bgit.Fault } {
+    let kids: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    let said = std.bytes.Bytes.new()
+    let trouble = ""
+    for j in jobs {
+        let cmd = std.sys.command("sh")
+        cmd.args.push("-c")
+        cmd.args.push(j.clone())
+        cmd.cwd = d.clone()
+        cmd.env = .Some(env.clone())
+        cmd.timeout_ns = 300_000_000_000
+        match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true })) {
+            .Ok(k) => kids.push_linear(move k),
+            .Err(e) => { trouble.push(" cannot run sh: ${e.kind}") },
+        }
+    }
+    kids.drain_with { move k =>
+        while (k.read_stderr_some(mut said) catch { e => { trouble.push(" ${e.kind}"); 0u64 } }) > 0 {}
+        let _ = std.sys.IoChild.close_exit(move k) catch { e => { trouble.push(" ${e.kind}"); std.sys.Exit.Unknown } }
+    }
+    if trouble != "" { fail bgit.fault("writers at once:$trouble") }
+    bgit.text(said)
+}
+
+/// What bgit.refs does not know it refuses.
+priv fn refs_refusals(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let v1 = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\t"
+    for (name, cfg, cmd) in [("reftable", "${v1}refStorage = reftable\n", "show-ref"), ("sha256", "${v1}objectFormat = sha256\n", "show-ref"), ("extension", "${v1}what = x\n", "show-ref"),
+        ("shared", "[core]\n\tsharedRepository = group\n", "pack-refs"), ("links", "[core]\n\tpreferSymlinkRefs = true\n", "pack-refs"), ("hook", "", "pack-refs")] {
+        let d = refs_fresh(s, "x")?[1].clone()
+        let c = read(bytes("$d/.git/config"))?
+        c.push_bytes(bytes(cfg))
+        write("$d/.git/config", c)?
+        if name == "hook" { write_mode(bytes("$d/.git/hooks/reference-transaction"), b"#!/bin/sh\nexit 1\n", 0o755)? }
+        let b = s.ours(d, [cmd.clone()], [], [])?
+        s.check(name, b.code == 128 && std.bytes.find(b.err, 0, b.err.len(), b"unsupported:") < b.err.len(), "exit ${b.code} ${brief(b.err)}")
+    }
+}

@@ -25,7 +25,7 @@ Kept from git, though odd:
 Refused: `-G`, `-L`, `--boundary`, `--cherry*`, `--left-only`, `--ancestry-path`, `--simplify-merges`, `--simplify-by-decoration`, `--children`, `--source`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs, output in other sets than UTF-8.
 There is no pager.
 
-Tests: `history/test.py [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.
+Tests: `bin/suite history [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.
 
 In a merge against all parents git ends a line at a NUL (in files that `diff` marks as text), and with `-U0` counts one line too few on every side in a hunk that takes
 lines away at the end, so that 0 becomes 2^64 - 1. Here the line is whole and the counts are right.
