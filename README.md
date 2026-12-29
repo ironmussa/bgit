@@ -30,6 +30,7 @@ It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or la
     python3 -I X/test.py [--quick]                          # comparison with git (test.sh for blame and status)
     QUICK=1 sh test-all.sh                                  # all of them, short
     sh bench/repos.sh DIR                                   # test data for rev, diff, write and the benchmark: then set REPOS=DIR
+    blood build bgit.bench.main --release -o bin/bench && ./bin/bench DIR "$PWD/bin/bgit"  # pure-Blood benchmark vs git
     python3 bench/run.py                                    # speed against git and gix; fails when bgit gets slower
 
 What is not supported fails with a message that starts with `unsupported:`. Each package lists its limits in `NOTES.md`; the rules for contributors are in
@@ -38,7 +39,7 @@ What is not supported fails with a message that starts with `unsupported:`. Each
 ## Speed
 
 Median times, git 2.43.0 and gitoxide 0.62 beside bgit, on a virtual machine with two cores (28 December 2026). The repository is that of git itself, with about 83,000 commits; `status` runs on a worktree
-of about 4,400 files. `python3 bench/run.py` checks that the results are right, measures them, and fails when bgit gets slower.
+of about 4,400 files. `python3 bench/run.py` checks that the results are right, measures them, and fails when bgit gets slower. See [`BENCHMARKS.md`](BENCHMARKS.md) for the pure-Blood benchmark suite (`bin/bench`) and recent before/after optimization results (`status`, `for-each-ref`, `mv`, `ls-files`, `grep`, `log`, `diff`, `add`, `commit`).
 
 | | git | gitoxide | bgit |
 |---|---|---|---|
