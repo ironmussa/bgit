@@ -130,6 +130,8 @@ def compare(tpl, args, answers, tag, edits=(), cwd=".", err=False, **env):
     for i, n in enumerate(("code", "output", "editor", "state")):
         if g[i] != b[i]:
             if fair_edit(tpl, args, g[1], b[1], data.split(b"\n")) or asked_text(g[1], data.split(b"\n")): chosen_ways.append(tag); return True
+            # Git's own patch of parts that belong together failed at the end, after the same questions and answers; see choose/NOTES.md.
+            if n == "state" and g[4].count(b"error: 'git apply' failed") > b[4].count(b"error: 'git apply' failed"): chosen_ways.append(tag); return True
             if n == "state": why = "\n".join(f"{k}:\n git  {g[i][k]}\n bgit {b[i][k]}" for k in g[i] if g[i][k] != b[i][k])
             elif n == "code": why = f"git {g[i]} bgit {b[i]}"
             else:
