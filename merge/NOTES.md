@@ -77,6 +77,9 @@ rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fix
   stops (seed 7151 of the random trees, merge of c5 and c4) and bgit gives a conflict with all versions.
 - A file that goes although the other side has a folder of its name: git says "directory in the way", unless its search for renames made it begin again, and then sometimes for other files. bgit always says it
   if renames were searched for on the side with the folder. 26 of the 74350 merges of random trees; trees, index and exit code are the same. `MergeRun.alike` in suite/merge.blood accepts only that.
+- The entry without mode and id (`GHOST`) stands only for our side; when the other file there was renamed, git puts one as the version of the base, too (seed 542 of the random trees, c5 and c12). Commands
+  refuse to go on with either.
+- `am -3` words its conflicts as `merge` does; git still takes the older words of merge-recursive there, in another order.
 - The warnings about files that do not follow a folder ("Avoiding applying ...") come sorted by path; git has them in the order of a hash map. One of the 21588 merges of git.git shows it. Trees and index are the same.
 - Which `.gitattributes` tell how to normalise (`merge.renormalize`) where the worktree has none was found by trying; the rule is at `Merger.attributes`.
 - `git merge` with staged changes stashes them, fails and brings them back, with a line in the reflog of HEAD. bgit only fails.
