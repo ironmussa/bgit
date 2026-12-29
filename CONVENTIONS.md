@@ -26,7 +26,10 @@ One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder 
 The comparisons with git are in Blood, in the package `suite/`: `suite/X.blood` has the cases of X, `suite/suite.blood` what all use (running git and bgit, sections, seeded choices, counts), and two kinds of
 twin repositories stand in `suite/twins.blood` (two worktrees that get the same commands) and `suite/pairs.blood` (one worktree with two git dirs). `bin/suite X [--quick] [SECTION...]` builds what it needs,
 makes repositories below work/X, compares with git (and gix where noted) byte for byte, prints counts, and gives exit 0 only if all pass. `BGIT` names another bgit, `NO_BUILD=1` builds nothing.
-For a new suite add the name to `suite/main.blood`, to `test-all.sh` and to `.github/workflows/tests.yml`. All files there share one namespace: names begin with that of the suite. A program that git calls in a
+`--but SECTION...` runs all other sections, `--share K/N` one share of the cases of those sections that ask `Suite.mine`.
+`test-all.sh` runs the suites at the same time (`JOBS`), each in a folder of its own in `/tmp`, and the long ones in parts by its table `split`; what the table does not name runs in one more part. `work/times.log` has
+the seconds of each part: split a suite that takes much longer than the others. If its sections use `s.rng`, set `s.apart`, so that they choose the same cases alone as together.
+For a new suite add the name to `suite/main.blood`, to `test-all.sh` (with the package whose program it runs, if any) and to `.github/workflows/tests.yml`. All files there share one namespace: names begin with that of the suite. A program that git calls in a
 case (a filter, a server) is `suite tool NAME`; small hooks and editors are `sh`. No Python, neither in the repository nor in what a case runs.
 Plus `test` blocks in `X/X_tests.blood` for pure functions and property tests of parsers.
 Set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, fixed dates and names for determinism.
