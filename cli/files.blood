@@ -35,7 +35,7 @@ fn check_ignore(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio
         if x.len() == 0 { fail bgit.fault("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
         let specs = p.specs([x.clone()], false)?
         let s = specs.list[0]
-        if x[0] == ':' && (s.exclude || specs.wants_attributes()) { fail bgit.fault("${t(x)}: pathspec magic not supported by this command: 'exclude'") }
+        if x[0] == ':' && s.magic(true).len() > 0 { fail bgit.fault("${t(x)}: pathspec magic not supported by this command: ${s.magic(true)}") }
         let path = s.text.clone()
         for k in 0..path.len() {
             if path[k] != '/' || k + 1 == path.len() { continue }
@@ -170,6 +170,7 @@ fn ls_files(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, st
     let words = o.words.clone()
     if words.len() == 0 && p.prefix.len() > 0 { words.push(b".".to_vec()) }
     let specs = p.specs(words, true)?
+    specs.once = o.has("--error-unmatch")
     if only && !others && !o.has("-c") { fail bgit.fault("ls-files -i must be used with either -o or -c") }
     let cached = o.has("-c") || !(show.stage || deleted || others || unmerged || killed || changed)
     let has_exclude_opt = o.has("-X") || o.has("-x") || o.has("--exclude-per-directory") || o.has("--exclude-standard")
@@ -204,7 +205,7 @@ fn ls_files(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, st
     // Like git, forget what lies elsewhere; that matters where names differ in case.
     v.ix.keep_below(specs.common())
     if others || killed {
-        let how = bgit.write.WalkOptions { only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: killed && !others }
+        let how = bgit.write.WalkOptions { listing: true, only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: killed && !others }
         let walk = bgit.write.Walk.run(mut v.w, v.ix, mut s, f, how, rules, specs)?
         if others {
             for x in walk.found {
@@ -214,7 +215,7 @@ fn ls_files(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, st
                 line(mut c.out, show, mut v, mut s, f, "? ", x, .None)?
             }
         }
-        if killed { for x in walk.found { if in_the_way(v.ix, x) { line(mut c.out, show, mut v, mut s, f, "K ", x, .None)? } } }
+        if killed { for x in walk.found { if in_the_way(v.ix, x) { if specs.once { let _ = specs.matches(x, false, .None) }; line(mut c.out, show, mut v, mut s, f, "K ", x, .None)? } } }
     }
     c.tell(mut v.w.notes)
     if cached || show.stage || deleted || changed {
@@ -288,7 +289,7 @@ priv fn ls_files_others_fast(mut c: Cx, p: Place, o: Opts, show: Show, only: boo
     if o.has("--exclude-per-directory") && !o.has("--exclude-standard") { rules.name = o.get("--exclude-per-directory") ?? [] }
     if only && !ruled { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail bgit.fault("ls-files --ignored needs some exclude pattern") }
     if w.set.fold { ix.keep_below(specs.common()) }
-    let how = bgit.write.WalkOptions { only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: false }
+    let how = bgit.write.WalkOptions { listing: true, only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: false }
     let wr = try bgit.write.Walk.run_parallel(mut w, ix, how, rules, specs, nth)
     let hash_err: Option<bgit.Fault> = .None
     Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hash_err = .Some(e) } } }
@@ -333,6 +334,7 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
             let n = bgit.be32(d, 8)
             if n > end / 62 { fail bgit.fault("bad index file: too many entries") }
             let common = specs.common()
+            specs.past_common(false)
             let has_specs = !specs.is_empty()
             let has_from = show.from.len() > 0
             let stop: u8 = if show.zero { 0 } else { '\n' }
@@ -381,8 +383,8 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
                 let path: [u8] = if version == 4 { v4_path } else { d[p0..p0 + plen] }
                 if common.len() > 0 && !std.bytes.starts_with(path, common) { continue }
                 if show.once && prev_path.len() > 0 && std.bytes.eq(prev_path, path) { continue }
-                if has_specs && !specs.matches(path, mode == bgit.write.GITLINK, .None) { continue }
                 if unmerged && stage == 0 { continue }
+                if has_specs && !specs.matches(path, mode == bgit.write.GITLINK, .None) { continue }
                 if show.tags {
                     let tag: u8 = if stage != 0 { 'M' } else if skip { 'S' } else { 'H' }
                     if show.lower && valid { tag += 32 }
@@ -446,23 +448,26 @@ priv fn in_the_way(ix: bgit.write.Index, x: [u8]) -> bool {
 priv fn entries(mut c: Cx, mut v: View, show: Show, what: (bool, bool, bool, bool, bool), mut s: bgit.write.Store, f: bgit.Files, mut conv: bgit.attr.Converter, mut rules: bgit.attr.Rules, mut specs: bgit.attr.Specs) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let (cached, deleted, changed, unmerged, only) = what
     let done: Option<Vec<u8>> = .None
+    specs.past_common(false)
+    // With `--error-unmatch` git asks the pathspecs again for each line, and only what gets a line has met them. That holds for what the index has: of the other files each gets its line.
     for i in 0..v.ix.entries.len() {
         let e = v.ix.entries[i]
         let path = v.ix.path(e).to_vec()
         if done is .Some(d) { if d.eq(path) { continue } }
         if only && !rules.excluded(path, e.mode == bgit.write.GITLINK) { continue }
         let a = bgit.write.attributes_for(specs, mut v.w, v.ix, mut s, f, path)
-        if !specs.matches(path, e.mode == bgit.write.GITLINK, a) { continue }
+        if !specs.once && !specs.matches(path, e.mode == bgit.write.GITLINK, a) { continue }
+        let link = e.mode == bgit.write.GITLINK
         if (cached || show.stage) && (!unmerged || e.stage != 0) {
-            line(mut c.out, show, mut v, mut s, f, if e.stage != 0 { "M " } else if e.skip { "S " } else { "H " }, path, .Some(e))?
+            if !specs.once || specs.matches(path, link, a) { line(mut c.out, show, mut v, mut s, f, if e.stage != 0 { "M " } else if e.skip { "S " } else { "H " }, path, .Some(e))? }
             if show.once { done = .Some(path); continue }
         }
         if !(deleted || changed) || e.skip { continue }
         let there = bgit.lstat(bgit.join(v.w.top, path)).is_some()
-        if !there && deleted { line(mut c.out, show, mut v, mut s, f, "R ", path, .Some(e))?; if show.once { done = .Some(path); continue } }
+        if !there && deleted { if !specs.once || specs.matches(path, link, a) { line(mut c.out, show, mut v, mut s, f, "R ", path, .Some(e))? }; if show.once { done = .Some(path); continue } }
         if !changed { continue }
         if there && !(v.ix.differs_now(mut v.w, mut s, f, mut conv, i)? ?? true) { continue }
-        line(mut c.out, show, mut v, mut s, f, "C ", path, .Some(e))?
+        if !specs.once || specs.matches(path, link, a) { line(mut c.out, show, mut v, mut s, f, "C ", path, .Some(e))? }
         if show.once { done = .Some(path) }
     }
 }
