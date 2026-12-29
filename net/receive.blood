@@ -47,19 +47,75 @@ priv fn index_fault(e: bgit.indexpack.IndexError) -> bgit.Fault {
 /// A pack that has come: its name (`pack-<id>`), and whether all that its objects refer to is in it, if that was asked for.
 pub struct Received { pub name: Vec<u8>, pub closed: bool }
 
+/// What is done with a pack while it arrives: another task that waits at `to` is told how much there is, or, if `here`, `g` looks at it at once.
+linear struct Arrival { here: bool, g: bgit.indexpack.Growing, to: std.sync.Sink<u64>, told: u64 }
+fn Arrival.came(mut a: Arrival, fd: std.os.Fd, n: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if a.here { look(mut a.g, fd, n, std.sync.Atomic.new(false))? } else if n >= a.told + 524288 {
+        a.told = n
+        // One that is not listening any more will tell why in the end.
+        let _ = a.to.try_send(n)
+    }
+}
+/// Indexes as much of the first `n` bytes of the pack as it can, until `enough` is set.
+priv fn look(mut g: bgit.indexpack.Growing, fd: std.os.Fd, n: u64, enough: std.sync.Atomic<bool>) needs { std.os.Libc } fails { bgit.Fault } {
+    if !g.wants(n) { return }
+    let m = std.os.mmap_ro_fd(fd.borrow(), n) catch { e => fail bgit.fault("cannot map the pack: errno ${e.code}") }
+    let r = try g.advance_until(m.view_of(), enough)
+    std.ReadMap.close(move m) catch { _ => {} }
+    if r is .Err(_) { fail bgit.fault("SHA-1 collision attack detected") }
+}
+/// Indexes behind the one who receives, until that one has all and sets `over`.
+priv fn follow(mut g: bgit.indexpack.Growing, fd: std.os.Fd, news: std.sync.Channel<u64>, over: std.sync.Atomic<bool>) needs { std.os.Libc } fails { bgit.Fault } {
+    loop {
+        let n = news.recv() catch { _ => return }
+        while news.try_recv() is .Ok(x) { n = x }
+        if over.load(std.sync.Ordering.Relaxed) { return }
+        look(mut g, fd, n, over)?
+    }
+}
+
 /// Receives one pack for `wants` into the quarantine; `None` if it has no objects.
 /// It is indexed while it arrives, as far as that goes; with `links` the indexer also looks at what the objects refer to.
 pub fn Quarantine.receive(q: Quarantine, mut t: Talk, wants: [[u8; 20]], mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, po: PackOptions, io: IndexOptions, links: bool) -> Option<Received> needs { Wire, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
     let tmp = bgit.join(q.dir, "pack/tmp_pack")
     let fd = std.os.open_bytes(tmp, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o444) catch { e => fail bgit.fault_io("cannot create", tmp, e) }
     let g = bgit.indexpack.Growing.new(io.budget, links)
-    let r = try {
-        let _ = t.fetch_pack(wants, mut n, mut o, f, fd, po, mut g)?
-        std.sys.Fs.sync(fd, .Stable) catch { _ => fail bgit.fault("cannot write the pack to the disk") }
+    let news = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move news)
+    let r = if io.threads < 2 || std.tasks.Tasks.width() < 2 {
+        let a = Arrival { here: true, g: move g, to: news.sink(), told: 0 }
+        let r = try { let _ = t.fetch_pack(wants, mut n, mut o, f, fd, po, mut a)? }
+        let Arrival { g: back, to, .. } = move a
+        std.sync.Sink.release(move to)
+        g = move back
+        r
+    } else {
+        let over = std.sync.Atomic.new(false)
+        let m = std.sync.Mutex.new(move g)
+        let a = Arrival { here: false, g: bgit.indexpack.Growing.new(0, false), to: news.sink(), told: 0 }
+        let r = scope {
+            let behind = fork { m.with { mut x => follow(mut x, fd, news, over)? } }
+            let r = try t.fetch_pack(wants, mut n, mut o, f, fd, po, mut a)
+            over.store(true, std.sync.Ordering.Relaxed)
+            news.close()
+            let b = std.tasks.Task.join(move behind)
+            try { let _ = r?; b? }
+        }
+        let Arrival { to, .. } = move a
+        std.sync.Sink.release(move to)
+        g = std.sync.Mutex.into_inner(move m)
+        r
+    }
+    if r is .Err(e) { std.os.close_quiet(move fd); fail e.clone() }
+    // The disk can work while the rest is indexed.
+    let (kept, done) = scope {
+        let disk = fork { std.sys.Fs.sync(fd, .Stable)? }
+        let done = try q.finish(tmp, .Some(move g), io, mut o, f)
+        (std.tasks.Task.join(move disk).is_ok(), done)
     }
     std.os.close_quiet(move fd)
-    if r is .Err(e) { fail e.clone() }
-    q.finish(tmp, .Some(move g), io, mut o, f)?
+    if !kept { fail bgit.fault("cannot write the pack to the disk") }
+    match move done { .Ok(x) => x, .Err(e) => fail e }
 }
 /// Indexes the pack at `tmp`, or ends what `g` began, and gives both their names. A thin pack gets the bases that it lacks.
 fn Quarantine.finish(q: Quarantine, tmp: [u8], move g: Option<bgit.indexpack.Growing>, io: IndexOptions, mut o: bgit.Odb, f: bgit.Files) -> Option<Received> needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {

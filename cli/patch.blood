@@ -1,0 +1,433 @@
+/// Choosing hunks: what `add -p`, `checkout -p`, `restore -p`, `reset -p`, `stash -p` and `commit -p` ask, over bgit.choose and bgit.apply. The menu is in menu.blood.
+namespace bgit.cli
+
+/// The lines that the user answers with, from standard input; one reader for a whole command, as it may have read further than the line it gave.
+struct Answers { d: Vec<u8>, at: u64, end: bool }
+fn Answers.open(p: Place) -> Answers needs { std.sys.Stdio } fails { bgit.Fault } {
+    if p.cfg.bool(b"interactive.singlekey")? ?? false { fail unsupported("interactive.singleKey") }
+    Answers { d: [], at: 0, end: false }
+}
+/// The next line without its line end, after all output so far was written; `None` at the end.
+fn Answers.line(mut a: Answers, mut c: Cx) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Fault } {
+    c.say()?
+    loop {
+        let e = std.bytes.find_byte(a.d, a.at, a.d.len(), '\n')
+        if e < a.d.len() || (a.end && a.at < a.d.len()) {
+            let l = a.d[a.at..e].to_vec()
+            a.at = std.num.min<u64>(e + 1, a.d.len())
+            if e < a.d.len() && l.len() > 0 && l[l.len() - 1] == '\r' { l.truncate(l.len() - 1) }
+            return .Some(l)
+        }
+        if a.end { return .None }
+        if a.at > 0 { a.d = a.d[a.at..a.d.len()].to_vec(); a.at = 0 }
+        let b = std.bytes.Bytes.new()
+        if (std.sys.Stdio.read_in(mut b) catch { _ => fail bgit.fault("cannot read standard input") }) == 0 { a.end = true } else { a.d.push_bytes(b.view_of()) }
+    }
+}
+
+/// The colours of questions, headers, help and errors: `color.interactive.*`.
+struct Inks { on: bool, prompt: str = "\x1b[1;34m", header: str = "\x1b[1m", help: str = "\x1b[1;31m", error: str = "\x1b[1;31m" }
+/// `ui`: whether `color.ui` turns colours on for the command also where nobody looks, as it does for `add` and `commit` alone.
+fn Inks.of(p: Place, ui: bool) -> Inks needs { std.sys.Stdio, std.sys.Env } fails { bgit.Fault } {
+    let none = Opts.parse([], "")?
+    let on = if p.cfg.has(b"color.interactive") || ui { colored(p.cfg, none, "color.interactive")? } else { shows_colors(p, ui)? }
+    let k = Inks { on }
+    if !on { return k }
+    for v in p.cfg.vars {
+        if !bgit.starts(v.name, 0, b"color.interactive.") { continue }
+        let slot = v.name[18..v.name.len()]
+        if !(slot.eq(b"prompt") || slot.eq(b"header") || slot.eq(b"help") || slot.eq(b"error")) { continue }
+        let .Some(x) = bgit.pretty.color(v.string()?) else { fail bgit.fault("invalid color value: ${t(v.string()?)}") }
+        if slot.eq(b"prompt") { k.prompt = x } else if slot.eq(b"header") { k.header = x } else if slot.eq(b"help") { k.help = x } else { k.error = x }
+    }
+    k
+}
+/// Whether the patches have colours. Only `color.ui` counts, not `color.diff`.
+priv fn shows_colors(p: Place, ui: bool) -> bool needs { std.sys.Stdio, std.sys.Env } fails { bgit.Fault } {
+    let on = colored(p.cfg, Opts.parse([], "")?, "color.ui")?
+    on && (ui || std.sys.Stdio.is_tty(1))
+}
+fn Inks.put(k: Inks, mut out: std.bytes.Bytes, ink: str, s: str) { if k.on { out.push_str(ink); out.push_str(s); out.push_str("\x1b[m") } else { out.push_str(s) } }
+fn Inks.wrong(k: Inks, mut c: Cx, s: str) { k.put(mut c.err, k.error, s); c.err.push_byte('\n') }
+
+/// What is compared, and where the chosen parts go. `base` is the tree that is compared, or `None` for the index; with `swap` the patch leads to that tree, else
+/// away from it. `index` and `files` say where it is applied. `hidden`: what was
+/// only announced with `add -N` is not in the index; `split`: paths with conflicts count too.
+struct Way { words: bgit.choose.Words, base: Option<[u8; 20]> = .None, tree: bool = false, cached: bool = false, swap: bool = false, index: bool = false, files: bool = false, ui: bool = false, hidden: bool = false, split: bool = false }
+fn Way.stage() -> Way { Way { words: bgit.choose.Words { verb: "stage", doing: "staging" }, index: true, ui: true } }
+fn Way.stash(head: [u8; 20]) -> Way { Way { words: bgit.choose.Words { verb: "stash", doing: "stashing" }, base: .Some(head), tree: true, index: true } }
+/// For `reset`: `named` says that something else than HEAD was asked for.
+fn Way.reset(tree: Option<[u8; 20]>, named: bool) -> Way {
+    if named { return Way { words: bgit.choose.Words { verb: "apply", place: " to index", doing: "applying" }, base: tree, tree: true, cached: true, swap: true, index: true } }
+    Way { words: bgit.choose.Words { verb: "unstage", doing: "unstaging", reverse: true }, base: tree, tree: true, cached: true, index: true }
+}
+/// For `checkout` and `restore`. Without `tree` the files are compared with the index.
+fn Way.checkout(tree: Option<[u8; 20]>, named: bool, index: bool) -> Way {
+    let place = if index { "index and worktree" } else { "worktree" }
+    if named { return Way { words: bgit.choose.Words { verb: "apply", place: " to $place", doing: "applying" }, base: tree, tree: true, swap: true, index, files: true } }
+    Way { words: bgit.choose.Words { verb: "discard", place: " from $place", doing: "discarding", reverse: true }, base: tree, tree: tree.is_some(), index, files: true }
+}
+
+/// The index that a command works on: the one of the repository, or one in memory, where another command decides what becomes of it.
+struct Held { own: Option<bgit.write.Index> = .None }
+fn Held.index(h: Held, p: Place) -> bgit.write.Index needs { std.os.Libc } fails { bgit.Fault } { match h.own { .Some(x) => x.clone(), .None => bgit.write.read_index(p.repo.git_dir, 2)? } }
+
+/// The differences for `w`, without those that `specs` leaves out.
+fn Bench.differences(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, w: Way, specs: Option<bgit.attr.Specs>, mut scratch: Option<bgit.worktree.Scratch>) -> Vec<bgit.diff.Pair> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    let r = try { if w.tree { b.t.tree_to_index(w.base, ix, mut b.s, f, mut v, w.cached, w.hidden, [], mut scratch)? } else { b.t.index_to_files(ix, mut b.s, f, mut v, [], mut scratch)? } }
+    bgit.attr.Converter.close(move v)
+    let out: Vec<bgit.diff.Pair> = []
+    for x in r? {
+        if x.pair.status == 'U' || x.unmerged { if w.split && w.tree { out.push(x.pair.clone()) }; continue }
+        // Of a path with a conflict git compares no side with its file here.
+        if !w.tree && !w.split && ix.any_stage(x.pair.new.path) is .Some(e) { if e.stage != 0 { continue } }
+        if specs is .Some(s) {
+            let one = s.clone()
+            let n = x.pair.new.path.clone()
+            let a = bgit.write.attributes_for(one, mut b.t.w, ix, mut b.s, f, n)
+            if !one.is_empty() && !one.matches(n, x.pair.old.mode == bgit.write.GITLINK || x.pair.new.mode == bgit.write.GITLINK, a) { continue }
+        }
+        out.push(x.pair.clone())
+    }
+    out
+}
+/// The other way round.
+priv fn swapped(x: bgit.diff.Pair) -> bgit.diff.Pair { bgit.diff.Pair { old: x.new.clone(), new: x.old.clone(), status: if x.status == 'A' { 'D' } else if x.status == 'D' { 'A' } else { x.status }, score: x.score } }
+
+/// The patch for `w`, plain and as it is printed, cut into files.
+priv fn Bench.to_choose(mut b: Bench, mut c: Cx, f: bgit.Files, ix: bgit.write.Index, w: Way, k: Inks, specs: Option<bgit.attr.Specs>, mut links: Vec<bgit.diff.Pair>) -> Vec<bgit.choose.File> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let p = b.p.clone()
+    let o = patch_options(p.cfg, Opts.parse([], "")?, true)?
+    o.external = false
+    if p.cfg.string(b"diff.algorithm")? is .Some(x) { o.algorithm = algorithm_of(x)?; o.fixed = true }
+    if w.swap { o.old_prefix = "b/"; o.new_prefix = "a/" }
+    let scratch: Option<bgit.worktree.Scratch> = .Some(bgit.worktree.Scratch.open(temporary())?)
+    let r = try {
+        let pairs = b.differences(f, ix, w, specs, mut scratch)?
+        if scratch is .Some(x) { x.join(mut b.g.odb) }
+        let ends = [bgit.write.GITLINK, bgit.write.GITLINK]
+        for x in pairs { if x.old.mode == ends[0] || x.new.mode == ends[1] { links.push(if w.swap { swapped(x) } else { x.clone() }) } }
+        let plain = std.bytes.Bytes.new()
+        let q = any_patcher(p, mut b.g, f, o.clone(), true)?
+        for x in pairs { q.pair(mut b.g, f, if w.swap { swapped(x) } else { x.clone() }, mut plain)? }
+        if !shows_colors(p, w.ui)? { bgit.choose.read(plain.view_of(), plain.view_of(), bgit.choose.Paint {})? } else {
+            let n = colors_of(p.cfg)?
+            let paint = if k.on { bgit.choose.Paint { frag: n.frag.clone(), context: n.context.clone(), old: n.old.clone(), new: n.new.clone(), reset: n.reset.clone() } } else { bgit.choose.Paint {} }
+            let z = o.clone()
+            z.colors = .Some(n)
+            let shown = std.bytes.Bytes.new()
+            let y = any_patcher(p, mut b.g, f, z, true)?
+            for x in pairs { y.pair(mut b.g, f, if w.swap { swapped(x) } else { x.clone() }, mut shown)? }
+            let d = shown.view_of().to_vec()
+            if p.cfg.string(b"interactive.difffilter")? is .Some(line) { d = filtered(line, d, p.top()?)? }
+            bgit.choose.read(plain.view_of(), d, paint)?
+        }
+    }
+    if move scratch is .Some(x) { bgit.worktree.Scratch.close(move x) }
+    c.tell(mut b.t.w.notes)
+    r?
+}
+/// What the shell line of `interactive.diffFilter` makes of a patch.
+priv fn filtered(line: [u8], d: [u8], top: [u8]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Fault } {
+    if !std.bytes.is_valid_utf8(line) || !std.bytes.is_valid_utf8(top) { fail bgit.fault("unsupported: a command or its folder that is not UTF-8") }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = t(top)
+    // The input comes from a thread of its own in git; here a second shell holds it, so that neither side waits for the other.
+    let o = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    cmd.args = ["-c", "d=$$(cat; echo x); printf %s \"$${d%x}\" | /bin/sh -c \"$$1\"", "sh", t(line)]
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run '${t(line)}': ${e.kind}") }
+    k.write_all(d) catch { _ => {} }
+    k.close_stdin()
+    let out = std.bytes.Bytes.new()
+    while (k.read_stdout_some(mut out) catch { _ => 0u64 }) > 0 {}
+    // Only the number of lines tells whether it did its work.
+    let _ = std.sys.IoChild.close_exit(move k) catch { _ => std.sys.Exit.Unknown }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// How the choice went: there was nothing to choose from, or only binary files, or it was gone through. `quit`: the user wanted no more.
+@derive(Copy, Eq)
+enum Chosen { Nothing, Binary, Through }
+
+/// Asks for each part of the differences, and applies those that were chosen file by file. An index of `held` is changed in memory.
+fn Bench.choose(mut b: Bench, mut c: Cx, f: bgit.Files, w: Way, specs: Option<bgit.attr.Specs>, mut a: Answers, mut held: Held) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let k = Inks.of(b.p, w.ui)?
+    let ix = held.index(b.p)?
+    let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    let fresh = try ix.refresh_with(mut b.t.w, mut b.s, f, mut v)
+    if fresh.is_ok() && held.own.is_none() && ix.changed { note_times(mut b, f, mut v, b.p.clone()) }
+    bgit.attr.Converter.close(move v)
+    fresh?
+    let split = if w.cached { Vec.new<Vec<u8>>() } else { bgit.worktree.unmerged_paths(ix) }
+    for q in split { c.out.push_bytes(q); c.out.push_str(": needs merge\n") }
+    let links: Vec<bgit.diff.Pair> = []
+    let files = b.to_choose(mut c, f, ix, w, k, specs, mut links) catch { e => {
+        if e.msg.starts_with("unsupported:") { fail e }
+        c.err.push_str("error: ${e.msg}\n")
+        if e.msg.starts_with("mismatched output") { for l in ["Your filter must maintain a one-to-one correspondence", "between its input and output lines."] { k.put(mut c.err, "\x1b[33m", "hint: $l"); c.err.push_byte('\n') } }
+        return 1
+    } }
+    let binary = false
+    let some = false
+    let nth: u64 = 0
+    for x in files {
+        let link: Option<bgit.diff.Pair> = if x.is_link() { nth += 1; .Some(links[nth - 1].clone()) } else { .None }
+        if x.pieces.len() == 0 { if x.binary { binary = true }; continue }
+        some = true
+        let one = x.clone()
+        let quit = ask_file(mut c, b.p, w, k, mut one, mut a, held)?
+        let put = try b.put_choice(mut c, f, w, one, link, mut a, mut held)
+        // Git looks at all files again when something has changed.
+        if put is .Ok(yes) { if yes { for q in split { c.out.push_bytes(q); c.out.push_str(": needs merge\n") } } }
+        c.out.push_byte('\n')
+        let _ = put?
+        if quit { break }
+    }
+    if !some { c.err.push_str(if binary { "Only binary files changed.\n" } else { "No changes.\n" }) }
+    0
+}
+
+/// Asks about one file; true if the user wants no more at all.
+priv fn ask_file(mut c: Cx, p: Place, w: Way, k: Inks, mut x: bgit.choose.File, mut a: Answers, held: Held) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    c.out.push_bytes(x.header())
+    loop {
+        c.out.push_bytes(x.show(x.at))
+        k.put(mut c.out, k.prompt, x.question(w.words))
+        let .Some(l) = a.line(mut c)? else { return false }
+        let told = bgit.choose.Told {}
+        let step = x.answer(l, w.words, mut told)?
+        for s in told.help { k.put(mut c.out, k.help, s); if !s.ends_with("\n") { c.out.push_byte('\n') } }
+        for s in told.out { k.put(mut c.out, k.header, s); c.out.push_byte('\n') }
+        for s in told.errors { k.wrong(mut c, s) }
+        if step == .Edit { step = edit_piece(mut c, p, w, k, mut x, mut a, held)? }
+        if step == .Number || step == .Pattern {
+            let word = bgit.choose.rest(l)
+            let more = bgit.choose.Told {}
+            if step == .Number {
+                let at = x.list_from()
+                while word.len() == 0 {
+                    let end = std.num.min<u64>(at + bgit.choose.PAGE, x.pieces.len())
+                    for i in at..end { c.out.push_bytes(x.list_line(i)) }
+                    at = std.num.max<u64>(end, at)
+                    c.out.push_str(if at < x.pieces.len() { "go to which hunk (<ret> to see more)? " } else { "go to which hunk? " })
+                    let .Some(y) = a.line(mut c)? else { break }
+                    word = bgit.choose.trimmed(y)
+                }
+                x.go_to(word, mut more)
+            } else {
+                if word.len() == 0 {
+                    c.out.push_str("search for regex? ")
+                    let .Some(y) = a.line(mut c)? else { return false }
+                    word = bgit.choose.trimmed(y)
+                    if word.len() == 0 { continue }
+                }
+                x.search(word, mut more)?
+            }
+            for s in more.errors { k.wrong(mut c, s) }
+        }
+        if step == .Done { return false }
+        if step == .Quit { return true }
+    }
+}
+
+/// A question for yes or no; the end of the answers is a no.
+priv fn yes_or_no(mut c: Cx, mut a: Answers, k: Inks, ink: bool, text: str) -> bool needs { std.sys.Stdio } fails { bgit.Fault } {
+    loop {
+        if ink { k.put(mut c.out, k.prompt, text) } else { c.out.push_str(text) }
+        let .Some(l) = a.line(mut c)? else { return false }
+        if l.len() > 0 { if l[0] == 'y' || l[0] == 'Y' { return true }; if l[0] == 'n' || l[0] == 'N' { return false } }
+    }
+}
+
+/// Lets the user edit the current piece until it applies.
+priv fn edit_piece(mut c: Cx, p: Place, w: Way, k: Inks, mut x: bgit.choose.File, mut a: Answers, held: Held) -> bgit.choose.Step needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let mark = bgit.editor.comment_char(p.cfg, [])?
+    let file = bgit.join(p.repo.git_dir, "addp-hunk-edit.diff")
+    let sheet = x.sheet(w.words, mark)
+    let before = x.pieces[x.at].clone()
+    loop {
+        bgit.write_final(file, sheet)?
+        let text: Option<Vec<u8>> = .None
+        let done = try c.edit(p, bgit.editor.command(p.cfg)?, file, [])
+        if done is .Err(e) { c.err.push_str("error: ${e.msg}\n") } else { text = (try bgit.read_file(file)).ok(); if text.is_none() { c.err.push_str("error: could not read file '${t(file)}'\n") } }
+        std.os.unlink_bytes_quiet(file)
+        if text is .Some(d) {
+            match x.replace(x.at, d, mark) {
+                .Nothing => return .Ask,
+                .Apart => {},
+                .Unread { line } => c.err.push_str("error: could not parse hunk header '${t(line)}'\n"),
+                .Done => {
+                    if x.patch(true, w.words.reverse) is .Some(y) { if apply_choice(mut c, p, w, y, w.files, true, mut held.clone())? { return x.edited() } }
+                    x.pieces[x.at] = before.clone()
+                },
+            }
+        }
+        if !yes_or_no(mut c, mut a, k, true, "Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ")? { return .Ask }
+    }
+}
+
+/// Applies a patch to the files, or else to the index; with `look` it is only tried. False if it does not fit.
+priv fn apply_choice(mut c: Cx, p: Place, w: Way, d: [u8], files: bool, look: bool, mut held: Held) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts { got: [], words: [], order: [], dash: .None }
+    if !files { o.got.push(("--cached", [])) }
+    if look { o.got.push(("--check", [])) }
+    if w.words.reverse { o.got.push(("-R", [])) }
+    let top = p.clone()
+    top.prefix = []
+    let r = apply_texts(mut c, top, false, o, [("<stdin>", Option<Vec<u8>>.Some(d.to_vec()))], if files { .None } else { held.own.clone() })?
+    if r.code != 0 { return false }
+    if !files && !look && held.own.is_some() { held.own = .Some(r.ix.clone()) }
+    true
+}
+
+/// Applies what was chosen of one file; true if something has changed.
+priv fn Bench.put_choice(mut b: Bench, mut c: Cx, f: bgit.Files, w: Way, x: bgit.choose.File, link: Option<bgit.diff.Pair>, mut a: Answers, mut held: Held) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(d) = x.patch(false, w.words.reverse) else { return false }
+    let p = b.p.clone()
+    if link is .Some(l) { b.put_link(mut c, f, w, l, mut held)?; return true }
+    if w.index && w.files {
+        // Both or none; but the files alone if the user wants that.
+        if !apply_choice(mut c, p, w, d, false, true, mut held)? {
+            let k = Inks.of(p, w.ui)?
+            k.wrong(mut c, "The selected hunks do not apply to the index!")
+            if yes_or_no(mut c, mut a, k, false, "Apply them to the worktree anyway? ")? { return apply_choice(mut c, p, w, d, true, false, mut held)? }
+            c.err.push_str("Nothing was applied.\n\n")
+            return false
+        }
+        if !apply_choice(mut c, p, w, d, true, true, mut held)? { return false }
+        let _ = apply_choice(mut c, p, w, d, false, false, mut held)?
+        return apply_choice(mut c, p, w, d, true, false, mut held)?
+    }
+    if !apply_choice(mut c, p, w, d, w.files, false, mut held)? { c.err.push_str("error: 'git apply' failed\n"); return false }
+    true
+}
+priv fn set_side(mut ix: bgit.write.Index, x: bgit.diff.Side) {
+    if x.exists() { let _ = ix.put(x.path, bgit.write.Entry.new(x.mode, x.id, bgit.write.NO_STAT), true, true) } else { let _ = ix.remove(x.path) }
+    ix.changed = true
+}
+/// Changes the commit of a submodule in the index.
+priv fn Bench.put_link(mut b: Bench, mut c: Cx, f: bgit.Files, w: Way, l: bgit.diff.Pair, mut held: Held) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if w.files || (l.old.exists() && l.new.exists() && l.old.mode != l.new.mode) { fail unsupported("choosing changes of the submodule '${t(l.new.path)}' for the worktree") }
+    let to = if w.words.reverse { l.old.clone() } else { l.new.clone() }
+    if held.own is .Some(x) { let y = x.clone(); set_side(mut y, to); held.own = .Some(y); return }
+    let e = bgit.write.Edit.open(b.p.repo.git_dir, b.t.w.set.index_version)?
+    set_side(mut e.ix, to)
+    c.save_index(b.p, move e, .Some(b.t.w.clone()), b.t.w.set.skip_hash, mut b.s, f)?
+}
+
+/// `-p` of `add`, `checkout`, `restore` and `reset`.
+fn patch_command(mut c: Cx, mut b: Bench, f: bgit.Files, w: Way, words: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let _ = b.p.top()?
+    let specs: Option<bgit.attr.Specs> = if words.len() > 0 { .Some(b.p.specs(words, false)?) } else { .None }
+    let a = Answers.open(b.p)?
+    let held = Held {}
+    b.choose(mut c, f, w, specs, mut a, mut held)?
+}
+
+/// The tree that a word of the command line names.
+priv fn Bench.tree_named(mut b: Bench, f: bgit.Files, w: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let id = b.g.resolve(f, b.unfold(w)?)?
+    let .Some(x) = b.g.peel(f, id, bgit.TREE) catch { _ => .None } else { fail bgit.fault("Could not parse object '${t(w)}'.") }
+    x
+}
+/// The tree of HEAD; `None` before the first commit.
+fn Bench.head_tree(mut b: Bench, f: bgit.Files) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } { match b.t.head()?.id { .Some(id) => .Some(bgit.worktree.tree_of(mut b.s, f, id)?), .None => .None } }
+
+/// checkout -p [TREE] [--] [PATHSPEC...]
+fn checkout_patch(mut c: Cx, mut b: Bench, f: bgit.Files, o: Opts, first: Option<Vec<u8>>, words: Vec<Vec<u8>>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in ["-b", "-B", "--orphan"] { if o.get(x) is .Some(n) { fail bgit.fault("Cannot update paths and switch to branch '${t(n)}' at the same time.") } }
+    if o.has("-f") { fail bgit.fault("'--force' cannot be used with updating paths") }
+    if o.has("-d") { fail bgit.fault("'--detach' cannot be used with updating paths") }
+    if o.has("-t") { fail bgit.fault("'--track' cannot be used with updating paths") }
+    let all = words.clone()
+    let tree: Option<[u8; 20]> = .None
+    let named = false
+    if first is .Some(w) {
+        if (try b.g.resolve(f, b.unfold(w)?)).is_ok() { tree = .Some(b.tree_named(f, w)?); named = !w.eq(b"HEAD") } else if o.dash.is_some() { fail bgit.fault("invalid reference: ${t(w)}") } else { all = [w.clone()]; for x in words { all.push(x.clone()) } }
+    }
+    patch_command(mut c, mut b, f, Way.checkout(tree, named, tree.is_some()), all)?
+}
+/// restore -p [-s TREE] [-S] [-W] [--] [PATHSPEC...]
+fn restore_patch(mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if o.has("--overlay") { fail bgit.fault("options '-p' and '--overlay' cannot be used together") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    let index = o.has("-S")
+    let source = o.get("-s") ?? (if index { b"HEAD".to_vec() } else { Vec.new<u8>() })
+    if source.len() == 0 { return patch_command(mut c, mut b, f, Way.checkout(.None, false, false), o.words)? }
+    let named = !source.eq(b"HEAD")
+    if (try b.g.resolve(f, b.unfold(source)?)).is_err() { fail bgit.fault("could not resolve ${t(source)}") }
+    let tree = b.tree_named(f, source)?
+    let w = if index && !o.has("-W") { Way.reset(.Some(tree), named) } else { Way.checkout(.Some(tree), named, index) }
+    patch_command(mut c, mut b, f, w, o.words)?
+}
+/// reset -p [TREE] [--] [PATHSPEC...]. `rev` is `None` before the first commit.
+fn reset_patch(mut c: Cx, mut b: Bench, f: bgit.Files, rev: Option<Vec<u8>>, words: Vec<Vec<u8>>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(w) = rev else { return patch_command(mut c, mut b, f, Way.reset(.None, false), words)? }
+    let tree = b.tree_named(f, w)?
+    patch_command(mut c, mut b, f, Way.reset(.Some(tree), !w.eq(b"HEAD")), words)?
+}
+/// add -p | -i [PATHSPEC...]
+fn add_by_hand(mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if o.has("-n") { fail bgit.fault("options '--dry-run' and '--interactive/--patch' cannot be used together") }
+    if o.has("--pathspec-from-file") { fail bgit.fault("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    if o.has("-p") { return patch_command(mut c, mut b, f, Way.stage(), o.words)? }
+    let a = Answers.open(b.p)?
+    let held = Held {}
+    b.menu(mut c, f, o.words, mut a, mut held)?
+}
+/// add -e [PATHSPEC...]: the whole patch in the editor, and what comes back is applied to the index.
+fn add_edited(mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if o.has("--pathspec-from-file") { fail bgit.fault("options '--pathspec-from-file' and '--edit' cannot be used together") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open(c, mut f)?
+    let p = b.p.clone()
+    let _ = p.top()?
+    for i in 0..o.dash ?? o.words.len() {
+        let x: [u8] = o.words[i]
+        if (x.len() > 0 && x[0] == ':') || x.any({ y => y == '*' || y == '?' || y == '[' }) { continue }
+        if (try b.g.resolve(f, b.unfold(x)?)).is_ok() { fail unsupported("add -e with a word that names a commit; use -- before paths") }
+        if bgit.lstat(c.path(x)).is_none() { fail bgit.fault("ambiguous argument '${t(x)}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+    }
+    let specs: Option<bgit.attr.Specs> = if o.words.len() > 0 { .Some(p.specs(o.words, false)?) } else { .None }
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    let fresh = try b.t.note_fresh(mut ix, mut b.s, f, mut v)
+    bgit.attr.Converter.close(move v)
+    fresh?
+    let scratch: Option<bgit.worktree.Scratch> = .Some(bgit.worktree.Scratch.open(temporary())?)
+    let r = try {
+        let pairs = b.differences(f, ix, Way.stage(), specs, mut scratch)?
+        if scratch is .Some(x) { x.join(mut b.g.odb) }
+        let z = patch_options(p.cfg, Opts.parse([], "")?, true)?
+        z.external = false
+        z.context = 7
+        let d = std.bytes.Bytes.new()
+        let q = any_patcher(p, mut b.g, f, z, true)?
+        for x in mut pairs {
+            // What was added with -N is there already, as an empty file.
+            if x.status == 'A' { x.old = bgit.diff.Side { mode: x.new.mode, id: bgit.write.EMPTY_BLOB, path: x.new.path.clone() }; x.status = 'M' }
+            q.pair(mut b.g, f, x, mut d)?
+        }
+        d.view_of().to_vec()
+    }
+    if move scratch is .Some(x) { bgit.worktree.Scratch.close(move x) }
+    let file = bgit.join(p.repo.git_dir, "ADD_EDIT.patch")
+    bgit.write_final(file, r?)?
+    let done = try c.edit(p, bgit.editor.command(p.cfg)?, file, [])
+    if done is .Err(e) { c.err.push_str("error: ${e.msg}\n"); fail bgit.fault("editing patch failed") }
+    let d = bgit.read_file(file) catch { e => fail bgit.fault_io("could not stat", file, e) }
+    if d.len() == 0 { fail bgit.fault("empty patch. aborted") }
+    let top = p.clone()
+    top.prefix = []
+    let how = Opts { got: [("--cached", []), ("--recount", [])], words: [], order: [], dash: .None }
+    if apply_texts(mut c, top, false, how, [(t(file), Option<Vec<u8>>.Some(d))], .None)?.code != 0 { fail bgit.fault("could not apply '${t(file)}'") }
+    std.os.unlink_bytes_quiet(file)
+    0
+}

@@ -1,0 +1,188 @@
+/// Where the lines of an ignored commit were before it (`--ignore-rev`). Git's manual only says that they go to the commit that changed that line or lines near it; how such
+/// a line is found here is our own, and stands in NOTES.md: by the words that two lines share, from an index of the words of the older file.
+namespace bgit.blame
+
+/// Marks of hunks: the lines are not what the commit has, as an ignored one changed them later.
+pub const GUESSED: u32 = 1
+/// An ignored commit has these lines, and no older line is like them.
+pub const STUCK: u32 = 2
+
+/// A line that is not among those that were replaced must share so many letters and digits, and that part (one in ...) of all.
+const FAR_LEAST: u32 = 10
+const FAR_PART: u32 = 3
+/// Of more lines with the same word only so many before and behind the place where the line would be are looked at.
+const NEAR: u32 = 1000
+
+struct Words {
+    of: Map<u64, u32>, posts: Vec<Vec<u32>>, size: Vec<u32>, signs: Vec<u64>,
+    sum: Vec<u32>, touched: Vec<u32>,
+}
+/// The words of `l`, each once, as hash and length. Capitals don't count.
+@overflow(wrap)
+priv fn words_of(mut out: Vec<(u64, u32)>, l: [u8]) {
+    out.clear()
+    let h: u64 = 0
+    let n: u32 = 0
+    for i in 0..l.len() + 1 {
+        let b: u8 = if i < l.len() { l[i] } else { ' ' }
+        if is_alnum(b) || b == '_' || b >= 128 {
+            let c = if b >= 'A' && b <= 'Z' { b | 32 } else { b }
+            h = (h ^ (c.to_u64() + 1)) * 0x9FB21C651E98DF25
+            h ^= h >> 32
+            n += 1
+        } else if n > 0 {
+            let old = false
+            for x in out { if x.0 == h && x.1 == n { old = true; break } }
+            if !old { out.push((h, n)) }
+            h = 0
+            n = 0
+        }
+    }
+}
+/// A bit for each letter and digit in `l`.
+@overflow(wrap)
+priv fn signs_of(l: [u8]) -> u64 {
+    let v: u64 = 0
+    for b in l { if b >= '0' && b <= '9' { v |= 1u64 << (b - '0').to_u64() } else if is_alnum(b) { v |= 1u64 << ((b | 32) - 'a' + 10).to_u64() } }
+    v
+}
+@overflow(wrap)
+priv fn count_bits(x: u64) -> u32 { let n: u32 = 0; let v = x; while v != 0 { v &= v - 1; n += 1 }; n }
+@overflow(wrap)
+fn Words.of_version(lines: bgit.diff.Lines, toks: [u32]) -> Words {
+    let w = Words { of: Map.new(), posts: [], size: [], signs: [], sum: Vec.filled<u32>(toks.len(), 0), touched: [] }
+    let one: Vec<(u64, u32)> = []
+    for i in 0..toks.len() {
+        let l = lines.line(toks[i])
+        words_of(mut one, l)
+        let n: u32 = 0
+        for x in one {
+            n += x.1
+            let k = w.of.lookup(x.0) ?? NO_TOK
+            if k == NO_TOK { k = w.posts.len().to_u32(); w.of.insert(x.0, k); w.posts.push([]) }
+            w.posts[k.to_u64()].push(i.to_u32())
+        }
+        w.size.push(n)
+        w.signs.push(signs_of(l))
+    }
+    w
+}
+/// How far line `j` of the old file is from where line `k` of the `c.len` new ones would be, had they taken the place of the `c.del` old ones from `a` on evenly.
+@overflow(wrap)
+priv fn off(c: bgit.diff.Change, a: i64, k: u32, j: i64) -> i64 {
+    let y = c.len.to_i64()
+    let d = 2 * y * (j - a) - (2 * k.to_i64() + 1) * c.del.to_i64() + y
+    if d < 0 { 0 - d } else { d }
+}
+/// The old line for each of the `c.len` lines of a change, or `NO_TOK`. `a` is where the old lines begin.
+@overflow(wrap)
+fn Words.origins(mut w: Words, lines: bgit.diff.Lines, new: [u32], c: bgit.diff.Change, a: u32) -> Vec<u32> {
+    let out = Vec.filled<u32>(c.len.to_u64(), NO_TOK)
+    let far = Vec.filled<u32>(c.len.to_u64(), NO_TOK)
+    let used = Vec.filled<bool>(c.del.to_u64(), false)
+    let one: Vec<(u64, u32)> = []
+    // 1. The replaced line with the most in common; elsewhere only one that has much in common.
+    for k in 0u32..c.len {
+        words_of(mut one, lines.line(new[(c.at + k).to_u64()]))
+        let size: u32 = 0
+        let here = a + ((2 * k.to_u64() + 1) * c.del.to_u64() / (2 * c.len.to_u64())).to_u32()
+        let from = if here > NEAR { here - NEAR } else { 0 }
+        for x in one {
+            size += x.1
+            if w.of.lookup(x.0) is .Some(n) {
+                let v: [u32] = w.posts[n.to_u64()]
+                let i: u64 = 0
+                let e = v.len()
+                if e > 2 * NEAR.to_u64() {
+                    while i < e { let mid = (i + e) / 2; if v[mid] < from { i = mid + 1 } else { e = mid } }
+                    e = v.len()
+                }
+                while i < e {
+                    let j = v[i]
+                    if v.len() > 2 * NEAR.to_u64() && j > here + NEAR { break }
+                    if w.sum[j.to_u64()] == 0 { w.touched.push(j) }
+                    w.sum[j.to_u64()] += x.1
+                    i += 1
+                }
+            }
+        }
+        let best: [(u32, i64, u32); 2] = [(0, 0, NO_TOK); 2]
+        for j in w.touched {
+            let s = w.sum[j.to_u64()]
+            w.sum[j.to_u64()] = 0
+            let i: u64 = if j >= a && j < a + c.del { 0 } else { 1 }
+            if s < best[i].0 { continue }
+            if i == 1 && (s < FAR_LEAST || 2 * s * FAR_PART < size + w.size[j.to_u64()]) { continue }
+            let d = off(c, a.to_i64(), k, j.to_i64())
+            if s > best[i].0 || d < best[i].1 || (d == best[i].1 && j < best[i].2) { best[i] = (s, d, j) }
+        }
+        w.touched.clear()
+        out[k.to_u64()] = best[0].2
+        far[k.to_u64()] = best[1].2
+        if best[0].2 != NO_TOK { used[(best[0].2 - a).to_u64()] = true }
+    }
+    // 2. A replaced line that nothing came from yet, if half of the different letters and digits of one are in the other.
+    for k in 0u32..c.len {
+        if out[k.to_u64()] != NO_TOK { continue }
+        let mine = signs_of(lines.line(new[(c.at + k).to_u64()]))
+        let best: (u32, i64, u32) = (0, 0, NO_TOK)
+        if mine != 0 {
+            let here = ((2 * k.to_u64() + 1) * c.del.to_u64() / (2 * c.len.to_u64())).to_u32()
+            for i in (if here > NEAR { here - NEAR } else { 0u32 })..std.num.min<u32>(c.del, here + NEAR + 1) {
+                if used[i.to_u64()] { continue }
+                let s = count_bits(mine & w.signs[(a + i).to_u64()])
+                if s == 0 || s < best.0 || 2 * s < std.num.min<u32>(count_bits(mine), count_bits(w.signs[(a + i).to_u64()])) { continue }
+                let d = off(c, a.to_i64(), k, (a + i).to_i64())
+                if s > best.0 || d < best.1 { best = (s, d, a + i) }
+            }
+        }
+        if best.2 != NO_TOK { used[(best.2 - a).to_u64()] = true; out[k.to_u64()] = best.2 } else { out[k.to_u64()] = far[k.to_u64()] }
+    }
+    out
+}
+
+/// Gives the lines of the ignored commit `c` to lines of the version `x` that `parent` has.
+@overflow(wrap)
+fn Digger.pass_over(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, ours: Origin, parent: u32, x: Origin) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    g.compare(mut s, f, c, ours, parent, x)?
+    let n = g.version_of(mut s, f, c, ours)?
+    let o = g.version_of(mut s, f, parent, x)?
+    let words = Words.of_version(g.vs.lines, [])
+    let at = NO_TOK
+    let ready = false
+    let old: Vec<u32> = []
+    let gave = false
+    for h in g.take_all(c) {
+        // The change that the line is in, and how many old lines there are more before it.
+        let k: u64 = 0
+        let shift: i64 = 0
+        let i: u32 = 0
+        while i < h.len {
+            let l = h.src + i
+            while k < g.differ.changes.len() && g.differ.changes[k].at + g.differ.changes[k].len <= l { shift += g.differ.changes[k].len.to_i64() - g.differ.changes[k].del.to_i64(); k += 1 }
+            if k == g.differ.changes.len() { break }
+            let d = g.differ.changes[k]
+            if d.at > l { break }
+            if at != d.at {
+                if !ready { words = Words.of_version(g.vs.lines, g.vs.recent[o].v.toks.view_of()); ready = true }
+                old = words.origins(g.vs.lines, g.vs.recent[n].v.toks.view_of(), d, (d.at.to_i64() - shift).to_u32())
+                at = d.at
+            }
+            let from = old[(l - d.at).to_u64()]
+            let len: u32 = 1
+            while i + len < h.len && l + len < d.at + d.len {
+                let next = old[(l + len - d.at).to_u64()]
+                if from == NO_TOK { if next != NO_TOK { break } } else if next != from + len { break }
+                len += 1
+            }
+            if from == NO_TOK { g.hunks.add(c, Hunk { blamed: h.blamed + i, src: l, len, name: h.name, mark: h.mark }) } else {
+                g.hunks.add(parent, Hunk { blamed: h.blamed + i, src: from, len, name: x.name, mark: h.mark | GUESSED })
+                gave = true
+                if x.name != h.name { g.mixed = true }
+            }
+            i += len
+        }
+        if i < h.len { g.hunks.add(c, Hunk { blamed: h.blamed + i, src: h.src + i, len: h.len - i, name: h.name, mark: h.mark }) }
+    }
+    if gave { g.meet(mut s, f, parent)? }
+}

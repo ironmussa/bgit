@@ -1,6 +1,6 @@
 # Where each file comes from
 
-State: 28 December 2026, 332 `.blood` files. "Own" means: written for bgit; a comparison with the sources of git 2.43.0 and gitoxide 5fde445 found no structure taken from them. Such a comparison judges similarity, it cannot prove where something came from.
+State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a comparison with the sources of git 2.43.0 and gitoxide 5fde445 found no structure taken from them. Such a comparison judges similarity, it cannot prove where something came from.
 
 ## Files that follow a work of others
 
@@ -42,8 +42,9 @@ State: 28 December 2026, 332 `.blood` files. "Own" means: written for bgit; a co
 | `apply` | apply_tests, desk, fit, package, patch, spaces |
 | `archive` | archive, package, tar, zip |
 | `attr` | attr, attr_tests, convert, filter, ignore, main, package, pat, spec |
-| `blame` | blame_tests, local, package, ranges |
-| `cli` | am, apply, archive, bisect, blame, branches, bundle, cat, changes, commit, compare, difftree, fetch, files, format, fsck, gc, graph, grep, history, hooks, index_tools, init, log, look, mail, main, merge, mv, names, net, notes, objects, opts, pack, package, people, place, pull, push, recurse, remote, revparse, serve, settings, shortlog, sign, small, sparse, stage, stash, status, submodule, subsummary, tag, trailers, work, worktree |
+| `blame` | blame_tests, guess, local, moves, package, ranges |
+| `choose` | answers, choose_tests, hunks, items, package |
+| `cli` | am, apply, archive, bisect, blame, branches, bundle, cat, changes, commit, compare, difftree, fetch, files, format, fsck, gc, graph, grep, history, hooks, index_tools, init, listing, log, look, mail, main, menu, merge, mv, names, net, notes, objects, opts, pack, package, patch, people, place, pull, push, recurse, remote, revparse, serve, settings, shortlog, sign, small, sparse, stage, stash, status, submodule, subsummary, tag, trailers, work, worktree |
 | `config` | config, config_tests, edit, extra, lex, main, package |
 | `core` | commits, core_tests, hash, lock, odb, package, repo, sys, wild |
 | `diff` | bytes, convert, diff_tests, driver, languages, main, package, patch, pen, stat, tree |
@@ -54,13 +55,14 @@ State: 28 December 2026, 332 `.blood` files. "Own" means: written for bgit; a co
 | `history` | changes, combined, graph, history_tests, package, printer, shortlog, walk, words |
 | `hooks` | hooks, main, package, refs |
 | `indexpack` | lanes, package, resolve |
+| `listing` | format, lister, listing_tests, main, package, select, show, sort |
 | `log` | package |
 | `mail` | mail_tests, package, read, split, write |
 | `merge` | autostash, bisect, cherry, driver, hooks, hunks, join, main, merge_tests, message, names, octopus, package, pick, ranges, rebase, replay, rerere, rules, script, sequence, show, stash, state, submodule, title, trees, work |
 | `net` | bundle, clone, connected, credential, depth, extra, fetch, gate, http, intake, main, match, net_tests, package, pick, pkt, plan, proto, proxy, push, pushing, receive, refs, refspec, serve, take, thin, upload, url, wire |
 | `notes` | notes, package |
 | `pack` | bitmap, delta, ids, main, pack_tests, package, plan, select, write |
-| `pretty` | color, commit, date, expand, mailmap, main, names, package, pretty_tests, proof, signoff, trailers, width |
+| `pretty` | color, commit, date, expand, mailmap, main, names, package, pretty_tests, proof, signoff, table, trailers, width |
 | `refs` | extra, main, names, package, packed, reflog, refs, refs_tests, short |
 | `report` | collect, long, names, package, print, report_tests, state |
 | `rev` | extra, main, package, parse, regex, rev_tests, short, store, upstream, walk |

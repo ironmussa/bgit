@@ -87,6 +87,9 @@ priv fn head_of(pack: [u8]) -> u64 fails { IndexError } {
     n
 }
 
+/// How much of the pack a worker takes at a time in the first pass.
+priv fn segment(pack: [u8]) -> u64 { std.num.clamp<u64>(pack.len() / 64, 0x20000, 0x400000) }
+
 /// Checks the whole pack and returns its index.
 pub fn index(pack: [u8], threads: u64, budget: u64, limit: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { IndexError } { index_closed(pack, threads, budget, limit, false)?.idx }
 
@@ -99,12 +102,12 @@ pub fn index_closed(pack: [u8], threads: u64, budget: u64, limit: u64, links: bo
     a.links = Links.new(links)
     b.links = Links.new(links)
     let turn = std.sync.Atomic.new(0u64)
-    let seg = std.num.clamp<u64>(pack.len() / 64, 0x20000, 0x400000)
+    let seg = segment(pack)
     if n > 0 {
-        if threads < 2 { scan(mut a, pack, seg, turn, pend)? } else {
+        if threads < 2 { scan(mut a, pack, seg, turn, .None, pend)? } else {
             let ma = std.sync.Mutex.new(move a)
             let mb = std.sync.Mutex.new(move b)
-            let r = try { all { ma.with { mut w => scan(mut w, pack, seg, turn, pend)? }, mb.with { mut w => scan(mut w, pack, seg, turn, pend)? } } }
+            let r = try { all { ma.with { mut w => scan(mut w, pack, seg, turn, .None, pend)? }, mb.with { mut w => scan(mut w, pack, seg, turn, .None, pend)? } } }
             a = std.sync.Mutex.into_inner(move ma)
             b = std.sync.Mutex.into_inner(move mb)
             if r is .Err(e) { fail e }
@@ -122,18 +125,23 @@ pub fn Growing.new(budget: u64, links: bool) -> Growing {
     let w = Work.new(false, [], budget)
     w.links = Links.new(links)
     w.runs.push(Run { from: 12, to: 12, first: 0, count: 0 })
+    open_stream(mut w)
     Growing { w, need: STEP, step: STEP, bad: false }
 }
 /// Whether a call of `advance` with this many bytes would do something.
 pub fn Growing.wants(g: Growing, len: u64) -> bool { len >= g.need && !g.bad }
 
 /// `pack` is the start of the file as far as it has come. Nothing here says that the pack is damaged: that is for `finish`, which sees all of it.
-pub fn Growing.advance(mut g: Growing, pack: [u8]) fails { IndexError } {
+pub fn Growing.advance(mut g: Growing, pack: [u8]) fails { IndexError } { g.advance_until(pack, std.sync.Atomic.new(false))? }
+/// The same, but returns early when `enough` is set, with what it has.
+pub fn Growing.advance_until(mut g: Growing, pack: [u8], enough: std.sync.Atomic<bool>) fails { IndexError } {
     if !g.wants(pack.len()) { return }
     let n = head_of(pack) catch { _ => { g.bad = true; return } }
     let end = pack.len() - 20
     let pend = Pending { ids: [], heads: [], taken: [] }
+    feed_stream(mut g.w, pack)
     loop {
+        if enough.load(std.sync.Ordering.Relaxed) { return }
         let pos = g.w.runs[0].to
         if g.w.runs[0].count == n { g.need = std.u64.MAX; return }
         let blocks = g.w.blocks.len()
@@ -154,16 +162,22 @@ pub fn Growing.finish(move g: Growing, pack: [u8], threads: u64, budget: u64, li
     let n = head_of(pack)?
     let pend = Pending { ids: [], heads: [], taken: [] }
     let Growing { w, .. } = move g
-    let b = Work.new(false, pack, 0)
+    let half = if threads < 2 { 0 } else { w.budget / 2 }
+    w.budget -= half
+    let b = Work.new(false, pack, half)
     b.links = Links.new(w.links.on)
-    while w.left[7] > 0 { step(mut w, pack, pend)? }
-    start_stream(mut w, pack)
-    // `submit` counts on a free lane.
-    loop {
-        let free = false
-        for j in 0..8 { if w.left[j] == 0 { free = true } }
-        if free { break }
-        step(mut w, pack, pend)?
+    close_stream(mut w, pack)
+    if threads > 1 {
+        // What nobody has looked at yet is shared as in `index_closed`.
+        let seg = segment(pack)
+        let from = w.runs[0].to
+        let turn = std.sync.Atomic.new(from / seg + 1)
+        let ma = std.sync.Mutex.new(move w)
+        let mb = std.sync.Mutex.new(move b)
+        let r = try { all { ma.with { mut x => scan(mut x, pack, seg, turn, .Some(from), pend)? }, mb.with { mut x => scan(mut x, pack, seg, turn, .None, pend)? } } }
+        w = std.sync.Mutex.into_inner(move ma)
+        b = std.sync.Mutex.into_inner(move mb)
+        if r is .Err(e) { fail e }
     }
     complete(move w, move b, pack, n, threads, limit, pend)?
 }

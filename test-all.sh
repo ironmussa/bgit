@@ -6,8 +6,8 @@ mkdir -p work; fail=0; q=${QUICK:+--quick}
 one() { # name, file
   python3 -I "$2" $q >"work/$1.log" 2>&1 && echo "ok   $1: $(tail -1 "work/$1.log" | cut -c1-150)" || { echo "FAIL $1: see work/$1.log"; fail=1; }
 }
-for x in ${ONLY:-config refs write rev attr diff pack indexpack verify gc graph fsck pretty history archive notes report apply mail cli hooks merge worktree submodule net push http depth serve init remote mv where small sign blame-cli}; do
-  case $x in push|http|depth|serve) one $x net/${x}_test.py;; init|remote|mv|where|small) one $x cli/${x}_test.py;; blame-cli) one $x cli/blame_test.py;; *) one $x $x/test.py;; esac
+for x in ${ONLY:-config refs write rev attr diff pack indexpack verify gc graph fsck pretty history archive notes report apply mail cli hooks merge worktree submodule net push http depth serve init remote mv where small patch sign blame-cli lists}; do
+  case $x in push|http|depth|serve) one $x net/${x}_test.py;; init|remote|mv|where|small|patch) one $x cli/${x}_test.py;; blame-cli) one $x cli/blame_test.py;; lists) one $x cli/refs_test.py;; *) one $x $x/test.py;; esac
 done
 [ -n "$ONLY" ] || for x in status blame; do bash $x/test.sh >work/$x.log 2>&1 && echo "ok   $x" || { echo "FAIL $x: see work/$x.log"; fail=1; }; done
 exit $fail

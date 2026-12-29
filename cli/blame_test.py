@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """blame and annotate, each with git and with bgit: stdout byte for byte and the exit code. Random histories (blame/tests/fuzzrepo.py, and changes of our own in the worktree
-and the index), hand-made cases, and files of the repository of git. Run: python3 -I cli/blame_test.py [--quick] [--no-build] [--only SECTION] [--seeds FROM:TO]"""
+and the index), hand-made cases, and files of the repository of git. Where git's choice among several origins is not known (-M, -C, --ignore-rev), another answer than git's
+only counts as failed if it breaks the rules of blame/NOTES.md, and the share of equal lines is told. Run: python3 -I cli/blame_test.py [--quick] [--no-build] [--only SECTION] [--seeds FROM:TO]"""
 import os, random, re, shutil, subprocess, sys, time
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 W = H + "/work/blame-cli"; WT = os.environ.get("REPOS", "/home/claude/bench/repos") + "/wt"
@@ -59,6 +60,118 @@ CLOCK = [1700000000]
 def commit(d, msg="x", step=100, zone="+0130", **env):
     CLOCK[0] += step; git(d, "add", "-A"); w = f"{CLOCK[0]} {zone}"
     git(d, "commit", "-q", "--allow-empty", "--allow-empty-message", "-m", msg, env={"GIT_AUTHOR_DATE": w, "GIT_COMMITTER_DATE": f"{CLOCK[0]} -0200", **env})
+# ---- -M, -C and --ignore-rev: the same as git, or else right by the rules ----
+SHARE = {}
+MARKS = ["-c", "blame.markUnblamableLines=true", "-c", "blame.markIgnoredLines=true"]
+def origins(prog, d, *a):
+    """For each line its marks, commit, path and number there, and its text."""
+    e, out, err = run(prog, [*MARKS, "blame", "-l", "-n", "-f", "-s", *a], d); r = []
+    for l in out.split(b"\n")[:-1]:
+        m = re.match(rb"\^?([*?]*)([0-9a-f]+) (.*?) +(\d+) +\d+\) ?(.*)$", l, re.S); r.append((m[1], m[2], m[3].decode(errors="replace"), int(m[4]), m[5]))
+    return e, r, err
+class Texts:
+    """The lines of files at commits, without line ends."""
+    def __init__(s, d): s.d = d; s.p = subprocess.Popen(["git", "cat-file", "--batch"], cwd=d, env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE); s.known = {}
+    def of(s, commit, path):
+        k = commit, path
+        if k not in s.known:
+            s.p.stdin.write(f"{commit}:{path}\n".encode()); s.p.stdin.flush(); h = s.p.stdout.readline().split()
+            if h[-1] == b"missing": s.known[k] = None
+            else: v = s.p.stdout.read(int(h[2])).split(b"\n"); s.p.stdout.read(1); s.known[k] = v[:-1] if v[-1] == b"" else v
+        return s.known[k]
+    def close(s): s.p.stdin.close(); s.p.wait()
+def weight(l): return len(re.findall(rb"[A-Za-z0-9]", l))
+def squeezed(l, white): return re.sub(rb"[ \t\n\v\f\r]", b"", l) if white else l
+def block(run_, old, white):
+    """The heaviest block that two lists of lines share, by trying all places."""
+    best = 0; a = [squeezed(x, white) for x in run_]; b = [squeezed(x, white) for x in old]
+    for shift in range(-len(a) + 1, len(b)):
+        w = 0
+        for i in range(max(0, -shift), min(len(a), len(b) - shift)):
+            w = w + weight(a[i]) if a[i] == b[i + shift] else 0
+            best = max(best, w)
+    return best
+def like(kind, d, tx, *a, rules=None):
+    """`a` in both. Lines that are not where git says are checked with `rules`, a function of what bgit shows; without one the lines only have to be at the place that is named."""
+    global passed, failed
+    g, b = origins("git", d, *a), origins(BIN, d, *a); why = None
+    if g[0] or b[0] or len(g[1]) != len(b[1]): why = f"exit {g[0]} {b[0]}, lines {len(g[1])} {len(b[1])}, {b[2][:200]}"
+    else:
+        n = SHARE.setdefault(kind, [0] * 6); same = sum(x == y for x, y in zip(g[1], b[1])); n[0] += len(g[1]); n[1] += same; n[2] += 1; n[3] += same == len(g[1])
+        rest = [x for i, x in enumerate(a) if x[:2] not in ("-M", "-C") and x != "--ignore-rev" and (not i or a[i - 1] != "--ignore-rev")]
+        for x, y, z in zip(g[1], b[1], origins(BIN, d, *rest)[1]):
+            if x != z or y != z: n[4] += 1; n[5] += x == y
+        if g[1] != b[1]:
+            white = "-w" in a
+            for i, (mark, c, f, k, text) in enumerate(b[1]):
+                v = tx.of(c.decode(), f)
+                if v is None or k > len(v): why = f"line {i + 1}: {c.decode()} has no line {k} of {f}"; break
+                if b"?" not in mark and squeezed(v[k - 1], white) != squeezed(text, white): why = f"line {i + 1} is not line {k} of {f} in {c.decode()}"; break
+        if not why and rules: why = rules(b[1])
+    if why is None: passed += 1
+    else:
+        failed += 1
+        if failed <= 25: print(f"FAILED in {d}: {' '.join(a)}\n  {why}")
+def hop(d, tx, c, up, f, o):
+    """The rules of -M and -C for one commit `c` and its parent `up`."""
+    m, w = 20, 40; depth = 0; white = "-w" in o
+    for x in o:
+        if x.startswith("-M"): m = int(x[2:] or 20)
+        if x.startswith("-C"): w = int(x[2:] or w); depth += 1
+    def rules(b):
+        plain = origins(BIN, d, *[x for x in o if x[:2] not in ("-M", "-C")], f"{up}..{c}", "--", f)[1]
+        for i in range(len(b)):
+            # What the options moved is in blocks that are heavy enough.
+            if b[i][1:4] == plain[i][1:4]: continue
+            if i and b[i - 1][1:4] == (b[i][1], b[i][2], b[i][3] - 1) and b[i - 1][1:4] != plain[i - 1][1:4]: continue
+            j = i; n = 0
+            while j < len(b) and b[j][1:4] == (b[i][1], b[i][2], b[i][3] + j - i) and b[j][1:4] != plain[j][1:4]: n += weight(b[j][4]); j += 1
+            if n < (m if b[i][2] == plainpath else w): return f"the block at line {i + 1} has only {n}"
+        # And what is left has no such block.
+        others = []
+        if depth:
+            diff = git(d, "diff-tree", "-r", "--no-renames", "--name-status", "-z", up, c).decode().split("\0")[:-1]; others = [q for s, q in zip(diff[::2], diff[1::2]) if s != "A"]
+            if depth > 2 or (depth > 1 and tx.of(up, f) is None): others = git(d, "ls-tree", "-r", "--name-only", "-z", up).decode().split("\0")[:-1]
+        i = 0
+        while i < len(b):
+            j = i + 1
+            if not up.startswith(b[i][1].decode()):
+                while j < len(b) and b[j][1:4] == (b[i][1], b[i][2], b[i][3] + j - i): j += 1
+                run_ = [x[4] for x in b[i:j]]
+                if tx.of(up, plainpath) and block(run_, tx.of(up, plainpath), white) >= m: return f"lines {i + 1} to {j} have a block that is in the file before"
+                for q in others:
+                    if q != plainpath and block(run_, tx.of(up, q), white) >= w: return f"lines {i + 1} to {j} have a block that is in {q} before"
+            i = j
+    plainpath = f
+    if tx.of(up, f) is None:
+        for x in origins(BIN, d, f"{up}..{c}", "--", f)[1]:
+            if x[2] != f: plainpath = x[2]
+    return rules
+def blocks_repo(seed):
+    """A history in which blocks move and are copied within and between files."""
+    r = random.Random(seed); d = fresh("blocks"); n = [0]
+    def new(k):
+        out = []
+        for _ in range(k): n[0] += 1; out.append(r.choice([f"\tvalue_{n[0]} = call({n[0]}, {r.randrange(99)});\n", f"text {n[0]} of it\n", f"  x{n[0]}\n", "}\n", "\n", "\treturn 0;\n", "\tbreak;\n", "{\n"]))
+        return out
+    files = {f: new(r.randrange(12, 40)) for f in ("a.c", "b.c", "d/c.c")}
+    for f, l in files.items(): put(d, f, "".join(l))
+    commit(d, "base")
+    for i in range(r.randrange(3, 7)):
+        for _ in range(r.randrange(1, 4)):
+            fs = sorted(files); f = r.choice(fs); g = r.choice([f, f, *fs]); l = files[f]
+            if len(l) < 4: continue
+            i0 = r.randrange(len(l) - 2); b = l[i0:i0 + r.randrange(2, 14)]; k = r.random()
+            if k < 0.5: del l[i0:i0 + len(b)]
+            if k > 0.8: b = [("\t" + x if x.strip() else x) for x in b] if r.random() < 0.5 else [x for x in b if r.random() < 0.8]
+            if r.random() < 0.3: b.insert(r.randrange(len(b) + 1), new(1)[0])
+            if r.random() < 0.15: g = f"new{i}.c"; files.setdefault(g, new(r.randrange(0, 6)))
+            at = r.randrange(len(files[g]) + 1); files[g][at:at] = b
+        f = r.choice(sorted(files)); at = r.randrange(len(files[f]) + 1); files[f][at:at + r.randrange(3)] = new(r.randrange(1, 4))
+        if r.random() < 0.15 and len(files) > 2: f = r.choice(sorted(files)); files["r" + f.replace("/", "")] = files.pop(f); os.path.exists(f"{d}/{f}") and os.remove(f"{d}/{f}")
+        for f, l in files.items(): put(d, f, "".join(l))
+        commit(d, f"c{i}")
+    return d, r
 def numbered(a, b, word="line"): return "".join(f"{word} {i} of the text\n" for i in range(a, b + 1))
 OUT = [["-s"], ["-p"], ["--line-porcelain"], ["--incremental"], ["-n", "-f"], ["-c"], ["-e", "-t"], ["-l", "-b"], ["--root"], ["-s", "--abbrev=5"], ["--show-stats"], ["--color-lines"], ["--color-by-age"], ["--root", "-b", "-n"], ["--date=short"], ["--date=relative"], ["-p", "--root"], ["--no-abbrev", "-s"], ["-c", "-b", "-l", "-e"], ["--porcelain", "--incremental"]]
 
@@ -83,11 +196,12 @@ def fuzz(seed):
         # With wrong dates git does not always know what is behind the end of a range.
         if len(how[0]) > 40 and skewed: how = [v]
         check(d, "blame", *some(), *how, "--", f)
+    tx = None
     for _ in range(4 if QUICK else 12):
         v = r.choice(revs); fs = git(d, "ls-tree", "-r", "--name-only", v).decode().split("\n")[:-1]; f = r.choice(fs); old = r.choice(git(d, "rev-list", v).decode().split())
         check(d, "blame", "--reverse", *some(), r.choice([f"{old}..{v}", f"{old}..{v}", old]), "--", f)
-        M = ["-c", "blame.markUnblamableLines=true", "-c", "blame.markIgnoredLines=true"]
-        check(d, *M, "blame", *[x for x in some() if x != "--show-stats"], "--ignore-rev", r.choice(revs), v, "--", f)
+        tx = tx or Texts(d); like("--ignore-rev, random", d, tx, *r.choice([[], [], ["-w"], ["-M5"]]), *[x for _ in range(r.randrange(1, 4)) for x in ("--ignore-rev", r.choice(revs))], v, "--", f)
+    if tx: tx.close()
     # Not committed: edits, renames in the index, files added and taken away, a merge that is not finished.
     if len(revs) > 3 and r.random() < 0.6:
         git(d, "reset", "-q", "--hard"); git(d, "merge", "-q", "--no-commit", r.choice(revs), ok=False)
@@ -272,5 +386,88 @@ if section("files"):
     for f in ["revision.c", "Makefile"] + ([] if QUICK else ["diff.c", "builtin/log.c", "read-cache.c", "t/test-lib.sh", "builtin/blame.c", "Documentation/git-blame.adoc", "builtin/pack-objects.c", "git-compat-util.h", "contrib/completion/git-completion.bash", "git-gui/git-gui.sh", "gitk-git/gitk", "po/de.po"]):
         for o in ([], ["-w", "-s"], ["-p"], ["--incremental"], ["--first-parent", "-n"], ["--since=2015-01-01"], ["--show-stats", "--minimal"], ["v2.20.0..v2.40.0", "--"], ["-L", "100,+400", "--no-abbrev", "-e"], ["-c", "v2.10.0", "--"]): check(WT, "blame", *o, f)
         check(WT, "-c", "diff.indentHeuristic=false", "blame", "-s", f)
+if section("moves"):
+    BASE = numbered(1, 9, "base"); B = "".join(f"m{i:04d}\n" for i in range(12)); P = lambda a, b: "".join(f"m{i:04d}\n" for i in range(a, b))
+    M1, C1, C2, C3 = ["-M"], ["-C"], ["-C", "-C"], ["-C", "-C", "-C"]; ALL = (M1, C1, C2, C3)
+    def case(opts, *trees, f="f"):
+        """Commits with these files (`None` takes one away); all formats have to be git's."""
+        d = fresh("moves")
+        for i, x in enumerate(trees):
+            for n, t in x.items(): os.remove(f"{d}/{n}") if t is None else put(d, n, t)
+            commit(d, f"c{i}")
+        for o in opts:
+            for q in ([], ["-p"], ["--incremental"], ["-s", "-n", "-f"], ["-w"]): check(d, "blame", *o, *q, f)
+        return d
+    # the thresholds: 4 lines of 5 are 20
+    for n in (3, 4, 5): case([["-M"], [f"-M{5 * n}"], [f"-M{5 * n + 1}"], [f"-M{5 * n - 1}"], ["-M0"], ["-M5", "-M"], ["-M5", "-M20"], ["-C5"], ["-C", "-M5"]], {"f": P(0, n) + BASE}, {"f": BASE + P(0, n)})
+    for n in (7, 8, 9): case([["-C"], [f"-C{5 * n}"], [f"-C{5 * n + 1}"], ["-C5", "-C"], ["-C", "-C5"], ["-M100", "-C5"], ["-C0"]], {"f": BASE, "g": P(0, n) + "g\n"}, {"f": BASE + P(0, n), "g": "g\n"})
+    for x in "_-Z7 \té": case([M1], {"f": "abcdefghijklmnopqrs" + x + "\n" + BASE}, {"f": BASE + "abcdefghijklmnopqrs" + x + "\n"})
+    # which files each -C looks in
+    case(ALL, {"f": BASE, "g": B}, {"f": BASE + B}); case(ALL, {"f": BASE, "g": B}, {"f": BASE + B, "g": B + "x\n"}); case(ALL, {"g": B}, {"f": BASE + B}); case(ALL, {"g": B}, {"f": BASE + B, "g": "q\n" + B})
+    case(ALL, {"g": B, "h": BASE}, {"f": BASE + B, "h": None}); case(ALL, {"f": BASE, "g": B}, {"f": BASE + B, "g": None}); case(ALL, {"f": BASE, "g": B}, {"f": BASE + B, "g": None, "h": B}); case(ALL, {"f": BASE, "g": "\0\n" + B}, {"f": BASE + B, "g": "x\n"})
+    # several blocks among new lines, what is left around a block, the same block twice, and more than one commit
+    case(ALL, {"f": B + P(20, 25) + P(50, 60) + BASE}, {"f": BASE + "new1\n" + P(50, 60) + "new2\n" + B + "new3\n"}); case((M1, ["-M10"], C1), {"f": P(0, 3) + "zz\n" + P(10, 20) + BASE}, {"f": BASE + P(0, 3) + P(10, 20)})
+    case(ALL, {"f": B + BASE}, {"f": BASE + B + "q\n" + B}); case(ALL, {"f": B + BASE}, {"f": BASE + B + B}); case(([], ["-M", "-w"]), {"f": B + BASE}, {"f": BASE + B.replace("m", "  m")}); case((M1, ["-M10"]), {"f": P(0, 4) + BASE}, {"f": BASE + P(0, 4)}, {"f": BASE + P(0, 2) + "later\n" + P(2, 4)})
+    case(ALL, {"g": B + "gg\n"}, {"g": "new\n" + B + "gg\n", "f": BASE}, {"g": "x\n", "f": BASE + B}, {"f": B + BASE}); case((C1, ["-C10"]), {"f": P(3, 8) + BASE, "g": B}, {"f": BASE + B, "g": "x\n"})
+    d = case(([],), {"f": B + BASE}, {"f": BASE + B})
+    for o in (["-L10,12"], ["-L10,13"], ["-L10,12", "-L14,15"], ["-L10,12", "-L13,15"]): check(d, "blame", "-M", *o, "f"); check(d, "blame", "-M", *o, "-p", "f")
+    # the later path among equal ones; the first place, or the one with more lines
+    case((C1, C3), {"f": BASE, "a/b": B, "a.b": B, "B": B, "a-": B}, {"f": BASE + B, "a/b": "x\n", "a.b": "x\n", "B": "x\n", "a-": "x\n"}); case((M1,), {"f": "s0\n" + B + "s1\n" + B + "s2\n" + BASE}, {"f": "s0\n" + B + "s1\n" + B + "s2\n" + BASE + B}); case((M1,), {"f": "s0\n" + B + "s1\n}\n" + B + "}\ns2\n" + BASE}, {"f": "s0\n" + B + "s1\n}\n" + B + "}\ns2\n" + BASE + "}\n" + B + "}\n"})
+    # not committed, a link as source, reverse
+    d = case(([],), {"f": BASE, "g": B, "h": B})
+    put(d, "f", BASE + B); [check(d, "blame", *o, "f") for o in ALL]; put(d, "g", "x\n"); [check(d, "blame", *o, "f") for o in ALL]; git(d, "add", "g"); [check(d, "blame", *o, "f") for o in ALL]; put(d, "n", B + BASE); git(d, "add", "n"); [check(d, "blame", *o, "n") for o in ALL]
+    d = case(([],), {"f": BASE}); os.symlink("m" * 30 + "\n" + "n" * 30 + "\n", d + "/l"); commit(d, "link"); put(d, "f", BASE + "m" * 30 + "\n" + "n" * 30 + "\n"); os.remove(d + "/l"); commit(d, "used"); [check(d, "blame", *o, "f") for o in ALL]
+    d = case(([],), {"f": B + BASE}, {"f": BASE + B}, {"f": BASE + B + "x\n"}, {"f": BASE, "g": B}); when = git(d, "log", "--reverse", "--format=%ct").decode().split()
+    for o in ([], *ALL, *[["--since=" + w] for w in when]):
+        for v in ("HEAD~3..HEAD", "HEAD~2..HEAD", "HEAD~3"): check(d, "blame", "--reverse", *o, v, "--", "f"); check(d, "blame", "--reverse", "-p", *o, v, "--", "f")
+    # merges: parents in their order, and each with -M before any with -C
+    for one, two, res in (({"f": B + BASE}, {"f": "s\n" + B + BASE}, {"f": BASE + B}), ({"f": P(0, 8) + BASE}, {"f": "s\n" + B + BASE}, {"f": BASE + B}), ({"f": "s\n" + BASE}, {"g": B}, {"f": "s\n" + BASE + B, "g": "g\n"}), ({"f": "s\n" + BASE}, {"g": B}, {"f": "s\n" + BASE + B, "g": B}), ({"g": B}, {"f": B + BASE}, {"f": BASE + B, "g": "x\n"}), ({"g": "g\n", "h": B}, {"n": BASE}, {"n": BASE + B})):
+        d = fresh("moves"); put(d, "f", BASE); put(d, "g", "g\n"); put(d, "h", B); commit(d, "base")
+        for b, x in (("one", one), ("two", two)): git(d, "checkout", "-q", "-b", b, "m"); [put(d, n, t) for n, t in x.items()]; commit(d, b)
+        git(d, "checkout", "-q", "one"); git(d, "merge", "-q", "--no-commit", "-s", "ours", "two"); [put(d, n, t) for n, t in res.items()]; commit(d, "merge")
+        for f in res:
+            for o in (*ALL, ["-M", "--first-parent"]): check(d, "blame", *o, "HEAD", "--", f); check(d, "blame", "-p", *o, "HEAD", "--", f)
+if section("grafts"):
+    d = fresh("grafts"); [(put(d, "f", numbered(1, 3 + i)), commit(d, f"c{i}")) for i in range(3)]; put(d, "g", "x\n"); commit(d, "c3"); a, b, c, e = git(d, "log", "--reverse", "--format=%H").decode().split()
+    for t in ("", f"{e} {b}\n", f"{e} {c}\n{c}\n", f"{e}\n{c}\n", f"{c} {a}\n# c\n\njunk\n{b} junk\n", f"{c} {a} {b}\n", f"{c} {a}", f"{c[:9]} {a}\n", f"{c}  {a}\n", f"{c} {a} \n", f"{c} {a}\n{c} {b}\n", f"{'01' * 20} {a}\n"):
+        put(d, "revs", t)
+        for o in ([], ["HEAD", "--"], ["-p"], ["--first-parent"], ["HEAD~1", "--"]): check(d, "blame", "-S", "revs", *o, "f")
+    check(d, "blame", "-S", "none", "f")
+if section("guesses"):
+    # One old line is clearly the origin, or none can be.
+    L = lambda *x: "".join(i + "\n" for i in x)
+    for old, new in ((("int a;", "int b;", "int c;"), ("int a;", "  int b;", "int c;")), (("aa", "bb"), ("aa", "111", "bb")), (("aa", "foo(alpha, beta);", "bb"), ("aa", "foo(alpha,", "    beta);", "bb")), (("aa", "qwerty", "asdfgh", "bb"), ("aa", "111", "222", "333", "bb")),
+            (("aa", "qwerty uiop", "asdfgh jkl", "bb"), ("aa", "111", "222", "qwerty uiop;", "asdfgh jkl;", "bb")), (("aa", "value = compute(x);", "bb"), ("aa", "// comment", "value = compute(x, y);", "// more", "bb")), (("aa", "value = compute(x);", "bb", "cc"), ("aa", "bb", "value = compute(x);", "cc")),
+            (("aa", "", "xx", "bb"), ("aa", "{", "", "bb")), (("aa", "abcdef", "bb"), ("aa", "azzzzz", "bb")), (("aa", "ab  cd", "bb"), ("aa", "xy  zw", "bb")), (("aa", "ABCDEF", "bb"), ("aa", "abcdef", "bb")), (("aa", "b b", "c c", "dd"), ("aa", "bb b", "cc c", "dd", "new thing"))):
+        d = fresh("guesses"); put(d, "f", L(*old)); commit(d, "old"); put(d, "f", L(*new)); commit(d, "new")
+        for q in ([], ["-p"], ["--line-porcelain"], ["--incremental"], ["-c"], ["-s"], ["-n", "-f"], ["-l"], ["-b"], ["--abbrev=6"], ["--no-abbrev"], ["--color-lines"], ["-M"]):
+            for m in ([], MARKS, MARKS[:2], MARKS[2:]): check(d, *m, "blame", "--ignore-rev", "HEAD", *q, "f")
+            check(d, *MARKS, "blame", "--ignore-rev", "HEAD~1", *q, "f"); check(d, *MARKS, "blame", "--ignore-rev", "HEAD", "--ignore-rev", "HEAD~1", *q, "f")
+    d = fresh("guesses"); [(put(d, "f", L("aa", *x, "dd")), commit(d)) for x in ((), ("value x = 1;",), ("value x = 12;",), ("value x = 123;",), ("value x = 1234;",))]
+    for k in range(32): check(d, *MARKS, "blame", "-n", *[x for i in range(5) if k >> i & 1 for x in ("--ignore-rev", f"HEAD~{i}")], "f")
+if section("blocks"):
+    a, b = (1, 25) if QUICK else (1, 100)
+    if "--seeds" in ARGS: a, b = map(int, ARGS[ARGS.index("--seeds") + 1].split(":"))
+    for seed in range(a, b + 1):
+        d, r = blocks_repo(seed); tx = Texts(d); cs = [l.split() for l in git(d, "log", "--format=%H %P").decode().splitlines()]
+        for c, *up in cs[:-1]:
+            for f in git(d, "ls-tree", "-r", "--name-only", c).decode().split():
+                o = r.choice([["-M"], ["-M10"], ["-C"], ["-C", "-C"], ["-C", "-C", "-C"], ["-C20"], ["-M", "-w"], ["-C", "-C", "-C10", "-w"]]); like("-M and -C, one commit", d, tx, *o, f"{up[0]}..{c}", "--", f, rules=hop(d, tx, c, up[0], f, o))
+        for f in git(d, "ls-files").decode().split():
+            for o in (["-M"], ["-C"], ["-C", "-C", "-C"], ["-M", "-w"]): like("-M and -C, whole history", d, tx, *o, "HEAD", "--", f)
+            for _ in range(2): like("--ignore-rev, blocks", d, tx, *[x for _ in range(r.randrange(1, 3)) for x in ("--ignore-rev", r.choice(cs)[0])], *r.choice([[], ["-M"], ["-C"], ["-C", "-w"]]), "HEAD", "--", f)
+        tx.close()
+if section("real"):
+    # Only ids, paths and counts of this repository are ever shown.
+    tx = Texts(WT); fs = ["path.c", "builtin/blame.c", "wt-status.c", "revision.c"] + ([] if QUICK else ["read-cache.c", "builtin/log.c", "diff.c", "object-file.c", "t/test-lib.sh", "Makefile", "builtin/pack-objects.c", "refs.c"])
+    for f in fs:
+        for o in (["-M"], ["-C"], ["-C", "-C"], ["-M", "-w"], ["--reverse", "-M", "v2.30.0..v2.40.0", "--"]) if QUICK else (["-M"], ["-M10"], ["-C"], ["-C", "-C"], ["-M", "-w"], ["-C", "-w"], ["-C10"], ["--reverse", "-C", "v2.20.0..v2.40.0", "--"]):
+            if "--reverse" in o and run("git", ["cat-file", "-e", o[-2].split("..")[0] + ":" + f], WT)[0]: continue
+            like("real files, " + " ".join(x for x in o if x[1:2] in "MCw-"[:3]), WT, tx, *o, f)
+        log = git(WT, "log", "--no-merges", "--format=%H", "v2.43.0", "--", f).decode().split()
+        for c in random.Random(f).sample(log, min(len(log), 6 if QUICK else 40)): like("real files, --ignore-rev", WT, tx, "--ignore-rev", c, f"{c}~1..{c}" if run("git", ["rev-parse", "-q", "--verify", c + "~1"], WT)[0] == 0 else c, "--", f)
+    if not QUICK: like("real files, -C -C -C", WT, tx, "-C", "-C", "-C", "path.c"); like("real files, -C -C -C", WT, tx, "-C", "-C", "-C", "builtin/blame.c")
+    tx.close()
 for k, n in sorted(known.items()): print(f"{n} times {k}")
+for k, n in sorted(SHARE.items()): print(f"{k}: {100 * n[1] / max(n[0], 1):.2f}% of {n[0]} lines are where git says, {100 * n[5] / max(n[4], 1):.1f}% of the {n[4]} that the option changes; {n[3]} of {n[2]} answers are the same in all lines")
 print(f"{passed} passed, {failed} failed"); sys.exit(1 if failed else 0)

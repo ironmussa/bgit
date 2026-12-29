@@ -183,6 +183,7 @@ def gix():
         if w[0] != o[0] or b", 0 bad" not in o[1]: bad("gix", seed, w, o)
 
 BGIT = os.environ.get("BGIT", H + "/bin/bgit")
+if "BGIT" not in os.environ and subprocess.run(["blood", "build", "bgit.cli.main", "-o", BGIT], cwd=H, stdout=subprocess.DEVNULL).returncode: sys.exit("the build of bgit fails")
 PAINT = rb"(?:\x1b\[[0-9;]*m)*"; HUNK = re.compile(rb"(" + PAINT + rb")@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$", re.S); bare = lambda l: re.sub(rb"\x1b\[[0-9;]*m", b"", l)
 def joined(patch, unit):
     """The patch with the ends of the ranges in the heads of its hunks, where hunks that touch or show the same lines are made into one; and whether there

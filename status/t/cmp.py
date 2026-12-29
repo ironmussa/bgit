@@ -3,7 +3,7 @@
 usage: cmp.py REPOS PROGRAM... ; env GIX=1 also runs gix, V=1 shows differences in full."""
 import os,sys,subprocess,hashlib
 R=os.path.abspath(sys.argv[1]); P=[os.path.abspath(p) for p in sys.argv[2:]]
-GIX=os.environ.get("GIX", "/home/claude/src/gitoxide/target/release/gix")
+GIX=os.environ.get("GIX_PATH", "/home/claude/src/gitoxide/target/release/gix")
 def snap(p):
     h=hashlib.sha1()
     for r,ds,fs in os.walk(p):

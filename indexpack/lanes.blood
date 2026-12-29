@@ -104,6 +104,8 @@ pub struct Work {
     kind: [u8; 8]
     /// Lane 7 carries the pack checksum: 0 whole blocks, 1 the padded tail, 2 done.
     stage: u64
+    /// More of the pack may come: lane 7 is kept for it, also when it has nothing to do.
+    open: bool
     q: bgit.Queue
     pool: Vec<Vec<u8>>
     scratch: std.compress.deflate.InflateScratch
@@ -143,7 +145,7 @@ pub fn Work.new(stream: bool, pack: [u8], budget: u64) -> Work {
     let bufs: Vec<Vec<u8>> = []
     for _ in 0..8 { bufs.push([]) }
     let l = Work {
-        st: [0; 40], bufs, at: [0; 8], left: [0; 8], tags: [0; 8], size: [0; 8], kind: [0; 8], stage: 2, q: bgit.Queue.new(), pool: [],
+        st: [0; 40], bufs, at: [0; 8], left: [0; 8], tags: [0; 8], size: [0; 8], kind: [0; 8], stage: 2, open: false, q: bgit.Queue.new(), pool: [],
         scratch: std.compress.deflate.InflateScratch.new(), delta: [], es: [], ids: [], refs: [], runs: [], pos: 0,
         blocks: [], block: [], room: 0, kept: [], ring: [], turn: 0, budget, recs: [], stack: [], links: Links.new(false),
     }
@@ -151,12 +153,23 @@ pub fn Work.new(stream: bool, pack: [u8], budget: u64) -> Work {
     l
 }
 /// Gives lane 7, which must be free, the checksum of the pack.
-priv fn start_stream(mut l: Work, pack: [u8]) {
+priv fn start_stream(mut l: Work, pack: [u8]) { open_stream(mut l); close_stream(mut l, pack) }
+/// Keeps lane 7 for the checksum of a pack that is still coming.
+priv fn open_stream(mut l: Work) {
     reset(mut l, 7)
     l.tags[7] = STREAM
     l.at[7] = 0
-    l.left[7] = (pack.len() - 20) / 64
-    if l.left[7] == 0 { stream_tail(mut l, pack) } else { l.stage = 0 }
+    l.left[7] = 0
+    l.stage = 0
+    l.open = true
+}
+/// Gives lane 7 what has come; the last 20 bytes may be the checksum itself.
+priv fn feed_stream(mut l: Work, pack: [u8]) { l.left[7] = (pack.len() - 20) / 64 - l.at[7] / 64 }
+/// The pack is all there.
+priv fn close_stream(mut l: Work, pack: [u8]) {
+    l.open = false
+    feed_stream(mut l, pack)
+    if l.left[7] == 0 { stream_tail(mut l, pack) }
 }
 
 priv fn stream_tail(mut l: Work, pack: [u8]) {
@@ -237,10 +250,48 @@ pub fn step(mut l: Work, pack: [u8], pend: Pending) fails { IndexError } {
     let some: u64 = 0
     for i in 0..8 { if l.left[i] > 0 && l.left[i] < k { k = l.left[i]; some = i } }
     let n = k * 64
+    if k >= LONG && lonely(l) {
+        for i in 0..8 {
+            if l.left[i] == 0 { continue }
+            let at = l.at[i]
+            if i == 7 && l.stage == 0 { alone(mut l, 7, pack[at..at + n]); continue }
+            let buf = std.mem.take(mut l.bufs[i])
+            alone(mut l, i, buf[at..at + n])
+            l.bufs[i] = move buf
+        }
+    } else { together(mut l, k, some, pack) }
+    if l.q.hits.len() > 0 { fail .Collision }
+    for i in 0..8 {
+        if l.left[i] == 0 { continue }
+        l.at[i] += n
+        l.left[i] -= k
+        if l.left[i] > 0 { continue }
+        if i == 7 && l.stage < 2 {
+            if l.stage == 0 { if !l.open { stream_tail(mut l, pack) }; continue }
+            l.stage = 2
+            if lane_id(l, 7) != id_at(pack, pack.len() - 20) { fail .PackChecksum }
+            continue
+        }
+        retire(mut l, i, pend)
+    }
+}
+/// From so many blocks on, one or two messages are faster one after the other, eight blocks of each at a time.
+const LONG: u64 = 64
+priv fn lonely(l: Work) -> bool { let c: u64 = 0; for i in 0..8 { if l.left[i] > 0 { c += 1 } }; c < 3 }
+@inline(never)
+priv fn alone(mut l: Work, i: u64, d: [u8]) {
+    let h: [u32; 5] = [0; 5]
+    for w in 0..5 { h[w] = l.st[w * 8 + i] }
+    bgit.stream(mut h, d, l.tags[i], mut l.q)
+    for w in 0..5 { l.st[w * 8 + i] = h[w] }
+}
+@inline
+priv fn together(mut l: Work, k: u64, some: u64, pack: [u8]) {
+    let n = k * 64
+    let v7: [u8] = if l.stage == 0 { pack } else { l.bufs[7] }
     // An idle lane repeats a busy one; its result is ignored.
     let s: [u64; 8] = [some; 8]
     for i in 0..8 { if l.left[i] > 0 { s[i] = i } }
-    let v7: [u8] = if l.stage == 0 { pack } else { l.bufs[7] }
     let f: [u64; 8] = [0; 8]
     for i in 0..8 { f[i] = l.at[s[i]] }
     let m0: [u8] = if s[0] == 7 { v7 } else { l.bufs[s[0]] }
@@ -252,20 +303,6 @@ pub fn step(mut l: Work, pack: [u8], pend: Pending) fails { IndexError } {
     let m6: [u8] = if s[6] == 7 { v7 } else { l.bufs[s[6]] }
     let m7: [u8] = if s[7] == 7 { v7 } else { l.bufs[s[7]] }
     bgit.compress8(mut l.st, m0[f[0]..f[0] + n], m1[f[1]..f[1] + n], m2[f[2]..f[2] + n], m3[f[3]..f[3] + n], m4[f[4]..f[4] + n], m5[f[5]..f[5] + n], m6[f[6]..f[6] + n], m7[f[7]..f[7] + n], k, l.tags, mut l.q)
-    if l.q.hits.len() > 0 { fail .Collision }
-    for i in 0..8 {
-        if l.left[i] == 0 { continue }
-        l.at[i] += n
-        l.left[i] -= k
-        if l.left[i] > 0 { continue }
-        if i == 7 && l.stage < 2 {
-            if l.stage == 0 { stream_tail(mut l, pack); continue }
-            l.stage = 2
-            if lane_id(l, 7) != id_at(pack, pack.len() - 20) { fail .PackChecksum }
-            continue
-        }
-        retire(mut l, i, pend)
-    }
 }
 
 /// Frames the object in `buf[32..32 + size]` as a Git message and gives it a lane. `buf` has 72 bytes past the object.
@@ -290,7 +327,7 @@ pub fn submit(mut l: Work, move buf: Vec<u8>, size: u64, kind: u8, tag: u64, pac
     for i in e + 1..last - 8 { buf[i] = 0 }
     std.bytes.store_u64_le_slice(mut buf, last - 8, (total * 8).swap_bytes())
     let i: u64 = 0
-    while l.left[i] > 0 { i += 1 }
+    while l.left[i] > 0 || i == 7 && l.open { i += 1 }
     reset(mut l, i)
     l.at[i] = at
     l.left[i] = blocks
@@ -300,7 +337,7 @@ pub fn submit(mut l: Work, move buf: Vec<u8>, size: u64, kind: u8, tag: u64, pac
     l.bufs[i] = move buf
     // The checksum stream may refill its own lane, so step until one is really free.
     loop {
-        for j in 0..8 { if l.left[j] == 0 { return } }
+        for j in 0..8 { if l.left[j] == 0 && !(j == 7 && l.open) { return } }
         step(mut l, pack, pend)?
     }
 }

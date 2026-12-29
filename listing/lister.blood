@@ -1,0 +1,534 @@
+/// The values of the fields for one ref after another. An object is only read if a field asks for something in it, and what the file of packed refs or
+/// the commit-graph tells is not read again.
+namespace bgit.listing
+
+/// A ref in the list. `detached`: HEAD without a branch, whose name is a description of it.
+pub struct Item { pub ref: bgit.refs.Ref, pub detached: bool }
+@derive(Copy, Eq)
+pub enum Quote { None, Shell, Perl, Python, Tcl }
+
+pub struct Lister {
+    pub s: bgit.rev.Store, pub refs: bgit.refs.Refs, pub cfg: bgit.config.Config
+    /// The branch that HEAD is on, and the commit.
+    pub branch: Option<Vec<u8>>, pub head: Option<[u8; 20]>
+    pub color: bool = false, pub quote: Quote = .None
+    /// `core.abbrev`: digits of short ids, 0 for all.
+    pub least: Option<u64> = .None
+    pub now: i64 = 0
+    /// Lines for standard error.
+    pub told: Vec<u8> = []
+    walks: bool
+    trees: Option<Vec<bgit.worktree.Tree>> = .None, map: Option<bgit.pretty.Mailmap> = .None, tool: Option<bgit.sign.Tool> = .None
+    /// For the names: whether short ones have to be clear by all rules, how often was asked for one, all refs, and what lies in the git dir.
+    strict: bool = true, asked: u64 = 0, all: Option<Set<Vec<u8>>> = .None, top: Set<Vec<u8>> = Set.new()
+    /// The commits of `ahead-behind`, by the words of the format.
+    goals: Vec<(Vec<u8>, [u8; 20])> = []
+    /// Where the entries of each pack start, in order, and which object it is.
+    starts: Map<u64, Vec<(u64, u32)>> = Map.new()
+    /// The object that was looked for last, and the one behind the last tag.
+    last: Option<([u8; 20], u32)> = .None, tag: Option<([u8; 20], Option<[u8; 20]>)> = .None
+    /// The last signature checked.
+    proof: Option<([u8; 20], bgit.pretty.Proof)> = .None
+}
+
+/// Whether the history has to be walked for these fields and keys.
+priv fn walk_for(f: Field) -> bool { f.op == .Ahead || f.op == .Describe || ((f.op == .Upstream || f.op == .Push) && (f.cut == .Track || f.cut == .Arrow)) }
+/// Opens a repository for a list with this format and order; `walk` if there are filters by history.
+pub fn Lister.open(repo: bgit.Repo, cfg: bgit.config.Config, form: Format, keys: [Key], walk: bool, mut f: bgit.Files) -> Lister needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let deep = walk || form.fields.any({ x => walk_for(x) }) || keys.any({ k => walk_for(k.field) })
+    // The commit-graph knows the dates of commits.
+    if !deep && keys.any({ k => k.field.op == .Date && k.field.who != 'a' && k.field.who != 't' && !k.field.star }) { deep = bgit.exists(bgit.join(repo.common, "objects/info/commit-graph")) || bgit.exists(bgit.join(repo.common, "objects/info/commit-graphs")) }
+    let s = if deep { bgit.rev.Store.of(repo.clone(), mut f, true)? } else { bgit.rev.Store.light(repo.clone(), mut f)? }
+    let refs = bgit.refs.Refs.open(repo, cfg)?
+    let h = refs.resolve(b"HEAD")?
+    let l = Lister { s, refs, cfg: cfg.clone(), branch: if h.symbolic { .Some(h.name.clone()) } else { .None }, head: h.id, walks: deep, now: bgit.pretty.now() }
+    l.strict = cfg.bool(b"core.warnambiguousrefs")? ?? true
+    for x in form.fields { l.aim(x, f)? }
+    // As in git, a key by `ahead-behind` changes nothing unless the format has such a field.
+    let known = l.goals.len()
+    for k in keys { l.aim(k.field, f)? }
+    if known == 0 { l.goals = [] }
+    l
+}
+priv fn Lister.aim(mut l: Lister, x: Field, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.op != .Ahead || l.goals.any({ g => g.0.eq(x.arg) }) { return }
+    let n = l.s.resolve_commit(f, x.arg) catch { _ => fail bgit.fault("failed to find '${bgit.text(x.arg)}'") }
+    l.goals.push((x.arg.clone(), l.s.id_of(n)))
+}
+
+priv fn put(mut v: Vec<u8>, s: str) { v.push_bytes(std.bytes.of_str(s)) }
+priv fn put_number(mut v: Vec<u8>, n: u64) {
+    let d: [u8; 20] = [0; 20]
+    let i: u64 = 20
+    let x = n
+    loop { i -= 1; d[i] = '0' + (x % 10).to_u8(); x /= 10; if x == 0 { break } }
+    v.push_bytes(d[i..20])
+}
+priv const DIGITS: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+priv fn put_id(mut v: Vec<u8>, id: [u8; 20]) {
+    let d: [u8; 40] = [0; 40]
+    for i in 0..20 { d[2 * i] = DIGITS[(id[i] >> 4).to_u64()]; d[2 * i + 1] = DIGITS[(id[i] & 15).to_u64()] }
+    v.push_bytes(d[0..40])
+}
+/// `n` as in `Field`: -1 for the whole id, 0 for as many digits as usual.
+priv fn Lister.put_short(l: Lister, f: bgit.Files, mut v: Vec<u8>, id: [u8; 20], n: i64) needs { std.os.Libc } fails { bgit.Fault } {
+    if n < 0 { put_id(mut v, id) } else { put(mut v, l.s.short(f, id, if n > 0 { .Some(n.to_u64()) } else { l.least })?) }
+}
+
+// ---- names ----
+
+/// Whether there is a ref with this full name.
+priv fn Lister.there(mut l: Lister, q: [u8]) -> bool needs { std.os.Libc } {
+    if l.all is .Some(names) {
+        if bgit.starts(q, 0, b"refs/") { return names.contains(q.to_vec()) }
+        if !l.top.contains(q[0..std.bytes.find_byte(q, 0, q.len(), '/')].to_vec()) { return false }
+    }
+    (l.refs.id(q) catch { _ => .None }).is_some()
+}
+/// The shortest name for `name` that means no other ref; by `core.warnAmbiguousRefs` with all rules, or only with those that come first.
+pub fn Lister.short_name(mut l: Lister, name: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    l.asked += 1
+    if l.asked == 8 {
+        // For many names it pays to read all refs once.
+        let names: Set<Vec<u8>> = Set.new()
+        for x in l.refs.list(b"")? { if x.state is .Good { let _ = names.insert(x.name.clone()) } }
+        l.all = .Some(move names)
+        for dir in [l.refs.git_dir.clone(), l.refs.common.clone()] { for n in bgit.list_names(dir) catch { _ => [] } { let _ = l.top.insert(n.clone()) } }
+    }
+    for x in bgit.refs.short_forms(name) {
+        let good = true
+        for k in 0..6 {
+            let q = bgit.refs.whole_name(x, k)
+            let same = std.bytes.eq(q, name)
+            if same && !l.strict { break }
+            if !same { if l.there(q) { good = false; break } }
+        }
+        if good { return x.clone() }
+    }
+    name.to_vec()
+}
+/// Where the part of `name` starts, or with `back` ends, that is left without `n` of its parts, or with only `-n` of them.
+priv fn parted(name: [u8], n: i64, back: bool) -> (u64, u64) {
+    let slashes: Vec<u64> = []
+    for i in 0..name.len() { if name[i] == '/' { slashes.push(i) } }
+    let parts = slashes.len().to_i64() + 1
+    let off = if n < 0 { std.num.max<i64>(parts + n, 0) } else { n }
+    if off == 0 { return (0, name.len()) }
+    if off >= parts { return (0, 0) }
+    if back { (0, slashes[(parts - 1 - off).to_u64()]) } else { (slashes[(off - 1).to_u64()] + 1, name.len()) }
+}
+priv fn Lister.put_name(mut l: Lister, mut v: Vec<u8>, name: [u8], x: Field) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.cut == .Short { v.push_bytes(l.short_name(name)?); return }
+    if x.cut != .Left && x.cut != .Right { v.push_bytes(name); return }
+    let (a, b) = parted(name, x.n, x.cut == .Right)
+    v.push_bytes(name[a..b])
+}
+
+// ---- the other side ----
+
+/// How many commits only the ref has, and how many only the other one; `None` if it is no commit.
+priv fn Lister.apart(mut l: Lister, f: bgit.Files, x: Item, other: [u8; 20]) -> Option<(u64, u64)> needs { std.os.Libc } fails { bgit.Fault } {
+    if x.ref.id == other { return .Some((0, 0)) }
+    let .Some(a) = l.commit_of(f, x)? else { return .None }
+    .Some(bgit.worktree.ahead_behind(mut l.s, f, a, other)?)
+}
+/// `[ahead 1, behind 2]`, and `gone` where the other ref is not there; empty if both are the same.
+pub fn Lister.track(mut l: Lister, f: bgit.Files, x: Item, other: [u8]) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(id) = (l.refs.id(other) catch { _ => .None }) else { return "gone" }
+    let (a, b) = l.apart(f, x, id)? ?? (0, 0)
+    if a > 0 && b > 0 { "ahead $a, behind $b" } else if a > 0 { "ahead $a" } else if b > 0 { "behind $b" } else { "" }
+}
+/// The local ref that the branch of `x` follows.
+pub fn Lister.upstream(l: Lister, x: Item) -> Option<Vec<u8>> fails { bgit.Fault } {
+    if x.detached || !bgit.starts(x.ref.name, 0, b"refs/heads/") { return .None }
+    bgit.worktree.upstream(l.cfg, x.ref.name[11..x.ref.name.len()])?
+}
+/// The remote that a branch without a word about it pushes to: the only one, or `origin`.
+priv fn Lister.usual_remote(l: Lister) -> Vec<u8> { let v = l.cfg.subsections(b"remote"); let u: Vec<Vec<u8>> = []; for x in v { if !u.contains(x) { u.push(x.clone()) } }; if u.len() == 1 { u[0].clone() } else { b"origin".to_vec() } }
+priv fn setting(sub: [u8], section: str, key: str) -> Vec<u8> { bgit.config.name_of(std.bytes.of_str(section), sub, std.bytes.of_str(key)) }
+/// Where a branch is pushed: the local ref that follows it there, the remote if one is told, and the name there if a refspec tells it.
+priv struct Way { name: Option<Vec<u8>>, remote: Option<Vec<u8>>, theirs: Option<Vec<u8>> }
+priv fn Lister.push_way(l: Lister, name: [u8]) -> Way fails { bgit.Fault } {
+    let short = name[11..name.len()]
+    let c = l.cfg
+    let told = c.string(setting(short, "branch", "pushremote"))?
+    if told.is_none() { told = c.string(b"remote.pushdefault")? }
+    if told.is_none() { told = c.string(setting(short, "branch", "remote"))? }
+    let remote = told.clone() ?? l.usual_remote()
+    let w = Way { name: .None, remote: told, theirs: .None }
+    let fetched = tracking_ref(c, remote, name)?
+    if c.bool(setting(remote, "remote", "mirror"))? ?? false { w.name = fetched; return w }
+    let specs = c.all(setting(remote, "remote", "push"))
+    if specs.len() > 0 {
+        for v in specs { if bgit.worktree.mapped(v.string()?, name, false) is .Some(x) { w.theirs = .Some(x.clone()); w.name = tracking_ref(c, remote, x)?; break } }
+        return w
+    }
+    let how = c.string(b"push.default")? ?? b"simple".to_vec()
+    match bgit.text(how) {
+        "nothing" => {},
+        "matching" | "current" => w.name = fetched,
+        "upstream" | "tracking" => w.name = bgit.worktree.upstream(c, short)?,
+        "simple" => { let up = bgit.worktree.upstream(c, short)?; if up == fetched { w.name = up } },
+        _ => fail bgit.fault("malformed value for push.default: ${bgit.text(how)}"),
+    }
+    w
+}
+/// The local ref that `name` of the remote is fetched to.
+priv fn tracking_ref(c: bgit.config.Config, remote: [u8], name: [u8]) -> Option<Vec<u8>> fails { bgit.Fault } {
+    for v in c.all(setting(remote, "remote", "fetch")) { if bgit.worktree.mapped(v.string()?, name, false) is .Some(x) { return .Some(x) } }
+    .None
+}
+priv fn Lister.put_far(mut l: Lister, f: bgit.Files, mut v: Vec<u8>, x: Item, d: Field) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.detached || !bgit.starts(x.ref.name, 0, b"refs/heads/") { return }
+    let far: Option<Vec<u8>> = .None
+    if d.op == .Push {
+        let w = l.push_way(x.ref.name)?
+        if d.cut == .Remote { v.push_bytes(w.remote ?? []); return }
+        if d.cut == .Theirs { v.push_bytes(w.theirs ?? []); return }
+        far = w.name
+    } else { far = l.upstream(x)? }
+    let .Some(name) = far else { return }
+    let short = x.ref.name[11..x.ref.name.len()]
+    match d.cut {
+        .Remote => v.push_bytes(l.cfg.string(setting(short, "branch", "remote"))? ?? []),
+        .Theirs => v.push_bytes(l.cfg.string(setting(short, "branch", "merge"))? ?? []),
+        .Track => { let t = l.track(f, x, name)?; if t != "" { put(mut v, if d.bare { t } else { "[$t]" }) } },
+        .Arrow => {
+            let .Some(id) = (l.refs.id(name) catch { _ => .None }) else { return }
+            let (a, b) = l.apart(f, x, id)? ?? return
+            put(mut v, if a > 0 && b > 0 { "<>" } else if a > 0 { ">" } else if b > 0 { "<" } else { "=" })
+        },
+        _ => l.put_name(mut v, name, d)?,
+    }
+}
+/// The worktree that has the ref checked out.
+pub fn Lister.place(mut l: Lister, x: Item) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if x.detached || !bgit.starts(x.ref.name, 0, b"refs/heads/") { return .None }
+    if l.trees.is_none() { l.trees = .Some(bgit.worktree.trees(l.s.repo, l.cfg)?) }
+    if l.trees is .Some(t) { bgit.worktree.holder(t, x.ref.name, .None) } else { .None }
+}
+
+// ---- objects ----
+
+priv fn missing(id: [u8; 20], x: Item) -> bgit.Fault { bgit.fault("missing object ${bgit.hex(id)} for ${bgit.text(x.ref.name)}") }
+/// The tree without entries is there even if nobody wrote it, and takes no room.
+priv const EMPTY_TREE: [u8; 20] = [0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60, 0xe5, 0x4b, 0xf8, 0xd6, 0x92, 0x88, 0xfb, 0xee, 0x49, 0x04]
+/// The number of an object, which has to be there.
+priv fn Lister.number(mut l: Lister, f: bgit.Files, id: [u8; 20], x: Item) -> u32 needs { std.os.Libc } fails { bgit.Fault } {
+    if l.last is .Some(y) { if y.0 == id { return y.1 } }
+    let there = l.s.odb.find(f, id, 0)
+    if there.is_none() && id == EMPTY_TREE { l.s.odb.give(id, bgit.TREE, []); there = l.s.odb.find(f, id, 0) }
+    let .Some(h) = there else { fail missing(id, x) }
+    l.last = .Some((id, h))
+    h
+}
+/// Whether `packed-refs` says that the ref is no tag object, or that it is one; `None` if it says nothing.
+priv fn told_tag(x: Item) -> Option<bool> { if x.ref.peeled is .Some(p) { .Some(p != x.ref.id) } else { .None } }
+priv fn Lister.kind(mut l: Lister, f: bgit.Files, x: Item, id: [u8; 20]) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    let h = l.number(f, id, x)?
+    if id == x.ref.id && told_tag(x) == .Some(true) { return bgit.TAG }
+    l.s.odb.kind(f, mut l.s.cache, h)?
+}
+/// The slot in the cache with the object.
+priv fn Lister.slot(mut l: Lister, f: bgit.Files, x: Item, id: [u8; 20]) -> u64 needs { std.os.Libc } fails { bgit.Fault } { let h = l.number(f, id, x)?; l.s.odb.load_any(f, mut l.s.cache, h, bgit.NOPIN)? }
+/// The object that a field is about: that of the ref, or for `*` what the tag names, if it is one.
+priv fn Lister.subject(mut l: Lister, f: bgit.Files, x: Item, star: bool) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    if !star { return .Some(x.ref.id) }
+    if l.tag is .Some(y) { if y.0 == x.ref.id { return y.1 } }
+    let v: Option<[u8; 20]> = .None
+    if l.kind(f, x, x.ref.id)? == bgit.TAG { let i = l.slot(f, x, x.ref.id)?; v = .Some(bgit.parse_id(l.s.cache.bytes(i), 7)?) }
+    l.tag = .Some((x.ref.id, v))
+    if v is .Some(id) { let _ = l.number(f, id, x)? }
+    v
+}
+/// The commit behind a ref; `None` if there is none.
+fn Lister.commit_of(mut l: Lister, f: bgit.Files, x: Item) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let id = x.ref.peeled ?? x.ref.id
+    loop {
+        let .Some(h) = l.s.odb.find(f, id, 0) else { return .None }
+        let k = l.s.odb.kind(f, mut l.s.cache, h)?
+        if k == bgit.COMMIT { return .Some(id) }
+        if k != bgit.TAG { return .None }
+        let i = l.s.odb.load_any(f, mut l.s.cache, h, bgit.NOPIN)?
+        id = bgit.parse_id(l.s.cache.bytes(i), 7)?
+    }
+}
+/// The starts of all entries of pack `k` in order, with their places in the index.
+priv fn Lister.order(mut l: Lister, f: bgit.Files, k: u64) {
+    if l.starts.contains(k) { return }
+    let n = l.s.odb.packs[k].n
+    let v: Vec<(u64, u32)> = [(bgit.pack_offset(f.idx_of(k), n, i), i.to_u32()) for i in 0..n]
+    v.sort_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    l.starts.insert(k, v)
+}
+/// Pack and offset of object `h`; `None` for a loose one.
+priv fn Lister.entry(l: Lister, f: bgit.Files, h: u32) -> Option<(u64, u64)> {
+    let n = h.to_u64()
+    if n >= l.s.odb.total { return .None }
+    let k: u64 = 0
+    while n >= l.s.odb.packs[k].start + l.s.odb.packs[k].n { k += 1 }
+    .Some((k, bgit.pack_offset(f.idx_of(k), l.s.odb.packs[k].n, n - l.s.odb.packs[k].start)))
+}
+/// Where the entry at `off` stands in `v`.
+priv fn index_of(v: [(u64, u32)], off: u64) -> u64 { let lo: u64 = 0; let hi = v.len(); while lo < hi { let m = (lo + hi) / 2; if v[m].0 < off { lo = m + 1 } else { hi = m } }; lo }
+/// The bytes that an object takes on disk.
+priv fn Lister.disk_size(mut l: Lister, f: bgit.Files, x: Item, id: [u8; 20]) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let h = l.number(f, id, x)?
+    if id == EMPTY_TREE { return 0 }
+    if l.entry(f, h) is .Some(e) {
+        l.order(f, e.0)
+        let .Some(v) = l.starts.get_view(e.0) else { return 0 }
+        let i = index_of(v.view_of(), e.1)
+        return (if i + 1 < v.len() { v[i + 1].0 } else { f.pack_of(e.0).len() - 20 }) - e.1
+    }
+    for d in l.s.odb.dirs { if bgit.stat(bgit.loose_path(d, id)) is .Some(m) { return m.size } }
+    0
+}
+/// The object that `id` is stored as a difference to, or nulls.
+priv fn Lister.base(mut l: Lister, f: bgit.Files, x: Item, id: [u8; 20]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let h = l.number(f, id, x)?
+    let .Some(e) = l.entry(f, h) else { return bgit.refs.ZERO }
+    let b = bgit.entry_head(l.s.odb, f, e.0, e.1)?
+    if b.base == 0 { return bgit.refs.ZERO }
+    l.order(f, b.pack)
+    let .Some(v) = l.starts.get_view(b.pack) else { return bgit.refs.ZERO }
+    let i = index_of(v.view_of(), b.base)
+    if i == v.len() { return bgit.refs.ZERO }
+    bgit.to_id(f.idx_of(b.pack), 1032 + v[i].1.to_u64() * 20)
+}
+
+// ---- what is in them ----
+
+/// The value of the first header line `key`, as a place in `d`.
+priv fn line_at(d: [u8], key: [u8], from: u64) -> Option<(u64, u64)> {
+    let at = from
+    while at < d.len() && d[at] != '\n' {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        if d[at] == key[0] { if bgit.starts(d, at, key) { return .Some((at + key.len(), e)) } }
+        at = e + 1
+    }
+    .None
+}
+/// The line of a person: `who` as in `Field`.
+priv fn person_line(d: [u8], kind: u8, who: u8) -> Option<(u64, u64)> {
+    if kind == bgit.COMMIT { if who == 'a' { line_at(d, b"author ", 0) } else if who == 't' { .None } else { line_at(d, b"committer ", 0) } } else if kind == bgit.TAG && (who == 't' || who == 'x') { line_at(d, b"tagger ", 0) } else { .None }
+}
+/// Seconds and zone of the line of a person; `None` without a date.
+fn when(l: [u8]) -> Option<(u64, i64)> fails { bgit.Fault } {
+    let i = std.bytes.find(l, 0, l.len(), b"> ")
+    if i + 2 > l.len() { return .None }
+    i += 2
+    while i < l.len() && std.bytes.is_space(l[i]) { i += 1 }
+    let minus = i < l.len() && l[i] == '-'
+    if minus || (i < l.len() && l[i] == '+') { i += 1 }
+    let n: u64 = 0
+    while i < l.len() && l[i] >= '0' && l[i] <= '9' {
+        let c = (l[i] - '0').to_u64()
+        if n > (std.u64.MAX - c) / 10 { return .None }
+        n = n * 10 + c
+        i += 1
+    }
+    if n == std.u64.MAX { return .None }
+    if n > 9223372036854775807 || (minus && n > 0) { fail bgit.fault("Timestamp too large for this system: ${if minus { 0u64.wrapping_sub(n) } else { n }}") }
+    while i < l.len() && std.bytes.is_space(l[i]) { i += 1 }
+    let west = i < l.len() && l[i] == '-'
+    if west || (i < l.len() && l[i] == '+') { i += 1 }
+    let z: i64 = 0
+    while i < l.len() && l[i] >= '0' && l[i] <= '9' && z < 100000000 { z = z * 10 + (l[i] - '0').to_i64(); i += 1 }
+    .Some((n, if west { 0 - z } else { z }))
+}
+/// Places of the parts of a message: all of it, the title, the rest, and where a signature starts.
+@derive(Copy)
+struct Message { from: u64, title: u64, body: u64, sig: u64, end: u64 }
+priv fn is_end(c: u8) -> bool { c == '\n' || c == '\r' }
+/// One pass over the lines behind the header finds three places: the first empty line, the first line of only CR LF behind another that ends so, and the last
+/// line that starts a signature. All else follows from them. Lines of CR LF only count in a message where no line is quite empty, the signature included.
+fn message_of(d: [u8]) -> Message {
+    // Nothing counts from a null byte on.
+    let end = std.bytes.find_byte(d, 0, d.len(), 0)
+    let at: u64 = 0
+    while at < end && d[at] != '\n' { at = std.num.min<u64>(std.bytes.find_byte(d, at, end, '\n') + 1, end) }
+    while at < end && d[at] == '\n' { at += 1 }
+    let from = at
+    let empty = end
+    let bare = end
+    let sig = end
+    let returned = false
+    while at < end {
+        let next = std.num.min<u64>(std.bytes.find_byte(d, at, end, '\n') + 1, end)
+        if d[at] == '\n' && empty == end { empty = at }
+        if returned && bare == end && next == at + 2 && d[at] == '\r' && d[at + 1] == '\n' { bare = at }
+        if d[at] == '-' { if bgit.sign.format_of(d[at..next]).is_some() { sig = at } }
+        returned = next >= at + 2 && d[next - 2] == '\r' && d[next - 1] == '\n'
+        at = next
+    }
+    let stop = std.num.min<u64>(if empty < end { empty } else { bare }, sig)
+    let title = stop
+    while title > from && is_end(d[title - 1]) { title -= 1 }
+    let body = stop
+    while body < sig && is_end(d[body]) { body += 1 }
+    Message { from, title, body, sig, end }
+}
+priv fn put_title(mut v: Vec<u8>, d: [u8]) {
+    for i in 0..d.len() {
+        if d[i] == '\n' { v.push(' ') } else if d[i] != '\r' || i + 1 >= d.len() || d[i + 1] != '\n' { v.push(d[i]) }
+    }
+}
+priv fn put_lines(mut v: Vec<u8>, d: [u8], n: i64) {
+    let at: u64 = 0
+    for i in 0..n {
+        if at >= d.len() { return }
+        if i > 0 { put(mut v, "\n    ") }
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        v.push_bytes(d[at..e])
+        at = e + 1
+    }
+}
+/// The first `n` lines of the message of a ref, each but the first below the text before it; empty for what has no message.
+pub fn Lister.put_message(mut l: Lister, f: bgit.Files, mut v: Vec<u8>, x: Item, n: i64) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } { l.put(f, mut v, x, Field { op: .Lines, n })? }
+pub fn Lister.put_subject(mut l: Lister, f: bgit.Files, mut v: Vec<u8>, x: Item) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } { l.put(f, mut v, x, Field { op: .Subject })? }
+
+priv fn Lister.signature(mut l: Lister, f: bgit.Files, x: Item, id: [u8; 20]) -> bgit.pretty.Proof needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if l.proof is .Some(p) { if p.0 == id { return p.1.clone() } }
+    let i = l.slot(f, x, id)?
+    let d = l.s.cache.bytes(i).to_vec()
+    let t = match std.mem.take(mut l.tool) { .Some(t) => t, .None => bgit.sign.Tool.of(l.s.repo, l.cfg)? }
+    let r = try t.check_commit(d)
+    l.told.push_bytes(t.told)
+    t.told = []
+    l.tool = .Some(t)
+    let p = r?
+    l.proof = .Some((id, p.clone()))
+    p
+}
+priv fn Lister.put_person(mut l: Lister, f: bgit.Files, mut v: Vec<u8>, line: [u8], d: Field) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let w = line.to_vec()
+    if d.mapped {
+        if l.map.is_none() { l.map = .Some(bgit.pretty.Mailmap.load(l.s.repo, l.cfg, mut l.s, f)?) }
+        if bgit.pretty.person_of(line) is .Some(p) { if l.map is .Some(m) { if m.find(line[p.name.0..p.name.1], line[p.mail.0..p.mail.1]) is .Some(n) {
+            w = n.0.clone()
+            put(mut w, " <")
+            w.push_bytes(n.1)
+            w.push_bytes(line[p.mail.1..line.len()])
+        } } }
+    }
+    let a = std.bytes.find_byte(w, 0, w.len(), '<')
+    if d.op == .Name { let k = std.bytes.find(w, 0, w.len(), b" <"); if k < w.len() { v.push_bytes(w[0..k]) }; return }
+    let b = std.bytes.find_byte(w, a, w.len(), '>')
+    if a == w.len() || b == w.len() { return }
+    if d.local { v.push_bytes(w[a + 1..std.num.min<u64>(std.bytes.find_byte(w, a, b, '@'), b)]) } else if d.trim { v.push_bytes(w[a + 1..b]) } else { v.push_bytes(w[a..b + 1]) }
+}
+
+/// The value of a field that is a number; 0 where it has none.
+fn Lister.count(mut l: Lister, f: bgit.Files, x: Item, d: Field) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    if d.op == .Date && !d.star && d.who != 'a' {
+        // A tag has no committer, a commit no tagger, and the commit-graph has the dates of the committers.
+        if d.who == 'c' && told_tag(x) == .Some(true) { let _ = l.number(f, x.ref.id, x)?; return 0 }
+        if d.who != 't' && l.walks { if l.s.graph_date(f, x.ref.id) is .Some(t) { return t.to_u64() } }
+    }
+    let .Some(id) = l.subject(f, x, d.star)? else { return 0 }
+    if d.op == .Size || d.op == .RawSize { let h = l.number(f, id, x)?; return l.s.odb.size(f, mut l.s.cache, h)? }
+    if d.op == .Disk { return l.disk_size(f, x, id)? }
+    let k = l.kind(f, x, id)?
+    if !(k == bgit.COMMIT || (k == bgit.TAG && d.op != .Parents)) { return 0 }
+    if d.op == .Date { if (k == bgit.COMMIT && d.who == 't') || (k == bgit.TAG && (d.who == 'a' || d.who == 'c')) { return 0 } }
+    let i = l.slot(f, x, id)?
+    let t = l.s.cache.bytes(i)
+    if d.op == .Parents { return count_parents(t) }
+    if d.op == .TextSize { let m = message_of(t); return m.end - m.from }
+    let .Some(p) = person_line(t, k, d.who) else { return 0 }
+    let .Some(w) = when(t[p.0..p.1])? else { return 0 }
+    if d.arg.len() > 0 { fail bgit.fault(bgit.text(d.arg)) }
+    w.0
+}
+priv fn count_parents(t: [u8]) -> u64 { let n: u64 = 0; let at: u64 = 0; while line_at(t, b"parent ", at) is .Some(p) { n += 1; at = p.1 + 1 }; n }
+
+/// Appends the value of a field; nothing where it says nothing about this ref.
+fn Lister.put(mut l: Lister, f: bgit.Files, mut v: Vec<u8>, x: Item, d: Field) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    match d.op {
+        .Refname => { if x.detached { v.push_bytes(x.ref.name) } else { l.put_name(mut v, x.ref.name, d)? }; if d.star { put(mut v, "^{}") }; return },
+        .Symref => { if x.ref.target is .Some(q) { l.put_name(mut v, q, d)? }; if d.star { put(mut v, "^{}") }; return },
+        .Upstream | .Push => { l.put_far(f, mut v, x, d)?; return },
+        .Head => { v.push(if x.detached || l.branch == .Some(x.ref.name.clone()) { '*' } else { ' ' }); return },
+        .Path => { if l.place(x)? is .Some(p) { v.push_bytes(p) }; return },
+        .Ahead => {
+            for g in l.goals { if g.0.eq(d.arg) { let id = g.1; if l.apart(f, x, id)? is .Some(p) { put_number(mut v, p.0); v.push(' '); put_number(mut v, p.1) }; break } }
+            return
+        },
+        .Color => { if l.color { v.push_bytes(d.arg) }; return },
+        .Align | .If | .Then | .Else | .End => return,
+        _ => {},
+    }
+    let .Some(id) = l.subject(f, x, d.star)? else { return }
+    match d.op {
+        .Id => { l.put_short(f, mut v, id, d.n)?; return },
+        .Kind => { v.push_bytes(bgit.kind_name(l.kind(f, x, id)?)); return },
+        .Size | .RawSize | .Disk => { put_number(mut v, l.count(f, x, d)?); return },
+        .Base => { put_id(mut v, l.base(f, x, id)?); return },
+        .Raw => { let i = l.slot(f, x, id)?; v.push_bytes(l.s.cache.bytes(i)); return },
+        .Nothing => { let _ = l.number(f, id, x)?; return },
+        _ => {},
+    }
+    let k = l.kind(f, x, id)?
+    if d.op == .Describe { if (if k == bgit.TAG { l.s.peel(f, id, bgit.COMMIT)?.is_some() } else { k == bgit.COMMIT }) { let o = d.describe.clone(); if o.abbrev.is_none() { o.abbrev = if l.least == .Some(0) { .Some(40) } else { l.least } }; match try l.s.describe(f, id, o) { .Ok(n) => v.push_bytes(n), .Err(e) => if !e.msg.starts_with("No ") { fail e.clone() } } }; return }
+    if k != bgit.COMMIT && k != bgit.TAG { return }
+    if d.op == .Signature {
+        if k == bgit.TAG { return }
+        let p = l.signature(f, x, id)?
+        match bgit.text(d.arg) {
+            "" => v.push_bytes(p.output ?? []), "grade" => v.push(p.grade), "signer" => v.push_bytes(p.signer), "key" => v.push_bytes(p.key), "fingerprint" => v.push_bytes(p.finger),
+            "primarykeyfingerprint" => v.push_bytes(p.primary), _ => put(mut v, bgit.pretty.TRUSTS[p.trust.to_u64()]),
+        }
+        return
+    }
+    let i = l.slot(f, x, id)?
+    match d.op {
+        .Name | .Mail => {
+            // The mailmap may read other objects into the cache.
+            let line: Vec<u8> = if person_line(l.s.cache.bytes(i), k, d.who) is .Some(p) { l.s.cache.bytes(i)[p.0..p.1].to_vec() } else { return }
+            l.put_person(f, mut v, line, d)?
+            return
+        },
+        .Tree | .Parent => {
+            if k != bgit.COMMIT { return }
+            let ids: Vec<[u8; 20]> = []
+            let t = l.s.cache.bytes(i)
+            if d.op == .Tree { if line_at(t, b"tree ", 0) is .Some(p) { ids.push(bgit.parse_id(t, p.0)?) } } else { let at: u64 = 0; while line_at(t, b"parent ", at) is .Some(p) { ids.push(bgit.parse_id(t, p.0)?); at = p.1 + 1 } }
+            for j in 0..ids.len() { if j > 0 { v.push(' ') }; l.put_short(f, mut v, ids[j], d.n)? }
+            return
+        },
+        _ => {},
+    }
+    let t = l.s.cache.bytes(i)
+    match d.op {
+        .Parents => { if k == bgit.COMMIT { put_number(mut v, count_parents(t)) } },
+        .Target => { if k == bgit.TAG { if line_at(t, b"object ", 0) is .Some(p) { v.push_bytes(t[p.0..p.1]) } } },
+        .TargetKind => { if k == bgit.TAG { if line_at(t, b"type ", 0) is .Some(p) { v.push_bytes(t[p.0..p.1]) } } },
+        .TagName => { if k == bgit.TAG { if line_at(t, b"tag ", 0) is .Some(p) { v.push_bytes(t[p.0..p.1]) } } },
+        .Line | .Creator => { if person_line(t, k, d.who) is .Some(p) { v.push_bytes(t[p.0..p.1]) } },
+        .Date => {
+            let .Some(p) = person_line(t, k, d.who) else { return }
+            let .Some(w) = when(t[p.0..p.1])? else { return }
+            if d.arg.len() > 0 { fail bgit.fault(bgit.text(d.arg)) }
+            // These two show even times that no calendar has.
+            if d.date.kind == .Unix { put_number(mut v, w.0); return }
+            if d.date.kind == .Raw && !d.date.local { put_number(mut v, w.0); v.push(' '); let z: Vec<u8> = []; bgit.pretty.show_date(mut z, 0, w.1, d.date, l.now)?; v.push_bytes(z[2..z.len()]); return }
+            bgit.pretty.show_date(mut v, w.0, w.1, d.date, l.now)?
+        },
+        _ => {
+            let m = message_of(t)
+            match d.op {
+                .Subject => put_title(mut v, t[m.from..m.title]),
+                .Slug => { let z: Vec<u8> = []; put_title(mut z, t[m.from..m.title]); bgit.pretty.file_name(mut v, z) },
+                .Body => v.push_bytes(t[m.body..m.end]),
+                .Text => v.push_bytes(t[m.from..m.end]),
+                .TextSize => put_number(mut v, m.end - m.from),
+                .TextBody => if m.body < m.sig { v.push_bytes(t[m.body..m.sig]) },
+                .TextSignature => v.push_bytes(t[m.sig..m.end]),
+                .Lines => put_lines(mut v, t[m.from..m.sig], d.n),
+                .Trailers => bgit.pretty.show_trailers(mut v, t[m.from..m.end], d.trailers),
+                _ => {},
+            }
+        },
+    }
+}

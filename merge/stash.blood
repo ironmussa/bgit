@@ -9,7 +9,8 @@ priv const STASH: str = "refs/stash"
 pub enum Others { None, Untracked, Ignored }
 
 /// `keep_index` leaves what is staged in place, `staged` takes only that. `paths` limits it; without any pathspec all is taken.
-pub struct StashOptions { pub message: Option<Vec<u8>> = .None, pub keep_index: bool = false, pub staged: bool = false, pub others: Others = .None, pub quiet: bool = false, pub specs: Option<bgit.attr.Specs> = .None }
+/// `chosen` is HEAD's tree with those changes of the files that alone are meant (`--patch`).
+pub struct StashOptions { pub message: Option<Vec<u8>> = .None, pub keep_index: bool = false, pub staged: bool = false, pub others: Others = .None, pub quiet: bool = false, pub specs: Option<bgit.attr.Specs> = .None, pub chosen: Option<[u8; 20]> = .None }
 
 /// A stash. `name` is how it is called, `listed` whether it is an entry of the list.
 pub struct Stash { pub name: Vec<u8>, pub id: [u8; 20], pub base: [u8; 20], pub base_tree: [u8; 20], pub index_tree: [u8; 20], pub tree: [u8; 20], pub others: Option<[u8; 20]>, pub listed: bool }
@@ -77,6 +78,7 @@ priv fn Work.fill_trees(mut k: Work, mut c: bgit.attr.Converter, given: bgit.wri
         for p in files { if p[p.len() - 1] == '/' { k.err("Ignoring path ${bgit.text(p)}\n") } else { bgit.write.update_path(mut k.t.w, mut ix, mut k.w.s, k.w.f, mut c, p, true, true, false)? } }
         others = .Some(bgit.write.write_tree(mut ix, mut k.w.s, k.w.f)?)
     }
+    if o.chosen is .Some(x) { return (x, others) }
     if o.staged { return (staged, others) }
     let ix = given.clone()
     let y = bgit.write.read_tree(mut k.w.s, k.w.f, head_tree, 2)?
@@ -141,11 +143,18 @@ priv fn Work.make_stash(mut k: Work, ix: bgit.write.Index, o: StashOptions, head
     .Ok((k.make(tree, parents, me, [], text, .None)?, text, staged))
 }
 
-/// `stash push`: puts changes on the list and takes them out of index and files.
-pub fn Work.stash_push(mut k: Work, given: StashOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
-    let o = given.clone()
-    if o.staged && o.others != .None { k.err("Can't use --staged and --include-untracked or --all at the same time\n"); return 1 }
+/// What `stash push` finds before it asks or does anything: an exit code, with the reason told, if there is nothing to do.
+pub fn Work.stash_before(mut k: Work, mut o: StashOptions) -> Option<i32> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     let ix = k.refresh()?
+    if !k.names_known(ix, o)? { return .Some(1) }
+    let .Some(h) = k.id(b"HEAD")? else { k.err("You do not have the initial commit yet\n"); return .Some(1) }
+    if ix.unmerged().is_some() { k.tell_unmerged(ix); return .Some(1) }
+    if !k.has_changes(ix, k.load(h)?.tree, mut o)? { if !o.quiet { k.out("No local changes to save\n") }; return .Some(0) }
+    k.look_again()
+    .None
+}
+/// False, with the reason told, if one of the pathspecs names nothing that git knows.
+priv fn Work.names_known(mut k: Work, ix: bgit.write.Index, o: StashOptions) -> bool needs { std.os.Libc } fails { bgit.Fault } {
     if o.specs is .Some(s) { if o.others == .None {
         // Each has to name something that git knows.
         let bad = false
@@ -156,8 +165,16 @@ pub fn Work.stash_push(mut k: Work, given: StashOptions) -> i32 needs { std.os.L
             for e in ix.entries { if takes(mut q, mut k, ix, ix.path(e).to_vec(), e.mode == bgit.write.GITLINK) { hit = true; break } }
             if !hit { bad = true; k.put(true, say("error: pathspec '").b(spelled(x, k.t.w.stay)).t("' did not match any file(s) known to git\n").v.clone()) }
         }
-        if bad { k.err("Did you forget to 'git add'?\n"); return 1 }
+        if bad { k.err("Did you forget to 'git add'?\n"); return false }
     } }
+    true
+}
+/// `stash push`: puts changes on the list and takes them out of index and files.
+pub fn Work.stash_push(mut k: Work, given: StashOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let o = given.clone()
+    if o.staged && o.others != .None { k.err("Can't use --staged and --include-untracked or --all at the same time\n"); return 1 }
+    let ix = k.refresh()?
+    if !k.names_known(ix, o)? { return 1 }
     let .Some(h) = k.id(b"HEAD")? else { k.err("You do not have the initial commit yet\n"); return 1 }
     if ix.unmerged().is_some() { k.tell_unmerged(ix); return 1 }
     let head = k.load(h)?
@@ -168,8 +185,11 @@ pub fn Work.stash_push(mut k: Work, given: StashOptions) -> i32 needs { std.os.L
     k.list_stash(id, text)?
     if !o.quiet { k.put(false, say("Saved working directory and index state ").b(text).t("\n").v.clone()) }
     // From here on what is taken away is safe.
-    if o.staged {
-        if !k.take_back(head.tree, staged)? { k.err("Cannot remove worktree changes\n"); return 1 }
+    if o.chosen is .Some(x) {
+        if !k.take_back(head.tree, x)? { k.err("Cannot remove worktree changes\n"); return 1 }
+        if o.keep_index { return 0 }
+    } else if o.staged { if !k.take_back(head.tree, staged)? { k.err("Cannot remove worktree changes\n"); return 1 } }
+    if o.staged || o.chosen.is_some() {
         if o.specs.is_none() { return if k.back_to_head(h, .Mixed)? { 0 } else { 1 } }
         // The stash has all that was staged; with paths only these are taken out of the index.
         let paths: Vec<Vec<u8>> = []

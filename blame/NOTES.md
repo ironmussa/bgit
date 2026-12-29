@@ -1,11 +1,11 @@
 # blame
 
 Two searches over the same parts: `Blame` (blame.blood, main.blood) gives what `gix blame FILE` prints at HEAD (gitoxide 5fde445) and is the program `bin/blame`;
-`Digger` (git.blood, ranges.blood, local.blood) gives the lines that `git blame` finds and is what `bgit blame` and `bgit annotate` print (cli/blame.blood).
+`Digger` (git.blood, moves.blood, guess.blood, ranges.blood, local.blood) gives the lines that `git blame` finds and is what `bgit blame` and `bgit annotate` print (cli/blame.blood).
 
 # As git: `Digger`
 
-    let g = Digger.new(file, Dig { white: true })     // the options: first_parent, white, minimal, indent, since, hidden, ignored, children
+    let g = Digger.new(file, Dig { white: true })     // the options: first_parent, white, minimal, indent, since, hidden, ignored, children, moved, copied, depth
     let c = g.draft_of(mut s, text, mode, parents, now, index)?   // only for what is not committed; `local` reads and converts the file of the worktree
     g.start(mut s, f, c)?                             // false: that commit does not have the file. From here on g.text, g.starts, g.line(i), g.count()
     let r = g.range(b"/main/,+5", 0, headings)?       // one `-L`; `Drivers.headings` of bgit.diff gives the lines where functions begin
@@ -18,7 +18,8 @@ Two searches over the same parts: `Blame` (blame.blood, main.blood) gives what `
 Git's source was not opened. But who wrote this (a language model) knew from its training something of how git works inside, and some of the rules began as guesses from that memory: the order in which a commit
 asks its parents (1 to 3), and what is not committed as something on top of HEAD and MERGE_HEAD (4). An earlier form also modelled how git keeps contents and lists of lines; that is taken out.
 The rules below are what git 2.43 shows in its output, and the search is written from them. For 1 to 4 section `rules` of cli/blame_test.py has for each a history in which another rule would name other commits, and
-checks first what git shows. The other rules were found by comparing outputs and are covered by the rest of the test.
+checks first what git shows. For moved lines and ignored commits the writer also remembered some of git's way: for `-M` and `-C` a line diff of what is left against each source, and for ignored commits prints of the pairs of bytes
+in a line, of which what was used is taken off. Neither is used: moves.blood and guess.blood work from an index, by the rules below, and those are from the manual, from outputs, or our own. The other rules were found by comparing outputs and are covered by the rest of the test.
 
 1. A parent with an equal file takes all lines, even if an earlier parent has some of them too. Of several the first with the file at the same path; if there is none, the first that has it at another path.
 2. Without an equal file the parents take in their order the lines that their versions have, whether at the same path or another.
@@ -33,12 +34,50 @@ Others:
 - Text conversions count, each version with the driver of its path.
 - `--reverse` asks children instead of parents, from the oldest commit on; the children of a commit are in the reverse order of `rev-list`.
 
-Not supported by `Digger`, with an error that starts with "unsupported:": `-M`, `-C` (the manual does not say how the lines that moved are chosen, and we don't read the source); ignored commits that lines
-still come from (git guesses which older line is meant; ignoring any other commit works, so a list in `blame.ignoreRevsFile` is no harm for files that it does not concern).
+## Lines that moved: `-M`, `-C` (moves.blood)
+The method is our own. From git's manual come the aim, the thresholds (20 and 40 letters and digits) and the files that each `-C` looks in; which files those are exactly, that the threshold itself is enough, and rules 2, 4 and
+5 were seen in what git 2.43 prints for small histories (sections `moves` and `blocks` of cli/blame_test.py). The case is always a commit whose lines no parent took by the diff.
+1. Lines that follow each other in the blamed file and in the commit are one run. Of all blocks (equal lines that follow each other in the run and in the source) the one with the most letters and digits (`[A-Za-z0-9]`) goes to the
+   parent, if it has as many as the threshold; then the same for what is left of the run before and after it.
+2. Of equally heavy blocks the one with more lines wins, then the one in the later file by path, then the one that begins first in its file, then the one that begins first in the blamed file.
+3. Only where a source and the runs have more than 10 million pairs of equal lines: there a block needs a line that at most 64 lines of the runs are equal to. This keeps files of equal lines from taking the square of their length.
+4. The parents are asked in their order: all with `-M` first, then all with `-C`. `-M` looks in the whole version of the same file (or of the file that it was before a move), also in lines that are taken already.
+5. `-C` looks in the files that the parent has and the commit has not or has otherwise (content or mode; links and binary files too); `-C -C` in all files of the parent if it does not have the path; `-C -C -C` always in all.
+   For what is not committed the index says which files differ. The number of the last `-M` and `-C` that has one counts, 0 is none.
+With `-w` lines are compared without white space. `--reverse` works the same way with children.
+
+How it is fast: all blocks of a source are found in one pass over its lines, from an index of the lines that look for an origin (`match_hits`); choosing works on the list of blocks. For `-C` a file is read once in a run and only those of
+its lines are kept that the blamed file has too. For `-C -C -C` there is a list of files for each such line, and folders that were seen need no second look, so a commit costs what changed since the last one and the files that share enough with it.
+
+## Ignored commits: `--ignore-rev` (guess.blood)
+The manual only says that the lines go to the commit that changed "that line or nearby lines". The way to find an older line is our own, by the words (letters, digits, `_` and bytes above 127, without regard to capitals) that two lines share:
+1. A line takes the old line that shares the most (each word once, by its length) among those that its change replaced; of equals the one that is nearest to where the line would be had the new lines taken the place of the old evenly.
+2. Without such a word it takes the replaced line that no line has taken and that shares the most different letters and digits, if that is half of those of the line that has fewer.
+3. Else it takes the line anywhere in the old file that shares the most, if that is at least 10 letters and a third of the words of both.
+4. Else it stays (`*`, STUCK). What was found is `?` (GUESSED). Then come `-M` and `-C`, which leave marks as they are.
+An old line can be taken by any number of new ones, but for rule 2. Of lines that share a word with more than 2000, and by rule 2, only the 1000 before and behind the place in rule 1 count.
+
+## How often `-M`, `-C` and `--ignore-rev` differ from git
+Measured by cli/blame_test.py; the second number counts only lines that the option gives another origin, in git or here.
+| | all lines equal to git's | of the lines that the option changes |
+|---|---|---|
+| `-M`, path.c, builtin/blame.c, wt-status.c and revision.c of git (and once more with `--reverse`) | 99.6% of 20244 | 84.4% of 552 |
+| `-C`, and the same for `-C -C`, the four files | 99.2% of 10768 | 89.3% of 852 |
+| `-M -w`, the four files | 98.8% of 10768 | 82.2% of 746 |
+| `--ignore-rev`, 24 commits of these files, each against its parent | 99.9% of 46695 | 71.5% of 144 |
+| `-M` and `-C`, 65 random histories, one commit at a time | 99.8% of 28977 | 96.2% of 1347 |
+| `--ignore-rev`, the same histories, whole | 96.5% of 14508 | 80.3% of 2603 |
+
+Where they differ, `-M` and `-C` mostly find a heavier block than git, or one that git leaves with the commit: by the test `blocks` no line stays with a commit that is in a block above the threshold. For ignored commits the difference is a matter of
+taste, as nobody can say which old line is meant.
+
+## `-S`
+Each line of the file gives a commit and its parents, as in `info/grafts`. This changes `HEAD~2` and ranges too, as in git. A line that is not of this form is told on stderr and left out. A parent that does not exist is an error, where git goes on without it.
 
 Differences:
 - The order in which `--incremental` tells the lines of one commit is our own: by their place in the commit, then by that in the file. The commits come in git's order.
 - `--show-stats` has git's words, but the numbers are those of our own work: versions read, pairs compared, commits looked at.
+- `--score-debug` is refused.
 - An equal file that moved to a path with another text conversion can have other commits than in git, as each version is converted by its own path.
 - With wrong dates git does not always know which commits are behind the end of a range `A..B`; here 64 commits more than needed are looked at, so that this is seldom wrong.
 

@@ -14,11 +14,15 @@ pub struct Dig {
     pub since: Option<i64> = .None,
     /// So are these commits and all behind them.
     pub hidden: Vec<u32> = [],
-    /// Changes of these commits should not count (`--ignore-rev`). For lines that would be theirs git guesses which older lines are most like them, and how it does
-    /// that is not known here: then the search fails.
+    /// Changes of these commits do not count (`--ignore-rev`): their lines go to older lines that are like them, see guess.blood.
     pub ignored: Vec<u32> = [],
     /// Go from old to new instead, along these commits and their numbers of children (`--reverse`).
     pub children: Option<Map<u32, Vec<u32>>> = .None,
+    /// Look for blocks that were moved or copied within the file, with at least so many letters and digits (`-M`), or 0.
+    pub moved: u64 = 0,
+    /// The same in other files (`-C`), and in which: 1 for those that the commit changed, 2 for all if the commit created the file, 3 for all.
+    pub copied: u64 = 0,
+    pub depth: u8 = 1,
 }
 /// Lines that were settled together: `done[from..to]` are of `commit`, at path number `name`. `before` is the parent that was compared, and its path.
 @derive(Copy)
@@ -58,6 +62,8 @@ pub struct Digger {
     pub done: Hunks, pub settled: Vec<Settled>,
     /// Our own work: versions of the file that were read, how many pairs were compared, and commits that were looked at.
     pub blobs: u64, pub patches: u64, pub commits: u64, near: Vec<u32>,
+    /// The lines of the file as it is blamed, by their numbers in `vs`.
+    own: Vec<u32>, moves: Moves,
 }
 
 pub fn Digger.new(file: [u8], move o: Dig) -> Digger {
@@ -66,7 +72,7 @@ pub fn Digger.new(file: [u8], move o: Dig) -> Digger {
     Digger {
         trees: Trees.new(file), vs: Versions.new(), differ, o, loose: bgit.diff.Lines.new(), loose_of: [], a: [], b: [],
         hunks: Hunks.new(), buf: Hunks.new(), rest: Hunks.new(), shifts: [], from: [], queue: [], pushed: 0, marks: [], far: [], late: 0, mixed: false, known: .None,
-        draft: .None, draft_found: NOTHING, staged: .None, text: [], starts: [], done: Hunks.new(), settled: [], blobs: 0, patches: 0, commits: 0, near: [],
+        draft: .None, draft_found: NOTHING, staged: .None, text: [], starts: [], done: Hunks.new(), settled: [], blobs: 0, patches: 0, commits: 0, near: [], own: [], moves: Moves.new(),
     }
 }
 
@@ -105,7 +111,7 @@ priv fn time_at(mut s: bgit.rev.Store, f: bgit.Files, c: u32) -> i64 needs { std
     s.commits.load(mut s.odb, f, c)?
     s.commits.all[c.to_u64()].time
 }
-priv fn Digger.meet(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32) needs { std.os.Libc } fails { bgit.Fault } {
+fn Digger.meet(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32) needs { std.os.Libc } fails { bgit.Fault } {
     g.pushed += 1
     let time = time_at(mut s, f, c)?
     put(mut g.queue, Next { time: if g.o.children.is_some() { 0 - time } else { time }, order: g.pushed, commit: c })
@@ -171,7 +177,7 @@ priv fn tail(l: bgit.diff.Lines, x: bgit.diff.Version, y: bgit.diff.Version) -> 
 }
 /// Appends the numbers of the lines `toks` without their white space.
 @overflow(wrap)
-priv fn Digger.loosen(mut g: Digger, at: u64, old: bool) {
+fn Digger.loosen(mut g: Digger, at: u64, old: bool) {
     let n = g.vs.lines.num()
     let one: Vec<u8> = []
     while g.loose_of.len() < n {
@@ -186,7 +192,7 @@ priv fn Digger.loosen(mut g: Digger, at: u64, old: bool) {
 }
 /// The number of the blob to compare for `x`, the file at commit `c`: its content, or what the text conversion for its path makes of that, which then is an object in
 /// memory. What is not committed was converted before.
-priv fn Digger.shown(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, x: Origin) -> u32 needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+fn Digger.shown(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, x: Origin) -> u32 needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
     if g.convert.len() > 0 && g.draft != Option.Some(c) {
         let path = g.trees.names[x.name.to_u64()].clone()
         let d = g.convert[0].drivers.of(mut s, f, path, x.found.mode)?
@@ -206,7 +212,7 @@ priv fn Digger.shown(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32
     s.odb.need(f, x.found.id, 0)?
 }
 /// Leaves the changes from `old` to `new` in `g.differ`.
-priv fn Digger.compare(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, new: Origin, parent: u32, old: Origin) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+fn Digger.compare(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, new: Origin, parent: u32, old: Origin) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
     let hn = g.shown(mut s, f, c, new)?
     let ho = g.shown(mut s, f, parent, old)?
     for h in [hn, ho] { if g.vs.find(h) == NO_VERSION { g.blobs += 1 } }
@@ -276,6 +282,7 @@ pub fn Digger.start(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32)
     g.blobs += 1
     let n = g.vs.get(mut s.odb, f, mut g.trees.cache, h, NO_VERSION)?
     g.starts = g.vs.recent[n].v.starts.view_of().to_vec()
+    if g.o.moved > 0 || g.o.copied > 0 { g.own = g.vs.recent[n].v.toks.view_of().to_vec(); if g.o.white { g.loosen(n, true) } }
     let i = s.odb.load(f, mut g.trees.cache, h, bgit.BLOB, bgit.NOPIN)?
     g.text = g.trees.cache.bytes(i).to_vec()
     true
@@ -395,7 +402,23 @@ priv fn Digger.step(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32,
         g.meet(mut s, f, parent)?
         if g.hunks.first(c) == g.hunks.at.len() { return }
     }
-    if g.o.ignored.len() > 0 && before.is_some() && g.o.ignored.contains(c) { fail bgit.fault("unsupported: ignoring commit ${bgit.hex(s.id_of(c))}, which lines of the file come from") }
+    if g.o.ignored.len() > 0 && before.is_some() { if g.o.ignored.contains(c) {
+        for k in 0..g.near.len() { let x = g.from[k]; let parent = g.near[k]; if is_file(x.found.mode) { g.pass_over(mut s, f, c, Origin { found: ours, name }, parent, x)? } }
+        for i in 0..g.hunks.at.len() { if g.hunks.at[i] == c { g.hunks.h[i].mark |= STUCK } }
+    } }
+    let mine = Origin { found: ours, name }
+    if g.o.moved > 0 { for k in 0..g.near.len() {
+        if g.hunks.first(c) == g.hunks.at.len() { return }
+        let x = g.from[k]
+        let parent = g.near[k]
+        if is_file(x.found.mode) { g.within(mut s, f, c, mine, parent, x)? }
+    } }
+    if g.o.copied > 0 { for k in 0..g.near.len() {
+        if g.hunks.first(c) == g.hunks.at.len() { return }
+        let x = g.from[k]
+        let parent = g.near[k]
+        g.elsewhere(mut s, f, c, mine, parent, x.name, g.o.depth == 3 || (g.o.depth == 2 && (x.found.mode == 0 || x.name != name)))?
+    } }
     g.settle(c, name, before)
 }
 
@@ -411,7 +434,7 @@ pub fn Digger.joined(g: Digger) -> Hunks {
         let n = out.at.len()
         if n > 0 {
             let l = out.h[n - 1]
-            if out.at[n - 1] == g.done.at[i] && l.name == h.name && l.blamed + l.len == h.blamed && l.src + l.len == h.src { out.h[n - 1].len += h.len; continue }
+            if out.at[n - 1] == g.done.at[i] && l.name == h.name && l.mark == h.mark && l.blamed + l.len == h.blamed && l.src + l.len == h.src { out.h[n - 1].len += h.len; continue }
         }
         out.add(g.done.at[i], h)
     }

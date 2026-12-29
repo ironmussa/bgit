@@ -1,0 +1,107 @@
+/// Which refs a list has.
+namespace bgit.listing
+
+/// How patterns are meant: by `for-each-ref`, for whole names; or for the short names of branches and tags, where `*` also stands for slashes.
+@derive(Copy, Eq)
+pub enum Kind { Refs, Branches, Remotes, Both, Tags }
+/// What is asked of a ref. Of several commits in a list one is enough, and none may be true of those in the lists with `not_`.
+pub struct Filter {
+    pub kind: Kind = .Refs, pub patterns: Vec<Vec<u8>> = [], pub exclude: Vec<Vec<u8>> = [], pub fold: bool = false
+    pub points_at: Vec<[u8; 20]> = [], pub contains: Vec<[u8; 20]> = [], pub not_contains: Vec<[u8; 20]> = [], pub merged: Vec<[u8; 20]> = [], pub not_merged: Vec<[u8; 20]> = []
+}
+/// Whether the history decides.
+pub fn Filter.walks(w: Filter) -> bool { w.contains.len() + w.not_contains.len() + w.merged.len() + w.not_merged.len() > 0 }
+
+/// A whole name, the folders at its start, or a pattern in which `*` stops at slashes. Only a pattern can overlook the case of letters.
+priv fn whole_match(w: [u8], name: [u8], fold: bool) -> bool {
+    let n = w.len()
+    if n > 0 && bgit.starts(name, 0, w) && (name.len() == n || w[n - 1] == '/' || name[n] == '/') { return true }
+    bgit.config.wildmatch(w, name, fold)
+}
+/// The longest start that all names for these patterns have.
+priv fn common_start(patterns: [Vec<u8>]) -> Vec<u8> {
+    let out: Option<Vec<u8>> = .None
+    for p in patterns {
+        let n: u64 = 0
+        while n < p.len() && p[n] != '*' && p[n] != '?' && p[n] != '[' && p[n] != '\\' { n += 1 }
+        if out is .Some(o) { let i: u64 = 0; while i < n && i < o.len() && o[i] == p[i] { i += 1 }; n = i }
+        out = .Some(p[0..n].to_vec())
+    }
+    out ?? []
+}
+
+/// The refs for a filter, in the order of their names. `detached` is what HEAD is called if it belongs to the list and is on no branch.
+/// Refs that are broken are left out, with a word about it in `told`.
+pub fn Lister.select(mut l: Lister, f: bgit.Files, w: Filter, detached: Option<Vec<u8>>) -> Vec<Item> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    if detached is .Some(n) { if l.head is .Some(id) { if w.patterns.len() == 0 || w.patterns.any({ p => bgit.wildmatch(p, n, if w.fold { bgit.FOLD } else { 0 }) }) { out.push(Item { ref: bgit.refs.Ref { name: n.clone(), id, target: .None, peeled: .None, state: .Good, packed: false }, detached: true }) } } }
+    let starts: Vec<Vec<u8>> = match w.kind {
+        .Refs => [if w.patterns.len() == 0 || w.fold { b"refs/".to_vec() } else { let s = common_start(w.patterns); if bgit.starts(b"refs/", 0, s) { b"refs/".to_vec() } else { s } }],
+        .Branches => [b"refs/heads/".to_vec()], .Remotes => [b"refs/remotes/".to_vec()], .Both => [b"refs/heads/".to_vec(), b"refs/remotes/".to_vec()], .Tags => [b"refs/tags/".to_vec()],
+    }
+    for s in starts {
+        for x in l.refs.list(s)? {
+            let hit = w.patterns.len() == 0
+            if w.kind == .Refs {
+                if !hit { hit = w.patterns.any({ p => whole_match(p, x.name, w.fold) }) }
+                if hit && w.exclude.any({ p => whole_match(p, x.name, w.fold) }) { hit = false }
+            } else if !hit { let n = x.name[s.len()..x.name.len()]; hit = w.patterns.any({ p => bgit.wildmatch(p, n, if w.fold { bgit.FOLD } else { 0 }) }) }
+            if !hit { continue }
+            if !(x.state is .Good) {
+                // A symbolic ref to a branch without commits is nothing to talk about.
+                if x.target.is_none() { l.told.push_bytes(std.bytes.of_str("warning: ignoring ${if x.state is .BadName { "ref with broken name" } else { "broken ref" }} ${bgit.text(x.name)}\n")) }
+                continue
+            }
+            out.push(Item { ref: x.clone(), detached: false })
+        }
+    }
+    if w.points_at.len() > 0 {
+        let keep: Vec<Item> = []
+        for x in out { if l.points_at(f, x, w.points_at)? { keep.push(x.clone()) } }
+        out = keep
+    }
+    if !w.walks() { return out }
+    // Only commits, and tags of them, can be asked about the history.
+    let tips: Vec<u32> = []
+    let keep: Vec<Item> = []
+    for x in out { if l.commit_of(f, x)? is .Some(id) { tips.push(l.s.commit(f, id)?); keep.push(x.clone()) } }
+    let good: Vec<bool> = [true for _ in 0..keep.len()]
+    for k in 0..4 {
+        let ids: Vec<[u8; 20]> = if k == 0 { w.contains.clone() } else if k == 1 { w.not_contains.clone() } else if k == 2 { w.merged.clone() } else { w.not_merged.clone() }
+        if ids.len() == 0 { continue }
+        let asked: Vec<u32> = []
+        for id in ids { asked.push(l.s.commit(f, id)?) }
+        let want = k % 2 == 0
+        if k < 2 {
+            let h = l.s.holds(f, asked)?
+            for i in 0..keep.len() { if good[i] { good[i] = h.contains(mut l.s, f, tips[i])? == want } }
+        } else {
+            let hit = l.s.reached(f, asked, tips)?
+            for i in 0..keep.len() { if hit[i] != want { good[i] = false } }
+        }
+    }
+    [keep[i].clone() for i in 0..keep.len() if good[i]]
+}
+/// Whether the ref is one of the objects, or a tag that leads to one.
+priv fn Lister.points_at(mut l: Lister, f: bgit.Files, x: Item, ids: Vec<[u8; 20]>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let id = x.ref.id
+    if ids.contains(id) { return true }
+    if x.ref.peeled is .Some(p) { if p == id { return false }; if ids.contains(p) { return true } }
+    loop {
+        let .Some(h) = l.s.odb.find(f, id, 0) else { return false }
+        if l.s.odb.kind(f, mut l.s.cache, h)? != bgit.TAG { return false }
+        let i = l.s.odb.load_any(f, mut l.s.cache, h, bgit.NOPIN)?
+        id = bgit.parse_id(l.s.cache.bytes(i), 7)?
+        if ids.contains(id) { return true }
+    }
+}
+
+/// How `branch` calls HEAD when it is on no branch: by what is going on, or by the last checkout.
+pub fn Lister.head_name(mut l: Lister, f: bgit.Files) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let t = bgit.report.State.read(l.s.repo, l.cfg, mut l.refs, mut l.s, f, true)?
+    let from = if t.detached is .Some(d) { bgit.text(d.0) } else { "" }
+    let what = if t.rebase || t.steps { "no branch, rebasing ${if t.branch is .Some(b) { bgit.text(b) } else { "detached HEAD $from" }}" }
+        else if t.bisect { "no branch, bisect started on ${bgit.text(t.branch ?? [])}" }
+        else if t.detached is .Some(d) { "HEAD detached ${if d.1 { "at" } else { "from" }} $from" } else { "no branch" }
+    std.bytes.of_str("($what)")
+}

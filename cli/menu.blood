@@ -1,0 +1,243 @@
+/// The menu of `add -i` and `commit --interactive`.
+namespace bgit.cli
+
+priv const COMMANDS: [str; 8] = ["status", "update", "revert", "add untracked", "patch", "diff", "quit", "help"]
+/// A path in the lists: what is staged and what is not. `None` where there is nothing to tell.
+priv struct Item { path: Vec<u8>, staged: Option<bgit.diff.Count> = .None, later: Option<bgit.diff.Count> = .None }
+
+/// Counts the changes for one of the two columns into `v`.
+priv fn Bench.count_changes(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, w: Way, specs: Option<bgit.attr.Specs>, mut v: Map<Vec<u8>, Item>) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let scratch: Option<bgit.worktree.Scratch> = .Some(bgit.worktree.Scratch.open(temporary())?)
+    let r = try {
+        let pairs = b.differences(f, ix, w, specs, mut scratch)?
+        if scratch is .Some(x) { x.join(mut b.g.odb) }
+        let q = any_patcher(b.p, mut b.g, f, bgit.diff.PatchOptions {}, true)?
+        // A path with a conflict has nothing of its own in the index.
+        for x in pairs { if x.status == 'U' { v.insert(x.new.path.clone(), Item { path: x.new.path.clone(), staged: .Some(bgit.diff.Count { added: 0, removed: 0, binary: false }) }) } }
+        pairs.retain({ x => x.status != 'U' })
+        let n = q.counts(mut b.g, f, pairs)?
+        for i in 0..pairs.len() {
+            // An empty file that was only announced with -N is as the index has it.
+            if !w.tree && pairs[i].status == 'A' && pairs[i].new.id == bgit.write.EMPTY_BLOB { continue }
+            let p = pairs[i].new.path.clone()
+            let x = match v.lookup(p) { .Some(y) => y, .None => Item { path: p.clone() } }
+            let k = n[i] ?? bgit.diff.Count { added: 0, removed: 0, binary: false }
+            if w.tree { x.staged = .Some(k) } else { x.later = .Some(k) }
+            v.insert(p, x)
+        }
+    }
+    if move scratch is .Some(x) { bgit.worktree.Scratch.close(move x) }
+    r?
+}
+/// All paths with changes, sorted.
+priv fn Bench.items(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, specs: Option<bgit.attr.Specs>) -> Vec<Item> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let v: Map<Vec<u8>, Item> = Map.new()
+    let base = b.head_tree(f)?
+    for x in [Way.reset(base, false), Way.stage()] { let w = x.clone(); w.split = true; b.count_changes(f, ix, w, specs, mut v)? }
+    let out: Vec<Item> = []
+    for k in v.keys_view() { if v.lookup(k) is .Some(x) { out.push(x) } }
+    out.sort_by { (x: Item, y: Item) -> Ordering => std.bytes.cmp(x.path, y.path) }
+    out
+}
+priv fn right(mut out: std.bytes.Bytes, s: str) { for _ in std.num.min<u64>(s.len(), 12)..12 { out.push_byte(' ') }; out.push_str(s) }
+priv fn count_text(n: Option<bgit.diff.Count>, none: str) -> str { match n { .None => none.clone(), .Some(k) => if k.binary { "binary" } else { "+${k.added}/-${k.removed}" } } }
+
+/// Prints a list with its header. `marks`: which are chosen; `some` gives how much of each name stands out, or nothing. Untracked files have no numbers.
+priv fn put_items(mut out: std.bytes.Bytes, k: Inks, items: [Item], marks: [bool], light: [u64], bare: bool) {
+    k.put(mut out, k.header, "           staged     unstaged path")
+    out.push_byte('\n')
+    for i in 0..items.len() {
+        let x = items[i]
+        out.push_byte(if marks.len() > 0 && marks[i] { '*' } else { ' ' })
+        if i < 9 { out.push_byte(' ') }
+        out.push_str("${i + 1}: ")
+        if !bare {
+            right(mut out, count_text(x.staged, "unchanged"))
+            out.push_byte(' ')
+            right(mut out, count_text(x.later, "nothing"))
+            out.push_byte(' ')
+        }
+        let n = if light.len() > 0 { light[i] } else { 0 }
+        if n > 0 {
+            if k.on { out.push_str(k.prompt) } else { out.push_byte('[') }
+            out.push_bytes(x.path[0..n])
+            out.push_str(if k.on { "\x1b[m" } else { "]" })
+        }
+        out.push_bytes(x.path[n..x.path.len()])
+        out.push_byte('\n')
+    }
+}
+priv fn put_question(mut c: Cx, k: Inks, s: str, end: str) { k.put(mut c.out, k.prompt, s); c.out.push_str(end) }
+
+/// Lets the user choose from a list, until an empty line comes or, with `at_once`, after the first line that means something. The chosen ones.
+priv fn choose_items(mut c: Cx, k: Inks, mut a: Answers, items: [Item], title: str, bare: bool, at_once: bool) -> Vec<Item> needs { std.sys.Stdio } fails { bgit.Fault } {
+    let names = [x.path.clone() for x in items]
+    let light = bgit.choose.beginnings(names)
+    let marks = Vec.filled<bool>(items.len(), false)
+    loop {
+        put_items(mut c.out, k, items, marks, light, bare)
+        put_question(mut c, k, title, ">> ")
+        let .Some(l) = a.line(mut c)? else { c.out.push_byte('\n'); break }
+        if l.len() == 0 { break }
+        if l.eq(b"?") {
+            for s in ["1          - select a single item", "3-5        - select a range of items", "2-3,6-9    - select multiple ranges", "foo        - select item based on unique prefix", "-...       - unselect specified items", "*          - choose all items", "           - (empty) finish selecting"] {
+                if s.starts_with("1 ") { k.put(mut c.out, k.help, "Prompt help:"); c.out.push_byte('\n') }
+                k.put(mut c.out, k.help, s)
+                c.out.push_byte('\n')
+            }
+            continue
+        }
+        let wrong: Vec<Vec<u8>> = []
+        let end = bgit.choose.choose(names, l, mut marks, mut wrong)
+        for w in wrong { k.wrong(mut c, "Huh (${t(w)})?") }
+        if end || (at_once && wrong.len() == 0) { break }
+    }
+    let v: Vec<Item> = []
+    for i in 0..items.len() { if marks[i] { v.push(items[i].clone()) } }
+    v
+}
+priv fn paths_word(n: u64) -> str { if n == 1 { "1 path" } else { "$n paths" } }
+
+/// Shows the menu until the user has had enough.
+fn Bench.menu(mut b: Bench, mut c: Cx, f: bgit.Files, words: [Vec<u8>], mut a: Answers, mut held: Held) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let p = b.p.clone()
+    let _ = p.top()?
+    let k = Inks.of(p, true)?
+    let specs: Option<bgit.attr.Specs> = if words.len() > 0 { .Some(p.specs(words, false)?) } else { .None }
+    let names = [std.bytes.of_str(x) for x in COMMANDS]
+    let first = b.fresh_index(mut c, f, held, true)?
+    let list = b.items(f, first, specs)?
+    if list.len() > 0 { put_items(mut c.out, k, list, [], [], false) }
+    c.out.push_byte('\n')
+    loop {
+        k.put(mut c.out, k.header, "*** Commands ***")
+        c.out.push_byte('\n')
+        for i in 0..8u64 {
+            c.out.push_str("  ${i + 1}: ")
+            let x: [u8] = names[i]
+            if k.on { c.out.push_str(k.prompt); c.out.push_bytes(x[0..1]); c.out.push_str("\x1b[m") } else { c.out.push_byte('['); c.out.push_bytes(x[0..1]); c.out.push_byte(']') }
+            c.out.push_bytes(x[1..x.len()])
+            c.out.push_byte(if i % 4 == 3 { '\n' } else { '\t' })
+        }
+        put_question(mut c, k, "What now", "> ")
+        let .Some(l) = a.line(mut c)? else { c.out.push_str("\nBye.\n"); return 0 }
+        if l.eq(b"?") {
+            for s in ["Prompt help:", "1          - select a numbered item", "foo        - select item based on unique prefix", "           - (empty) select nothing"] { k.put(mut c.out, k.help, s); c.out.push_byte('\n') }
+            continue
+        }
+        let wrong: Vec<Vec<u8>> = []
+        let got = bgit.choose.choose_one(names, l, mut wrong)
+        for w in wrong { k.wrong(mut c, "Huh (${t(w)})?") }
+        let .Some(n) = got else { continue }
+        if n == 6 { c.out.push_str("Bye.\n"); return 0 }
+        if n == 7 {
+            for s in ["status        - show paths with changes", "update        - add working tree state to the staged set of changes", "revert        - revert staged set of changes back to the HEAD version", "patch         - pick hunks and update selectively", "diff          - view diff between HEAD and index", "add untracked - add contents of untracked files to the staged set of changes"] { k.put(mut c.out, k.help, s); c.out.push_byte('\n') }
+            continue
+        }
+        b.menu_step(mut c, f, n, k, specs, mut a, mut held)?
+    }
+}
+/// The index with its stat data brought up to date; `tell` names the paths with conflicts.
+priv fn Bench.fresh_index(mut b: Bench, mut c: Cx, f: bgit.Files, held: Held, tell: bool) -> bgit.write.Index needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let ix = held.index(b.p)?
+    let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    let r = try ix.refresh_with(mut b.t.w, mut b.s, f, mut v)
+    if r.is_ok() && held.own.is_none() && ix.changed { note_times(mut b, f, mut v, b.p.clone()) }
+    bgit.attr.Converter.close(move v)
+    r?
+    if tell { for q in bgit.worktree.unmerged_paths(ix) { c.out.push_bytes(q); c.out.push_str(": needs merge\n") } }
+    ix
+}
+priv fn Bench.menu_step(mut b: Bench, mut c: Cx, f: bgit.Files, n: u64, k: Inks, specs: Option<bgit.attr.Specs>, mut a: Answers, mut held: Held) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let ix = b.fresh_index(mut c, f, held, false)?
+    if n == 3 {
+        let sp = specs ?? bgit.attr.Specs.parse([], [], [], false)?
+        let found = bgit.write.Walk.run(mut b.t.w, ix, mut b.s, f, bgit.write.WalkOptions {}, bgit.write.rules_of(b.t.w)?, sp)?.found
+        let list: Vec<Item> = []
+        for x in found { if x.len() > 0 && x[x.len() - 1] != '/' { list.push(Item { path: x.clone() }) } }
+        if list.len() == 0 { c.out.push_str("No untracked files.\n\n"); return }
+        let some = choose_items(mut c, k, mut a, list, "Add untracked", true, false)?
+        if some.len() > 0 { b.change_index(mut c, f, [x.path.clone() for x in some], false, mut held)?; c.out.push_str("added ${paths_word(some.len())}\n") }
+        c.out.push_byte('\n')
+        return
+    }
+    let all = b.items(f, ix, specs)?
+    if n == 0 {
+        if all.len() > 0 { put_items(mut c.out, k, all, [], [], false) }
+        c.out.push_byte('\n')
+        return
+    }
+    let list: Vec<Item> = []
+    let binary = false
+    for x in all {
+        if n == 1 { if x.later.is_some() { list.push(x.clone()) } } else if n == 4 { if x.later is .Some(z) { if z.binary { binary = true } else { list.push(x.clone()) } } } else if x.staged.is_some() { list.push(x.clone()) }
+    }
+    if n == 4 {
+        if list.len() == 0 { c.err.push_str(if binary { "Only binary files changed.\n" } else { "No changes.\n" }); return }
+        let some = choose_items(mut c, k, mut a, list, "Patch update", false, false)?
+        if some.len() == 0 { return }
+        let _ = b.choose(mut c, f, Way.stage(), .Some(exact([x.path.clone() for x in some])?), mut a, mut held)?
+        return
+    }
+    if list.len() == 0 { c.out.push_byte('\n'); return }
+    let some = choose_items(mut c, k, mut a, list, if n == 1 { "Update" } else if n == 2 { "Revert" } else { "Review diff" }, false, n == 5)?
+    if some.len() == 0 { c.out.push_byte('\n'); return }
+    let paths = [x.path.clone() for x in some]
+    if n == 5 { b.show_staged(mut c, f, ix, paths)?; c.out.push_byte('\n'); return }
+    b.change_index(mut c, f, paths, n == 2, mut held)?
+    c.out.push_str("${if n == 1 { "updated" } else { "reverted" }} ${paths_word(some.len())}\n\n")
+}
+/// Pathspecs that mean just these paths.
+priv fn exact(paths: Vec<Vec<u8>>) -> bgit.attr.Specs fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    for x in paths { let y = b":(top,literal)".to_vec(); y.push_bytes(x); v.push(y) }
+    bgit.attr.Specs.parse(v, [], [], false)?
+}
+/// Brings paths of the index up to date with their files, or with `back` makes them as in HEAD.
+priv fn Bench.change_index(mut b: Bench, mut c: Cx, f: bgit.Files, paths: Vec<Vec<u8>>, back: bool, mut held: Held) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = if back { b.head_tree(f)? } else { Option<[u8; 20]>.None }
+    let now: Option<bgit.write.Edit> = if held.own.is_none() { .Some(bgit.write.Edit.open(b.p.repo.git_dir, b.t.w.set.index_version)?) } else { .None }
+    let ix = held.own.clone() ?? bgit.write.Index.new(2)
+    if now is .Some(x) { ix = x.ix.clone() }
+    let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
+    let r = try {
+        if back {
+            let old = bgit.write.read_tree(mut b.s, f, base ?? bgit.write.EMPTY_TREE, 2)?
+            for q in paths {
+                let (i, hit) = old.find(q, 0)
+                if hit { let _ = ix.put(q, bgit.write.Entry.new(old.entries[i].mode, old.entries[i].id, bgit.write.NO_STAT), true, true) } else { let _ = ix.remove(q); c.out.push_str("note: "); c.out.push_bytes(q); c.out.push_str(" is untracked now.\n") }
+                ix.changed = true
+            }
+            ix.refresh_with(mut b.t.w, mut b.s, f, mut v)?
+        } else { for q in paths { bgit.write.update_path(mut b.t.w, mut ix, mut b.s, f, mut v, q, true, true, true)? } }
+    }
+    bgit.attr.Converter.close(move v)
+    c.tell(mut b.t.w.notes)
+    if move now is .Some(e2) {
+        if r is .Err(x) { bgit.write.Edit.abort(move e2); fail x.clone() }
+        e2.ix = ix
+        e2.ix.changed = true
+        c.save_index(b.p, move e2, .Some(b.t.w.clone()), b.t.w.set.skip_hash, mut b.s, f)?
+        return
+    }
+    r?
+    held.own = .Some(ix)
+}
+/// `diff --cached` of some paths, as the user's settings want it.
+priv fn Bench.show_staged(mut b: Bench, mut c: Cx, f: bgit.Files, ix: bgit.write.Index, paths: Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let p = b.p.clone()
+    known_settings(p.cfg)?
+    let none = Opts.parse([], "")?
+    let o = patch_options(p.cfg, none, false)?
+    mnemonic(mut o, p.cfg, none, "c/", "i/")?
+    let w = Way.reset(b.head_tree(f)?, false)
+    w.hidden = true
+    let only = exact(paths)?
+    let scratch: Option<bgit.worktree.Scratch> = .None
+    let r = try b.differences(f, ix, w, .Some(only), mut scratch)
+    if move scratch is .Some(x) { bgit.worktree.Scratch.close(move x) }
+    let pairs = r?
+    let _ = bgit.diff.find_renames(mut b.g, f, mut pairs, bgit.diff.RenameOptions { copies: false })?
+    let q = any_patcher(p, mut b.g, f, move o, true)?
+    for x in pairs { text_of_files(p, mut q, mut b.g, f, x)?; q.pair(mut b.g, f, x, mut c.out)? }
+}

@@ -1,7 +1,7 @@
 # bgit.cli
 
 The program `bin/bgit`. `opts` parses command lines, `place` finds the repository, its settings, paths and identities, `main` chooses the command;
-`work` (worktree and index), `files` (ls-files, check-ignore, check-attr, clean), `objects` (objects and packs), `names` (refs, reflogs), `settings` (config), `stage` (add, rm), `mv`, `revparse`, `grep`, `difftree` (diff-tree, whatchanged), `index_tools` (checkout-index, merge-index, merge-one-file), `trailers`, `blame` (blame, annotate), `small` (version, var, stripspace, column,
+`work` (worktree and index), `files` (ls-files, check-ignore, check-attr, clean), `objects` (objects and packs), `names` (refs, reflogs), `settings` (config), `stage` (add, rm), `mv`, `revparse`, `grep`, `difftree` (diff-tree, whatchanged), `index_tools` (checkout-index, merge-index, merge-one-file), `trailers`, `blame` (blame, annotate), `patch` (hunks for `-p`, `add -e`), `menu` (`add -i`), `small` (version, var, stripspace, column,
 name-rev, patch-id, hook, show-index, get-tar-commit-id, for-each-repo, maintenance), `history` (rev-list, merge-base, describe, diff), `log`, `shortlog`, `cat` (ls-tree, cat-file), `people` (check-mailmap), `sign` (verify-commit, verify-tag), `net` (clone, fetch, ls-remote).
 Output and exit codes are git's: 128 for errors, 129 for wrong usage, 1 where git says 1. Texts of errors on stderr are not git's.
 What an option, a setting or a hook would change and this can't do ends with "unsupported:" and changes nothing. `-c` reaches every package through
@@ -16,18 +16,18 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `ls-files`: no `--debug`, `--with-tree`, `--resolve-undo`, `--recurse-submodules`, `-f`. `clean`: no `-i`. `check-ignore`, `check-attr`: complete.
   `clean` tells the files of a folder that stays in sorted order; git in the order of the file system.
 - `hash-object`: no `--literally`. Filters run and line ends are converted as in `add`.
-- `blame`, `annotate` (blame.blood): lines and output of git; see blame/NOTES.md. Refused: `-M`, `-C`, `-S`, `--score-debug`, `--ignore-rev` of a commit that lines come from, `--reverse` with `--since`, encodings other than UTF-8, and options of rev-list but for `--since` and `--first-parent`.
+- `blame`, `annotate` (blame.blood): lines and output of git; see blame/NOTES.md. For `-M`, `-C` and `--ignore-rev` the choice among several origins is our own. Refused: `--score-debug`, `-M` and `-C` with something that is not a number, encodings other than UTF-8, and options of rev-list but for `--since` and `--first-parent`.
 - `diff`, `diff-tree`, `diff-index`, `diff-files`: the options of `look.blood` (white space, words, colours, whole functions, prefixes, `diff.mnemonicPrefix`, `--binary`, text conversion) and several forms at once. `diff --no-index`, also outside of repositories (compare.blood); not for pipes inside folders. External diff programs and
   settings `diff.*` that would change the output and are not known are refused.
 - `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
-- `add`: no `-p`, `-i`, `-e`, `--ignore-errors`. `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
+- `add`: no `--ignore-errors`. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
 - `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no `-R`, no parents behind a commit on standard input.
 - `rev-parse`: no `--parseopt`, `--disambiguate`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
 - `grep`: no `-P`, `-p`, `-W`, `-O`, `--no-index`, `--recurse-submodules`, colours. One thread. `checkout-index`: no `--stage=all`, no absolute `--prefix`. `patch-id`: no binary files.
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
-- `for-each-ref`: fields refname, refname:short, objectname, objectname:short, objecttype, symref, and `*` for the first two objects; sorted by refname.
+- `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--edit-description`, `--recurse-submodules`.
 - `config`: `--fixed-value` for value patterns; types only when reading. `pack-refs` needs `--all`. `reflog`: show and exists. `verify-pack`: no `-v`.
-- `index-pack`: no `--stdin`. `read-tree`: one tree. `tag -l`: names only.
+- `index-pack`: no `--stdin`. `read-tree`: one tree.
 
 ## Differences
 - `remote remove` also takes `branch.<name>.merge` away if it has several values; git warns and leaves them. `remote rename` and `remove` write the configuration once, after the refs.
@@ -47,7 +47,19 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - remote: complete but for remotes in `.git/remotes` and `.git/branches`, and patterns that start with `!`. A rename sets the new names first and then deletes the old ones, where git goes the other
   way. `remote show` refuses push refspecs that fit nothing.
 - pull: fetch, then our own merge or rebase.
-- Tests: `cli/mv_test.py` (mv, add, rm, sparse, submodules), `cli/where_test.py` (GIT_DIR and the like, rev-parse), `cli/small_test.py` (the small commands, grep, diff-tree), `cli/remote_test.py` (remote, fetch, pull, push with hook and submodules), `cli/blame_test.py` (blame, annotate).
+- Tests: `cli/mv_test.py` (mv, add, rm, sparse, submodules), `cli/where_test.py` (GIT_DIR and the like, rev-parse), `cli/small_test.py` (the small commands, grep, diff-tree), `cli/refs_test.py` (for-each-ref, lists of branch and tag, verify-tag --format), `cli/remote_test.py` (remote, fetch, pull, push with hook and submodules), `cli/blame_test.py` (blame, annotate).
+
+
+## Choosing by hand
+`patch.blood` makes the patch, prints, reads answers and applies; what an answer does is decided in bgit.choose. `Way` says what is compared and where the parts go, `Held` whether the index is that of the repository or one in memory
+(`commit` and `stash`, so that nothing has changed if they stop). `Answers` is the one reader of standard input. Written from git-add(1) and from what git 2.43 prints, writes for the editor and hands to `git apply` (seen with a program in the place of `git` in GIT_EXEC_PATH).
+- Refused: `interactive.singleKey`, `--pathspec-from-file`, parts of a submodule for the worktree (for the index they work), `add -e` with a revision, `diff.external` and drivers with a command in the `diff` of the menu.
+- `e` at a change of mode is refused with a message; git 2.43 breaks there if it has offered `e` before. Where an edit leaves only the line with `@@`, git ends with a BUG or asks again; bgit asks again.
+- With answers after which git 2.43 asks the same thing for ever (split and decided parts, then the end of the input), bgit ends.
+- The editor for a hunk does not get GIT_INDEX_FILE, as the index of `commit -p` and `stash -p` is in memory.
+- `color.ui=never` also turns the colours of `checkout`, `reset`, `restore` and `stash` off; git ignores `color.ui` there. An edited hunk keeps its line with `@@` where a filter had changed it.
+- `apply.whitespace=fix` with `stash -p`: the stash is made with the mended lines; then git also takes them out of the files, bgit says that it can't, and leaves the files.
+- What git tells on standard error about an edit that does not apply is told in part. The test is `cli/patch_test.py`.
 
 ## For others
 - bgit.rev: `describe --long` on a commit whose nearest tag is a tag of a tag: git shows the id of the inner tag, this that of the commit.

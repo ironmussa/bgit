@@ -1,0 +1,450 @@
+/// Blocks of lines that were moved or copied (`-M`, `-C`). Of the lines that a commit would keep, the heaviest block that a source has too goes there, as long as it has enough letters and digits;
+/// then the same for what is left of the lines before and after it. The rules stand in NOTES.md.
+/// All blocks are found in one pass over a source, from an index of the lines that look for an origin. Files are read once in a run, and only their lines that the blamed file has too are kept.
+namespace bgit.blame
+
+const NO_TOK: u32 = 0xffffffff
+/// Where a source has more than `MANY` pairs of equal lines with those of one commit, a line that is more often than `OFTEN` among the latter begins no block; it can only be in one.
+const OFTEN: u32 = 64
+const MANY: u64 = 10000000
+@derive(Copy)
+struct Hit { line: u32, tok: u32 }
+/// Lines `at..at + len` of all lines that look for an origin, equal to those of `source` from `line` on.
+@derive(Copy)
+struct Block { weight: u32, len: u32, at: u32, line: u32, source: u32 }
+/// Lines that follow each other in the blamed file and in the commit; they start at `at` of all.
+@derive(Copy)
+struct Run { at: u32, len: u32, h: Hunk }
+/// A file at a path, as some tree had it.
+struct Place { object: u32, found: Found, path: Vec<u8>, stamp: u32, sum: u32 }
+struct Folder { files: Vec<u32>, folders: Vec<u32>, stamp: u32 }
+
+pub struct Moves {
+    runs: Vec<Run>, toks: Vec<u32>, sums: Vec<u32>, blocks: Vec<Block>, won: Vec<Block>, hits: Vec<Hit>,
+    /// By token: its last place in `toks` and one more, and how many it has; `next` has the place before for each place.
+    last: Vec<u32>, many: Vec<u32>, next: Vec<u32>, often: u32,
+    /// The lines of the blamed file to look up by their text: a table of tokens and one more, their hashes, and a bit for each hash.
+    table: Vec<u32>, hashes: Vec<u64>, sieve: Vec<u64>, known: Vec<bool>,
+    /// By object number: its lines that are known, as a part of `found`.
+    scans: Map<u32, (u64, u64)>, found: Vec<Hit>,
+    places: Vec<Place>, folders: Vec<Folder>, folder_of: Map<Vec<u8>, u32>, place_of: Map<Vec<u8>, u32>, posts: Vec<Vec<u32>>, stamp: u32,
+}
+pub fn Moves.new() -> Moves {
+    Moves { runs: [], toks: [], sums: [], blocks: [], won: [], hits: [], last: [], many: [], next: [], often: 0, table: [], hashes: [], sieve: [], known: [], scans: Map.new(), found: [],
+        places: [], folders: [], folder_of: Map.new(), place_of: Map.new(), posts: [], stamp: 0 }
+}
+
+@inline
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b | 32 >= 'a' && b | 32 <= 'z') }
+@overflow(wrap)
+priv fn weigh(l: [u8]) -> u32 { let n: u32 = 0; for b in l { if is_alnum(b) { n += 1 } }; n }
+
+// ---- the lines that look for an origin ----
+
+/// Takes over what looks for an origin; `sums` holds the letters and digits before each line.
+@overflow(wrap)
+fn Moves.begin(mut m: Moves) { m.runs.clear(); m.toks.clear(); m.sums.clear(); m.next.clear(); m.sums.push(0) }
+@overflow(wrap)
+fn Moves.line(mut m: Moves, tok: u32, weight: u32) {
+    let t = tok.to_u64()
+    while m.last.len() <= t { m.last.push(0); m.many.push(0) }
+    m.next.push(m.last[t])
+    m.toks.push(tok)
+    m.last[t] = m.toks.len().to_u32()
+    m.many[t] += 1
+    m.sums.push(m.sums[m.sums.len() - 1] + weight)
+}
+/// Ends a run, so that no block goes over it.
+@overflow(wrap)
+fn Moves.gap(mut m: Moves) { m.toks.push(NO_TOK); m.next.push(0); m.sums.push(m.sums[m.sums.len() - 1]) }
+priv fn Moves.finish(mut m: Moves) { for t in m.toks { if t != NO_TOK { m.last[t.to_u64()] = 0; m.many[t.to_u64()] = 0 } } }
+
+/// Whether a block can be found from place `p`: it has letters or digits and is not everywhere.
+@inline @overflow(wrap)
+priv fn Moves.starts(m: Moves, p: u64) -> bool { m.sums[p + 1] > m.sums[p] && m.many[m.toks[p].to_u64()] <= m.often }
+/// Adds the blocks of at least `least` letters and digits that `hits`, the lines of `source` in their order, have in common with what looks for an origin.
+@overflow(wrap)
+fn Moves.match_hits(mut m: Moves, hits: [Hit], source: u32, least: u32) {
+    let n = m.toks.len()
+    let pairs: u64 = 0
+    for h in hits { if h.tok.to_u64() < m.many.len() { pairs += m.many[h.tok.to_u64()].to_u64() } }
+    m.often = if pairs > MANY { OFTEN } else { NO_TOK }
+    for x in 0..hits.len() {
+        let t = hits[x].tok.to_u64()
+        if t >= m.last.len() { continue }
+        let p1 = m.last[t]
+        if p1 == 0 || m.many[t] > m.often { continue }
+        while p1 > 0 {
+            let p = p1.to_u64() - 1
+            p1 = m.next[p]
+            if m.sums[p + 1] == m.sums[p] { break }
+            // Back to where the block begins. If a line on the way could have led here, it did.
+            let i = p
+            let j = x
+            let old = false
+            while i > 0 && j > 0 && m.toks[i - 1] == hits[j - 1].tok && hits[j - 1].line + 1 == hits[j].line { i -= 1; j -= 1; if m.starts(i) { old = true; break } }
+            if old { continue }
+            let k = p + 1
+            let y = x + 1
+            while k < n && y < hits.len() && m.toks[k] == hits[y].tok && hits[y].line == hits[y - 1].line + 1 { k += 1; y += 1 }
+            let weight = m.sums[k] - m.sums[i]
+            if weight >= least { m.blocks.push(Block { weight, len: (k - i).to_u32(), at: i.to_u32(), line: hits[j].line, source }) }
+        }
+    }
+}
+/// The heavier block wins, then the one with more lines, then a later source, then the place that comes first in the source, and then in the blamed file.
+priv fn better(a: Block, b: Block) -> bool {
+    if a.weight != b.weight { return a.weight > b.weight }
+    if a.len != b.len { return a.len > b.len }
+    if a.source != b.source { return a.source > b.source }
+    if a.line != b.line { return a.line < b.line }
+    a.at < b.at
+}
+/// Chooses among `blocks` for the lines `from..to`, and leaves what won in `won`.
+@overflow(wrap)
+priv fn Moves.choose(mut m: Moves, list: [Block], from: u32, to: u32, least: u32) {
+    let v: Vec<Block> = []
+    let best: Option<Block> = .None
+    for b in list {
+        let a = std.num.max<u32>(b.at, from)
+        let e = std.num.min<u32>(b.at + b.len, to)
+        if a >= e { continue }
+        let weight = m.sums[e.to_u64()] - m.sums[a.to_u64()]
+        if weight < least { continue }
+        let c = Block { weight, len: e - a, at: a, line: b.line + (a - b.at), source: b.source }
+        v.push(c)
+        if best is .Some(x) { if better(c, x) { best = .Some(c) } } else { best = .Some(c) }
+    }
+    let .Some(x) = best else { return }
+    m.won.push(x)
+    if x.at > from { m.choose(v, from, x.at, least) }
+    if x.at + x.len < to { m.choose(v, x.at + x.len, to, least) }
+}
+/// Fills `won` from `blocks`, in the order of the lines.
+@overflow(wrap)
+fn Moves.settle_blocks(mut m: Moves, least: u32) {
+    m.won.clear()
+    if m.blocks.len() == 0 { return }
+    let all = std.mem.take(mut m.blocks)
+    all.sort_by { (a: Block, b: Block) -> Ordering => a.at.cmp(b.at) }
+    let i: u64 = 0
+    for r in m.runs.clone() {
+        let k = i
+        while k < all.len() && all[k].at < r.at + r.len { k += 1 }
+        if k > i { m.choose(all[i..k], r.at, r.at + r.len, least) }
+        i = k
+    }
+    m.won.sort_by { (a: Block, b: Block) -> Ordering => a.at.cmp(b.at) }
+    all.clear()
+    m.blocks = move all
+}
+
+// ---- the lines of other files ----
+
+@inline @overflow(wrap)
+priv fn hash_of(d: [u8]) -> u64 {
+    let n = d.len()
+    let h = n ^ 0x51_7c_c1_b7_27_22_0a_95
+    let i: u64 = 0
+    while i + 8 <= n { h = (h ^ std.bytes.load_u64_le(d, i)) * 0x9FB21C651E98DF25; h ^= h >> 32; i += 8 }
+    let w: u64 = 1
+    while i < n { w = (w << 8) | d[i].to_u64(); i += 1 }
+    h = (h ^ w) * 0x9FB21C651E98DF25
+    h ^ (h >> 29)
+}
+/// Makes the line `d` with number `tok` known. What was read before is forgotten, as it was read without that line.
+@overflow(wrap)
+priv fn Moves.learn(mut m: Moves, d: [u8], tok: u32) {
+    let t = tok.to_u64()
+    while m.known.len() <= t { m.known.push(false); m.hashes.push(0) }
+    if m.known[t] { return }
+    if m.scans.len() > 0 { m.scans = Map.new(); m.found.clear(); m.places.clear(); m.folders.clear(); m.folder_of = Map.new(); m.place_of = Map.new(); m.posts.clear() }
+    m.known[t] = true
+    m.hashes[t] = hash_of(d)
+    if m.table.len() < 4 * m.known.len() {
+        m.table = Vec.filled<u32>(std.num.max<u64>(1024, m.table.len() * 4), 0)
+        m.sieve = Vec.filled<u64>(1024, 0)
+        for i in 0..m.known.len() { if m.known[i] { m.enter(i) } }
+    } else { m.enter(t) }
+}
+@overflow(wrap)
+priv fn Moves.enter(mut m: Moves, t: u64) {
+    let h = m.hashes[t]
+    let at = h & (m.table.len() - 1)
+    while m.table[at] != 0 { at = (at + 1) & (m.table.len() - 1) }
+    m.table[at] = t.to_u32() + 1
+    m.sieve[(h >> 38) & 1023] |= 1u64 << ((h >> 32) & 63)
+}
+/// The number of the known line `d`, or `NO_TOK`; `lines` has the texts.
+@inline @overflow(wrap)
+priv fn Moves.token(m: Moves, lines: bgit.diff.Lines, d: [u8]) -> u32 {
+    let h = hash_of(d)
+    if m.sieve[(h >> 38) & 1023] & (1u64 << ((h >> 32) & 63)) == 0 { return NO_TOK }
+    let at = h & (m.table.len() - 1)
+    while m.table[at] != 0 {
+        let t = m.table[at] - 1
+        if m.hashes[t.to_u64()] == h { if lines.line(t).eq(d) { return t } }
+        at = (at + 1) & (m.table.len() - 1)
+    }
+    NO_TOK
+}
+/// Appends the known lines of the text `d` to `found`.
+@overflow(wrap)
+priv fn Moves.scan(mut m: Moves, lines: bgit.diff.Lines, d: [u8], white: bool) {
+    let at: u64 = 0
+    let line: u32 = 0
+    let one: Vec<u8> = []
+    while at < d.len() {
+        let end = std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+        let t = if white { one.clear(); bgit.diff.loose(mut one, d[at..end], .All); m.token(lines, one) } else { m.token(lines, d[at..end]) }
+        if t != NO_TOK { m.found.push(Hit { line, tok: t }) }
+        line += 1
+        at = end
+    }
+}
+
+// ---- the search ----
+
+/// Takes all hunks of `c` away and gives them in the order of the file.
+fn Digger.take_all(mut g: Digger, c: u32) -> Vec<Hunk> {
+    let v = Hunks.new()
+    g.hunks.extract(mut v, c, ANY)
+    let out = std.mem.take(mut v.h)
+    out.sort_by { (a: Hunk, b: Hunk) -> Ordering => a.blamed.cmp(b.blamed) }
+    out
+}
+/// The place in `g.vs` of the version that `c` has.
+fn Digger.version_of(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, x: Origin) -> u64 needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let h = g.shown(mut s, f, c, x)?
+    if g.vs.find(h) == NO_VERSION { g.blobs += 1 }
+    g.vs.get(mut s.odb, f, mut g.trees.cache, h, NO_VERSION)?
+}
+@inline
+priv fn Digger.same_token(g: Digger, t: u32) -> u32 { if g.o.white { g.loose_of[t.to_u64()] } else { t } }
+
+/// Puts the lines that `c` would keep into `g.moves`; false if none can be in a block.
+@overflow(wrap)
+priv fn Digger.gather(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, ours: Origin, least: u32) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let v = g.take_all(c)
+    let m = std.mem.replace(mut g.moves, Moves.new())
+    m.begin()
+    let any = false
+    let version = NO_VERSION
+    let i: u64 = 0
+    while i < v.len() {
+        let h = v[i]
+        i += 1
+        while i < v.len() && v[i].blamed == h.blamed + h.len && v[i].src == h.src + h.len && v[i].mark == h.mark { h.len += v[i].len; i += 1 }
+        let at = m.toks.len().to_u32()
+        for k in 0u32..h.len {
+            let l = (h.blamed + k).to_u64()
+            // After an ignored commit the line can have had another text.
+            if h.mark & GUESSED != 0 {
+                if version == NO_VERSION { version = g.version_of(mut s, f, c, ours)?; if g.o.white { g.loosen(version, true) } }
+                let t = g.vs.recent[version].v.toks.view_of()[(h.src + k).to_u64()]
+                m.line(g.same_token(t), weigh(g.vs.lines.line(t)))
+            } else { m.line(g.same_token(g.own[l]), weigh(g.line(l))) }
+        }
+        m.runs.push(Run { at, len: h.len, h })
+        if m.sums[at.to_u64() + h.len.to_u64()] - m.sums[at.to_u64()] >= least { any = true }
+        m.gap()
+    }
+    g.moves = move m
+    any
+}
+/// Gives the hunks that `gather` took back: the blocks that won to `parent`, at the paths `names` of their sources, and the rest to `c`.
+@overflow(wrap)
+priv fn Digger.hand_blocks(mut g: Digger, c: u32, parent: u32, names: [u32]) {
+    let w: u64 = 0
+    for r in g.moves.runs.clone() {
+        let at = r.at
+        while at < r.at + r.len {
+            let part = Hunk { blamed: r.h.blamed + (at - r.at), src: r.h.src + (at - r.at), len: r.at + r.len - at, name: r.h.name, mark: r.h.mark }
+            if w < g.moves.won.len() {
+                let b = g.moves.won[w]
+                if b.at == at {
+                    w += 1
+                    if names[b.source.to_u64()] != r.h.name { g.mixed = true }
+                    g.hunks.add(parent, Hunk { blamed: part.blamed, src: b.line, len: b.len, name: names[b.source.to_u64()], mark: part.mark })
+                    at += b.len
+                    continue
+                }
+                if b.at < r.at + r.len { part.len = b.at - at }
+            }
+            g.hunks.add(c, part)
+            at += part.len
+        }
+    }
+    g.moves.finish()
+}
+
+/// `-M`: looks in the version `x` of the same file that `parent` has.
+@overflow(wrap)
+fn Digger.within(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, ours: Origin, parent: u32, x: Origin) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let least = g.o.moved.to_u32()
+    g.moves.won.clear()
+    if g.gather(mut s, f, c, ours, least)? {
+        let i = g.version_of(mut s, f, parent, x)?
+        if g.o.white { g.loosen(i, true) }
+        g.patches += 1
+        let m = std.mem.replace(mut g.moves, Moves.new())
+        m.hits.clear()
+        let line: u32 = 0
+        for t in g.vs.recent[i].v.toks.view_of() {
+            let k = g.same_token(t)
+            if k.to_u64() < m.last.len() { if m.last[k.to_u64()] != 0 { m.hits.push(Hit { line, tok: k }) } }
+            line += 1
+        }
+        let hits = std.mem.take(mut m.hits)
+        m.match_hits(hits, 0, least)
+        m.hits = move hits
+        m.settle_blocks(least)
+        g.moves = move m
+    }
+    if g.moves.won.len() > 0 { g.meet(mut s, f, parent)? }
+    g.hand_blocks(c, parent, [x.name])
+}
+
+/// The known lines of the file `x` of `parent`, as a part of `g.moves.found`.
+priv fn Digger.scanned(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, object: u32) -> (u64, u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if g.moves.scans.lookup(object) is .Some(r) { return r }
+    let i = s.odb.load(f, mut g.trees.cache, object, bgit.BLOB, bgit.NOPIN)?
+    g.blobs += 1
+    let from = g.moves.found.len()
+    g.moves.scan(if g.o.white { g.loose } else { g.vs.lines }, g.trees.cache.bytes(i), g.o.white)
+    let r = (from, g.moves.found.len())
+    g.moves.scans.insert(object, r)
+    r
+}
+/// The object to compare for the file `x` at `path`; its text conversion counts.
+priv fn Digger.object_at(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, parent: u32, path: [u8], x: Found) -> u32 needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    if g.convert.len() == 0 { return s.odb.need(f, x.id, 0)? }
+    let name = g.trees.number(path)
+    g.shown(mut s, f, parent, Origin { found: x, name })?
+}
+/// The number of the folder `tree` at `path` and all below it, which are read if they are new.
+priv fn Digger.folder(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, parent: u32, tree: [u8; 20], path: Vec<u8>) -> u32 needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let key: Vec<u8> = []
+    key.push_bytes(tree)
+    key.push_bytes(path)
+    if g.moves.folder_of.lookup(key) is .Some(n) { return n }
+    if path.len() > 65536 { fail bgit.fault("bad tree") }
+    let h = s.odb.need(f, tree, 0)?
+    let i = s.odb.load(f, mut g.trees.cache, h, bgit.TREE, bgit.NOPIN)?
+    let d = g.trees.cache.bytes(i).to_vec()
+    let files: Vec<u32> = []
+    let folders: Vec<u32> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let e = entry(d, at)?
+        let x = Found { mode: e.mode, id: bgit.to_id(d, e.end + 1) }
+        let p = below(path, d[e.name..e.end])
+        at = e.end + 21
+        if x.mode == DIR { folders.push(g.folder(mut s, f, parent, x.id, p)?) } else if is_file(x.mode) { files.push(g.place(mut s, f, parent, x, p)?) }
+    }
+    let n = g.moves.folders.len().to_u32()
+    g.moves.folders.push(Folder { files: move files, folders: move folders, stamp: 0 })
+    g.moves.folder_of.insert(move key, n)
+    n
+}
+/// The number of the file `x` at `path`, which `posts` has for each of its lines.
+@overflow(wrap)
+priv fn Digger.place(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, parent: u32, x: Found, path: Vec<u8>) -> u32 needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let key: Vec<u8> = []
+    key.push_bytes(x.id)
+    key.push_bytes(path)
+    if g.moves.place_of.lookup(key) is .Some(n) { return n }
+    let object = g.object_at(mut s, f, parent, path, x)?
+    let r = g.scanned(mut s, f, object)?
+    let n = g.moves.places.len().to_u32()
+    for i in r.0..r.1 {
+        let t = g.moves.found[i].tok.to_u64()
+        while g.moves.posts.len() <= t { g.moves.posts.push([]) }
+        let k = g.moves.posts[t].len()
+        if k > 0 { if g.moves.posts[t][k - 1] == n { continue } }
+        g.moves.posts[t].push(n)
+    }
+    g.moves.places.push(Place { object, found: x, path: path.clone(), stamp: 0, sum: 0 })
+    g.moves.place_of.insert(move key, n)
+    n
+}
+/// Marks all files of a folder with the stamp of now.
+priv fn Moves.mark(mut m: Moves, n: u32) {
+    let i = n.to_u64()
+    if m.folders[i].stamp == m.stamp { return }
+    m.folders[i].stamp = m.stamp
+    for k in 0..m.folders[i].files.len() { let p = m.folders[i].files[k].to_u64(); m.places[p].stamp = m.stamp; m.places[p].sum = 0 }
+    for k in 0..m.folders[i].folders.len() { let x = m.folders[i].folders[k]; m.mark(x) }
+}
+/// `-C`: looks in the other files of `parent`: in those that differ in `c`, or in `all`. `own` is the path of the file itself.
+@overflow(wrap)
+fn Digger.elsewhere(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, ours: Origin, parent: u32, own: u32, all: bool) needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let least = g.o.copied.to_u32()
+    let names: Vec<u32> = []
+    g.moves.won.clear()
+    if g.gather(mut s, f, c, ours, least)? {
+        s.commits.load(mut s.odb, f, parent)?
+        let tree = s.commits.all[parent.to_u64()].tree
+        // All lines of the file are looked up, so that a file that is read once is known for all later commits.
+        if g.moves.known.len() == 0 { for t in g.own.clone() { g.learn_token(t) } }
+        for t in g.moves.toks.clone() { if t != NO_TOK { if g.moves.known.len() <= t.to_u64() || !g.moves.known[t.to_u64()] { g.learn_line(t) } } }
+        let paths: Vec<(Vec<u8>, u32)> = []
+        let mine = g.trees.names[own.to_u64()].clone()
+        if all {
+            let n = g.folder(mut s, f, parent, tree, [])?
+            g.moves.stamp += 1
+            g.moves.mark(n)
+            let m = std.mem.replace(mut g.moves, Moves.new())
+            // The letters and digits of all lines that a file has are no less than those of a block in it.
+            for p in 0..m.toks.len() {
+                let t = m.toks[p]
+                if t == NO_TOK { continue }
+                let w = m.sums[p + 1] - m.sums[p]
+                if w == 0 || t.to_u64() >= m.posts.len() { continue }
+                for q in m.posts[t.to_u64()] {
+                    let i = q.to_u64()
+                    if m.places[i].stamp != m.stamp { continue }
+                    if m.places[i].sum < least && m.places[i].sum + w >= least && !m.places[i].path.view_of().eq(mine) { paths.push((m.places[i].path.clone(), m.places[i].object)) }
+                    m.places[i].sum += w
+                }
+            }
+            g.moves = move m
+        } else {
+            for p in g.changed(mut s, f, c, parent)? {
+                if !is_file(p.old.mode) || p.old.path.view_of().eq(mine) { continue }
+                paths.push((p.old.path.clone(), g.object_at(mut s, f, parent, p.old.path, Found { mode: p.old.mode, id: p.old.id })?))
+            }
+        }
+        paths.sort_by { (a: (Vec<u8>, u32), b: (Vec<u8>, u32)) -> Ordering => std.bytes.cmp(a.0, b.0) }
+        for i in 0..paths.len() {
+            let r = g.scanned(mut s, f, paths[i].1)?
+            g.patches += 1
+            let hits = std.mem.take(mut g.moves.found)
+            g.moves.match_hits(hits[r.0..r.1], i.to_u32(), least)
+            g.moves.found = move hits
+        }
+        g.moves.settle_blocks(least)
+        for _ in 0..paths.len() { names.push(ANY) }
+        for i in 0..g.moves.won.len() { let k = g.moves.won[i].source.to_u64(); if names[k] == ANY { names[k] = g.trees.number(paths[k].0) } }
+    }
+    if g.moves.won.len() > 0 { g.meet(mut s, f, parent)? }
+    g.hand_blocks(c, parent, names)
+}
+priv fn Digger.learn_token(mut g: Digger, t: u32) { let k = g.same_token(t); g.learn_line(k) }
+priv fn Digger.learn_line(mut g: Digger, k: u32) { g.moves.learn(if g.o.white { g.loose.line(k) } else { g.vs.lines.line(k) }, k) }
+/// The files of `parent` that `c` changed or does not have.
+priv fn Digger.changed(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, c: u32, parent: u32) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    if g.draft == Option.Some(c) { return g.staged_changes(mut s, f, parent)? }
+    let v = bgit.diff.trees(mut s, f, .Some(s.commits.all[parent.to_u64()].tree), .Some(s.commits.all[c.to_u64()].tree), bgit.diff.TreeOptions {})?
+    v.retain { p => p.old.mode != 0 }
+    v
+}
+/// The same for what is not committed: what the index has otherwise than `parent`.
+priv fn Digger.staged_changes(mut g: Digger, mut s: bgit.rev.Store, f: bgit.Files, parent: u32) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = bgit.diff.trees(mut s, f, .Some(s.commits.all[parent.to_u64()].tree), .None, bgit.diff.TreeOptions {})?
+    let now: Map<Vec<u8>, ([u8; 20], u32)> = Map.new()
+    let .Some(ix) = g.staged else { return [] }
+    for e in ix.entries { now.insert(ix.path(e).to_vec(), (e.id, e.mode)) }
+    v.retain { p => if now.lookup(p.old.path) is .Some(x) { !x.0.eq(p.old.id) || x.1 != p.old.mode } else { true } }
+    v
+}

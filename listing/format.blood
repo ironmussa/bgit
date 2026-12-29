@@ -1,0 +1,299 @@
+/// Formats such as `%(refname:short) %(if)%(HEAD)%(then)*%(end)`, read once and then used for every ref.
+/// The names of the fields, their arguments and what is wrong with them are those of git-for-each-ref(1) and of tries with git.
+namespace bgit.listing
+
+@derive(Copy, Eq)
+enum Op {
+    // About the ref.
+    Refname, Symref, Upstream, Push, Head, Path, Ahead
+    // About the object; from `Kind` on it has to be there.
+    Id, Kind, Size, Disk, Base, Describe, Signature, Raw, RawSize
+    // About its header.
+    Tree, Parent, Parents, Target, TargetKind, TagName, Line, Name, Mail, Date, Creator
+    // About its message.
+    Subject, Slug, Body, Text, TextSize, TextBody, TextSignature, Lines, Trailers
+    // About the format.
+    Color, Align, If, Then, Else, End, Nothing
+}
+/// What is shown of the name of a ref. The last four are for `upstream` and `push`.
+@derive(Copy, Eq)
+enum Cut { Whole, Short, Left, Right, Track, Arrow, Remote, Theirs }
+@derive(Copy, Eq)
+enum Side { Left, Middle, Right }
+@derive(Copy, Eq)
+enum Test { Filled, Same, Other }
+
+/// One field with its arguments. `star`: of the object that the tag names. `n` is a number that goes with it: digits, parts, lines or a width.
+/// `arg` is any other argument; for a date it is what is wrong with the wanted form, which only matters when there is a date to show.
+/// `who` is 'a', 'c', 't' or 'x' for author, committer, tagger and whoever of the last two there is.
+pub struct Field {
+    op: Op, star: bool = false, n: i64 = 0, cut: Cut = .Whole, bare: bool = false, who: u8 = 0, mapped: bool = false, trim: bool = false, local: bool = false,
+    arg: Vec<u8> = [], date: bgit.pretty.DateMode = bgit.pretty.DateMode {}, trailers: bgit.pretty.TrailerOptions = bgit.pretty.TrailerOptions {}, describe: bgit.rev.DescribeOptions = bgit.rev.DescribeOptions {}, side: Side = .Left, ask: Test = .Filled
+}
+/// Text, `text[from..to]`, or with `from` at its largest the field number `to`.
+@derive(Copy)
+struct Part { from: u64, to: u64 }
+pub struct Format {
+    text: Vec<u8>, parts: Vec<Part>, fields: Vec<Field>
+    /// Whether anything stands in others, as with `align` and `if`.
+    nested: bool
+    /// Whether the last colour is still on at the end.
+    tinted: bool
+    /// Blocks that do not fit; told only when a ref is shown.
+    wrong: Option<str>
+}
+
+/// A whole number as C reads it: blanks and a sign may stand before it.
+fn whole(d: [u8]) -> Option<i64> {
+    let i: u64 = 0
+    while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+    let minus = i < d.len() && d[i] == '-'
+    if minus || (i < d.len() && d[i] == '+') { i += 1 }
+    if i == d.len() || d.len() - i > 10 { return .None }
+    let n: i64 = 0
+    for c in d[i..d.len()] { if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_i64() }
+    if n > 2147483647 { return .None }
+    .Some(if minus { 0 - n } else { n })
+}
+/// The same, but not below 0.
+fn natural(d: [u8]) -> Option<i64> { let n = whole(d) ?? return .None; if n < 0 { .None } else { .Some(n) } }
+
+/// The places of the parts of `d` between commas.
+priv fn listed(d: [u8]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at <= d.len() { let e = std.bytes.find_byte(d, at, d.len(), ','); v.push(d[at..e].to_vec()); at = e + 1 }
+    v
+}
+priv fn strange(name: [u8], arg: [u8]) -> bgit.Fault { bgit.fault("unrecognized %(${bgit.text(name)}) argument: ${bgit.text(arg)}") }
+
+/// The forms of a name: `short`, `lstrip=N`, `strip=N`, `rstrip=N`.
+priv fn name_cut(mut f: Field, name: [u8], a: [u8]) fails { bgit.Fault } {
+    if a.len() == 0 { return }
+    if a.eq(b"short") { f.cut = .Short; return }
+    for x in [("lstrip=", Cut.Left), ("strip=", .Left), ("rstrip=", .Right)] {
+        if !std.bytes.starts_with(a, x.0) { continue }
+        let v = a[x.0.len()..a.len()]
+        let .Some(n) = whole(v) else { fail bgit.fault("Integer value expected refname:${if x.1 == .Right { "rstrip" } else { "lstrip" }}=${bgit.text(v)}") }
+        f.cut = x.1
+        f.n = n
+        return
+    }
+    fail strange(name, a)
+}
+priv fn far_cut(mut f: Field, name: [u8], a: [u8]) fails { bgit.Fault } {
+    let l = listed(a)
+    let known = ["track", "trackshort", "nobracket", "remotename", "remoteref"]
+    if a.len() == 0 || !known.any({ k => l[0].eq(std.bytes.of_str(k)) }) { return name_cut(mut f, name, a)? }
+    for x in l {
+        if x.eq(b"track") { f.cut = .Track } else if x.eq(b"trackshort") { f.cut = .Arrow } else if x.eq(b"nobracket") { f.bare = true } else if x.eq(b"remotename") { f.cut = .Remote } else if x.eq(b"remoteref") { f.cut = .Theirs } else { fail strange(name, a) }
+    }
+}
+/// `short` and `short=N`. `n` is -1 for whole ids, 0 for the usual digits.
+priv fn id_cut(mut f: Field, name: [u8], a: [u8]) fails { bgit.Fault } {
+    f.n = -1
+    if a.len() == 0 { return }
+    if a.eq(b"short") { f.n = 0; return }
+    if !std.bytes.starts_with(a, "short=") { fail strange(name, a) }
+    let n = natural(a[6..a.len()]) ?? 0
+    if n == 0 { fail bgit.fault("positive value expected '${bgit.text(a[6..a.len()])}' in %(${bgit.text(name)}:${bgit.text(a)})") }
+    f.n = std.num.max<i64>(n, 4)
+}
+priv fn align_cut(mut f: Field, a: [u8]) fails { bgit.Fault } {
+    if a.len() == 0 { fail bgit.fault("expected format: %(align:<width>,<position>)") }
+    f.n = -1
+    for x in listed(a) {
+        let v: [u8] = x
+        let place = true
+        let size = true
+        if std.bytes.starts_with(v, "position=") { size = false; v = v[9..v.len()] } else if std.bytes.starts_with(v, "width=") { place = false; v = v[6..v.len()] }
+        if place && (v.eq(b"left") || v.eq(b"right") || v.eq(b"middle")) { f.side = if v[0] == 'l' { .Left } else if v[0] == 'r' { .Right } else { .Middle }; continue }
+        let n: Option<i64> = if size { natural(v) } else { .None }
+        if n is .Some(k) { f.n = k } else { fail strange(b"align", x) }
+    }
+    if f.n < 0 { fail bgit.fault("positive width expected with the %(align) atom") }
+}
+priv fn describe_cut(mut f: Field, a: [u8]) fails { bgit.Fault } {
+    if a.len() == 0 { return }
+    let l = listed(a)
+    for i in 0..l.len() {
+        let x: [u8] = l[i]
+        if x.len() == 0 && i + 1 == l.len() { break }
+        let e = std.bytes.find_byte(x, 0, x.len(), '=')
+        let key = x[0..e]
+        let v: Option<Vec<u8>> = if e < x.len() { .Some(x[e + 1..x.len()].to_vec()) } else { .None }
+        if key.eq(b"tags") {
+            let on: Option<bool> = match v { .None => .Some(true), .Some(w) => bgit.config.parse_bool(w) }
+            let .Some(b) = on else { fail strange(b"describe", a) }
+            f.describe.tags = b
+        } else if key.eq(b"abbrev") {
+            let .Some(w) = v else { fail bgit.fault("argument expected for describe:abbrev") }
+            let .Some(n) = whole(w) else { fail bgit.fault("cannot fully parse describe:abbrev=${bgit.text(w)}") }
+            if n < 0 { fail bgit.fault("positive value expected describe:abbrev=$n") }
+            f.describe.abbrev = .Some(n.to_u64())
+        } else if key.eq(b"match") || key.eq(b"exclude") {
+            let w = v ?? []
+            if w.len() == 0 { fail bgit.fault("value expected describe:${bgit.text(key)}=") }
+            if key.eq(b"match") { f.describe.only.push(w) } else { f.describe.without.push(w) }
+        } else { fail strange(b"describe", a) }
+    }
+}
+priv fn mail_cut(mut f: Field, name: [u8], a: [u8]) fails { bgit.Fault } {
+    if a.len() == 0 { return }
+    for x in listed(a) {
+        if x.eq(b"trim") { f.trim = true } else if x.eq(b"localpart") { f.local = true } else if x.eq(b"mailmap") { f.mapped = true } else { fail strange(name, x) }
+    }
+}
+priv const PEOPLE: [(str, u8); 4] = [("author", 'a'), ("committer", 'c'), ("tagger", 't'), ("creator", 'x')]
+priv fn about_person(mut f: Field, name: [u8], a: Option<Vec<u8>>) -> bool fails { bgit.Fault } {
+    for x in PEOPLE {
+        if !std.bytes.starts_with(name, x.0) { continue }
+        let rest = name[x.0.len()..name.len()]
+        let v = a ?? []
+        f.who = x.1
+        if rest.len() == 0 {
+            // `creator` takes any argument and does nothing with it; the others then stand for nothing.
+            f.op = if x.1 == 'x' { .Creator } else if a.is_some() { .Nothing } else { .Line }
+            return true
+        }
+        if rest.eq(b"date") { f.op = .Date; if a is .Some(m) { match try bgit.pretty.DateMode.parse(m, false) { .Ok(x) => f.date = x.clone(), .Err(e) => f.arg = std.bytes.of_str(e.msg) } }; return true }
+        if x.1 == 'x' { return false }
+        if rest.eq(b"name") { f.op = .Name; if v.eq(b"mailmap") { f.mapped = true } else if v.len() > 0 { fail strange(name, v) }; return true }
+        if rest.eq(b"email") { f.op = .Mail; mail_cut(mut f, name, v)?; return true }
+        return false
+    }
+    false
+}
+/// Fields that need nothing but their name. With `true` an argument is an error, otherwise it is not looked at.
+priv const PLAIN: [(str, Op, bool); 11] = [("objecttype", .Kind, true), ("deltabase", .Base, true), ("HEAD", .Head, true), ("body", .Body, true), ("worktreepath", .Path, false), ("numparent", .Parents, false), ("object", .Target, false), ("type", .TargetKind, false), ("tag", .TagName, false), ("then", .Then, false), ("end", .End, false)]
+
+/// Reads what stands between `%(` and `)`, or a key to sort by.
+pub fn Field.parse(d: [u8]) -> Field fails { bgit.Fault } {
+    let f = Field { op: .Nothing }
+    let s = d[0..d.len()]
+    if s.len() > 0 && s[0] == '*' { f.star = true; s = s[1..s.len()] }
+    if s.len() == 0 { fail bgit.fault("malformed field name: ${bgit.text(d)}") }
+    let e = std.bytes.find_byte(s, 0, s.len(), ':')
+    let name = s[0..e]
+    let given: Option<Vec<u8>> = if e < s.len() { .Some(s[e + 1..s.len()].to_vec()) } else { .None }
+    let a = given.clone() ?? []
+    for x in PLAIN {
+        if !name.eq(std.bytes.of_str(x.0)) { continue }
+        if x.2 && a.len() > 0 { fail bgit.fault("%(${x.0}) does not take arguments") }
+        f.op = if x.1 == .Body && given.is_some() { .Nothing } else { x.1 }
+        return f
+    }
+    match bgit.text(name) {
+        "else" => f.op = .Else,
+        "refname" => { f.op = .Refname; name_cut(mut f, name, a)? },
+        "symref" => { f.op = .Symref; name_cut(mut f, name, a)? },
+        "upstream" => { f.op = .Upstream; far_cut(mut f, name, a)? },
+        "push" => { f.op = .Push; far_cut(mut f, name, a)? },
+        "objectname" => { f.op = .Id; id_cut(mut f, name, a)? },
+        "tree" => { f.op = .Tree; id_cut(mut f, name, a)? },
+        "parent" => { f.op = .Parent; id_cut(mut f, name, a)? },
+        "objectsize" => { f.op = if a.eq(b"disk") { .Disk } else if a.len() == 0 { .Size } else { fail strange(name, a) } },
+        "raw" => { f.op = if a.eq(b"size") { .RawSize } else if a.len() == 0 { .Raw } else { fail strange(name, a) } },
+        "subject" => { f.op = if a.eq(b"sanitize") { .Slug } else if a.len() == 0 { .Subject } else { fail strange(name, a) } },
+        "trailers" => { f.op = .Trailers; trailers_cut(mut f, a)? },
+        "contents" => {
+            if a.len() == 0 { f.op = .Text } else if a.eq(b"body") { f.op = .TextBody } else if a.eq(b"size") { f.op = .TextSize } else if a.eq(b"signature") { f.op = .TextSignature } else if a.eq(b"subject") { f.op = .Subject }
+            else if a.eq(b"trailers") { f.op = .Trailers } else if std.bytes.starts_with(a, "trailers:") { f.op = .Trailers; trailers_cut(mut f, a[9..a.len()])? }
+            else if std.bytes.starts_with(a, "lines=") {
+                let .Some(n) = natural(a[6..a.len()]) else { fail bgit.fault("positive value expected contents:${bgit.text(a)}") }
+                f.op = .Lines
+                f.n = n
+            } else { fail strange(name, a) }
+        },
+        "ahead-behind" => { if a.len() == 0 { fail bgit.fault("expected format: %(ahead-behind:<committish>)") }; f.op = .Ahead; f.arg = a },
+        "describe" => { f.op = .Describe; describe_cut(mut f, a)? },
+        "signature" => {
+            if a.len() > 0 && !["signer", "grade", "key", "fingerprint", "primarykeyfingerprint", "trustlevel"].any({ k => a.eq(std.bytes.of_str(k)) }) { fail strange(name, a) }
+            f.op = .Signature
+            f.arg = a
+        },
+        "color" => {
+            if a.len() == 0 { fail bgit.fault("expected format: %(color:<color>)") }
+            let .Some(c) = bgit.pretty.color(a) else { fail bgit.fault("unrecognized color: %(color:${bgit.text(a)})") }
+            f.op = .Color
+            f.arg = std.bytes.of_str(c)
+        },
+        "align" => { f.op = .Align; align_cut(mut f, a)? },
+        "if" => {
+            f.op = .If
+            if std.bytes.starts_with(a, "equals=") { f.ask = .Same; f.arg = a[7..a.len()].to_vec() } else if std.bytes.starts_with(a, "notequals=") { f.ask = .Other; f.arg = a[10..a.len()].to_vec() } else if a.len() > 0 { fail strange(name, a) }
+        },
+        _ => { if !about_person(mut f, name, given)? { fail bgit.fault("unknown field name: ${bgit.text(d)}") } },
+    }
+    f
+}
+priv fn trailers_cut(mut f: Field, a: [u8]) fails { bgit.Fault } {
+    if a.len() == 0 { return }
+    // The parser of the placeholders of `log` wants the closing parenthesis.
+    let v = a.to_vec()
+    v.push(')')
+    let (t, at, whole) = bgit.pretty.trailer_options(v, 0)
+    if !whole || at + 1 != v.len() {
+        if std.bytes.starts_with(v[at..v.len()], "key") && !std.bytes.starts_with(v[at..v.len()], "key=") && !std.bytes.starts_with(v[at..v.len()], "key_") && !std.bytes.starts_with(v[at..v.len()], "keyo") { fail bgit.fault("expected %(trailers:key=<value>)") }
+        fail bgit.fault("unknown %(trailers) argument: ${bgit.text(a[std.num.min<u64>(at, a.len())..a.len()])}")
+    }
+    f.trailers = t
+}
+fn Field.numeric(f: Field) -> bool { match f.op { .Size | .Disk | .Parents | .Date | .TextSize | .RawSize => true, _ => false } }
+/// Whether the object itself has to be there for this field.
+fn Field.of_object(f: Field) -> bool { match f.op { .Refname | .Symref | .Upstream | .Push | .Head | .Path | .Ahead | .Color | .Align | .If | .Then | .Else | .End => false, .Id => f.star || f.n >= 0, _ => true } }
+
+/// Reads a format. What is wrong with a field is told now, blocks that do not fit only when the first ref is shown, as git does.
+/// A field without its end is told with "malformed format string" in front.
+pub fn Format.parse(d: [u8]) -> Format fails { bgit.Fault } {
+    let v = Format { text: [], parts: [], fields: [], nested: false, tinted: false, wrong: .None }
+    let i: u64 = 0
+    let from: u64 = 0
+    // The open blocks: 'a' for `align`, and 'i', 't', 'e' for an `if` before `then`, behind it, and behind `else`.
+    let open: Vec<u8> = []
+    while i < d.len() {
+        if d[i] != '%' || i + 1 == d.len() { v.text.push(d[i]); i += 1; continue }
+        if d[i + 1] == '%' { v.text.push('%'); i += 2; continue }
+        if d[i + 1] != '(' {
+            if bgit.pretty.hex_at(d, i + 1) is .Some(b) { v.text.push(b); i += 3 } else { v.text.push('%'); i += 1 }
+            continue
+        }
+        let e = std.bytes.find_byte(d, i, d.len(), ')')
+        if e == d.len() { fail bgit.fault("malformed format string ${bgit.text(d[i..d.len()])}") }
+        let f = Field.parse(d[i + 2..e])?
+        i = e + 1
+        if v.text.len() > from { v.parts.push(Part { from, to: v.text.len() }); from = v.text.len() }
+        let last: u8 = if open.len() > 0 { open[open.len() - 1] } else { 0 }
+        let bad = ""
+        match f.op {
+            .Color => v.tinted = !f.arg.eq(std.bytes.of_str(bgit.pretty.RESET)),
+            .Align => { open.push('a'); v.nested = true },
+            .If => { open.push('i'); v.nested = true },
+            .Then => { if last == 0 || last == 'a' { bad = "%(then) atom used without a %(if) atom" } else if last != 'i' { bad = "%(then) atom used more than once" } else { open[open.len() - 1] = 't' } },
+            .Else => { if last == 0 || last == 'a' { bad = "%(else) atom used without a %(if) atom" } else if last == 'i' { bad = "%(else) atom used without a %(then) atom" } else if last == 'e' { bad = "%(else) atom used more than once" } else { open[open.len() - 1] = 'e' } },
+            .End => { if last == 0 { bad = "%(end) atom used without corresponding atom" } else if last == 'i' { bad = "%(if) atom used without a %(then) atom" } else { open.truncate(open.len() - 1) } },
+            _ => {},
+        }
+        if bad != "" && v.wrong.is_none() { v.wrong = .Some(bad) }
+        v.parts.push(Part { from: std.u64.MAX, to: v.fields.len() })
+        v.fields.push(move f)
+    }
+    if v.text.len() > from { v.parts.push(Part { from, to: v.text.len() }) }
+    if open.len() > 0 && v.wrong.is_none() { v.wrong = .Some("%(end) atom missing") }
+    v
+}
+
+/// Whether the format shows whole objects, which only Perl can have in a string.
+pub fn Format.shows_raw(v: Format) -> bool { v.fields.any({ x => x.op == .Raw }) }
+
+/// One key to sort by; `back` is from the last to the first, `version` compares numbers in the text as numbers.
+pub struct Key { field: Field, back: bool, version: bool }
+pub fn Key.parse(d: [u8]) -> Key fails { bgit.Fault } {
+    let s = d[0..d.len()]
+    let back = s.len() > 0 && s[0] == '-'
+    if back { s = s[1..s.len()] }
+    let version = false
+    for w in ["version:", "v:"] { if std.bytes.starts_with(s, w) { version = true; s = s[w.len()..s.len()]; break } }
+    Key { field: Field.parse(s)?, back, version }
+}
+fn Key.by_name(k: Key) -> bool { k.field.op == .Refname && k.field.cut == .Whole && !k.field.star && !k.version }

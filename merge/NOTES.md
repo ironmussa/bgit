@@ -35,7 +35,7 @@ These results of git look like defects but are kept, as trees and exit codes hav
 `Line`s to show. State files are git's (`MERGE_*`, `sequencer/`, `rebase-merge/`): either program can go on with what the other began. The worktree is changed by `bgit.worktree`.
 
 `Work.stash_push/apply/drop/clear/store/create` and `stashes` (stash.blood; `hunks.blood` applies patches by the rules of `git apply`), with git's three commits per stash and
-its reflog as the list. `Work.rerere(auto)` and `rerere_status/remaining/diff/clear/forget` (rerere.blood): merges, picks, rebases, stashes and `git commit` call it by themselves.
+its reflog as the list. For `stash -p` the caller asks `stash_before`, lets the user choose, and gives the tree as `StashOptions.chosen`. `Work.rerere(auto)` and `rerere_status/remaining/diff/clear/forget` (rerere.blood): merges, picks, rebases, stashes and `git commit` call it by themselves.
 `Work.bisect_args`, `bisect_start`, `bisect_state`, `bisect_skip`, `bisect_next`, `bisect_replay`, `bisect_terms`, `bisect_clean` (bisect.blood): the result is a `Verdict`, whose `status()` is
 git's exit status. Going back to the branch (`bisect_home`) is left to the caller, as `checkout` has things to say; so is running the program of `bisect run`. The choice of the
 commit to test is git's, with its rounding and its order among equals, unless the best commit was skipped: then bgit goes a third down the list of the others, which stand in the order of
@@ -70,7 +70,7 @@ post-merge, pre-commit, post-commit, post-rewrite, pre-rebase, post-checkout and
 Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`; `revert --reference`;
 rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
-`stash --patch`, `--pathspec-from-file`; bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
+`stash --pathspec-from-file`; bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
 
 ## Differences from git
 - Contradicting renames on which git 2.43 dies of a failed assertion are refused ("the renames around ..."). Not all are: where one side moves a folder to where the other side had moved another one, git now and then

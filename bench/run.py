@@ -25,6 +25,8 @@ CASES = {
 CASES["merge-base"] = (WT, {"git": ["git", "merge-base", "v2.0.0", "HEAD"], "gix": [GIX, "merge-base", "v2.0.0", "HEAD"], "bgit": [B + "rev", "base", "v2.0.0", "HEAD"]}, "git", same)
 CASES["rev-list"] = (WT, {"git": ["git", "rev-list", "HEAD"], "gix": [GIX, "revision", "list", "HEAD"], "bgit": [B + "rev", "list", "HEAD"]}, "git", same)
 CASES["clone --bare"] = (R, {"git": ["git", "clone", "-q", "--bare", "file://" + R + "/git.git", T + "/clone"], "gix": [GIX, "clone", "--bare", "file://" + R + "/git.git", T + "/clone"], "bgit": [B + "net", "clone", "--bare", R + "/git.git", T + "/clone"]}, None, None)
+# with a worktree
+CASES["clone"] = (R, {"git": ["git", "clone", "-q", "file://" + R + "/git.git", T + "/clone"], "gix": [GIX, "clone", "file://" + R + "/git.git", T + "/clone"], "bgit": [B + "bgit", "clone", "-q", "file://" + R + "/git.git", T + "/clone"]}, None, None)
 CASES["patch"] = (WT, {"git": ["git", "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904", "diff-tree", "-r", "-M", "-p", "v2.40.0", "v2.43.0"], "bgit": [B + "diff", "tree", "-M", "-p", "v2.40.0", "v2.43.0"]}, "git", same)
 # the whole program, as a user calls it
 CASES["bgit status"] = (BIG, {"git": CASES["status"][1]["git"], "gix": [GIX, "status"], "bgit": [B + "bgit", "status", "--porcelain", "-z", "--no-renames"]}, "git", same)
@@ -126,6 +128,7 @@ CASES["fetch"] = Case({"git": ["git", "-C", "far.git", "fetch", "-q", "--no-tags
 CASES["describe"] = Case({"git": ["git", "describe", "HEAD"], "gix": [GIX, "commit", "describe", "-t", "HEAD"], "bgit": [BG, "describe", "HEAD"]}, lambda d, o: o, cwd=SRC)
 CASES["describe far"] = Case({"git": ["git", "describe", "--candidates=100", "--tags", "v2.43.0~700^2"], "bgit": [BG, "describe", "--candidates=100", "--tags", "v2.43.0~700^2"]}, lambda d, o: o, cwd=SRC)
 CASES["for-each-ref"] = Case({"git": ["git", "for-each-ref"], "bgit": [BG, "for-each-ref"]}, lambda d, o: o, cwd=SRC)
+CASES["for-each-ref dates"] = Case({"git": ["git", "for-each-ref", "--sort=-committerdate", "--format=%(refname) %(objectname)"], "bgit": [BG, "for-each-ref", "--sort=-committerdate", "--format=%(refname) %(objectname)"]}, lambda d, o: o, cwd=SRC)
 CASES["ls-files"] = Case({"git": ["git", "ls-files", "-s"], "gix": [GIX, "index", "entries", "--no-attributes"], "bgit": [BG, "ls-files", "-s"]}, lambda d, o: o, cwd=BIG)
 CASES["ls-files others"] = Case({"git": ["git", "ls-files", "-o", "--exclude-standard"], "bgit": [BG, "ls-files", "-o", "--exclude-standard"]}, lambda d, o: o, cwd=BIG)
 CASES["grep"] = Case({"git": ["git", "grep", "-n", "strbuf_add"], "bgit": [BG, "grep", "-n", "strbuf_add"]}, lambda d, o: o, cwd=WT)
@@ -134,6 +137,7 @@ CASES["diff files"] = Case({"git": ["git", "diff"], "bgit": [BG, "diff"]}, lambd
 CASES["diff --stat"] = Case({"git": ["git", "diff", "--stat"], "bgit": [BG, "diff", "--stat"]}, lambda d, o: o, make_diff)
 CASES["rev-parse"] = Case({"git": ["git", "rev-parse", "HEAD"], "gix": [GIX, "revision", "resolve", "HEAD"], "bgit": [BG, "rev-parse", "HEAD"]}, lambda d, o: o, cwd=SRC)
 CASES["mv"] = Case({"git": ["git", "mv", "t", "tests"], "bgit": [BG, "mv", "t", "tests"]}, lambda d, o: git(d, "status", "--porcelain") + git(d, "ls-files", "-s"), lambda d: clone(d, NEW), lambda d: git(d, "mv", "tests", "t"))
+CASES["mv file"] = Case({"git": ["git", "mv", "README.md", "READ.md"], "bgit": [BG, "mv", "README.md", "READ.md"]}, lambda d, o: git(d, "status", "--porcelain") + git(d, "ls-files", "-s"), lambda d: clone(d, NEW), lambda d: git(d, "mv", "READ.md", "README.md"))
 def go(c, cwd, out):
     if T + "/clone" in c: shutil.rmtree(T + "/clone", ignore_errors=True)
     if c[0] == GIX: shutil.rmtree(T + "/gix", ignore_errors=True)

@@ -11,7 +11,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] commit, commit-tree, tag
 - [x] Historia: log, rev-list, rev-parse, merge-base, describe
 - [x] diff entre dos versiones, con renombres, parches y estadísticas
-- [x] blame y annotate como los de git (líneas, formatos, cambios sin confirmar, -L, -w, --reverse, rangos), status
+- [x] blame y annotate como los de git (líneas, formatos, cambios sin confirmar, -L, -w, --reverse, rangos, líneas movidas o copiadas con -M y -C, --ignore-rev, -S), status
 - [x] Red: clone, fetch y ls-remote por carpeta local, SSH y HTTP
 
 - [x] Cambiar de rama y archivos: checkout, switch, restore, reset, branch, worktree, sparse-checkout
@@ -35,14 +35,15 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] Lado servidor: upload-pack y receive-pack; proxies http
 - [x] merge con autostash, octopus, drivers y hooks; rebase con --rebase-merges y --update-refs
 
+- [x] Elegir cambios a mano: add -p, -i y -e; -p en checkout, restore, reset, stash y commit; commit --interactive (como librería: `bgit.choose`)
+- [x] for-each-ref, branch y tag: todos los campos de --format (también en verify-tag y tag -v), --sort por cualquiera de ellos y por versión, filtros por historia, --column, colores y comillas para scripts
 - [x] Firmas OpenPGP, SSH y X.509: commit -S, tag -s, verify-commit, verify-tag, log --show-signature, merge --verify-signatures, y -S en merge, cherry-pick, revert, rebase, am y pull
 
 ## Falta
 - [ ] push --signed
 - [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); clones parciales (--filter)
-- [ ] for-each-ref y branch: más campos de --format y --sort
 - [ ] Órdenes de `git help -a` que faltan: replace, show-branch, fast-export, fast-import, request-pull, difftool, mergetool, credential, credential-store, credential-cache, fetch-pack, send-pack, pack-redundant, bugreport, diagnose, help, filter-branch, quiltimport, send-email, imap-send
-- [ ] Opciones de esas órdenes: blame -M, -C, -S y --ignore-rev cuando el commit ignorado es el origen de líneas; add -p, -i y -e; read-tree -m; grep -P y -p; rev-parse --parseopt; GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY
+- [ ] Opciones de esas órdenes: read-tree -m; grep -P y -p; rev-parse --parseopt; GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY
 - [ ] reftable, índice dividido
 - [ ] SHA-256 (cambia el tamaño de los identificadores en toda la librería: conviene decidirlo aparte)
 - [ ] LFS propio, fsmonitor

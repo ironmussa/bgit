@@ -10,6 +10,8 @@ A Git library written in Blood, designed after gitoxide's functions, with git 2.
 | `bgit.worktree`, `bgit.submodule`, `bgit.hooks` | checkout, switch, restore, reset, worktrees, sparse checkout; submodules; hooks |
 | `bgit.rev`, `bgit.history`, `bgit.pretty` | revision names, rev-list, merge-base, describe; log, show, shortlog; formats and dates |
 | `bgit.diff`, `bgit.apply`, `bgit.mail` | differences, renames, patches, stats; apply; format-patch, mailinfo, am |
+| `bgit.choose` | choosing parts of a patch by answers, as `add -p` does, and items of a list |
+| `bgit.listing` | lists of refs, branches and tags: fields, sorting, filters |
 | `bgit.merge` | merge, cherry-pick, revert, rebase, stash, rerere, bisect |
 | `bgit.status`, `bgit.report`, `bgit.editor` | the state of the worktree; its long, short and porcelain forms; the editor and clean-up of messages |
 | `bgit.log`, `bgit.blame` | `gix log`; blame |
@@ -32,6 +34,29 @@ It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or la
 
 What is not supported fails with a message that starts with `unsupported:`. Each package lists its limits in `NOTES.md`; the rules for contributors are in
 `CONVENTIONS.md`. Status: experimental, on a pre-alpha language (Blood 0.0.24).
+
+## Speed
+
+Median times, git 2.43.0 and gitoxide 0.62 beside bgit, on a virtual machine with two cores (28 December 2026). The repository is that of git itself, with about 83,000 commits; `status` runs on a worktree
+of about 4,400 files. `python3 bench/run.py` checks that the results are right, measures them, and fails when bgit gets slower.
+
+| | git | gitoxide | bgit |
+|---|---|---|---|
+| `blame` of one long file | 1178 ms | 1311 ms | **360 ms** |
+| `status` | 10.8 ms | 19.9 ms | **6.5 ms** |
+| `log`, one line for each commit | 843 ms | 906 ms | **611 ms** |
+| `clone --bare` from a local server | 26.8 s | 13.2 s | **10.9 s** |
+| make the index of a pack | 18.9 s | 7.1 s | **4.9 s** |
+| `merge-tree` | 38.9 ms | 58.4 ms | **19.6 ms** |
+| `merge` | 143 ms | – | **119 ms** |
+| `add` of many files | 788 ms | – | **370 ms** |
+| `commit` | 222 ms | – | **139 ms** |
+| `switch` between two releases | 357 ms | – | **232 ms** |
+| `diff` of the worktree | 311 ms | – | **129 ms** |
+| `gc` | 6.3 s | – | **4.7 s** |
+| `fsck` | 46.5 s | – | **40.3 s** |
+| `for-each-ref` | **3.8 ms** | – | 4.2 ms |
+| `mv` of a folder with 1,700 files | **13.3 ms** | – | 16.2 ms |
 
 ## Licence
 

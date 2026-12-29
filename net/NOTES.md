@@ -17,7 +17,9 @@ with `filters` for the filters that have a command; without `filters` any filter
 ## How a fetch keeps the repository whole
 The pack goes to `objects/tmp_objdir-bgit-*` (a name that `git prune` cleans up after a crash), whose alternate is the object folder. There it is indexed
 (bgit.indexpack hashes it, receiving does not), every wanted id is looked up, and commits and trees are walked until they meet what the local refs have.
-The pack is indexed while it arrives (`bgit.indexpack.Growing`, every half megabyte or more), with the same checks and the same result as afterwards.
+The pack is indexed while it arrives (`bgit.indexpack.Growing`, every half megabyte or more), with the same checks and the same result as afterwards. With two threads this is a
+task of its own (`follow` in receive.blood), so that the one who reads the pipe never keeps the server waiting; what is left when the last byte is there goes to both threads, and the
+file is flushed to the disk meanwhile. The pack's checksum is computed along with the objects from the start. A push that comes in (`intake`) does it in turn, as only the pack tells where it ends.
 For a clone the indexing also notes every id that commits, trees and tags refer to and looks each up in the pack, with its type (`Indexed.closed`); only if one is missing
 or the notes would be too large does the walk run. `IndexOptions.budget` is 192 MiB of decoded bases by default.
 All decisions about refs are made there too. Then `.keep`, `.pack` and `.idx` move into place, the refs change, and `.keep` goes away.

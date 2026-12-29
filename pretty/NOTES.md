@@ -8,10 +8,11 @@ How git shows dates, people and commits. Nothing here prints.
 - `Look` holds how to show; `Look.fixed` writes the forms oneline, short, medium, full, fuller and raw below the line with the id, and `Look.expand` the placeholders. This is also what `archive` uses for `export-subst`. `needs(form)` tells whether refs, notes or the mailmap have to be read.
 - `Proof` (proof.blood): what a check of a signature found. `asks_proof(form)` says whether a format has `%G?` or the like; the caller then puts the answer of `bgit.sign` into
   `Extra.proof`. Without it such a format of a signed commit is refused.
+- `Table`: lists in columns, for `column` and the lists of `branch` and `tag`. `trailer_options` reads the options of `%(trailers)`.
 - `Mailmap`, `Decorations`, `show_trailers`, `color`, `wrap`, `columns`.
 
 Differences from git:
-- `%(describe:match=...)` and `exclude=`, the forms email and mboxrd, and sets with several bytes for a character are refused.
+- The forms email and mboxrd, and sets with several bytes for a character are refused.
 - Dates that git's C library formats by the locale are always those of the C locale.
 - `%<|(-N)` counts from column 80, whatever `COLUMNS` says.
 
