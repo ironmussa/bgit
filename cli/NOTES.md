@@ -64,4 +64,4 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 ## For others
 - bgit.rev: `describe --long` on a commit whose nearest tag is a tag of a tag: git shows the id of the inner tag, this that of the commit.
 - bgit.refs: `committer` should take author or committer; `date_of` and the author in `place.blood` repeat it.
-- init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, --separate-git-dir, --template with a folder. An invalid name leaves nothing behind; git leaves half a repository. Test: `cli/init_test.py`.
+- init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, --separate-git-dir, --template with a folder. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).

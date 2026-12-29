@@ -69,6 +69,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `sign` | main, package, parts, sign_tests, tool |
 | `status` | cfg, index, main, objects, package, work |
 | `submodule` | main, modules, names, package, place, submodule_tests, url |
+| `suite` | archive, fsck, graph, init, main, notes, package, suite, suite_tests |
 | `verify` | main, package |
 | `worktree` | branch, changes, checkout, extra, linked, move, package, paths, site, sparse, switch, update, worktree_tests |
 | `write` | clean, extra, index, main, object, ops, package, store, tree, untracked, walk, worktree, write_tests |

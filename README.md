@@ -29,6 +29,7 @@ It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or la
     blood test                                              # unit and property tests
     python3 -I X/test.py [--quick]                          # comparison with git (test.sh for blame and status; verify has only `blood test`)
     QUICK=1 sh test-all.sh                                  # all of them, short
+    blood build bgit.suite.main --release -o bin/suite && bin/suite NAME [--quick]  # the same for archive, fsck, graph, init and notes, in Blood
     sh bench/repos.sh DIR                                   # test data for rev, diff, write and the benchmark: then set REPOS=DIR
     blood build bgit.bench.main --release -o bin/bench && ./bin/bench DIR "$PWD/bin/bgit"  # pure-Blood benchmark vs git
     python3 bench/run.py                                    # speed against git and gix; fails when bgit gets slower

@@ -23,6 +23,8 @@ One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder 
 - Blood 0.0.24: read `skills/blood/SKILL.md` and `docs/guide/{language,ownership,effects,perf}.md` of Blood; copy idioms from core/.
 
 ## Tests
+New suites are in Blood, in the package `suite/`: `suite/X.blood` has the cases of X and `suite/suite.blood` what all use (twins, running git and bgit, trees, seeded choices, counts);
+add the name to `suite/main.blood` and to `one` in `test-all.sh`, and run it as `bin/suite X [--quick]`. Write no new Python. The rest is still to be moved:
 `X/test.py` (Python 3, run as `python3 -I X/test.py [--quick]`): builds the binary to bin/X, makes repositories below
 work/X, compares with git (and gix where noted) byte for byte, exit 0 only if all pass, prints counts. Plus `test` blocks in
 `X/X_tests.blood` for pure functions and property tests of parsers.
