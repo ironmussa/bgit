@@ -29,7 +29,7 @@ remote pull|pushsubs,subs
 write young_entries
 END
 }
-ALL="apply report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph"
+ALL="apply tools report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph"
 
 # One part, called by xargs: test-all.sh --part TMP ID SUITE ARGUMENTS, these with commas between them.
 if [ "$1" = --part ]; then

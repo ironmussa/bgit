@@ -32,7 +32,7 @@ How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.4
 Patience and histogram always follow git (gix's histogram is another algorithm), with either rule for the sliding.
 
 ## Not supported
-`-B`, external drivers (`diff.<name>.command`, `diff.external`), `-I`, `--anchored`, moved lines in colours.
+`-B`, `-I`, `--anchored`, moved lines in colours.
 `--cc` is in `bgit.history`.
 
 ## Differences
