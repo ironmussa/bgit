@@ -77,7 +77,7 @@ Hooks (hooks.blood): give `Site.hooks` with `said: .Some([])`, as `begin` in cli
 post-merge, pre-commit, post-commit, post-rewrite, pre-rebase, post-checkout and reference-transaction. Without `Site.hooks` commands refuse where a hook would run.
 
 ## Not supported, with an error that starts with "unsupported:"
-Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`; `revert --reference`;
+Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`;
 rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
 bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
