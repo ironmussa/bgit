@@ -28,11 +28,11 @@ struct Stuck { path: Vec<u8>, mode: u32, base: Option<[u8; 20]>, ours: [u8; 20],
 struct Left { name: Vec<u8>, title: str, deletes: bool, all: u64, lost: Vec<u64>, texts: Vec<Vec<u8>> }
 
 /// A place where patches are applied. `now` is what the next patch finds, `out` what is written in the end. `ix` is the index as it becomes; the
-/// caller reads and saves it. `outside`: there is no repository. `said` is what there is to tell, for the error output.
+/// caller reads and saves it. `links`: the links that the patches make (true) or take away. `outside`: there is no repository. `said` is what there is to tell, for the error output.
 pub struct Desk {
     g: Option<bgit.rev.Store>
     pub w: bgit.write.Worktree, pub s: bgit.write.Store, pub ix: bgit.write.Index, pub o: Options, cfg: bgit.config.Config, repo: bgit.Repo
-    source: str, outside: bool, now: Map<Vec<u8>, After>, out: Map<Vec<u8>, After>, doomed: Set<Vec<u8>>, stuck: Vec<Stuck>, left: Vec<Left>, rule: bgit.diff.Spaces
+    source: str, outside: bool, now: Map<Vec<u8>, After>, out: Map<Vec<u8>, After>, doomed: Set<Vec<u8>>, links: Map<Vec<u8>, bool>, stuck: Vec<Stuck>, left: Vec<Left>, rule: bgit.diff.Spaces
     pub said: std.bytes.Bytes, errors: u64, mended: u64, pub quiet: bool, pub conflicts: bool
 }
 /// How it went: `Failed` is what makes `git apply` end with 1, `Broken` with 128. After `Stuck` the index has to be saved, after the others not.
@@ -42,7 +42,7 @@ pub enum Outcome { Done, Stuck, Failed, Broken }
 pub fn Desk.new(mut f: bgit.Files, w: bgit.write.Worktree, move s: bgit.write.Store, ix: bgit.write.Index, cfg: bgit.config.Config, repo: bgit.Repo, outside: bool, o: Options) -> Desk needs { std.os.Libc } fails { bgit.Fault } {
     let k = Desk {
         g: if outside { .None } else { .Some(bgit.rev.Store.of(repo.clone(), mut f, false)?) }
-        w: w.clone(), s: move s, ix: ix.clone(), o: o.clone(), cfg: cfg.clone(), repo: repo.clone(), source: "", outside, now: Map.new(), out: Map.new(), doomed: Set.new(), stuck: [], left: []
+        w: w.clone(), s: move s, ix: ix.clone(), o: o.clone(), cfg: cfg.clone(), repo: repo.clone(), source: "", outside, now: Map.new(), out: Map.new(), doomed: Set.new(), links: Map.new(), stuck: [], left: []
         rule: bgit.diff.Spaces.parse(cfg.string(b"core.whitespace")? ?? []), said: std.bytes.Bytes.new(), errors: 0, mended: 0, quiet: false, conflicts: false
     }
     if k.o.three_way { k.o.index = true }
@@ -122,11 +122,13 @@ pub fn Desk.run(mut k: Desk, ps: [Patch], d: [u8], f: bgit.Files, mut v: bgit.at
     k.now = Map.new()
     k.out = Map.new()
     k.doomed = Set.new()
+    k.links = Map.new()
     k.stuck = []
     k.left = []
     let ok = true
     let done: Vec<Patch> = []
-    for q in ps { if !(q.deletes is .No) && q.new_name.is_none() || q.renames { if q.old_name is .Some(x) { let _ = k.doomed.insert(x.clone()) } } }
+    for q in ps { if !(q.deletes is .No) && q.new_name.is_none() || q.renames { if q.old_name is .Some(x) { let _ = k.doomed.insert(x.clone()); k.links.insert(x.clone(), false) } } }
+    for q in ps { if (if q.new_mode != 0 { q.new_mode } else { q.old_mode }) & bgit.FMT == bgit.LNK { if q.new_name is .Some(x) { k.links.insert(x.clone(), true) } } }
     for q in ps {
         if k.o.chatty { k.tell("Checking patch ${q.title()}...") }
         let notes: Vec<str> = []
@@ -155,7 +157,11 @@ pub fn Desk.run(mut k: Desk, ps: [Patch], d: [u8], f: bgit.Files, mut v: bgit.at
         if i > 0 { if paths[i].eq(paths[i - 1]) { continue } }
         match k.out.get_view(paths[i]) { .Some(a) => match a { .Gone => gone.push(paths[i].clone()), .File { .. } => files.push(paths[i].clone()) }, .None => {} }
     }
-    if !k.o.cached { k.write_files(gone, files, f, mut v)? }
+    for x in files {
+        if k.out.get_view(x) is .Some(a) { if a is .File { mode, d } { if (k.o.index || k.o.cached) && mode & bgit.FMT == LINKED && commit_in(d).is_none() { k.wrong("corrupt patch for submodule ${bgit.text(x)}"); return .Broken } } }
+    }
+    // Something in the way shows only now, as in git, and then a part of the files is written.
+    if !k.o.cached { k.write_files(gone, files, f, mut v) catch { e => { if !e.msg.starts_with("unable to write file") { fail e }; k.wrong(e.msg); return .Broken } } }
     // What was learned about folders and attributes may be wrong now.
     let fresh = bgit.write.Worktree.new(k.w.top, k.repo, k.w.set.clone())
     fresh.stay = k.w.stay.clone()
@@ -166,8 +172,13 @@ pub fn Desk.run(mut k: Desk, ps: [Patch], d: [u8], f: bgit.Files, mut v: bgit.at
         for x in gone { let _ = k.ix.remove(x) }
         for x in files {
             if k.stuck.any({ y => y.path.eq(x) }) { continue }
+            if k.out.get_view(x) is .Some(a) {
+                if a is .File { mode, d } {
+                    if mode & bgit.FMT == LINKED { if commit_in(d) is .Some(id) { bgit.write.update_entry(mut k.ix, x, mode, id, true, false) catch { e => return k.no_room(x, e.msg) } }; continue }
+                }
+            }
             if !k.o.cached { bgit.write.update_path(mut k.w, mut k.ix, mut k.s, f, mut v, x, true, false, false)?; continue }
-            if k.out.get_view(x) is .Some(a) { if a is .File { mode, d } { let id = k.s.write(f, bgit.BLOB, d)?; bgit.write.update_entry(mut k.ix, x, mode, id, true, false)? } }
+            if k.out.get_view(x) is .Some(a) { if a is .File { mode, d } { let id = k.s.write(f, bgit.BLOB, d)?; bgit.write.update_entry(mut k.ix, x, mode, id, true, false) catch { e => return k.no_room(x, e.msg) } } }
         }
         for y in k.stuck.clone() {
             let _ = k.ix.remove(y.path)
@@ -215,18 +226,15 @@ priv fn Desk.first(mut k: Desk, n: [u8], f: bgit.Files, mut v: bgit.attr.Convert
 }
 priv fn without_cr(d: [u8]) -> Vec<u8> { let v: Vec<u8> = []; for i in 0..d.len() { if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { continue }; v.push(d[i]) }; v }
 
-/// Whether a folder of `n` is a link, now or after an earlier patch: writing there would leave the worktree.
-priv fn Desk.beyond_link(k: Desk, n: [u8]) -> bool needs { std.os.Libc } {
+/// Whether a folder of `n` is a link, so that `n` is not in the worktree. What is read is judged by how things were before all patches; what is written
+/// (`after`) by how all of them together leave the links, in whatever order they come.
+priv fn Desk.beyond_link(k: Desk, n: [u8], after: bool) -> bool needs { std.os.Libc } {
     for i in 0..n.len() {
         if n[i] != '/' { continue }
-        let dir = n[0..i]
-        match k.now.get_view(dir.to_vec()) {
-            .Some(a) => { if a is .File { mode, .. } { if mode & bgit.FMT == bgit.LNK { return true } } },
-            .None => {
-                if k.o.index { let (j, hit) = k.ix.find(dir, 0); if hit { if k.ix.entries[j].mode & bgit.FMT == bgit.LNK { return true } } }
-                if !k.o.cached { if bgit.lstat(bgit.join(k.w.top, dir)) is .Some(m) { if m.mode & bgit.FMT == bgit.LNK { return true } } }
-            },
-        }
+        let dir = n[0..i].to_vec()
+        if after { if k.links.lookup(dir) is .Some(stays) { if stays { return true }; continue } }
+        if k.o.index { let (j, hit) = k.ix.find(dir, 0); if hit { if k.ix.entries[j].mode & bgit.FMT == bgit.LNK { return true } } }
+        if !k.o.cached { if bgit.lstat(bgit.join(k.w.top, dir)) is .Some(m) { if m.mode & bgit.FMT == bgit.LNK { return true } } }
     }
     false
 }
@@ -258,10 +266,10 @@ priv fn Desk.facts(mut k: Desk, q: Patch, f: bgit.Files, mut v: bgit.attr.Conver
     let x = Facts { old: .Nothing, room: .Free, old_by_link: false, new_by_link: false, odd: .None }
     if q.old_name is .Some(n) {
         x.old = k.found(q, n.clone(), f, mut v)?
-        x.old_by_link = (q.renames || q.copies || !k.now.contains(n.clone())) && k.beyond_link(n)
+        x.old_by_link = (q.renames || q.copies || !k.now.contains(n.clone())) && k.beyond_link(n, false)
     }
     if q.new_name is .Some(n) {
-        x.new_by_link = k.beyond_link(n)
+        x.new_by_link = k.beyond_link(n, true)
         if q.old_name != q.new_name { x.room = k.room(n.clone(), x.new_by_link) }
     }
     if !k.o.unsafe_paths { for n in [q.old_name.clone(), q.new_name.clone()] { if n is .Some(y) { if x.odd.is_none() && !bgit.write.path_ok(y, bgit.REG) { x.odd = .Some(y.clone()) } } } }
@@ -470,6 +478,18 @@ priv fn Desk.write_rejects(mut k: Desk) -> bool needs { std.os.Libc } fails { bg
     }
     ok
 }
+/// The mode of a submodule, and the commit that the text of a patch names for it.
+const LINKED: u32 = 0o160000
+priv fn commit_in(d: [u8]) -> Option<[u8; 20]> {
+    let head = b"Subproject commit "
+    if !bgit.starts(d, 0, head) || d.len() < head.len() + 40 { return .None }
+    (try bgit.parse_id(d, head.len())).ok()
+}
+priv fn Desk.no_room(mut k: Desk, n: [u8], why: str) -> Outcome { k.wrong(why); k.wrong("unable to add cache entry for ${bgit.text(n)}"); .Broken }
+priv fn cannot_write(n: [u8], mode: u32, code: i32) -> bgit.Fault {
+    let why = if code == std.os.ENOTDIR { "Not a directory" } else if code == std.os.ENOENT { "No such file or directory" } else if code == std.os.EEXIST { "File exists" } else if code == std.os.EACCES { "Permission denied" } else if code == 39 { "Directory not empty" } else { "errno $code" }
+    bgit.fault("unable to write file '${bgit.text(n)}' mode ${octal(mode)}: $why")
+}
 priv fn new_file(p: [u8], mode: u32, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
     let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, mode)?) } catch { e => .Err(e.code) }
     let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("unable to write file '${bgit.text(p)}': errno $code") }
@@ -488,8 +508,13 @@ priv fn Desk.write_files(mut k: Desk, gone: [Vec<u8>], files: [Vec<u8>], f: bgit
 }
 priv fn Desk.put_file(mut k: Desk, n: [u8], mode: u32, d: [u8], f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     let full = bgit.join(k.w.top, n)
-    bgit.make_dirs(bgit.parent(full))?
+    bgit.make_dirs(bgit.parent(full)) catch { e => fail if e.msg.ends_with("errno ${std.os.ENOTDIR}") { cannot_write(n, mode, std.os.ENOTDIR) } else { e } }
+    if bgit.stat(bgit.parent(full)) is .Some(m) { if m.mode & bgit.FMT == bgit.REG { fail cannot_write(n, mode, std.os.ENOTDIR) } }
+    if mode & bgit.FMT == LINKED { bgit.make_dirs(full)?; return }
     std.os.unlink_bytes_quiet(full)
+    // A folder with nothing in it makes room.
+    let code: i32 = try { std.os.rmdir_bytes(full)?; 0 } catch { e => e.code }
+    if code != 0 && code != std.os.ENOENT { fail cannot_write(n, mode, code) }
     if mode & bgit.FMT == bgit.LNK {
         let to = std.bytes.to_str(d) catch { _ => fail bgit.fault("unsupported: a link whose target is not UTF-8") }
         let base = std.bytes.to_str(n[bgit.attr.base_at(n)..n.len()]) catch { _ => fail bgit.fault("unsupported: a link whose name is not UTF-8") }

@@ -22,13 +22,14 @@ attr cleaning|encodings,conversions,filters,pathspecs
 worktree sparse|random,content
 submodule recurse|update
 sign sequence|merge,ssh,status
+mail threes@3|ams|infos,splits
 net fetch|random fetches,broken servers
 history attributes,walks|changes
 remote pull|pushsubs,subs
 write young_entries
 END
 }
-ALL="apply report push lists diff small status mail refs fsck hooks config where cli pack notes http pretty init archive lang graph"
+ALL="apply report push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph"
 
 # One part, called by xargs: test-all.sh --part TMP ID SUITE ARGUMENTS, these with commas between them.
 if [ "$1" = --part ]; then
