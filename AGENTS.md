@@ -27,6 +27,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
     bin/suite X --quick                             # comparison with git, for the suites in `suite/`
     python3 -I X/test.py --quick                    # the same for those still in Python (`bash X/test.sh` for blame and status)
     QUICK=1 sh test-all.sh                          # all of them, short
+    sh complexity.sh [FILE...]                      # complexity of each function against complexity.txt; `lefthook install` runs it before each commit
 
 Finished means: `blood check` passes, and so do the test blocks and the comparison with git of each package you touched. Say what you did not run.
 
