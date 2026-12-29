@@ -5,10 +5,10 @@ pub struct MoveOptions { pub force: bool = false, pub lenient: bool = false, pub
 
 /// One path that gets another name. `whole` is a folder or submodule that moves with everything in it, `inside` one of the index paths in such a
 /// folder, `absent` a path without a file, as a sparse checkout has them.
-pub struct Move { pub from: Vec<u8>, pub to: Vec<u8>, pub whole: bool = false, pub inside: bool = false, pub absent: bool = false, pub link: bool = false, over: bool = false, owner: u64 = 0 }
+pub struct Move { pub from: Vec<u8>, pub to: Vec<u8>, pub whole: bool = false, pub inside: bool = false, pub absent: bool = false, pub link: bool = false, over: bool = false, owner: u64 = 0, idx: u64 = std.u64.MAX }
 /// What was found. `checked` are the pairs in the order in which they were looked at, `outside` paths that a sparse checkout does not have,
 /// `over` files that get overwritten, `thin` whether they go to a folder that a sparse checkout does not have, `dirty` files that stay outside of a sparse checkout as they have changes. `broken`: the last step can't be done.
-pub struct Moves { pub steps: Vec<Move> = [], pub checked: Vec<(Vec<u8>, Vec<u8>)> = [], pub outside: Vec<Vec<u8>> = [], pub over: Vec<Vec<u8>> = [], pub dirty: Vec<Vec<u8>> = [], thin: bool = false, pub broken: bool = false }
+pub struct Moves { pub steps: Vec<Move> = [], pub checked: Vec<(Vec<u8>, Vec<u8>)> = [], pub outside: Vec<Vec<u8>> = [], pub over: Vec<Vec<u8>> = [], pub dirty: Vec<Vec<u8>> = [], thin: bool = false, pub broken: bool = false, clean_folder: Option<(Vec<u8>, Vec<u8>)> = .None }
 
 priv fn told(why: str, from: [u8], to: [u8]) -> bgit.Fault { bgit.fault("$why, source=${bgit.text(from)}, destination=${bgit.text(to)}") }
 priv fn is_folder(m: Option<bgit.Meta>) -> bool { if m is .Some(x) { x.mode & bgit.FMT == bgit.DIR } else { false } }
@@ -50,10 +50,10 @@ pub fn Site.plan_move(mut t: Site, ix: bgit.write.Index, sources: [Vec<u8>], des
         let x = work[i].clone()
         let more: Vec<Move> = []
         if x.inside && dropped.contains(x.owner) { i += 1; continue }
-        m.checked.push((x.from.clone(), x.to.clone()))
-        let r = try t.look_at_move(ix, mut x, i, real, slash && !into, o, taken, mut m, mut more, veto)
+        if o.dry { m.checked.push((x.from.clone(), x.to.clone())) }
+        let r = try t.look_at_move(ix, mut x, i, real, slash && !into, single, o, taken, mut m, mut more, veto)
         match r {
-            .Ok(good) => { if good { let _ = taken.insert(x.to.clone()); m.steps.push(x); work.append_move(more) } else { let _ = dropped.insert(i) } },
+            .Ok(good) => { if good { if m.clean_folder.is_none() { let _ = taken.insert(x.to.clone()) }; m.steps.push(x); work.append_move(more) } else { let _ = dropped.insert(i) } },
             .Err(e) => { if !o.lenient || e.msg.starts_with("Please ") { fail e.clone() }; let _ = dropped.insert(i) },
         }
         i += 1
@@ -61,9 +61,95 @@ pub fn Site.plan_move(mut t: Site, ix: bgit.write.Index, sources: [Vec<u8>], des
     if m.outside.len() > 0 && !o.lenient { return }
     if !o.dry { t.check_moves(o, mut m)? }
 }
+/// Whether no ancestor folder of `p` is itself an entry in `ix`.
+priv fn no_ancestor_in_ix(ix: bgit.write.Index, p: [u8]) -> bool {
+    for k in 1..p.len() { if p[k] == '/' && ix.any_stage(p[0..k]).is_some() { return false } }
+    true
+}
+/// Fast expansion of a single real folder move when `x.to` is absent from the index and sparse checkout is off.
+priv fn Site.plan_folder_fast(t: Site, ix: bgit.write.Index, x: Move, at: u64, o: MoveOptions, mut m: Moves, veto: str) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if !bgit.write.path_ok(x.to, bgit.REG) { return false }
+    let root_r: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(full(t.w, x.from))?) } catch { std.os.Errno { code } => .Err(code) }
+    let root_fd = match move root_r { .Ok(fd) => fd, .Err(_) => return false }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let sub_fds = Vec.new_linear<std.os.DirFd>()
+    defer Vec.drain_with(move sub_fds) { move fd => std.os.DirFd.close_quiet(move fd) }
+    let cur_sub: Vec<u8> = []
+    let k = ix.first_below(x.from)
+    let end = k
+    while ix.below(end, x.from) { end += 1 }
+    let out: Vec<Move> = Vec.with_capacity<Move>(end - k)
+    let from_len = x.from.len()
+    let to_len = x.to.len()
+    let prev_k = std.u64.MAX
+    let has_missing = false
+    while k < end {
+        let e = ix.entries[k]
+        let p = ix.path(e)
+        if prev_k != std.u64.MAX && std.bytes.eq(p, ix.path(ix.entries[prev_k])) { k += 1; continue }
+        prev_k = k
+        let rel = p[from_len + 1..p.len()]
+        let slash = std.bytes.rfind_byte(rel, '/')
+        let exists = match slash {
+            .None => {
+                (try { let _ = root_fd.fstatat_bytes(rel, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false })
+            },
+            .Some(sl) => {
+                let sub = rel[0..sl]
+                if sub_fds.len() == 0 || !std.bytes.eq(cur_sub, sub) {
+                    Vec.drain_with(move sub_fds) { move fd => std.os.DirFd.close_quiet(move fd) }
+                    sub_fds = Vec.new_linear<std.os.DirFd>()
+                    cur_sub.clear()
+                    let sr: Result<std.os.DirFd, i32> = try { .Ok(root_fd.open_dir_at_nofollow_bytes(sub)?) } catch { std.os.Errno { code } => .Err(code) }
+                    if move sr is .Ok(sfd) { Vec.push_linear(mut sub_fds, move sfd); cur_sub.push_bytes(sub) }
+                }
+                if sub_fds.len() > 0 {
+                    (try { let _ = sub_fds.view_linear()[0].fstatat_bytes(rel[sl + 1..rel.len()], std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false })
+                } else {
+                    (try { let _ = root_fd.fstatat_bytes(rel, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false })
+                }
+            },
+        }
+        let to: Vec<u8> = Vec.with_capacity_u8(to_len + p.len() - from_len)
+        to.push_bytes(x.to)
+        to.push_bytes(p[from_len..p.len()])
+        if !exists {
+            if e.stage == 0 && e.skip {
+                if !o.sparse { m.outside.push(p.to_vec()); has_missing = true; k += 1; continue }
+                out.push(Move { from: p.to_vec(), to, inside: true, absent: true, owner: at, idx: k })
+                k += 1
+                continue
+            }
+            if !o.lenient { fail told("bad source", p, to) }
+            has_missing = true
+            k += 1
+            continue
+        }
+        if e.stage != 0 {
+            if !o.lenient { fail told("conflicted", p, to) }
+            has_missing = true
+            k += 1
+            continue
+        }
+        let link = e.mode == bgit.write.GITLINK
+        if link && veto != "" { fail bgit.fault(veto) }
+        if e.mode & bgit.FMT == bgit.LNK && !bgit.write.path_ok(to, e.mode) {
+            if !o.lenient { fail told("invalid path", p, to) }
+            has_missing = true
+            k += 1
+            continue
+        }
+        out.push(Move { from: p.to_vec(), to, inside: true, owner: at, idx: k, link })
+        k += 1
+    }
+    m.steps.push(x.clone())
+    m.steps.append_move(out)
+    if !has_missing && m.outside.len() == 0 { m.clean_folder = .Some((x.from.clone(), x.to.clone())) }
+    true
+}
 /// One of the pairs; false if it is not to be done although nothing is wrong.
-priv fn Site.look_at_move(mut t: Site, ix: bgit.write.Index, mut x: Move, at: u64, real: bool, slash: bool, o: MoveOptions, taken: Set<Vec<u8>>, mut m: Moves, mut more: Vec<Move>, veto: str) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    let (i, hit) = ix.find(x.from, 0)
+priv fn Site.look_at_move(mut t: Site, ix: bgit.write.Index, mut x: Move, at: u64, real: bool, slash: bool, single: bool, o: MoveOptions, taken: Set<Vec<u8>>, mut m: Moves, mut more: Vec<Move>, veto: str) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let (i, hit) = if x.idx != std.u64.MAX { (x.idx, ix.entries[x.idx].stage == 0) } else { ix.find(x.from, 0) }
     let here: Option<bgit.Meta> = if x.from.len() == 0 { .None } else { bgit.lstat(full(t.w, x.from)) }
     if x.from.len() == 0 { fail told("bad source", x.from, x.to) }
     let folder = false
@@ -85,6 +171,9 @@ priv fn Site.look_at_move(mut t: Site, ix: bgit.write.Index, mut x: Move, at: u6
         x.whole = true
         if hit && ix.entries[i].mode == bgit.write.GITLINK { x.link = true; if veto != "" { fail bgit.fault(veto) } } else {
             if !ix.below(ix.first_below(x.from), x.from) { fail told("source directory is empty", x.from, x.to) }
+            if single && !o.dry && t.sparse.is_none() && !ix.below(ix.first_below(x.to), x.to) && !ix.find(x.to, 0).1 && no_ancestor_in_ix(ix, x.to) {
+                if t.plan_folder_fast(ix, x, at, o, mut m, veto)? { return false }
+            }
             folder = true
         }
     }
@@ -95,12 +184,13 @@ priv fn Site.look_at_move(mut t: Site, ix: bgit.write.Index, mut x: Move, at: u6
             let p = ix.path(ix.entries[k]).to_vec()
             let to = x.to.clone()
             to.push_bytes(p[x.from.len()..p.len()])
-            if more.len() == 0 || !std.bytes.eq(more[more.len() - 1].from, p) { more.push(Move { from: p, to, inside: true, owner: at }) }
+            if more.len() == 0 || !std.bytes.eq(more[more.len() - 1].from, p) { more.push(Move { from: p, to, inside: true, owner: at, idx: k }) }
             k += 1
         }
         return true
     }
     if !hit { fail told(if ix.at_path(i, x.from) { "conflicted" } else { "not under version control" }, x.from, x.to) }
+    x.idx = i
     if x.inside && ix.entries[i].mode == bgit.write.GITLINK && !x.absent { x.link = true; if veto != "" { fail bgit.fault(veto) } }
     if goal is .Some(g) {
         let kind = g.mode & bgit.FMT
@@ -126,11 +216,13 @@ priv fn Site.look_at_move(mut t: Site, ix: bgit.write.Index, mut x: Move, at: u6
 }
 /// What the system or the index would refuse in the middle of the work.
 priv fn Site.check_moves(t: Site, o: MoveOptions, mut m: Moves) needs { std.os.Libc } fails { bgit.Fault } {
-    let good: Vec<Move> = []
-    let bad: Set<u64> = Set.new()
     let whole: Vec<Vec<u8>> = [x.from.clone() for x in m.steps if x.whole && !x.absent]
-    for x in m.steps.clone() {
-        if x.inside { if !bad.contains(x.owner) { good.push(x.clone()) }; continue }
+    let bad: Set<u64> = Set.new()
+    let cut: u64 = std.u64.MAX
+    let err_msg = ""
+    for idx in 0..m.steps.len() {
+        let x = m.steps[idx]
+        if x.inside { continue }
         let why = ""
         for y in whole { if !y.eq(x.from) && within(x.from, y) { why = "No such file or directory" } }
         let up = folder_of(x.to).to_vec()
@@ -141,11 +233,62 @@ priv fn Site.check_moves(t: Site, o: MoveOptions, mut m: Moves) needs { std.os.L
             } else if !real_folder(t.w, x.to) { fail bgit.fault("'${bgit.text(x.to)}' is beyond a symbolic link") }
             else { for k in 1..x.to.len() { if x.to[k] == '/' && bgit.lstat(bgit.join(full(t.w, x.to[0..k]), ".git")).is_some() { fail bgit.fault("'${bgit.text(x.to)}' is in submodule '${bgit.text(x.to[0..k])}'") } } }
         }
-        if why == "" { good.push(x.clone()); continue }
-        if !o.lenient { good.push(x.clone()); m.steps = good; m.broken = true; fail bgit.fault("renaming '${bgit.text(x.from)}' failed: $why") }
+        if why == "" { continue }
+        if !o.lenient { cut = idx + 1; err_msg = "renaming '${bgit.text(x.from)}' failed: $why"; break }
         let _ = bad.insert(x.owner)
     }
-    m.steps = good
+    if cut != std.u64.MAX {
+        m.steps.truncate(cut)
+        m.broken = true
+        fail bgit.fault(err_msg)
+    }
+    if bad.len() == 0 { return }
+    let steps = std.mem.take(mut m.steps)
+    let good: Vec<Move> = Vec.with_capacity<Move>(steps.len())
+    for x in move steps { if !bad.contains(x.owner) { good.push(move x) } }
+    m.steps = move good
+}
+
+/// Fast index rename when moving a single folder to a destination absent from the index.
+priv fn rename_folder_fast(mut ix: bgit.write.Index, steps: [Move], src_dir: [u8], dst_dir: [u8]) {
+    let n = ix.entries.len()
+    let goes: Vec<bool> = Vec.filled<bool>(n, false)
+    let new_count: u64 = 0
+    for x in steps {
+        if x.whole && !x.link { continue }
+        goes[x.idx] = true
+        new_count += 1
+    }
+    ix.forget_tree(src_dir)
+    ix.forget_tree(dst_dir)
+    if std.mem.take(mut ix.untracked) is .Some(u) {
+        let k = u.clone()
+        for x in steps { if !(x.whole && !x.link) { k.forget(x.from); k.forget(x.to) } }
+        ix.untracked = .Some(k)
+    }
+    let kept: Vec<bgit.write.Entry> = Vec.with_capacity(n)
+    let names = std.mem.take(mut ix.names)
+    let extra: u64 = 0
+    for x in steps { if !(x.whole && !x.link) { extra += x.to.len() } }
+    names.reserve_u8(extra)
+    let i: u64 = 0
+    for x in steps {
+        if x.whole && !x.link { continue }
+        let e = ix.entries[x.idx]
+        while i < n {
+            let old = ix.entries[i]
+            if !goes[i] { if std.bytes.cmp(names[old.at.to_u64()..old.at.to_u64() + old.len.to_u64()], x.to) is .Greater { break }; kept.push(old) }
+            i += 1
+        }
+        e.at = names.len().to_u32()
+        e.len = x.to.len().to_u32()
+        names.push_bytes(x.to)
+        kept.push(e)
+    }
+    while i < n { if !goes[i] { kept.push(ix.entries[i]) }; i += 1 }
+    ix.names = names
+    ix.entries = kept
+    ix.changed = true
 }
 
 /// Gives the paths their new names in the index, all at once. Entries that stand in the way go.
@@ -199,6 +342,55 @@ pub fn rename_entries(mut ix: bgit.write.Index, pairs: [(Vec<u8>, Vec<u8>)]) nee
     ix.names = names
     ix.entries = kept
     ix.changed = true
+}
+
+/// Moves files without needing an object store (call only when `t.sparse.is_none()`).
+pub fn Site.apply_moves_plain(mut t: Site, mut ix: bgit.write.Index, mut m: Moves) needs { std.os.Libc } fails { bgit.Fault } {
+    if m.clean_folder is .Some((src_dir, dst_dir)) {
+        let up = folder_of(dst_dir)
+        if up.len() > 0 && !bgit.exists(full(t.w, up)) { bgit.make_dirs(full(t.w, up))? }
+        bgit.rename(full(t.w, src_dir), full(t.w, dst_dir)) catch { e => fail bgit.fault("renaming '${bgit.text(src_dir)}' failed: ${why_not(e)}") }
+        rename_folder_fast(mut ix, m.steps, src_dir, dst_dir)
+        t.look_again()
+        return
+    }
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = []
+    let known: Vec<bool> = []
+    let any_known = false
+    for x in m.steps {
+        if x.whole && !x.link { continue }
+        pairs.push((x.from.clone(), x.to.clone()))
+        let i = if x.idx != std.u64.MAX { x.idx } else { ix.find(x.from, 0).0 }
+        let e = ix.entries[i]
+        let seen: Option<bgit.write.Seen> = if x.absent || e.skip || x.inside { .None } else { bgit.write.look(full(t.w, x.from))? }
+        let same = if seen is .Some(y) { !x.inside && !e.ita && same_stat(t.w, e, y) } else { false }
+        if same { any_known = true }
+        known.push(same)
+    }
+    let done: Vec<(Vec<u8>, Vec<u8>)> = []
+    for x in m.steps {
+        if x.absent || x.inside { continue }
+        let made = !bgit.exists(full(t.w, folder_of(x.to)))
+        let r = try {
+            if made { bgit.make_dirs(full(t.w, folder_of(x.to)))? }
+            bgit.rename(full(t.w, x.from), full(t.w, x.to)) catch { e => fail bgit.fault("renaming '${bgit.text(x.from)}' failed: ${why_not(e)}") }
+        }
+        if r is .Err(e) {
+            let k = done.len()
+            while k > 0 { k -= 1; bgit.rename(full(t.w, done[k].1), full(t.w, done[k].0)) catch { _ => {} } }
+            fail e.clone()
+        }
+        done.push((x.from.clone(), x.to.clone()))
+    }
+    rename_entries(mut ix, pairs)?
+    if any_known {
+        for k in 0..pairs.len() {
+            if !known[k] { continue }
+            let (i, hit) = ix.find(pairs[k].1, 0)
+            if hit { if bgit.write.look(full(t.w, pairs[k].1))? is .Some(y) { ix.entries[i].st = y.st } }
+        }
+    }
+    t.look_again()
 }
 
 /// Moves the files and brings `ix` up to date; the caller saves it. When the system refuses one, those before it go back.

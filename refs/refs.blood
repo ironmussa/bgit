@@ -123,6 +123,10 @@ pub fn Refs.id(mut r: Refs, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc 
 
 /// The names in the folder of refs `dir` (`refs/heads/`), sorted; those of folders end in a slash.
 fn Refs.folder(r: Refs, dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    r.folder_buf(dir, mut buf)?
+}
+priv fn Refs.folder_buf(r: Refs, dir: [u8], mut buf: std.bytes.Bytes) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
     let out: Vec<Vec<u8>> = []
     let path = r.path(dir)
     let o: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(path)?) } catch { std.os.Errno { code } => .Err(code) }
@@ -131,10 +135,9 @@ fn Refs.folder(r: Refs, dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails {
         .Err(code) => { if code == std.os.ENOENT || code == std.os.ENOTDIR { return out }; fail bgit.fault("cannot open ${bgit.text(path)}: errno $code") },
     }
     defer std.os.DirFd.close_quiet(move fd)
-    let buf = std.bytes.Bytes.zeroed(8192)
     let cur = std.os.DirCursor.new()
     loop {
-        let step = cur.next(fd, mut buf, 8192) catch { e => fail bgit.fault_io("cannot read", path, e) }
+        let step = cur.next(fd, mut buf, 4096) catch { e => fail bgit.fault_io("cannot read", path, e) }
         let .Some(e) = step else { break }
         let n = buf.view_range(e.name_off, e.name_off + e.name_len)
         if n[0] == '.' || std.bytes.ends_with(n, ".lock") { continue }
@@ -149,15 +152,19 @@ fn Refs.folder(r: Refs, dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails {
         if kind == 4 { name.push('/') }
         out.push(name)
     }
-    if dir.eq(b"refs/") { for w in [b"refs/bisect/".to_vec(), b"refs/rewritten/".to_vec(), b"refs/worktree/".to_vec()] { if !out.contains(w) { out.push(w.clone()) } } }
+    if std.bytes.eq(dir, "refs/") { for w in [b"refs/bisect/".to_vec(), b"refs/rewritten/".to_vec(), b"refs/worktree/".to_vec()] { if !out.contains(w) { out.push(w.clone()) } } }
     out.sort_by({ (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) })
     out
 }
 fn Refs.walk(mut r: Refs, dir: [u8], prefix: [u8], mut out: Vec<Ref>) needs { std.os.Libc } fails { bgit.Fault } {
-    for n in r.folder(dir)? {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    r.walk_buf(dir, prefix, mut buf, mut out)?
+}
+priv fn Refs.walk_buf(mut r: Refs, dir: [u8], prefix: [u8], mut buf: std.bytes.Bytes, mut out: Vec<Ref>) needs { std.os.Libc } fails { bgit.Fault } {
+    for n in r.folder_buf(dir, mut buf)? {
         if n[n.len() - 1] == '/' {
-            if bgit.starts(n, 0, prefix) || bgit.starts(prefix, 0, n) { r.walk(n, prefix, mut out)? }
-        } else if bgit.starts(n, 0, prefix) { let x = r.found(n)?; if x is .Some(v) { out.push(v.clone()) } }
+            if bgit.starts(n, 0, prefix) || bgit.starts(prefix, 0, n) { r.walk_buf(n, prefix, mut buf, mut out)? }
+        } else if bgit.starts(n, 0, prefix) { let x = r.found(n)?; if move x is .Some(v) { out.push(move v) } }
     }
 }
 /// The loose ref `name`, or `None` if it went away.
@@ -185,11 +192,13 @@ fn Refs.found(mut r: Refs, name: [u8]) -> Option<Ref> needs { std.os.Libc } fail
 /// Whether the objects exist is not looked at.
 pub fn Refs.list(mut r: Refs, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fails { bgit.Fault } {
     let own: Vec<Ref> = []
+    let buf = std.bytes.Bytes.zeroed(4096)
     // The deepest folder that has them all. Loose refs come first: a ref that is being packed is then seen at least once.
     let cut = match std.bytes.rfind_byte(prefix, '/') { .Some(i) => i + 1, .None => 0 }
-    if bgit.starts(b"refs/", 0, prefix) { r.walk(b"refs/", prefix, mut own)? } else if bgit.starts(prefix, 0, b"refs/") && (cut == 5 || safe_name(prefix[0..cut - 1])) { r.walk(prefix[0..cut], prefix, mut own)? }
+    if bgit.starts(b"refs/", 0, prefix) { r.walk_buf(b"refs/", prefix, mut buf, mut own)? } else if bgit.starts(prefix, 0, b"refs/") && (cut == 5 || safe_name(prefix[0..cut - 1])) { r.walk_buf(prefix[0..cut], prefix, mut buf, mut own)? }
     r.refresh()?
-    let out: Vec<Ref> = []
+    let est = r.packed.data.len() / 64 + own.len()
+    let out: Vec<Ref> = Vec.with_capacity<Ref>(est)
     let i: u64 = 0
     let at = r.packed.seek(prefix)?
     while at < r.packed.data.len() {
@@ -201,11 +210,26 @@ pub fn Refs.list(mut r: Refs, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fa
         if i < own.len() && std.bytes.eq(own[i].name, n) { continue }
         let good = valid_name(n, true, false)
         if !good && !safe_name(n) { fail bgit.fault("packed refname is dangerous: ${bgit.text(n)}") }
-        let id = r.packed.id(w)
-        out.push(Ref { name: n.to_vec(), id, target: .None, peeled: r.packed.peeled(w), state: if good { .Good } else { .BadName }, packed: true })
+        out.push(Ref { name: n.to_vec(), id: w.id, target: .None, peeled: r.packed.peeled(w), state: if good { .Good } else { .BadName }, packed: true })
     }
     while i < own.len() { out.push(own[i].clone()); i += 1 }
     out
+}
+
+/// Whether any ref exists under `prefix` (loose or packed), reusing this `Refs`'s loaded `packed-refs`.
+pub fn Refs.has_prefix(mut r: Refs, prefix: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let cut = match std.bytes.rfind_byte(prefix, '/') { .Some(i) => i + 1, .None => 0 }
+    if bgit.starts(prefix, 0, b"refs/") && (cut == 5 || safe_name(prefix[0..cut - 1])) {
+        if r.folder_buf(prefix[0..cut], mut buf)?.len() > 0 { return true }
+    }
+    r.refresh()?
+    let at = r.packed.seek(prefix)?
+    if at < r.packed.data.len() {
+        let w = r.packed.row(at)?
+        if bgit.starts(r.packed.name(w), 0, prefix) { return true }
+    }
+    false
 }
 
 /// What is behind the tag `id`, through any number of tags: `id` itself if it is another kind of object, `None` if it is missing.

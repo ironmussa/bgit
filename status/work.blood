@@ -18,7 +18,10 @@ pub struct Found { dir: u32, path: Vec<u8> }
 pub struct Change { ent: u32, code: u8 }
 
 /// `filtered` has the entries whose files need a filter program, which only one thread runs; `notes` what to tell on the side.
-pub struct Out { changes: Vec<Change>, untracked: Vec<Found>, real: Vec<u32>, failed: Vec<u32>, subs: Vec<u32>, staged: Vec<Change>, deleted: Vec<Vec<u8>>, filtered: Vec<u32>, notes: Vec<str>, states: Vec<SubState> }
+pub struct Out { changes: Vec<Change>, untracked: Vec<Found>, real: Vec<u32>, failed: Vec<u32>, subs: Vec<u32>, staged: Vec<Change>, deleted: Vec<Vec<u8>>, filtered: Vec<u32>, notes: Vec<str>, states: Vec<SubState>, head: Option<[u8; 20]> = .None }
+
+@derive(Copy)
+pub struct PreHead { pub head: Option<[u8; 20]>, pub tree: Option<[u8; 20]> }
 
 @derive(Copy)
 priv struct Name { at: u64, len: u64, kind: u8 }
@@ -28,7 +31,7 @@ priv struct Ignores { files: Vec<IgnoreFile>, dirs: Vec<u32>, global: Vec<u64>, 
 /// Attribute files read so far. Directory states: 0 unknown, 1 no file, otherwise 2 + file.
 priv struct Attrs { files: Vec<bgit.attr.AttrFile>, dirs: Vec<u32>, info: Vec<u64>, global: Vec<u64>, ready: bool }
 
-pub linear struct Work { buf: std.bytes.Bytes, seen: Vec<bool>, names: std.bytes.Bytes, list: Vec<Name>, ig: Ignores, at: Attrs, lanes: bgit.Lanes, odb: Objects, out: Out }
+pub linear struct Work { buf: std.bytes.Bytes, seen: Vec<u32>, names: std.bytes.Bytes, list: Vec<Name>, ig: Ignores, at: Attrs, lanes: bgit.Lanes, odb: Objects, out: Out }
 
 const DIRENTS: u64 = 32768
 const DT_FIFO: u8 = 1
@@ -43,6 +46,10 @@ priv fn kind_of(mode: u32) -> u8 {
 
 /// The commit in a repository's HEAD, or `None` when unborn.
 pub fn head(gitdir: [u8], common: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    head_with(gitdir, common, .None)?
+}
+
+priv fn head_with(gitdir: [u8], common: [u8], packed: Option<[u8]>) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
     let name: Vec<u8> = std.bytes.of_str("HEAD")
     for _ in 0..6 {
         let is_head = std.bytes.eq(name, "HEAD")
@@ -57,7 +64,11 @@ pub fn head(gitdir: [u8], common: [u8]) -> Option<[u8; 20]> needs { std.os.Libc 
             },
             .Err(code) => {
                 if is_head || (code != std.os.ENOENT && code != std.os.ENOTDIR && code != std.os.EISDIR) { fail bgit.fault("cannot read ${bgit.text(name)}: errno $code") }
-                let d = bgit.read_file(bgit.join(common, "packed-refs")) catch { _ => return .None }
+                let owned: Vec<u8> = []
+                let d: [u8] = match packed {
+                    .Some(p) => p,
+                    .None => { owned = bgit.read_file(bgit.join(common, "packed-refs")) catch { _ => return .None }; owned },
+                }
                 let at: u64 = 0
                 while at < d.len() {
                     let from = at
@@ -71,18 +82,19 @@ pub fn head(gitdir: [u8], common: [u8]) -> Option<[u8; 20]> needs { std.os.Libc 
     fail bgit.fault("symbolic refs nest too deeply")
 }
 
-/// Whether `git replace` has been used here, loose or packed.
-priv fn replaced(common: [u8]) -> bool needs { std.os.Libc } {
+/// Checks `refs/replace` (returning `packed-refs` so `head_with` can reuse it).
+priv fn check_replaced(common: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
     let r: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(bgit.join(common, "refs/replace"))?) } catch { std.os.Errno { code } => .Err(code) }
     if move r is .Ok(fd) {
         let buf = std.bytes.Bytes.zeroed(4096)
         let cur = std.os.DirCursor.new()
         let some = (cur.next(fd, mut buf, 4096) catch { _ => .None }).is_some()
         std.os.DirFd.close_quiet(move fd)
-        if some { return true }
+        if some { fail bgit.fault("unsupported: replacement objects (refs/replace)") }
     }
     let t: Vec<u8> = bgit.read_file(bgit.join(common, "packed-refs")) catch { _ => [] }
-    std.bytes.find(t, 0, t.len(), " refs/replace/") < t.len()
+    if std.bytes.find(t, 0, t.len(), " refs/replace/") < t.len() { fail bgit.fault("unsupported: replacement objects (refs/replace)") }
+    t
 }
 
 /// The directory shared by linked worktrees.
@@ -94,10 +106,13 @@ pub fn common_dir(gitdir: [u8]) -> Vec<u8> needs { std.os.Libc } {
 
 priv fn is_git_dir(p: [u8]) -> bool needs { std.os.Libc } {
     let h = bgit.join(p, "HEAD")
-    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
-    let l: Option<Vec<u8>> = try { .Some(bgit.read_link(cwd.borrow_dir(), h)?) } catch { std.os.Errno { .. } => .None }
-    let _ = std.os.DirFd.into_raw(move cwd)
-    let ok = if l is .Some(t) { std.bytes.starts_with(t, "refs/") } else {
+    let .Some(m) = bgit.lstat(h) else { return false }
+    let ok = if m.mode & bgit.FMT == bgit.LNK {
+        let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        let l: Option<Vec<u8>> = try { .Some(bgit.read_link(cwd.borrow_dir(), h)?) } catch { std.os.Errno { .. } => .None }
+        let _ = std.os.DirFd.into_raw(move cwd)
+        match l { .Some(t) => std.bytes.starts_with(t, "refs/"), .None => false }
+    } else {
         let d: Vec<u8> = bgit.read_file(h) catch { _ => [] }
         (std.bytes.starts_with(d, "ref:") && std.bytes.starts_with(std.bytes.trim_ascii_start(d[4..d.len()]), "refs/")) || unhex(d).is_some()
     }
@@ -123,7 +138,7 @@ pub fn git_dir(top: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
 
 pub fn Work.new(c: Ctx) -> Work {
     Work {
-        buf: std.bytes.Bytes.zeroed(DIRENTS + 64), seen: Vec.filled<bool>(c.ix.ents.len(), false), names: std.bytes.Bytes.new(), list: []
+        buf: std.bytes.Bytes.zeroed(DIRENTS + 64), seen: [], names: std.bytes.Bytes.new(), list: []
         ig: Ignores { files: [], dirs: [], global: [], ready: false }, at: Attrs { files: [], dirs: [], info: [], global: [], ready: false }
         lanes: bgit.Lanes.new(), odb: Objects.new(c.common), out: Out { changes: [], untracked: [], real: [], failed: [], subs: [], staged: [], deleted: [], filtered: [], notes: [], states: [] },
     }
@@ -149,6 +164,20 @@ pub fn Work.run(mut w: Work, c: Ctx, turn: std.sync.Atomic<u64>) needs { std.os.
     }
     w.lanes.flush()
     settle(mut w, c)?
+}
+
+/// Verifies the SHA-1 checksum at the end of `data`, with collision detection.
+pub fn checksum_raw(data: [u8]) fails { bgit.Fault } {
+    if data.len() < 20 { return }
+    let n = data.len() - 20
+    let zero = true
+    for i in n..n + 20 { if data[i] != 0 { zero = false } }
+    if zero { return }
+    let q = bgit.Queue.new()
+    let h = bgit.digest(data[0..n], mut q)
+    q.finish()
+    if q.hits.len() > 0 { fail bgit.fault("SHA-1 collision attack detected in the index") }
+    if bgit.differs(h, data[n..n + 20]) { fail bgit.fault("index checksum mismatch") }
 }
 
 priv fn checksum(mut w: Work, c: Ctx) fails { bgit.Fault } {
@@ -202,15 +231,22 @@ priv fn list_dir(mut w: Work, c: Ctx, di: u32, compare: bool) needs { std.os.Lib
     defer std.os.DirFd.close_quiet(move fd)
     w.names.clear()
     w.list.clear()
+    w.seen.clear()
+    if compare && d.kids > 0 { w.seen.reserve(d.kids.to_u64()) }
     let left = d.kids
     let cur = std.os.DirCursor.new()
     while (cur.read_chunk(fd, mut w.buf, DIRENTS) catch { std.os.Errno { code } => fail bgit.fault("cannot list a directory: errno $code") }) {
         chunk(mut w, c, fd.borrow_dir(), d, compare, cur.chunk_bytes(), mut left)?
     }
     if compare && left > 0 {
+        w.seen.sort_unstable()
+        let s: u64 = 0
+        let sn = w.seen.len()
         for k in d.kid..d.kid + d.kids {
             let i = c.ix.kids[k.to_u64()]
-            if !w.seen[i.to_u64()] && c.ix.ents[i.to_u64()].flags & (STAGES | VALID | SKIP) == 0 { w.out.changes.push(Change { ent: i, code: 'D' }) }
+            while s < sn && w.seen[s] < i { s += 1 }
+            if s < sn && w.seen[s] == i { s += 1; continue }
+            if c.ix.ents[i.to_u64()].flags & (STAGES | VALID | SKIP) == 0 { w.out.changes.push(Change { ent: i, code: 'D' }) }
         }
     }
     if w.list.len() > 0 && c.cfg.untracked != NO { untracked(mut w, c, di, fd.borrow_dir())? }
@@ -236,7 +272,7 @@ priv fn chunk(mut w: Work, c: Ctx, fd: std.os.BorrowedDirFd, d: Dir, compare: bo
         let len = name_len(b, na)
         let (f, g) = c.ix.find(c.data, d, b, na, len)
         if f != NONE {
-            w.seen[f.to_u64()] = true
+            if compare { w.seen.push(f) }
             left -= 1
             let e = c.ix.ents[f.to_u64()]
             if compare && e.flags & (STAGES | VALID) == 0 && (e.flags & SKIP == 0 || c.cfg.sparse) {
@@ -698,10 +734,42 @@ priv fn descend(mut w: Work, c: Ctx, di: u32, parent: std.os.BorrowedDirFd, pn: 
 
 // ---- HEAD against the index ----
 
-priv fn head_diff(mut w: Work, c: Ctx) needs { std.os.Libc } fails { bgit.Fault } {
-    if replaced(c.common) { fail bgit.fault("unsupported: replacement objects (refs/replace)") }
+/// Resolves HEAD and its root tree id (checking `refs/replace` along the way), without needing the index yet.
+pub fn pre_head(gitdir: [u8], common: [u8], base: Option<Option<[u8; 20]>>) -> PreHead needs { std.os.Libc } fails { bgit.Fault } {
+    let packed = check_replaced(common)?
+    let from = match base { .Some(b) => b, .None => head_with(gitdir, common, .Some(packed))? }
     let tree: Option<[u8; 20]> = .None
-    let from = match c.cfg.base { .Some(b) => b, .None => head(c.gitdir, c.common)? }
+    if from is .Some(id) {
+        let odb = Objects.new(common)
+        defer Objects.close(move odb)
+        let o: Vec<u8> = []
+        if odb.read(id, mut o)? != bgit.COMMIT { fail bgit.fault("HEAD is not a commit") }
+        if !std.bytes.starts_with(o, "tree ") { fail bgit.fault("corrupt commit") }
+        tree = unhex(o[5..o.len()])
+        if tree.is_none() { fail bgit.fault("corrupt commit") }
+    }
+    PreHead { head: from, tree }
+}
+
+/// Compares `tree` with the index using the cache tree; skips opening the object store if the root matches.
+pub fn finish_head(data: [u8], ix: view Index, common: [u8], tree: Option<[u8; 20]>, mut out: Out) needs { std.os.Libc } fails { bgit.Fault } {
+    if tree is .Some(t) {
+        if ix.tree.len() > 0 && ix.tree[0].valid {
+            let at = ix.tree[0].id.to_u64()
+            if std.bytes.eq(data[at..at + 20], t) { return }
+        }
+    }
+    let odb = Objects.new(common)
+    defer Objects.close(move odb)
+    let path: Vec<u8> = []
+    level(data, ix, mut odb, tree, 0, mut path, if ix.tree.len() == 0 { NONE } else { 0 }, mut out)?
+}
+
+priv fn head_diff(mut w: Work, c: Ctx) needs { std.os.Libc } fails { bgit.Fault } {
+    let packed = check_replaced(c.common)?
+    let tree: Option<[u8; 20]> = .None
+    let from = match c.cfg.base { .Some(b) => b, .None => head_with(c.gitdir, c.common, .Some(packed))? }
+    w.out.head = from
     if from is .Some(id) {
         let o: Vec<u8> = []
         if w.odb.read(id, mut o)? != bgit.COMMIT { fail bgit.fault("HEAD is not a commit") }
@@ -714,11 +782,11 @@ priv fn head_diff(mut w: Work, c: Ctx) needs { std.os.Libc } fails { bgit.Fault 
         }
     }
     let path: Vec<u8> = []
-    level(mut w, c, tree, 0, mut path, if c.ix.tree.len() == 0 { NONE } else { 0 })?
+    level(c.data, c.ix, mut w.odb, tree, 0, mut path, if c.ix.tree.len() == 0 { NONE } else { 0 }, mut w.out)?
 }
 
-priv fn added(mut w: Work, c: Ctx, a: u32, b: u32) {
-    for i in a..b { if c.ix.ents[i.to_u64()].flags & (STAGES | ITA) == 0 { w.out.staged.push(Change { ent: i, code: 'A' }) } }
+priv fn added(ix: view Index, mut out: Out, a: u32, b: u32) {
+    for i in a..b { if ix.ents[i.to_u64()].flags & (STAGES | ITA) == 0 { out.staged.push(Change { ent: i, code: 'A' }) } }
 }
 
 /// Orders two names as git does, where a directory's ends with a slash.
@@ -732,10 +800,9 @@ priv fn order(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> Ordering {
 }
 
 /// Compares one tree with index directory `di`; either may be missing.
-priv fn level(mut w: Work, c: Ctx, tree: Option<[u8; 20]>, di: u32, mut path: Vec<u8>, node: u32) needs { std.os.Libc } fails { bgit.Fault } {
-    let ix = c.ix
+priv fn level(data: [u8], ix: view Index, mut odb: Objects, tree: Option<[u8; 20]>, di: u32, mut path: Vec<u8>, node: u32, mut out: Out) needs { std.os.Libc } fails { bgit.Fault } {
     let t: Vec<u8> = []
-    if tree is .Some(id) { if w.odb.read(id, mut t)? != bgit.TREE { fail bgit.fault("corrupt tree") } }
+    if tree is .Some(id) { if odb.read(id, mut t)? != bgit.TREE { fail bgit.fault("corrupt tree") } }
     let keep = path.len()
     if keep > 1048576 { fail bgit.fault("corrupt tree") }
     let i: u32 = if di == NONE { 0 } else { ix.dirs[di.to_u64()].from }
@@ -768,10 +835,10 @@ priv fn level(mut w: Work, c: Ctx, tree: Option<[u8; 20]>, di: u32, mut path: Ve
                 end = e.path.to_u64() + ix.dirs[x.to_u64()].len.to_u64()
             }
         }
-        let o: Ordering = if i >= to { .Less } else if at >= t.len() { .Greater } else { order(t[a..z], m == 0o40000, ix.paths(c.data)[b..end], x != NONE) }
+        let o: Ordering = if i >= to { .Less } else if at >= t.len() { .Greater } else { order(t[a..z], m == 0o40000, ix.paths(data)[b..end], x != NONE) }
         if o is .Greater {
             let next = if x == NONE { i + 1 } else { ix.dirs[x.to_u64()].to }
-            added(mut w, c, i, next)
+            added(ix, mut out, i, next)
             i = next
             continue
         }
@@ -780,39 +847,39 @@ priv fn level(mut w: Work, c: Ctx, tree: Option<[u8; 20]>, di: u32, mut path: Ve
         at = z + 21
         if o is .Less {
             path.push_bytes(t[a..z])
-            if m == 0o40000 { path.push('/'); level(mut w, c, .Some(id), NONE, mut path, NONE)? } else { w.out.deleted.push(path.clone()) }
+            if m == 0o40000 { path.push('/'); level(data, ix, mut odb, .Some(id), NONE, mut path, NONE, mut out)? } else { out.deleted.push(path.clone()) }
             path.truncate(keep)
             continue
         }
         if x != NONE {
             i = ix.dirs[x.to_u64()].to
-            let sub = child(c, node, t[a..z])
+            let sub = child(data, ix, node, t[a..z])
             if sub != NONE && ix.tree[sub.to_u64()].valid {
                 let q = ix.tree[sub.to_u64()].id.to_u64()
-                if std.bytes.eq(c.data[q..q + 20], id) { continue }
+                if std.bytes.eq(data[q..q + 20], id) { continue }
             }
             path.push_bytes(t[a..z])
             path.push('/')
-            level(mut w, c, .Some(id), x, mut path, sub)?
+            level(data, ix, mut odb, .Some(id), x, mut path, sub, mut out)?
             path.truncate(keep)
             continue
         }
         let e = ix.ents[i.to_u64()]
-        let mode = mode_of(c.data, e)
+        let mode = mode_of(data, e)
         let was: u32 = if m & bgit.FMT != bgit.REG { m } else if m & 0o100 != 0 { 0o100755 } else { 0o100644 }
-        let code: u8 = if e.flags & STAGES != 0 { 0 } else if e.flags & ITA != 0 { 'D' } else if was & bgit.FMT != mode & bgit.FMT { 'T' } else if was != mode || !std.bytes.eq(id_of(c.data, e), id) { 'M' } else { 0 }
-        if code != 0 { w.out.staged.push(Change { ent: i, code }) }
+        let code: u8 = if e.flags & STAGES != 0 { 0 } else if e.flags & ITA != 0 { 'D' } else if was & bgit.FMT != mode & bgit.FMT { 'T' } else if was != mode || !std.bytes.eq(id_of(data, e), id) { 'M' } else { 0 }
+        if code != 0 { out.staged.push(Change { ent: i, code }) }
         i += 1
     }
 }
 
 /// The cache-tree child of `node` called `name`.
-priv fn child(c: Ctx, node: u32, name: [u8]) -> u32 {
+priv fn child(data: [u8], ix: view Index, node: u32, name: [u8]) -> u32 {
     if node == NONE { return NONE }
     let k = node + 1
-    for _ in 0..c.ix.tree[node.to_u64()].subs {
-        let s = c.ix.tree[k.to_u64()]
-        if std.bytes.eq(c.data[s.name.to_u64()..s.name.to_u64() + s.len.to_u64()], name) { return k }
+    for _ in 0..ix.tree[node.to_u64()].subs {
+        let s = ix.tree[k.to_u64()]
+        if std.bytes.eq(data[s.name.to_u64()..s.name.to_u64() + s.len.to_u64()], name) { return k }
         k = s.end
     }
     NONE

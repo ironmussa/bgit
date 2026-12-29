@@ -3,22 +3,25 @@ namespace bgit.status
 
 /// What `status` found, for the caller and for a superproject.
 /// `numbers` is `core.quotePath`: whether quoted names have bytes above 127 as numbers.
-pub struct Report { text: std.bytes.Bytes, tracked: bool, untracked: bool, notes: Vec<str>, numbers: bool, pub subs: Vec<SubState> }
+pub struct Report { text: std.bytes.Bytes, tracked: bool, untracked: bool, notes: Vec<str>, numbers: bool, pub subs: Vec<SubState>, pub head: Option<[u8; 20]> = .None }
 /// How a checked-out submodule differs from what the index says of it: another commit, changes in tracked files, untracked files.
 pub struct SubState { pub path: Vec<u8>, pub commits: bool, pub modified: bool, pub untracked: bool }
 /// Other sides to compare than the usual ones: `untracked` replaces the configured mode, `base` HEAD (inner `None` for no commit at all),
 /// `index` the index file of the repository, `ignore` what is configured about submodules, `git_dir` the repository where it is not the one of `.git` in the worktree.
-pub struct Ask { pub untracked: Option<u8> = .None, pub base: Option<Option<[u8; 20]>> = .None, pub index: Option<Vec<u8>> = .None, pub ignore: Option<Vec<u8>> = .None, pub git_dir: Option<Vec<u8>> = .None }
+pub struct Ask { pub untracked: Option<u8> = .None, pub base: Option<Option<[u8; 20]>> = .None, pub index: Option<Vec<u8>> = .None, pub ignore: Option<Vec<u8>> = .None, pub git_dir: Option<Vec<u8>> = .None, pub common: Option<Vec<u8>> = .None, pub cfg: Option<Cfg> = .None }
 
 /// Everything the threads share. A linear value, such as a file map or a descriptor, cannot be in it, so the index is
 /// read instead of mapped and each thread opens the worktree itself.
-struct Plan { data: Vec<u8>, ix: Index, cfg: Cfg, path: Vec<u8>, gitdir: Vec<u8>, common: Vec<u8>, jobs: Vec<Job>, turn: std.sync.Atomic<u64>, low: std.Set<Vec<u8>>, low_dirs: std.Set<Vec<u8>> }
+struct Plan { ix: Index, cfg: Cfg, path: Vec<u8>, gitdir: Vec<u8>, common: Vec<u8>, jobs: Vec<Job>, turn: std.sync.Atomic<u64>, low: std.Set<Vec<u8>>, low_dirs: std.Set<Vec<u8>> }
 
-priv fn one(p: Plan) -> Result<Out, bgit.Fault> needs { std.os.Libc } {
+priv linear struct PreArg { raw: std.sync.Shared<Vec<u8>>, gitdir: Vec<u8>, common: Vec<u8>, base: Option<Option<[u8; 20]>>, sum: bool }
+priv linear struct WorkerArg { raw: std.sync.Shared<Vec<u8>>, plan: std.sync.Shared<Plan> }
+
+priv fn one(data: [u8], p: Plan) -> Result<Out, bgit.Fault> needs { std.os.Libc } {
     let r: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(p.path)?) } catch { std.os.Errno { code } => .Err(code) }
     let root = match move r { .Ok(fd) => fd, .Err(code) => return .Err(bgit.fault("cannot open the worktree: errno $code")) }
     defer std.os.DirFd.close_quiet(move root)
-    let c = Ctx { data: p.data, ix: p.ix, cfg: p.cfg, root: root.borrow_dir(), path: p.path, gitdir: p.gitdir, common: p.common, jobs: p.jobs, low: p.low, low_dirs: p.low_dirs }
+    let c = Ctx { data, ix: p.ix, cfg: p.cfg, root: root.borrow_dir(), path: p.path, gitdir: p.gitdir, common: p.common, jobs: p.jobs, low: p.low, low_dirs: p.low_dirs }
     let w = Work.new(c)
     let done = try w.run(c, p.turn)
     let out = Work.close(move w)
@@ -27,41 +30,52 @@ priv fn one(p: Plan) -> Result<Out, bgit.Fault> needs { std.os.Libc } {
 
 /// Runs the plan on `threads` threads, the calling one included. These are plain threads: on a short job the workers of
 /// `std.tasks.PoolTasks` mostly shared a CPU with the caller for the first milliseconds.
-priv fn run_plan(p: std.sync.Shared<Plan>, threads: u64) -> Vec<Result<Out, bgit.Fault>> needs { std.os.Libc, std.sys.Threads } {
+priv fn run_plan(raw: std.sync.Shared<Vec<u8>>, p: std.sync.Shared<Plan>, threads: u64) -> Vec<Result<Out, bgit.Fault>> needs { std.os.Libc, std.sys.Threads } {
     let hs = Vec.new_linear<std.sys.Thread<Result<Out, bgit.Fault>>>()
-    for _ in 1..std.num.min<u64>(threads, p.with { x => x.jobs.len() }) {
-        match std.sys.Thread.spawn(p.share(), { move q =>
-            let r = q.with { x => one(x) }
+    let workers = std.num.min<u64>(threads, p.with { x => x.jobs.len() })
+    for _ in 1..workers {
+        let arg = WorkerArg { raw: raw.share(), plan: p.share() }
+        match std.sys.Thread.spawn(move arg, { move a =>
+            let WorkerArg { raw: r, plan: q } = move a
+            let res = r.with { d => q.with { x => one(d, x) } }
             std.sync.Shared.release(move q)
-            r
+            std.sync.Shared.release(move r)
+            res
         }) {
             .Ok(h) => Vec.push_linear(mut hs, move h),
             // Fewer threads do the same work.
-            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: a, .. } = move e
+                let WorkerArg { raw: r, plan: q } = move a
+                std.sync.Shared.release(move q)
+                std.sync.Shared.release(move r)
+            },
         }
     }
     let outs: Vec<Result<Out, bgit.Fault>> = []
-    outs.push(p.with { x => one(x) })
+    outs.push(raw.with { d => p.with { x => one(d, x) } })
     Vec.drain_with(move hs) { move h => outs.push(std.sys.Thread.join(move h)) }
     outs
 }
 
 /// The work list: the largest directories first, so that no thread is left alone with one at the end.
-priv fn plan(ix: Index, sum: bool, threads: u64) -> Vec<Job> {
+priv fn plan(ix: Index, sum: bool, do_head: bool, threads: u64) -> Vec<Job> {
     let jobs: Vec<Job> = Vec.with_capacity<Job>(ix.dirs.len() + 16)
     if sum { jobs.push(.Sum) }
-    jobs.push(.Head)
+    if do_head { jobs.push(.Head) }
     let big: Vec<(u32, u32)> = []
     for i in 0..ix.dirs.len() { if ix.dirs[i].kids >= 128 { big.push((NONE - ix.dirs[i].kids, i.to_u32())) } }
     big.sort()
+    let split_at: u32 = if threads >= 4 { 512 } else { 1024 }
+    let chunk_sz: u32 = if threads >= 4 { 256 } else { 512 }
     for k in 0..big.len() {
         let i = big[k].1
         let d = ix.dirs[i.to_u64()]
-        if threads < 2 || d.kids <= 1024 { jobs.push(.Dir { d: i }); continue }
+        if threads < 2 || d.kids <= split_at { jobs.push(.Dir { d: i }); continue }
         jobs.push(.List { d: i })
         let a = d.kid
         while a < d.kid + d.kids {
-            let b = std.num.min<u32>(a + 512, d.kid + d.kids)
+            let b = std.num.min<u32>(a + chunk_sz, d.kid + d.kids)
             jobs.push(.Files { d: i, a, b })
             a = b
         }
@@ -77,8 +91,8 @@ pub fn status_of(top: [u8], threads: u64, force: Option<u8>, depth: u64) -> Repo
 pub fn status_with(top: [u8], threads: u64, ask: Ask, depth: u64) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
     let home: Option<Vec<u8>> = if ask.git_dir.is_some() { ask.git_dir.clone() } else { git_dir(top) }
     let .Some(gitdir) = home else { fail bgit.fault("not a git worktree: ${bgit.text(top)}") }
-    let common = common_dir(gitdir)
-    let cfg = load(gitdir, common)?
+    let common = match ask.common { .Some(c) => c.clone(), .None => common_dir(gitdir) }
+    let cfg = match ask.cfg { .Some(c) => c.clone(), .None => load(gitdir, common)? }
     if ask.untracked is .Some(u) { cfg.untracked = u }
     if ask.ignore is .Some(x) { cfg.sub_ignore = .Some(x.clone()) }
     cfg.base = ask.base
@@ -90,21 +104,71 @@ pub fn status_with(top: [u8], threads: u64, ask: Ask, depth: u64) -> Report need
         if !same { fail bgit.fault("unsupported: core.worktree names another directory") }
     } }
     let (data, mtime) = read_index(ask.index.clone() ?? bgit.join(gitdir, "index")) catch { std.os.Errno { code } => fail bgit.fault("cannot open the index: errno $code") }
-    let ix = if mtime is .Some(t) { Index.parse(data, t)? } else { Index.empty() }
-    let jobs = plan(ix, mtime.is_some() && !cfg.skip_hash, threads)
+    let need_sum = mtime.is_some() && !cfg.skip_hash
     cfg.convert.top = top.to_vec()
+    if threads < 2 {
+        let ix = if mtime is .Some(t) { Index.parse(data, t)? } else { Index.empty() }
+        let jobs = plan(ix, need_sum, true, 1)
+        let (low, low_dirs) = build_fold(cfg.fold, ix, data)
+        let p = Plan { ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs }
+        let outs: Vec<Result<Out, bgit.Fault>> = [one(data, p)]
+        return gather(data, p, move outs, .None, threads, depth)?
+    }
+    let raw = std.sync.Shared.new(move data)
+    let pre = Vec.new_linear<std.sys.Thread<Result<PreHead, bgit.Fault>>>()
+    let pre_arg = PreArg { raw: raw.share(), gitdir: gitdir.clone(), common: common.clone(), base: cfg.base, sum: need_sum }
+    match std.sys.Thread.spawn(move pre_arg, { move a =>
+        let PreArg { raw: r, gitdir: gd, common: cm, base: bs, sum: sm } = move a
+        let res: Result<PreHead, bgit.Fault> = try {
+            if sm { r.with { d => try checksum_raw(d) }? }
+            pre_head(gd, cm, bs)?
+        }
+        std.sync.Shared.release(move r)
+        res
+    }) {
+        .Ok(h) => Vec.push_linear(mut pre, move h),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: a, .. } = move e
+            let PreArg { raw: r, .. } = move a
+            std.sync.Shared.release(move r)
+        },
+    }
+    let pre_ok = pre.len() > 0
+    let parsed: Result<Index, bgit.Fault> = raw.with { d => try { if mtime is .Some(t) { Index.parse(d, t)? } else { Index.empty() } } }
+    let ix = match move parsed {
+        .Ok(ix) => ix,
+        .Err(e) => {
+            Vec.drain_with(move pre) { move h => { let _ = std.sys.Thread.join(move h) } }
+            std.sync.Shared.release(move raw)
+            fail e
+        },
+    }
+    let jobs = plan(ix, !pre_ok && need_sum, !pre_ok, threads)
+    let (low, low_dirs) = raw.with { d => build_fold(cfg.fold, ix, d) }
+    let p = std.sync.Shared.new(move Plan { ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs })
+    let outs = run_plan(raw, p, threads)
+    let ph: Option<Result<PreHead, bgit.Fault>> = .None
+    Vec.drain_with(move pre) { move h => { ph = .Some(std.sys.Thread.join(move h)) } }
+    let data2 = match std.sync.Shared.try_unwrap(move raw) {
+        .Ok(d) => d,
+        .Err(r) => { std.sync.Shared.release(move r); std.sync.Shared.release(move p); fail bgit.fault("a thread did not end") },
+    }
+    let plan2 = match std.sync.Shared.try_unwrap(move p) {
+        .Ok(q) => q,
+        .Err(q) => { std.sync.Shared.release(move q); fail bgit.fault("a thread did not end") },
+    }
+    let head_done: Option<PreHead> = match ph { .Some(.Ok(h)) => .Some(h), .Some(.Err(e)) => fail e, .None => .None }
+    gather(data2, plan2, move outs, head_done, threads, depth)?
+}
+
+priv fn build_fold(fold: bool, ix: Index, data: [u8]) -> (std.Set<Vec<u8>>, std.Set<Vec<u8>>) {
     let low: std.Set<Vec<u8>> = std.Set.new()
     let low_dirs: std.Set<Vec<u8>> = std.Set.new()
-    if cfg.fold {
+    if fold {
         for e in ix.ents { let _ = low.insert(lower(ix.path(data, e))) }
         for d in ix.dirs { let _ = low_dirs.insert(lower(ix.dir_path(data, d))) }
     }
-    let p = std.sync.Shared.new(move Plan { data, ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs })
-    let outs = run_plan(p, threads)
-    match std.sync.Shared.try_unwrap(move p) {
-        .Ok(p) => gather(p, move outs, threads, depth)?,
-        .Err(p) => { std.sync.Shared.release(move p); fail bgit.fault("a thread did not end") },
-    }
+    (low, low_dirs)
 }
 
 /// Reads the index; no time means there is none.
@@ -119,13 +183,13 @@ priv fn read_index(p: [u8]) -> (Vec<u8>, Option<i64>) needs { std.os.Libc } fail
 }
 
 /// Joins what the threads found.
-priv fn gather(p: Plan, move outs: Vec<Result<Out, bgit.Fault>>, threads: u64, depth: u64) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
-    let data: [u8] = p.data
+priv fn gather(data: [u8], p: Plan, move outs: Vec<Result<Out, bgit.Fault>>, head_done: Option<PreHead>, threads: u64, depth: u64) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
     let all = Out { changes: [], untracked: [], real: [], failed: [], subs: [], staged: [], deleted: [], filtered: [], notes: [], states: [] }
     for r in move outs {
         match move r {
             .Err(e) => fail e,
             .Ok(o) => {
+                if o.head.is_some() { all.head = o.head }
                 all.changes.append_copy(o.changes)
                 all.real.append_copy(o.real)
                 all.failed.append_copy(o.failed)
@@ -138,24 +202,29 @@ priv fn gather(p: Plan, move outs: Vec<Result<Out, bgit.Fault>>, threads: u64, d
             },
         }
     }
-    if all.filtered.len() > 0 { filtered(p, mut all)? }
+    if head_done is .Some(ph) {
+        all.head = ph.head
+        finish_head(data, p.ix, p.common, ph.tree, mut all)?
+    }
+    if all.filtered.len() > 0 { filtered(data, p, mut all)? }
     if all.real.len() != p.ix.dirs.len() - 1 || all.failed.len() > 0 { drop_lost(data, p.ix, p.path, mut all)? }
     if all.subs.len() > 0 { submodules(p.path, p.cfg, data, p.ix, mut all, threads, depth)? }
+    let head_id = all.head
     let r = report(data, p.ix, mut all)
     r.numbers = p.cfg.numbers
+    r.head = head_id
     r
 }
 
 /// Compares the files that go through filter programs.
-priv fn filtered(p: Plan, mut all: Out) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+priv fn filtered(data: [u8], p: Plan, mut all: Out) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let v = bgit.attr.Converter.new(p.cfg.convert.clone())
-    let r = try with_filters(p, mut v, mut all)
+    let r = try with_filters(data, p, mut v, mut all)
     all.notes.append_cloned(v.notes)
     bgit.attr.Converter.close(move v)
     if r is .Err(e) { fail e.clone() }
 }
-priv fn with_filters(p: Plan, mut v: bgit.attr.Converter, mut all: Out) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    let data: [u8] = p.data
+priv fn with_filters(data: [u8], p: Plan, mut v: bgit.attr.Converter, mut all: Out) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let user: Option<Vec<u8>> = p.cfg.attributes.clone()
     let a = bgit.attr.Attributes.new(p.common, .Some(b"/etc/gitattributes".to_vec()), user, p.cfg.fold)
     let s = Objects.new(p.common)

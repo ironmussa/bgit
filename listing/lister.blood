@@ -31,6 +31,25 @@ pub struct Lister {
     proof: Option<([u8; 20], bgit.pretty.Proof)> = .None
 }
 
+/// Whether a field needs only the ref itself (no object store access).
+priv fn ref_only_field(f: Field) -> bool {
+    if f.star { return false }
+    match f.op {
+        .Refname | .Symref => f.cut != .Short,
+        .Id => f.n < 0,
+        .Color => true,
+        _ => false,
+    }
+}
+/// Whether a format can be rendered directly from refs without opening the object store.
+pub fn Format.is_ref_only(form: Format) -> bool { !form.nested && !form.tinted && form.wrong.is_none() && form.fields.all({ x => ref_only_field(x) }) }
+/// Whether a format/keys pair only reads metadata or object kinds (no object body decoding needed unless tags/commits are read).
+priv fn needs_body(f: Field) -> bool {
+    if f.star { return true }
+    match f.op { .Refname | .Symref | .Head | .Color | .Id | .Kind | .Nothing | .Align | .If | .Then | .Else | .End => false, _ => true }
+}
+/// Whether a sort key uses only ref names (no object store access).
+pub fn Key.is_ref_only(k: Key) -> bool { !k.field.star && k.field.op == .Refname && k.field.cut != .Short }
 /// Whether the history has to be walked for these fields and keys.
 priv fn walk_for(f: Field) -> bool { f.op == .Ahead || f.op == .Describe || ((f.op == .Upstream || f.op == .Push) && (f.cut == .Track || f.cut == .Arrow)) }
 /// Opens a repository for a list with this format and order; `walk` if there are filters by history.
@@ -38,10 +57,15 @@ pub fn Lister.open(repo: bgit.Repo, cfg: bgit.config.Config, form: Format, keys:
     let deep = walk || form.fields.any({ x => walk_for(x) }) || keys.any({ k => walk_for(k.field) })
     // The commit-graph knows the dates of commits.
     if !deep && keys.any({ k => k.field.op == .Date && k.field.who != 'a' && k.field.who != 't' && !k.field.star }) { deep = bgit.exists(bgit.join(repo.common, "objects/info/commit-graph")) || bgit.exists(bgit.join(repo.common, "objects/info/commit-graphs")) }
-    let s = if deep { bgit.rev.Store.of(repo.clone(), mut f, true)? } else { bgit.rev.Store.light(repo.clone(), mut f)? }
     let refs = bgit.refs.Refs.open(repo, cfg)?
+    let slim = !deep && !form.fields.any({ x => needs_body(x) }) && !keys.any({ k => needs_body(k.field) })
+    let s = if deep { bgit.rev.Store.of(repo.clone(), mut f, true)? } else if slim {
+        if refs.has_prefix(b"refs/replace/")? { fail bgit.fault("unsupported: replacement objects") }
+        bgit.rev.Store.slim(repo.clone(), mut f, false)?
+    } else { bgit.rev.Store.light(repo.clone(), mut f)? }
     let h = refs.resolve(b"HEAD")?
-    let l = Lister { s, refs, cfg: cfg.clone(), branch: if h.symbolic { .Some(h.name.clone()) } else { .None }, head: h.id, walks: deep, now: bgit.pretty.now() }
+    let need_now = form.fields.any({ x => x.op == .Date }) || keys.any({ k => k.field.op == .Date })
+    let l = Lister { s, refs, cfg: cfg.clone(), branch: if h.symbolic { .Some(h.name.clone()) } else { .None }, head: h.id, walks: deep, now: if need_now { bgit.pretty.now() } else { 0 } }
     l.strict = cfg.bool(b"core.warnambiguousrefs")? ?? true
     for x in form.fields { l.aim(x, f)? }
     // As in git, a key by `ahead-behind` changes nothing unless the format has such a field.
@@ -49,6 +73,87 @@ pub fn Lister.open(repo: bgit.Repo, cfg: bgit.config.Config, form: Format, keys:
     for k in keys { l.aim(k.field, f)? }
     if known == 0 { l.goals = [] }
     l
+}
+
+/// Fast path for `for-each-ref` when format, keys and filter need only ref names/OIDs (zero object store access).
+pub fn show_refs_only(repo: bgit.Repo, cfg: bgit.config.Config, form: Format, keys: [Key], w: Filter, fold: bool, omit: bool, color: bool, limit: u64, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let refs = bgit.refs.Refs.open(repo, cfg)?
+    let starts: Vec<Vec<u8>> = match w.kind {
+        .Refs => [if w.patterns.len() == 0 || w.fold { b"refs/".to_vec() } else { let s = common_start(w.patterns); if bgit.starts(b"refs/", 0, s) { b"refs/".to_vec() } else { s } }],
+        .Branches => [b"refs/heads/".to_vec()], .Remotes => [b"refs/remotes/".to_vec()], .Both => [b"refs/heads/".to_vec(), b"refs/remotes/".to_vec()], .Tags => [b"refs/tags/".to_vec()],
+    }
+    let items: Vec<bgit.refs.Ref> = []
+    for s in starts {
+        let got = refs.list(s)?
+        items.reserve(got.len())
+        for x in move got {
+            let hit = w.patterns.len() == 0
+            if w.kind == .Refs {
+                if !hit { hit = w.patterns.any({ p => whole_match(p, x.name, w.fold) }) }
+                if hit && w.exclude.any({ p => whole_match(p, x.name, w.fold) }) { hit = false }
+            } else if !hit { let n = x.name[s.len()..x.name.len()]; hit = w.patterns.any({ p => bgit.wildmatch(p, n, if w.fold { bgit.FOLD } else { 0 }) }) }
+            if !hit { continue }
+            if !(x.state is .Good) {
+                if x.target.is_none() { err.push_bytes(std.bytes.of_str("warning: ignoring ${if x.state is .BadName { "ref with broken name" } else { "broken ref" }} ${bgit.text(x.name)}\n")) }
+                continue
+            }
+            items.push(move x)
+        }
+    }
+    let order: Vec<u32> = [i.to_u32() for i in 0..items.len()]
+    if keys.len() > 0 || fold {
+        let suffixes: Vec<Vec<u8>> = []
+        if keys.any({ k => k.version }) {
+            for n in ["versionsort.suffix", "versionsort.prereleasesuffix"] { if suffixes.len() == 0 { for v in cfg.all(std.bytes.of_str(n)) { suffixes.push(v.string()?) } } }
+        }
+        if keys.len() == 1 && !fold && keys[0].by_name() {
+            if keys[0].back { order.reverse() }
+        } else {
+            let last = if keys.len() > 0 { keys.len() - 1 } else { 0 }
+            order.sort_by { (a: u32, b: u32) -> Ordering => {
+                let (p, q) = (a.to_u64(), b.to_u64())
+                for j in 0..keys.len() {
+                    let i = last - j
+                    let k = keys[i]
+                    let (sa, sb) = ref_slice(items[p].name, k.field)
+                    let (ta, tb) = ref_slice(items[q].name, k.field)
+                    let da = items[p].name[sa..sb]
+                    let db = items[q].name[ta..tb]
+                    let o = if k.version { compare_versions(da, db, suffixes) } else if fold { folded(da, db) } else { std.bytes.cmp(da, db) }
+                    if o != Ordering.Equal { return turned(o, k.back) }
+                }
+                if fold { let o = folded(items[p].name, items[q].name); if o != Ordering.Equal { return o } }
+                by_number(p, q)
+            } }
+        }
+    }
+    let count = std.num.min<u64>(order.len(), limit)
+    out.reserve(count * 40)
+    let id_buf: [u8; 40] = [0; 40]
+    for idx in 0..count {
+        let x = items[order[idx].to_u64()]
+        let from = out.len()
+        for p in form.parts {
+            if p.from <= p.to { out.push_bytes(form.text[p.from..p.to]); continue }
+            let d = form.fields[p.to]
+            match d.op {
+                .Refname => { let (a, b) = ref_slice(x.name, d); out.push_bytes(x.name[a..b]) },
+                .Symref => { if x.target is .Some(q) { let (a, b) = ref_slice(q, d); out.push_bytes(q[a..b]) } },
+                .Id => {
+                    for i in 0..20 { id_buf[2 * i] = DIGITS[(x.id[i] >> 4).to_u64()]; id_buf[2 * i + 1] = DIGITS[(x.id[i] & 15).to_u64()] }
+                    out.push_bytes(id_buf[0..40])
+                },
+                .Color => { if color { out.push_bytes(d.arg) } },
+                _ => {},
+            }
+        }
+        if omit && out.len() == from { continue }
+        out.push_byte('\n')
+    }
+}
+priv fn ref_slice(name: [u8], f: Field) -> (u64, u64) {
+    if f.cut != .Left && f.cut != .Right { return (0, name.len()) }
+    parted(name, f.n, f.cut == .Right)
 }
 priv fn Lister.aim(mut l: Lister, x: Field, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
     if x.op != .Ahead || l.goals.any({ g => g.0.eq(x.arg) }) { return }

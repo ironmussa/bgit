@@ -23,7 +23,7 @@ pub enum Ignored { No, Traditional, Matching }
 pub struct Options {
     pub untracked: u8 = 0, pub ignored: Ignored = .No, pub specs: Option<bgit.attr.Specs> = .None, pub ignore_submodules: Option<Vec<u8>> = .None
     pub renames: Option<bgit.diff.RenameOptions> = .None, pub base: Option<Option<[u8; 20]>> = .None, pub index: Option<Vec<u8>> = .None
-    pub details: bool = false, pub threads: u64 = 1, pub tmp: Vec<u8> = []
+    pub details: bool = false, pub threads: u64 = 1, pub tmp: Vec<u8> = [], pub cfg: Option<bgit.status.Cfg> = .None
 }
 
 /// `commit` is what the index was compared with; there is none before the first one. `listed` is false if untracked files were not looked for.
@@ -45,11 +45,12 @@ priv fn stages_of(x: u8, y: u8) -> u8 {
 }
 priv fn read(p: [u8]) -> bgit.write.Index needs { std.os.Libc } fails { bgit.Fault } { if bgit.read_optional(p)? is .Some(d) { bgit.write.Index.parse(d)? } else { bgit.write.Index.new(2) } }
 
-/// Everything about the worktree of `w`. `s` and `g` are stores of the repository.
-pub fn collect(repo: bgit.Repo, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, o: Options) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+/// First pass of `collect`: runs `bgit.status` without opening the object store on the caller's thread.
+/// Returns the report and whether `collect_finish` must still run (renames, pathspecs/ignored walk, details, or submodule filtering).
+pub fn collect_base(repo: bgit.Repo, top: [u8], o: Options) -> (Report, bool) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
     let whole = match o.specs { .Some(p) => p.is_empty(), .None => true }
-    let r = bgit.status.status_with(w.top, o.threads, bgit.status.Ask { untracked: .Some(o.untracked), base: o.base, index: o.index.clone(), ignore: o.ignore_submodules.clone(), git_dir: .Some(repo.git_dir.clone()) }, 0)?
-    let commit: Option<[u8; 20]> = match o.base { .Some(b) => b, .None => bgit.status.head(repo.git_dir, repo.common)? }
+    let r = bgit.status.status_with(top, o.threads, bgit.status.Ask { untracked: .Some(o.untracked), base: o.base, index: o.index.clone(), ignore: o.ignore_submodules.clone(), git_dir: .Some(repo.git_dir.clone()), common: .Some(repo.common.clone()), cfg: o.cfg.clone() }, 0)?
+    let commit: Option<[u8; 20]> = match o.base { .Some(b) => b, .None => r.head }
     let out = Report { items: [], untracked: [], ignored: [], commit, listed: true, notes: r.notes.clone() }
     let d = r.text.view_of()
     let at: u64 = 0
@@ -70,13 +71,21 @@ pub fn collect(repo: bgit.Repo, mut w: bgit.write.Worktree, mut s: bgit.write.St
         out.items.push(i)
     }
     out.listed = o.untracked != bgit.status.NO
-    let file = o.index.clone() ?? bgit.join(repo.git_dir, "index")
     let moves = o.renames.is_some() && (likely(out.items, true, o.renames) || likely(out.items, false, o.renames))
     let walk = out.listed && (!whole || o.ignored != .No)
-    if !moves && !walk && !o.details && !no_modules { return out }
+    let has_items = out.items.len() > 0
+    let more = moves || walk || (o.details && has_items) || (no_modules && has_items)
+    (out, more)
+}
 
+/// Second pass of `collect`, only needed when `collect_base` returned `true`.
+pub fn collect_finish(repo: bgit.Repo, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, o: Options, mut out: Report) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let whole = match o.specs { .Some(p) => p.is_empty(), .None => true }
+    let no_modules = o.ignore_submodules == .Some(b"all".to_vec())
+    let walk = out.listed && (!whole || o.ignored != .No)
+    let file = o.index.clone() ?? bgit.join(repo.git_dir, "index")
     let ix = read(file)?
-    let tree: Option<[u8; 20]> = if commit is .Some(c) { .Some(bgit.write.Commit.parse(s.read(f, c, bgit.COMMIT)?)?.tree()?) } else { .None }
+    let tree: Option<[u8; 20]> = if out.commit is .Some(c) { .Some(bgit.write.Commit.parse(s.read(f, c, bgit.COMMIT)?)?.tree()?) } else { .None }
     if no_modules {
         for i in mut out.items { if i.x != 0 && i.stages == 0 { if side(ix, i.path).mode == bgit.write.GITLINK || old_side(tree, mut s, f, i.path)?.mode == bgit.write.GITLINK { i.x = 0 } } }
         out.items.retain { i => i.x != 0 || i.y != 0 || i.stages != 0 }
@@ -93,6 +102,12 @@ pub fn collect(repo: bgit.Repo, mut w: bgit.write.Worktree, mut s: bgit.write.St
         if likely(out.items, false, o.renames) { find_unstaged(mut out.items, mut w, ix, mut s, mut g, f, how, o.tmp)? }
     }
     if o.details { for i in mut out.items { fill(mut i, w, ix, tree, mut s, f)? } }
+}
+
+/// Everything about the worktree of `w`. `s` and `g` are stores of the repository.
+pub fn collect(repo: bgit.Repo, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, o: Options) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let (out, more) = collect_base(repo, w.top, o)?
+    if more { collect_finish(repo, mut w, mut s, mut g, f, o, mut out)? }
     out
 }
 priv fn in_specs(p: Option<bgit.attr.Specs>, path: [u8]) -> bool { let .Some(q) = p else { return true }; let x = q.clone(); x.matches(path, false, .None) }

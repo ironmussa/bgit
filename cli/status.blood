@@ -78,6 +78,20 @@ fn stashes(p: Place) -> u64 needs { std.os.Libc, std.sys.Env } fails { bgit.Faul
     if r.reflog(b"refs/stash")? is .Some(l) { let at: u64 = 0; while l.next(mut at) is .Some(_) { n += 1 } }
     n
 }
+/// Fast path for `standing` that needs no `bgit.rev.Store` when on a branch with no in-progress operation or diverged upstream.
+priv fn standing_fast(p: Place, tracking: bool, quick: bool, head_id: Option<[u8; 20]>) -> Option<bgit.report.Place> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let refs = p.refs()?
+    let h = refs.resolve(b"HEAD")?
+    if !h.symbolic { return .None }
+    let branch: Vec<u8> = if bgit.starts(h.name, 0, b"refs/heads/") { h.name[11..h.name.len()].to_vec() } else { h.name.clone() }
+    let .Some(state) = bgit.report.State.read_plain(p.repo, p.cfg)? else { return .None }
+    let t: Option<bgit.report.Tracking> = if tracking && branch.len() > 0 {
+        let .Some(tr) = bgit.report.Tracking.read_fast(p.repo, p.cfg, mut refs, branch, head_id, quick)? else { return .None }
+        tr
+    } else { .None }
+    .Some(bgit.report.Place { branch: .Some(branch), tracking: t, state })
+}
+
 /// HEAD's branch, its upstream and what is going on.
 fn standing(p: Place, mut g: bgit.rev.Store, f: bgit.Files, tracking: bool, quick: bool) -> bgit.report.Place needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let refs = p.refs()?
@@ -115,7 +129,8 @@ priv fn quick_status(mut c: Cx, o: Opts) -> bool needs { std.os.Libc, std.sys.En
     let .Some(top) = repo.workdir else { fail bgit.fault("this operation must be run in a work tree") }
     let mode: Option<u8> = .None
     if o.get("-u") is .Some(w) { mode = .Some(mode_named(w)?) }
-    let x = try bgit.status.status_of(t(top), threads(), mode, 0)
+    let ask = bgit.status.Ask { untracked: mode, git_dir: .Some(repo.git_dir.clone()), common: .Some(repo.common.clone()) }
+    let x = try bgit.status.status_with(t(top), threads(), ask, 0)
     if x is .Err(e) { if e.msg.contains("core.worktree") { return false } }
     let r = x?
     let d = r.text.view_of()
@@ -146,22 +161,42 @@ priv fn quick_status(mut c: Cx, o: Opts) -> bool needs { std.os.Libc, std.sys.En
 
 /// `status`, and `commit --dry-run` with `index` for the index that would be committed. Tells whether there is something to commit.
 fn show_status(mut c: Cx, p: Place, o: Opts, form: Form, settings: bool) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let top = p.top()?
+    let q = Request.of(p, o, form)?
+    q.options.specs = .Some(p.specs(o.words, false)?)
+    let k = status_style(p, o, form == .Long || form == .Short)?
+    if form == .Porcelain || (form == .Second && k.nul) { k.folder = [] }
+    let (r, more) = bgit.report.collect_base(p.repo, top, q.options)?
+    if !more && q.verbose == 0 {
+        let k2 = style_flags(p, o, k, q.options, settings)?
+        if standing_fast(p, form == .Long || k2.branch, k2.quick, r.commit)? is .Some(at) {
+            for n in r.notes { c.err.push_str(n); c.err.push_byte('\n') }
+            match form {
+                .Short => { r.submodule_letters(); r.short(k2, at, mut c.out) },
+                .Porcelain => { k2.colors = bgit.report.Colors {}; r.short(k2, at, mut c.out) },
+                .Second => r.porcelain(k2, at, mut c.out),
+                .Long => {
+                    if !k2.quiet && (p.cfg.bool(b"status.displaycommentprefix")? ?? false) { k2.comment = .Some(comment_char(p)? ?? '#') }
+                    r.long_plain(k2, at, true, mut c.out)
+                    r.closing(k2, false, mut c.out)
+                },
+            }
+            return
+        }
+    }
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
     let s = p.store(mut f)?
-    let q = Request.of(p, o, form)?
-    q.options.specs = .Some(p.specs(o.words, false)?)
-    let w = bgit.write.Worktree.new(p.top()?, p.repo, p.settings()?)
+    let w = bgit.write.Worktree.new(top, p.repo, p.settings()?)
     w.stay = p.prefix.clone()
-    let k = status_style(p, o, form == .Long || form == .Short)?
-    if form == .Porcelain || (form == .Second && k.nul) { k.folder = [] }
-    let _ = write_status(mut c, p, mut w, mut s, mut g, f, q, k, o, form, settings)?
+    if more { bgit.report.collect_finish(p.repo, mut w, mut s, mut g, f, q.options, mut r)? }
+    let _ = render_status(mut c, p, mut w, mut s, mut g, f, q, mut r, k, o, form, settings)?
 }
 /// What to gather, by options and settings.
 struct Request { options: bgit.report.Options, verbose: u64 = 0 }
 fn Request.of(p: Place, o: Opts, form: Form) -> Request needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let q = bgit.report.Options { untracked: untracked_mode(p, o)?, renames: status_renames(p, o)?, threads: threads(), tmp: temporary(), details: form == .Second || o.has("-v") }
+    let q = bgit.report.Options { untracked: untracked_mode(p, o)?, renames: status_renames(p, o)?, threads: threads(), tmp: temporary(), details: form == .Second || o.has("-v"), cfg: .Some(bgit.status.from_config(p.cfg)?) }
     if o.get("--ignored") is .Some(v) {
         q.ignored = if v.len() == 0 || v.eq(b"traditional") { .Traditional } else if v.eq(b"matching") { .Matching } else if v.eq(b"no") { .No } else { fail bgit.fault("Invalid ignored mode '${t(v)}'") }
         if q.ignored == .Matching && q.untracked == bgit.status.NO { fail bgit.fault("Unsupported combination of ignored and untracked-files arguments") }
@@ -173,12 +208,8 @@ fn Request.of(p: Place, o: Opts, form: Form) -> Request needs { std.os.Libc, std
     }
     Request { options: q, verbose: o.all("-v").len() }
 }
-/// Gathers and prints. Gives whether something is there to commit.
-fn write_status(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, q: Request, given: bgit.report.Style, o: Opts, form: Form, settings: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+priv fn style_flags(p: Place, o: Opts, given: bgit.report.Style, opts: bgit.report.Options, settings: bool) -> bgit.report.Style needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let k = given.clone()
-    let r = bgit.report.collect(p.repo, mut w, mut s, mut g, f, q.options)?
-    c.tell(mut w.notes)
-    for n in r.notes { c.err.push_str(n); c.err.push_byte('\n') }
     k.branch = if settings { p.cfg.bool(b"status.branch")? ?? false } else { false }
     for x in o.got { if x.0 == "-b" { k.branch = true } else if x.0 == "--no-branch" { k.branch = false } }
     k.quick = settings && !(p.cfg.bool(b"status.aheadbehind")? ?? true)
@@ -186,7 +217,18 @@ fn write_status(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.wri
     let stash = p.cfg.bool(b"status.showstash")? ?? false
     for x in o.got { if x.0 == "--show-stash" { stash = true } else if x.0 == "--no-show-stash" { stash = false } }
     if stash { k.stash = .Some(stashes(p)?) }
-    k.ignored = q.options.ignored != .No
+    k.ignored = opts.ignored != .No
+    k
+}
+/// Gathers and prints. Gives whether something is there to commit.
+fn write_status(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, q: Request, given: bgit.report.Style, o: Opts, form: Form, settings: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let r = bgit.report.collect(p.repo, mut w, mut s, mut g, f, q.options)?
+    render_status(mut c, p, mut w, mut s, mut g, f, q, mut r, given, o, form, settings)?
+}
+priv fn render_status(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, q: Request, mut r: bgit.report.Report, given: bgit.report.Style, o: Opts, form: Form, settings: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let k = style_flags(p, o, given, q.options, settings)?
+    c.tell(mut w.notes)
+    for n in r.notes { c.err.push_str(n); c.err.push_byte('\n') }
     let at = standing(p, mut g, f, form == .Long || k.branch, k.quick)?
     match form {
         .Short => { r.submodule_letters(); r.short(k, at, mut c.out) },
