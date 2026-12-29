@@ -21,7 +21,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   settings `diff.*` that would change the output and are not known are refused.
 - `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
 - `add`: no `--ignore-errors`. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
-- `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no `-R`, no parents behind a commit on standard input.
+- `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input.
 - `rev-parse`: no `--parseopt`, `--disambiguate`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
 - `grep`: no `-P`, `-p`, `-W`, `-O`, `--no-index`, `--recurse-submodules`, colours. One thread. `checkout-index`: no `--stage=all`, no absolute `--prefix`. `patch-id`: no binary files.
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.

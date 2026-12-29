@@ -5,7 +5,7 @@
 - `History.start(s, f, tips, lefts, Options)`, then `next` until `None`. Without exclusions and `--topo-order` it reads no more of history than it gives out.
   `Options` has order, dates, numbers, parents, people and words (`Match`), and paths with git's simplification: a commit that leaves the paths as a parent has them is passed over, and of a merge only such a parent is followed. `full` and `sparse` change that; `join` gives shown commits shown parents (`--parents`, `--graph`).
 - `Graph`: the picture beside the commits, one line at a time.
-- `Changes`: which differences belong to a commit (`-M`, `--diff-filter`, `-S`, `--follow`, `--full-diff`) and in which forms. `Joint` is a merge against all parents (`-c`, `--cc`).
+- `Changes`: which differences belong to a commit (`-M`, `--follow`, `--full-diff`) and in which forms. `Picks` (picks.blood) chooses among them for all commands that compare: `-R`, `-S`, `-G`, `--find-object`, `-O`, `--skip-to`, `--rotate-to`, `--relative`, `--diff-filter`. `Joint` is a merge against all parents (`-c`, `--cc`).
 - `Printer.tool` (from `bgit.sign`) answers the placeholders about signatures, and with `signed` shows them above each commit. Without it no signature is looked at.
 - `Printer.commit` puts head, message, notes, differences and graph together.
 - `Shortlog` gathers titles by name.
@@ -22,10 +22,13 @@ Kept from git, though odd:
 - `-c` without rename detection shows a change of type as `M`.
 - `--text` changes nothing in a merge against all parents: what is binary there stays so. The attributes of the path in the result count for all sides.
 
-Refused: `-G`, `-L`, `--boundary`, `--cherry*`, `--left-only`, `--ancestry-path`, `--simplify-merges`, `--simplify-by-decoration`, `--children`, `--source`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs, output in other sets than UTF-8.
+Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L`, `--boundary`, `--cherry*`, `--left-only`, `--ancestry-path`, `--simplify-merges`, `--simplify-by-decoration`, `--children`, `--source`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs, output in other sets than UTF-8.
 There is no pager.
 
 Tests: `bin/suite history [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.
+
+From looking at git 2.43 for `Picks`: `--quiet` with `-S` or `-G` only asks about the first changed file, unless there is a `--diff-filter`; `--summary` has whole names even with `--relative`;
+`--relative=X` compares letters, so that `d` also takes `dd/z`; several copies of a file that is gone are `C` but for the last one shown; `log` does not mind if a commit lacks the path of `--skip-to`, `diff` and `diff-tree` do.
 
 In a merge against all parents git ends a line at a NUL (in files that `diff` marks as text), and with `-U0` counts one line too few on every side in a hunk that takes
 lines away at the end, so that 0 becomes 2^64 - 1. Here the line is whole and the counts are right.
