@@ -34,7 +34,7 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 
 ## Refused with "unsupported:"
 core.ignoreCase (but for `mv`, `add`, `rm`); sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
-`--pathspec-from-file`, `--no-overwrite-ignore`; pathspec magic; reset `-N`, `-p`; branch.autoSetupMerge inherit/simple, `--track=inherit`; `branch --sort/--format/--column`;
+`--pathspec-from-file`, `--no-overwrite-ignore`; pathspecs with attributes; reset `-N`, `-p`; branch.autoSetupMerge inherit/simple, `--track=inherit`; `branch --sort/--format/--column`;
 `worktree add --orphan/--track/--guess-remote`, `worktree prune --expire` with a date; diff `-R`, `--relative`, `--diff-filter`, `--ignore-submodules`, `-0..-3`,
 `--find-copies-harder` with files.
 

@@ -5,13 +5,17 @@ namespace bgit.history
 pub enum Merges { No, First, Each, Combined, Dense }
 
 /// The forms that `diff` knows; they stand in the order of the fields.
-pub struct Forms { pub raw: bool = false, pub status: bool = false, pub names: bool = false, pub numbers: bool = false, pub stat: bool = false, pub short: bool = false, pub summary: bool = false, pub patch: bool = false }
-pub fn Forms.any(f: Forms) -> bool { f.raw || f.status || f.names || f.numbers || f.stat || f.short || f.summary || f.patch }
+pub struct Forms { pub raw: bool = false, pub status: bool = false, pub names: bool = false, pub numbers: bool = false, pub stat: bool = false, pub short: bool = false, pub summary: bool = false, pub patch: bool = false, pub check: bool = false }
+pub fn Forms.any(f: Forms) -> bool { f.raw || f.status || f.names || f.numbers || f.stat || f.short || f.summary || f.patch || f.check }
+/// Whether a form is there that needs the numbers of lines, or stands with them.
+pub fn Forms.counts(f: Forms) -> bool { f.stat || f.numbers || f.short || f.summary }
 /// The names alone put an end to all others.
-pub fn Forms.settle(mut f: Forms) { if f.status || f.names { f = Forms { status: f.status, names: f.names } } }
+pub fn Forms.settle(mut f: Forms) { if f.status || f.names || f.check { f = Forms { status: f.status, names: f.names, check: f.check } } }
 
 pub struct Changes {
     pub forms: Forms, pub merges: Merges = .No
+    /// Whether `--check` has found something so far.
+    pub faults: bool = false
     /// Show differences of merges only.
     pub merges_only: bool = false
     pub recursive: bool = true, pub show_trees: bool = false, pub renames: Option<bgit.diff.RenameOptions> = .None
@@ -137,10 +141,21 @@ priv fn Changes.chosen(c: Changes, mut s: bgit.rev.Store, f: bgit.Files, move v:
     k
 }
 
+/// Refuses names that `core.quotePath=false` would show as they are.
+priv fn Changes.names_fit(c: Changes, pairs: [bgit.diff.Pair]) fails { bgit.Fault } {
+    if c.numbers { return }
+    for x in pairs { if x.old.path.any({ b => b >= 128 }) || x.new.path.any({ b => b >= 128 }) { fail bgit.fault("unsupported: core.quotePath=false with the path ${bgit.text(end_of(x))}") } }
+}
+/// `--check` of all pairs.
+priv fn Changes.check(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, pairs: [bgit.diff.Pair], mut out: std.bytes.Bytes) needs { std.os.Libc } fails { bgit.Fault } {
+    for x in pairs { if c.patcher.check(mut s, f, x, mut out)? { c.faults = true } }
+}
+
 /// Writes the pairs in all forms asked for. `width` is how many columns are left for `--stat`.
 pub fn Changes.write(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, taken: u64, mut out: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
     if pairs.len() == 0 { return }
-    if !c.numbers { for x in pairs { if x.old.path.any({ b => b >= 128 }) || x.new.path.any({ b => b >= 128 }) { fail bgit.fault("unsupported: core.quotePath=false with the path ${bgit.text(end_of(x))}") } } }
+    c.names_fit(pairs)?
+    if c.forms.check { return c.check(mut s, f, pairs, mut out)? }
     let apart = false
     if c.forms.raw || c.forms.status {
         let r = c.raw.clone()
@@ -161,6 +176,39 @@ pub fn Changes.write(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, pairs
         if apart { out.push_byte(if c.raw.nul { 0 } else { '\n' }) }
         for x in pairs { if c.patcher.o.textconv && c.tmp.len() > 0 { c.patcher.forget(); c.patcher.convert_for(mut s, f, x, c.top, c.tmp)? }; c.patcher.pair(mut s, f, x, mut out)? }
     }
+}
+
+/// Without a look for renames git walks all trees at once, and then knows no changes of type.
+priv fn without_types(mut v: Vec<Joint>) { for x in mut v { for o in mut x.old { if o.0 == 'T' { o.0 = 'M' } } } }
+/// The differences of `tree` from all of `parents` at once. `stop` stands before the patches. Whether there were any.
+pub fn Changes.joints(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, tree: [u8; 20], parents: [[u8; 20]], taken: u64, stop: u8, mut d: std.bytes.Bytes) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let lists: Vec<Vec<bgit.diff.Pair>> = []
+    let deep = c.recursive
+    c.recursive = true
+    for q in parents { lists.push(c.between(mut s, f, .Some(q), tree)?) }
+    c.recursive = deep
+    let counts = c.forms.counts()
+    if counts {
+        let all = std.mem.replace(mut c.forms, Forms {})
+        c.forms = Forms { stat: all.stat, numbers: all.numbers, short: all.short, summary: all.summary }
+        c.write(mut s, f, lists[0], taken, mut d)?
+        c.forms = all
+    }
+    let v = joint(lists)
+    if c.renames.is_none() && !c.choosy() { without_types(mut v) }
+    if v.len() == 0 { return false }
+    let short = c.raw.abbrev ?? 0
+    let lines = c.forms.raw || c.forms.status || c.forms.names
+    if lines { for x in v { x.line(s, f, if c.forms.raw { 'r' } else if c.forms.status { 's' } else { 'n' }, .Some(short), c.raw.nul, mut d)? } }
+    if !c.forms.patch { return true }
+    if lines || counts { d.push_byte(stop) }
+    let q = bgit.diff.Patcher.new(bgit.diff.PatchOptions { algorithm: c.patcher.o.algorithm, ignore: c.patcher.o.ignore, context: 0 })
+    for x in v {
+        c.patcher.forget()
+        for y in x.pairs() { c.patcher.convert_for(mut s, f, y, c.top, c.tmp)? }
+        x.patch(mut s, f, mut q, mut c.patcher, c.merges == .Dense, c.patcher.o.context, c.patcher.o.abbrev, c.paint, mut d)?
+    }
+    true
 }
 
 /// The lines of `--summary`: files that came, went, moved or changed their mode.

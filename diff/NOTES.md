@@ -36,6 +36,7 @@ Patience and histogram always follow git (gix's histogram is another algorithm),
 `--cc` is in `bgit.history`.
 
 ## Differences
+- `--check` (check.blood): in `log --graph` the line about blank lines at the end of a file stands without the graph, as in git.
 - `diff --no-index` (cli/compare.blood) shows the id of the standard input; git shows zeros.
 - Expressions work on bytes. In a UTF-8 locale git's `.` and `[^...]` stop at bytes that are no character; that only shows in files with other encodings.
 - A text conversion always gets a temporary file with the name of the original in it, without the conversions of line ends; git may give it the file in the worktree.

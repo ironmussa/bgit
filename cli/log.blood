@@ -4,17 +4,69 @@ namespace bgit.cli
 const TIPS: str = " --all --branches? --tags? --remotes? --glob: --exclude: --not"
 const LIMITS: str = " -n|--max-count: --skip: --since|--after: --until|--before: --since-as-filter: --max-age: --min-age: --author: --committer: --grep: --all-match --invert-grep -i|--regexp-ignore-case -E|--extended-regexp -F|--fixed-strings -P|--perl-regexp -G|--basic-regexp --topo-order --date-order --reverse --first-parent --merges --no-merges --min-parents: --max-parents: --no-min-parents --no-max-parents --full-history --dense --sparse --parents --no-walk?"
 const SHOWS: str = " --format|--pretty? --oneline --abbrev-commit --no-abbrev-commit --abbrev? --no-abbrev --date: --relative-date --decorate? --no-decorate --decorate-refs: --decorate-refs-exclude: --clear-decorations --mailmap|--use-mailmap --no-mailmap|--no-use-mailmap --notes? --show-notes? --no-notes --standard-notes --no-standard-notes --graph --no-graph --left-right --expand-tabs? --no-expand-tabs --log-size -g|--walk-reflogs --show-signature --no-show-signature -q|--quiet"
-const CHANGES: str = " -p|-u|--patch -s|--no-patch --raw --name-only --name-status --numstat --shortstat --summary --stat? --stat-width: --stat-name-width: --stat-graph-width: --stat-count: --patch-with-stat --patch-with-raw -z -r -t -M|--find-renames? -C|--find-copies? --find-copies-harder --no-renames -l: --diff-filter: -S: --follow -m -c --cc --dd --diff-merges: --no-diff-merges --full-diff --root"
+const CHANGES: str = " -p|-u|--patch --check -s|--no-patch --raw --name-only --name-status --numstat --shortstat --summary --stat? --stat-width: --stat-name-width: --stat-graph-width: --stat-count: --patch-with-stat --patch-with-raw -z -r -t -M|--find-renames? -C|--find-copies? --find-copies-harder --no-renames -l: --diff-filter: -S: --follow -m -c --cc --dd --diff-merges: --no-diff-merges --full-diff --root"
 
 const HOW: str = "Use '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
 
 /// Where a walk starts: the tips, those on the left side of `A...B`, and the paths.
 struct Begin { tips: Vec<bgit.rev.Tip>, lefts: Vec<[u8; 20]>, paths: Vec<Vec<u8>>, words: Vec<Vec<u8>>, given: bool }
 
-priv fn path_like(c: Cx, w: [u8]) -> bool needs { std.os.Libc } {
-    if w.len() > 0 && w[0] == ':' { return true }
-    for x in w { if x == '*' || x == '?' || x == '[' { return true } }
+/// Whether a word that is no revision can be taken for a path: a file has the name, or it has magic or a pattern.
+fn Place.path_like(p: Place, c: Cx, w: [u8]) -> bool needs { std.os.Libc } {
+    if w.len() > 1 && w[0] == ':' && (w[1] == '(' || w[1] == '!' || w[1] == '^') { return true }
+    let i: u64 = 0
+    while i < w.len() { if w[i] == '\\' { i += 1 } else if w[i] == '*' || w[i] == '?' || w[i] == '[' { return true }; i += 1 }
+    if bgit.starts(w, 0, b":/") { return if p.repo.workdir is .Some(top) { bgit.lstat(bgit.join(top, w[2..w.len()])).is_some() } else { w.len() == 2 } }
     bgit.lstat(c.path(w)).is_some()
+}
+/// Why `w` is neither a revision nor a path. Of `REV:path` and `:path` git tells what is missing.
+fn Place.unfound(p: Place, c: Cx, mut s: bgit.rev.Store, f: bgit.Files, w: [u8]) -> bgit.Fault needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    // Something else may be wrong, as a number that the reflog does not have.
+    if (try s.expand(f, p.spec(w)?)) is .Err(e) { if !e.msg.starts_with("unknown revision") { return e.clone() } }
+    let plain = bgit.fault("ambiguous argument '${t(w)}': unknown revision or path not in the working tree.\n$HOW")
+    let i = std.bytes.find_byte(w, 0, w.len(), ':')
+    if i + 1 >= w.len() || w[0] == '^' || (i == 0 && (w[1] == '/' || w[1] == '.')) { return plain }
+    if i == 0 { return p.unstaged(w)? }
+    let rev = w[0..i]
+    let r = try s.resolve(f, rev)
+    let .Ok(id) = r else { return bgit.fault("invalid object name '${t(rev)}'.") }
+    let x = w[i + 1..w.len()]
+    let path = if bgit.starts(x, 0, b"./") || bgit.starts(x, 0, b"../") { p.lexical(x)? } else { x.to_vec() }
+    if p.on_disk(path) { return bgit.fault("path '${t(path)}' exists on disk, but not in '${t(rev)}'") }
+    if p.prefix.len() > 0 {
+        let here = bgit.join(p.prefix, path)
+        let full = rev.to_vec()
+        full.push(':')
+        full.push_bytes(here)
+        if (try s.resolve(f, full)).is_ok() && s.peel(f, id, bgit.TREE)?.is_some() { return bgit.fault("path '${t(here)}' exists, but not '${t(path)}'\nhint: Did you mean '${t(full)}' aka '${t(rev)}:./${t(path)}'?") }
+    }
+    bgit.fault("path '${t(path)}' does not exist in '${t(rev)}'")
+}
+priv fn Place.on_disk(p: Place, path: [u8]) -> bool needs { std.os.Libc } { if p.repo.workdir is .Some(top) { bgit.lstat(bgit.join(top, path)).is_some() } else { false } }
+/// The same for `:path` and `:N:path`.
+priv fn Place.unstaged(p: Place, w: [u8]) -> bgit.Fault needs { std.os.Libc } fails { bgit.Fault } {
+    let numbered = w.len() > 3 && w[2] == ':' && w[1] >= '0' && w[1] <= '3'
+    let path = if numbered { w[3..w.len()] } else { w[1..w.len()] }
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    if ix.entries.find({ e => std.bytes.eq(ix.path(e), path) }) is .Some(e) {
+        return bgit.fault("path '${t(path)}' is in the index, but not at stage ${if numbered { (w[1] - '0').to_u64() } else { 0 }}\nhint: Did you mean ':${e.stage}:${t(path)}'?")
+    }
+    if p.prefix.len() > 0 {
+        let here = bgit.join(p.prefix, path)
+        if ix.entries.find({ e => ix.path(e).eq(here) }) is .Some(e) {
+            return bgit.fault("path '${t(here)}' is in the index, but not '${t(path)}'\nhint: Did you mean ':${e.stage}:${t(here)}' aka ':${e.stage}:./${t(path)}'?")
+        }
+    }
+    bgit.fault(if p.on_disk(path) { "path '${t(path)}' exists on disk, but not in the index" } else { "path '${t(path)}' does not exist (neither on disk nor in the index)" })
+}
+/// Fails for the first of `words` that can be no path. Those from `known` on follow a path, and git has other words for them.
+fn Place.all_paths(p: Place, c: Cx, mut s: bgit.rev.Store, f: bgit.Files, words: [Vec<u8>], known: u64) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    for i in 0..words.len() {
+        let w = t(words[i])
+        if p.path_like(c, words[i]) { continue }
+        if i < known { fail p.unfound(c, mut s, f, words[i])? }
+        fail bgit.fault("$w: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.")
+    }
 }
 
 /// Sorts the words into revisions and paths.
@@ -49,7 +101,7 @@ fn tips_and_paths(c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, o: Opts
         let w = g.1.clone()
         k += 1
         if k > end || b.paths.len() > 0 {
-            if o.dash.is_none() && !path_like(c, w) { fail bgit.fault("ambiguous argument '${t(w)}': no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.") }
+            if o.dash.is_none() && !p.path_like(c, w) { fail bgit.fault("${t(w)}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.") }
             b.paths.push(w)
             continue
         }
@@ -71,7 +123,7 @@ fn tips_and_paths(c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, o: Opts
             .Err(e) => {
                 if !e.msg.starts_with("unknown revision") { fail e }
                 if o.dash.is_some() || (w.len() > 0 && w[0] == '^') { fail bgit.fault("bad revision '${t(w)}'") }
-                if !path_like(c, w) { fail bgit.fault("ambiguous argument '${t(w)}': unknown revision or path not in the working tree.\n$HOW") }
+                if !p.path_like(c, w) { fail p.unfound(c, mut s, f, w)? }
                 b.paths.push(w)
             },
         }
@@ -203,6 +255,11 @@ priv fn noted(p: Place, mut s: bgit.rev.Store, f: bgit.Files, plain: bool, more:
     v
 }
 
+/// Whether more than one is asked for.
+priv fn together(a: bool, b: bool, c: bool) -> bool { (a && b) || (c && (a || b)) }
+/// `-s` before a form that stands alone is one too many.
+priv fn loud_only(silent: bool) fails { bgit.Fault } { if silent { fail bgit.fault(NOT_TOGETHER) } }
+
 const NOT_TOGETHER: str = "options '--name-only', '--name-status', '--check', and '-s' cannot be used together"
 /// The options about differences; `None` if none are to be looked for.
 fn changes(p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, b: Begin, show: bool, mut h: bgit.history.Options) -> Option<bgit.history.Changes> needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } { changes_by(p, o, mut s, f, b, show, false, mut h)? }
@@ -212,7 +269,7 @@ fn changes_by(p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, b: Begin,
         let any_diff = false
         for g in o.got {
             match g.0 {
-                "-p" | "--raw" | "--name-only" | "--name-status" | "--numstat" | "--shortstat" | "--summary" | "--patch-with-stat" | "--patch-with-raw" | "--stat" | "--stat-width" | "--stat-name-width" | "--stat-graph-width" | "--stat-count" | "-r" | "-t" | "-S" | "--diff-filter" | "-m" | "-c" | "--cc" | "--dd" | "--diff-merges" | "--follow" | "--full-diff" => { any_diff = true; break },
+                "-p" | "--raw" | "--check" | "--name-only" | "--name-status" | "--numstat" | "--shortstat" | "--summary" | "--patch-with-stat" | "--patch-with-raw" | "--stat" | "--stat-width" | "--stat-name-width" | "--stat-graph-width" | "--stat-count" | "-r" | "-t" | "-S" | "--diff-filter" | "-m" | "-c" | "--cc" | "--dd" | "--diff-merges" | "--follow" | "--full-diff" => { any_diff = true; break },
                 _ => { if IS_PATCH.any({ k => k == g.0 }) { any_diff = true; break } },
             }
         }
@@ -251,8 +308,9 @@ fn changes_by(p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, b: Begin,
         match g.0 {
             "-p" => forms.patch = true,
             "--raw" => forms.raw = true,
-            "--name-only" => { if silent { fail bgit.fault(NOT_TOGETHER) }; forms.names = true },
-            "--name-status" => { if silent { fail bgit.fault(NOT_TOGETHER) }; forms.status = true },
+            "--name-only" => { loud_only(silent)?; forms.names = true },
+            "--name-status" => { loud_only(silent)?; forms.status = true },
+            "--check" => { loud_only(silent)?; forms.check = true },
             "--numstat" => forms.numbers = true,
             "--shortstat" => forms.short = true,
             "--summary" => forms.summary = true,
@@ -316,7 +374,7 @@ fn changes_by(p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, b: Begin,
         return .None
     }
     if silent { forms = bgit.history.Forms {} }
-    if forms.names && forms.status { fail bgit.fault(NOT_TOGETHER) }
+    if together(forms.names, forms.status, forms.check) { fail bgit.fault(NOT_TOGETHER) }
     forms.settle()
     if forms.any() && !plumbing { known_settings(p.cfg)? }
     stat.colors = text.colors.clone()
@@ -515,7 +573,7 @@ fn run(mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, b: Begin, move h: bgit.h
         if !done? { w.give_back() }
         if c.out.len() > 1048576 { flush(mut c)? }
     }
-    0
+    r.code()
 }
 
 /// log -g: the steps of the reflogs instead of history.
@@ -556,7 +614,7 @@ priv fn walk_reflog(mut c: Cx, p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit
         if !done? { walk.give_back() }
         if c.out.len() > 1048576 { flush(mut c)? }
     }
-    0
+    r.code()
 }
 
 /// show [OPTIONS] [OBJECT...]
@@ -617,5 +675,5 @@ fn show(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.
         }
         if c.out.len() > 1048576 { flush(mut c)? }
     }
-    0
+    r.code()
 }
