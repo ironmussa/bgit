@@ -28,7 +28,7 @@ The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, si
 - Deltas are chosen anew by bgit.pack, so packs have the same objects as git's and other bytes. Files that have only one right form (multi-pack-index, commit-graph, packed-refs,
   info/refs, reflogs, `.rev`, `.mtimes`) are the same.
 - No bitmaps: a bare repository gets none (git writes one with `-a`), `-b` is unsupported. Also unsupported, with a message: partial clones, `--filter`, `--max-pack-size`,
-  `--max-cruft-size`, `--window-memory`, `--write-midx`, `--stale-fix`, `reflog expire -v`, `gc.recentObjectsHook`, `--strict` for unpack-objects, the pre-auto-gc hook.
+  `--max-cruft-size`, `--window-memory`, `--write-midx`, `--stale-fix`, `gc.recentObjectsHook`, `--strict` for unpack-objects, the pre-auto-gc hook.
 - `gc --auto` works in the foreground. No other command of bgit starts it by itself.
 - Old entries of the reflog are matched to `gc.<pattern>.*` as in git: the first section that fits decides alone.
 - `multi-pack-index repack` makes no pack without objects (git does if the chosen packs have none that count); with packs of the same age the one with the smaller name counts (git: the one

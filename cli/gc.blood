@@ -183,21 +183,38 @@ fn update_server_info(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails 
     0
 }
 
-/// reflog expire [--expire=DATE] [--expire-unreachable=DATE] [--rewrite] [--updateref] [--dry-run] (--all | REF...)
-/// | reflog delete [--rewrite] [--updateref] [--dry-run] REF@{N}...
+/// The time that an option of `reflog expire` gives.
+priv fn expire_time(o: Opts, name: str, now: i64) -> Option<i64> needs { std.sys.Clock } fails { bgit.Fault } {
+    let .Some(v) = o.get(name) else { return .None }
+    .Some(bgit.gc.expiry(v, now) catch { _ => fail bgit.fault("invalid timestamp '${t(v)}' given to '$name'") })
+}
+/// The whole name of a ref with a reflog.
+priv fn with_reflog(r: bgit.refs.Refs, w: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    for x in RULES {
+        let q = std.bytes.of_str(x.0)
+        q.push_bytes(w)
+        q.push_bytes(std.bytes.of_str(x.1))
+        if bgit.refs.valid_name(q, true, false) { if r.reflog(q)?.is_some() { return .Some(q) } }
+    }
+    .None
+}
+/// reflog expire [--expire=DATE] [--expire-unreachable=DATE] [--rewrite] [--updateref] [--dry-run] [--verbose] ([--single-worktree] --all | REF...)
+/// | reflog delete [--rewrite] [--updateref] [--dry-run] [--verbose] REF@{N | DATE}...
 fn reflog_expire(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "--expire: --expire-unreachable: --rewrite --updateref --stale-fix --all --single-worktree --dry-run -v|--verbose")?
-    refuse(o, ["--stale-fix", "-v", "--single-worktree"])?
+    let o = Opts.parse(c.args, "--expire: --expire-unreachable: --rewrite --updateref --stale-fix --all --single-worktree --dry-run --verbose")?
+    refuse(o, ["--stale-fix"])?
     let p = Place.open(c)?
     p.writable()?
     let now = seconds()
-    let e = bgit.gc.ExpireOptions { rewrite: o.has("--rewrite"), update_ref: o.has("--updateref"), dry: o.has("--dry-run") }
-    if o.get("--expire") is .Some(v) { e.total = .Some(bgit.gc.expiry(v, now)?) }
-    if o.get("--expire-unreachable") is .Some(v) { e.unreachable = .Some(bgit.gc.expiry(v, now)?) }
+    let e = bgit.gc.ExpireOptions { rewrite: o.has("--rewrite"), update_ref: o.has("--updateref"), dry: o.has("--dry-run"), single: o.has("--single-worktree"), all: o.has("--all") }
+    e.total = expire_time(o, "--expire", now)?
+    e.unreachable = expire_time(o, "--expire-unreachable", now)?
     let code: u8 = 0
+    let said: Vec<u8> = []
+    if o.words[0].eq(b"delete") && o.words.len() == 1 { c.err.push_str("error: no reflog specified to delete\n"); return 255 }
     if o.words[0].eq(b"expire") && o.has("--all") {
         let notes: Vec<str> = []
-        bgit.gc.expire_all(p.repo, p.cfg, e, now, mut notes)?
+        bgit.gc.expire_all(p.repo, p.cfg, e, now, mut said, mut notes)?
         if notes.len() > 0 { code = 1 }
         c.tell(mut notes)
     }
@@ -209,21 +226,17 @@ fn reflog_expire(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Cloc
     for i in 1..o.words.len() {
         let w: [u8] = o.words[i]
         let at = std.bytes.find(w, 0, w.len(), b"@{")
-        let n: Option<u64> = .None
+        let n: Option<bgit.gc.Which> = .None
         if o.words[0].eq(b"delete") {
-            if at == w.len() || w[w.len() - 1] != '}' { c.err.push_str("error: not a reflog: ${t(w)}\n"); code = 1; continue }
-            n = .Some(natural(w[at + 2..w.len() - 1])?)
+            if at == w.len() { c.err.push_str("error: not a reflog: ${t(w)}\n"); code = 255; continue }
+            let v: [u8] = w[at + 2..std.bytes.find_byte(w, at, w.len(), '}')]
+            // What is no date stands for now.
+            n = .Some(if bgit.write.decimal(v) is .Some(k) { .Number(k) } else { .Before(bgit.pretty.approxidate(v, now) ?? now) })
         } else { at = w.len() }
-        let name: Option<Vec<u8>> = .None
-        for x in RULES {
-            let q = std.bytes.of_str(x.0)
-            if at == 0 { q.push_bytes(b"HEAD") } else { q.push_bytes(w[0..at]) }
-            q.push_bytes(std.bytes.of_str(x.1))
-            if name.is_none() && bgit.refs.valid_name(q, true, false) { if r.reflog(q)?.is_some() { name = .Some(q) } }
-        }
-        let .Some(full) = name else { c.err.push_str("error: ${if n.is_some() { "no reflog for" } else { "reflog could not be found:" }} '${t(w)}'\n"); code = 1; continue }
-        if n is .Some(x) { bgit.gc.delete_entry(p.repo, p.repo.git_dir, full, x, o.has("--rewrite"), o.has("--updateref"), o.has("--dry-run"))? } else { let _ = bgit.gc.expire(p.repo, p.cfg, p.repo.git_dir, full, e, now, mut db, f, mut k)? }
+        let .Some(full) = with_reflog(r, w[0..at])? else { c.err.push_str(if n.is_some() { "error: no reflog for '${t(w)}'\n" } else { "error: ${t(w)} points nowhere!\n" }); code = 255; continue }
+        if n is .Some(x) { bgit.gc.delete_entry(p.repo, p.repo.git_dir, full, x, o.has("--rewrite"), o.has("--updateref"), o.has("--dry-run"), mut said)? } else { let _ = bgit.gc.expire(p.repo, p.cfg, p.repo.git_dir, full, e, now, mut said, mut db, f, mut k)? }
     }
+    if o.has("--verbose") { c.out.push_bytes(said) }
     code
 }
 
