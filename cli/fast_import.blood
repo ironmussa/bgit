@@ -1,0 +1,798 @@
+/// fast-import: builds objects and refs from the stream of text that `fast-export` and other tools write.
+namespace bgit.cli
+
+const EMPTY: [u8; 20] = bgit.write.EMPTY_TREE
+
+/// Reads the stream piece by piece, so that an answer can go out before the next line comes in.
+priv struct Feed { buf: std.bytes.Bytes, at: u64, end: bool, line: Vec<u8>, held: bool }
+priv fn Feed.more(mut r: Feed) -> bool needs { std.sys.Stdio } fails { bgit.Fault } {
+    if r.end { return false }
+    if r.at > 0 { r.buf.consume(r.at); r.at = 0 }
+    let got = std.sys.Stdio.read_in(mut r.buf) catch { _ => fail bgit.fault("cannot read standard input") }
+    if got == 0 { r.end = true }
+    got > 0
+}
+priv fn Feed.raw(mut r: Feed) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Fault } {
+    let seen: u64 = 0
+    loop {
+        let z = std.bytes.find_byte(r.buf.view_of(), r.at + seen, r.buf.len(), '\n')
+        if z < r.buf.len() { let l = r.buf.view_range(r.at, z).to_vec(); r.at = z + 1; return .Some(l) }
+        seen = r.buf.len() - r.at
+        if !r.more()? { break }
+    }
+    if seen == 0 { return .None }
+    let l = r.buf.view_range(r.at, r.buf.len()).to_vec()
+    r.at = r.buf.len()
+    .Some(l)
+}
+/// The next command. At the end the line is empty.
+priv fn Feed.next(mut r: Feed) -> bool needs { std.sys.Stdio } fails { bgit.Fault } {
+    if r.held { r.held = false; return true }
+    loop {
+        let .Some(l) = r.raw()? else { r.line = []; return false }
+        if l.len() > 0 && l[0] == '#' { continue }
+        r.line = l
+        return true
+    }
+}
+/// What follows `word` in the line, if it starts so.
+priv fn Feed.after(r: Feed, word: str) -> Option<Vec<u8>> { let w = std.bytes.of_str(word); if bgit.starts(r.line, 0, w) { .Some(r.line[w.len()..r.line.len()].to_vec()) } else { .None } }
+priv fn Feed.skip_blank(mut r: Feed) needs { std.sys.Stdio } fails { bgit.Fault } {
+    if r.at == r.buf.len() && !r.more()? { return }
+    if r.buf.view_of()[r.at] == '\n' { r.at += 1 }
+}
+/// The block behind a `data` line, which is the current one.
+priv fn Feed.data(mut r: Feed) -> Vec<u8> needs { std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(n) = r.after("data ") else { fail bgit.fault("Expected 'data n' command, found: ${t(r.line)}") }
+    let v: Vec<u8> = []
+    if bgit.starts(n, 0, b"<<") {
+        let stop = n[2..n.len()].to_vec()
+        loop {
+            let .Some(l) = r.raw()? else { fail bgit.fault("EOF in data (terminator '${t(stop)}' not found)") }
+            if l.eq(stop) { break }
+            v.push_bytes(l)
+            v.push('\n')
+        }
+    } else {
+        let want = number_at(n, 0).0
+        while v.len() < want {
+            if r.at == r.buf.len() && !r.more()? { fail bgit.fault("EOF in data (${want - v.len()} bytes remaining)") }
+            let k = std.num.min<u64>(want - v.len(), r.buf.len() - r.at)
+            v.push_bytes(r.buf.view_range(r.at, r.at + k))
+            r.at += k
+        }
+    }
+    r.skip_blank()?
+    v
+}
+/// A number after blanks and a sign, and where it ends: `at` if there is none. One that is too great stays at the greatest.
+priv fn number_at(d: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    while i < d.len() && (d[i] == ' ' || (d[i] >= 9 && d[i] <= 13)) { i += 1 }
+    let less = i < d.len() && d[i] == '-'
+    if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+    let from = i
+    let n: u64 = 0
+    let full = false
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' {
+        let x = (d[i] - '0').to_u64()
+        if n > (std.u64.MAX - x) / 10 { full = true } else { n = n * 10 + x }
+        i += 1
+    }
+    if i == from { return (0, at) }
+    (if full { std.u64.MAX } else if less { 0u64.wrapping_sub(n) } else { n }, i)
+}
+
+// ---- objects and trees ----
+
+/// The objects of the repository and the new ones.
+priv struct Works { pack: bgit.pack.Builder, s: bgit.rev.Store }
+priv fn Works.kind(mut w: Works, f: bgit.Files, id: [u8; 20]) -> Option<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if w.pack.kind(id) is .Some(k) { return .Some(k) }
+    if id == EMPTY { return .Some(bgit.TREE) }
+    if w.s.odb.find(f, id, 0).is_none() { return .None }
+    .Some(w.s.kind(f, id)?)
+}
+priv fn Works.read(mut w: Works, f: bgit.Files, id: [u8; 20]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if w.pack.read(id)? is .Some(d) { return d }
+    if id == EMPTY { return [] }
+    let k = w.s.load(f, id)?
+    w.s.cache.bytes(k).to_vec()
+}
+priv fn Works.write(mut w: Works, f: bgit.Files, kind: u8, d: [u8]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let id = bgit.object_id(kind, d)?
+    if w.pack.kind(id).is_none() && w.s.odb.find(f, id, 0).is_none() { w.pack.add(id, kind, d) }
+    id
+}
+/// The commit or tree that `id` leads to.
+priv fn Works.peel(mut w: Works, f: bgit.Files, from: [u8; 20], want: u8) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let id = from
+    loop {
+        let .Some(k) = w.kind(f, id)? else { return .None }
+        if k == want { return .Some(id) }
+        if k == bgit.TAG { id = bgit.rev.parse_tag(w.read(f, id)?)?.target } else if k == bgit.COMMIT { id = bgit.parse_id(w.read(f, id)?, 5)? } else { return .None }
+    }
+}
+
+/// An entry of a tree. The entries of a folder are read when they are needed (`open`), and sorted by name; `dirty` when they are no longer those of `id`.
+priv struct Leaf { name: Vec<u8>, mode: u32, id: [u8; 20], kids: Vec<Leaf>, open: bool, dirty: bool }
+priv fn Leaf.of(name: [u8], mode: u32, id: [u8; 20]) -> Leaf { Leaf { name: name.to_vec(), mode, id, kids: [], open: false, dirty: false } }
+priv fn Leaf.add(mut l: Leaf, i: u64, move x: Leaf) { l.kids.insert(i, move x) catch { _ => {} } }
+priv fn is_dir(mode: u32) -> bool { mode & bgit.FMT == bgit.DIR }
+priv fn seek(kids: [Leaf], name: [u8]) -> (bool, u64) {
+    let (a, b) = (0u64, kids.len())
+    while a < b {
+        let m = (a + b) / 2
+        match std.bytes.cmp(kids[m].name, name) { .Less => { a = m + 1 }, .Equal => return (true, m), .Greater => { b = m } }
+    }
+    (false, a)
+}
+priv fn Works.open(mut w: Works, f: bgit.Files, mut l: Leaf) needs { std.os.Libc } fails { bgit.Fault } {
+    if l.open { return }
+    let v = [Leaf.of(e.name, e.mode, e.id) for e in bgit.write.parse_tree(w.read(f, l.id)?)?]
+    v.sort_by({ (a: Leaf, b: Leaf) -> Ordering => std.bytes.cmp(a.name, b.name) })
+    l.kids = v
+    l.open = true
+}
+/// Puts `x` at `path`, in place of what is there. The name in `x` does not count.
+priv fn Works.put(mut w: Works, f: bgit.Files, mut l: Leaf, path: [u8], x: Leaf) needs { std.os.Libc } fails { bgit.Fault } {
+    w.open(f, mut l)?
+    let cut = std.bytes.find_byte(path, 0, path.len(), '/')
+    if cut == 0 { fail bgit.fault("Empty path component found in input") }
+    let name = path[0..cut]
+    let (hit, i) = seek(l.kids, name)
+    l.dirty = true
+    if cut == path.len() {
+        let n = x.clone()
+        n.name = name.to_vec()
+        if hit { l.kids[i] = n } else { l.add(i, n) }
+        return
+    }
+    if !hit { l.add(i, Leaf.of(name, bgit.DIR, EMPTY)) } else if !is_dir(l.kids[i].mode) { l.kids[i] = Leaf.of(name, bgit.DIR, EMPTY) }
+    w.put(f, mut l.kids[i], path[cut + 1..path.len()], x)?
+}
+/// What is at `path`, and with `cut_off` takes it away.
+priv fn Works.look(mut w: Works, f: bgit.Files, mut l: Leaf, path: [u8], cut_off: bool) -> Option<Leaf> needs { std.os.Libc } fails { bgit.Fault } {
+    if path.len() == 0 { return .Some(l.clone()) }
+    w.open(f, mut l)?
+    let cut = std.bytes.find_byte(path, 0, path.len(), '/')
+    let (hit, i) = seek(l.kids, path[0..cut])
+    if !hit { return .None }
+    if cut < path.len() {
+        if !is_dir(l.kids[i].mode) || cut + 1 == path.len() { return .None }
+        let r = w.look(f, mut l.kids[i], path[cut + 1..path.len()], cut_off)?
+        if r.is_some() && cut_off { l.dirty = true }
+        return r
+    }
+    l.kids[i].prune()
+    let r = l.kids[i].clone()
+    if r.bare() { return .None }
+    if cut_off { let _ = l.kids.remove(i) catch { _ => return .None }; l.dirty = true }
+    .Some(r)
+}
+/// Whether it is a folder that lost all its entries, which is as good as none.
+priv fn Leaf.bare(l: Leaf) -> bool { l.open && l.kids.len() == 0 }
+priv fn Leaf.prune(mut l: Leaf) {
+    if !l.dirty { return }
+    let gone = false
+    for i in 0..l.kids.len() { l.kids[i].prune(); if l.kids[i].bare() { gone = true } }
+    if gone { l.kids = [k.clone() for k in l.kids if !k.bare()] }
+}
+/// Stores the changed folders.
+priv fn Works.save(mut w: Works, f: bgit.Files, mut l: Leaf) needs { std.os.Libc } fails { bgit.Fault } {
+    if !l.dirty { return }
+    l.prune()
+    for i in 0..l.kids.len() { w.save(f, mut l.kids[i])? }
+    let v = [bgit.write.TreeEntry { mode: k.mode, name: k.name.clone(), id: k.id } for k in l.kids]
+    v.sort_by({ (a: bgit.write.TreeEntry, b: bgit.write.TreeEntry) -> Ordering => bgit.write.tree_order(a, b) })
+    l.id = w.write(f, bgit.TREE, bgit.write.write_entries(v))?
+    l.dirty = false
+}
+
+// ---- the state ----
+
+/// A ref that the stream names. `gone`: it is to be deleted.
+priv struct Branch { name: Vec<u8>, tip: Option<[u8; 20]>, root: Leaf, gone: bool }
+priv fn no_tree() -> Leaf { Leaf { name: [], mode: bgit.DIR, id: EMPTY, kids: [], open: true, dirty: true } }
+
+@derive(Copy, Eq)
+priv enum DateForm { Raw, Loose, Mail, Now }
+
+priv struct Import {
+    w: Works, r: Feed
+    branches: Vec<Branch>, names: Map<Vec<u8>, u64>, last: u64
+    tags: Vec<(Vec<u8>, [u8; 20])>
+    marks: Map<u64, [u8; 20]>
+    dates: DateForm, force: bool, unsafe_ok: bool, relative: bool, must_end: bool
+    /// The files with marks to read, those that only the stream asks for, and the one to write.
+    sources: Vec<(Vec<u8>, bool)>, asked: Vec<(Vec<u8>, bool)>, target: Option<Vec<u8>>, fixed: bool
+    /// Whether the settings are over.
+    begun: bool, failed: bool
+    few: u64, level: u8, rev: bool
+}
+priv fn Import.new(p: Place, mut f: bgit.Files) -> Import needs { std.os.Libc } fails { bgit.Fault } {
+    let few = p.cfg.int(b"fastimport.unpacklimit")? ?? (p.cfg.int(b"transfer.unpacklimit")? ?? 100)
+    let z = p.cfg.int(b"pack.compression")? ?? (p.cfg.int(b"core.compression")? ?? -1)
+    if z < -1 || z > 9 { fail bgit.fault("bad pack compression level $z") }
+    Import {
+        w: Works { pack: bgit.pack.Builder.new(if z < 0 { 6 } else { z.to_u8() }), s: bgit.rev.Store.of(p.repo.clone(), mut f, true)? }
+        r: Feed { buf: std.bytes.Bytes.new(), at: 0, end: false, line: [], held: false }
+        branches: [], names: Map.new(), last: 0, tags: [], marks: Map.new()
+        dates: .Raw, force: false, unsafe_ok: false, relative: false, must_end: false
+        sources: [], asked: [], target: .None, fixed: false, begun: false, failed: false
+        few: std.num.max<i64>(few, 0).to_u64(), level: p.level()?, rev: p.cfg.bool(b"pack.writereverseindex")? ?? true
+    }
+}
+
+// ---- settings ----
+
+/// Where a file with marks is, seen from the folder of the process.
+priv fn Import.marks_path(x: Import, c: Cx, p: Place, v: [u8]) -> Vec<u8> {
+    if v.len() > 0 && v[0] == '/' { v.to_vec() } else if x.relative { bgit.join(bgit.join(p.repo.git_dir, "info/fast-import"), v) } else { c.path(v) }
+}
+/// A setting that the command line, `option git` and `feature` have in common. False if it is none.
+priv fn Import.set(mut x: Import, c: Cx, p: Place, d: [u8], stream: bool) -> bool fails { bgit.Fault } {
+    let e = std.bytes.find_byte(d, 0, d.len(), '=')
+    let name = t(d[0..e])
+    let v: Option<Vec<u8>> = if e < d.len() { .Some(d[e + 1..d.len()].to_vec()) } else { .None }
+    let .Some(a) = v else {
+        if name == "relative-marks" { x.relative = true } else if name == "no-relative-marks" { x.relative = false } else if name == "force" { x.force = true } else if name == "done" { x.must_end = true } else { return false }
+        return true
+    }
+    if name == "date-format" {
+        x.dates = if a.eq(b"raw") { .Raw } else if a.eq(b"raw-permissive") { .Loose } else if a.eq(b"rfc2822") { .Mail } else if a.eq(b"now") { .Now } else { fail bgit.fault("unknown --date-format argument ${t(a)}") }
+    } else if name == "import-marks" || name == "import-marks-if-exists" {
+        let q = (x.marks_path(c, p, a), name != "import-marks")
+        if stream { x.asked.push(q) } else { x.sources.push(q) }
+    } else if name == "export-marks" {
+        if !(stream && x.fixed) { x.target = .Some(x.marks_path(c, p, a)) }
+        if !stream { x.fixed = true }
+    } else { return false }
+    true
+}
+/// `quiet` and the settings for size and speed. Those that change nothing in the result are taken and not used.
+priv fn tuned(d: [u8]) -> bool fails { bgit.Fault } {
+    let e = std.bytes.find_byte(d, 0, d.len(), '=')
+    let name = t(d[0..e])
+    if name == "quiet" || name == "stats" { return e == d.len() }
+    if e == d.len() { return false }
+    let v = d[e + 1..d.len()].to_vec()
+    if name == "max-pack-size" || name == "export-pack-edges" || name == "rewrite-submodules-from" || name == "rewrite-submodules-to" { fail unsupported("fast-import --$name") }
+    if name == "big-file-threshold" { return bgit.config.parse_int(v).is_ok() }
+    if name == "depth" || name == "active-branches" {
+        let (n, to) = number_at(v, 0)
+        if to < v.len() || to == 0 || n > 0xffffffff { fail bgit.fault("--$name: argument must be a non-negative integer") }
+        return true
+    }
+    false
+}
+priv fn Import.arguments(mut x: Import, c: Cx, p: Place) fails { bgit.Fault } {
+    for a in c.args {
+        if !bgit.starts(a, 0, b"--") { fail bgit.fault("unknown option ${t(a)}") }
+        let d = a[2..a.len()].to_vec()
+        if d.eq(b"allow-unsafe-features") || x.set(c, p, d, false)? || tuned(d)? { continue }
+        if bgit.starts(d, 0, b"cat-blob-fd=") { if d.eq(b"cat-blob-fd=1") { continue }; fail unsupported("fast-import --cat-blob-fd other than 1") }
+        fail bgit.fault("unknown option ${t(a)}")
+    }
+}
+priv fn Import.feature(mut x: Import, c: Cx, p: Place, d: [u8]) fails { bgit.Fault } {
+    let e = std.bytes.find_byte(d, 0, d.len(), '=')
+    let name = t(d[0..e])
+    if e == d.len() && ["alias", "get-mark", "cat-blob", "ls", "notes"].any({ n => n == name }) { return }
+    if !x.unsafe_ok && e < d.len() {
+        let who = if name == "export-marks" { t(d) } else { name }
+        if name == "import-marks" || name == "import-marks-if-exists" || name == "export-marks" { fail bgit.fault("feature '$who' forbidden in input without --allow-unsafe-features") }
+    }
+    if !x.set(c, p, d, true)? { fail bgit.fault("This version of fast-import does not support feature ${t(d)}.") }
+}
+/// The settings of the stream are over: takes those of the command line, which win, and reads the marks of earlier streams.
+priv fn Import.begin(mut x: Import, c: Cx, p: Place, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.begun { return }
+    x.arguments(c, p)?
+    for q in if x.sources.len() > 0 { x.sources.clone() } else { x.asked.clone() } {
+        if q.1 && !bgit.exists(q.0) { continue }
+        let d = bgit.read_file(q.0) catch { e => fail bgit.fault("cannot read '${t(if bgit.starts(q.0, 0, b"./") { q.0[2..q.0.len()].to_vec() } else { q.0.clone() })}': ${if e.code == std.os.ENOENT { "No such file or directory" } else { "errno ${e.code}" }}") }
+        for l in lines_of(d, '\n') {
+            let (n, to) = number_at(l, 1)
+            if l.len() == 0 || l[0] != ':' { fail bgit.fault("corrupt mark line: ${t(l)}\n") }
+            if to == 1 || n == 0 || to + 41 > l.len() || l[to] != ' ' { fail bgit.fault("corrupt mark line: ${t(l)}") }
+            let id = bgit.parse_id(l, to + 1) catch { _ => fail bgit.fault("corrupt mark line: ${t(l)}") }
+            if x.w.kind(f, id)?.is_none() { fail bgit.fault("object not found: ${bgit.hex(id)}") }
+            x.marks.insert(n, id)
+        }
+    }
+    x.begun = true
+}
+
+// ---- names of objects ----
+
+/// The object of the mark `d`, which is `:N` and the end of the line.
+priv fn Import.mark(x: Import, d: [u8]) -> [u8; 20] fails { bgit.Fault } {
+    let (n, to) = number_at(d, 1)
+    if to == 1 { fail bgit.fault("No value after ':' in mark: ${t(x.r.line)}") }
+    if to < d.len() { fail bgit.fault("Garbage after mark: ${t(x.r.line)}") }
+    x.marks.get_cloned(n) ?? fail bgit.fault("mark :$n not declared")
+}
+priv fn hex_at(d: [u8], at: u64) -> Option<[u8; 20]> { if at + 40 > d.len() { return .None }; .Some(bgit.parse_id(d, at) catch { _ => return .None }) }
+priv fn Import.is_commit(mut x: Import, f: bgit.Files, d: [u8], id: [u8; 20]) needs { std.os.Libc } fails { bgit.Fault } { if x.w.kind(f, id)? != .Some(bgit.COMMIT) { fail bgit.fault("Mark ${t(d)} not a commit") } }
+/// The object that a branch of the stream, a mark or any name of git stands for. `None` for a branch without commits and for zeros.
+priv fn Import.named(mut x: Import, f: bgit.Files, d: [u8], commit: bool) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    if x.names.get_cloned(d.to_vec()) is .Some(i) { return x.branches[i].tip }
+    if d.len() > 0 && d[0] == ':' {
+        let id = x.mark(d)?
+        if commit { x.is_commit(f, d, id)? }
+        return .Some(id)
+    }
+    let id = if d.len() == 40 && hex_at(d, 0) is .Some(h) { h } else { x.w.s.resolve(f, d) catch { e => { if bgit.starts(std.bytes.of_str(e.msg), 0, b"unsupported") { fail e }; fail bgit.fault("Invalid ref name or SHA1 expression: ${t(d)}") } } }
+    if id == bgit.refs.ZERO { return .None }
+    if !commit { return .Some(id) }
+    let .Some(k) = x.w.peel(f, id, bgit.COMMIT)? else { fail bgit.fault("Not a valid commit: ${t(d)}") }
+    .Some(k)
+}
+priv fn Import.branch(mut x: Import, name: [u8]) -> u64 fails { bgit.Fault } {
+    let i = x.names.get_cloned(name.to_vec()) ?? x.branches.len()
+    if i == x.branches.len() {
+        if !bgit.refs.valid_name(name, true, false) { fail bgit.fault("Branch name doesn't conform to GIT standards: ${t(name)}") }
+        x.names.insert(name.to_vec(), i)
+        x.branches.push(Branch { name: name.to_vec(), tip: .None, root: no_tree(), gone: false })
+    }
+    // Only one branch keeps its folders open.
+    let l = x.last
+    if l != i && l < x.branches.len() && !x.branches[l].root.dirty { x.branches[l].root = Leaf.of([], bgit.DIR, x.branches[l].root.id) }
+    x.last = i
+    i
+}
+/// `from` for the branch `i`, if the line is one.
+priv fn Import.from(mut x: Import, f: bgit.Files, i: u64) -> bool needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(d) = x.r.after("from ") else { return false }
+    if d.eq(x.branches[i].name) { fail bgit.fault("Can't create a branch from itself: ${t(d)}") }
+    let id = match x.named(f, d, false)? { .Some(h) => {
+        if d[0] == ':' { x.is_commit(f, d, h)? }
+        Option<[u8; 20]>.Some(x.w.peel(f, h, bgit.COMMIT)? ?? fail bgit.fault("Not a valid commit: ${bgit.hex(h)}"))
+    }, .None => Option<[u8; 20]>.None }
+    x.branches[i].tip = id
+    x.branches[i].gone = id.is_none() && hex_at(d, 0) == .Some(bgit.refs.ZERO)
+    x.branches[i].root = if id is .Some(h) { Leaf.of([], bgit.DIR, x.w.peel(f, h, bgit.TREE)? ?? EMPTY) } else { no_tree() }
+    let _ = x.r.next()?
+    true
+}
+
+// ---- commands ----
+
+/// `mark :N` and `original-oid`, which may be there.
+priv fn Import.own_mark(mut x: Import) -> u64 needs { std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(d) = x.r.after("mark :") else { return 0 }
+    let _ = x.r.next()?
+    number_at(d, 0).0
+}
+priv fn Import.skip_origin(mut x: Import) needs { std.sys.Stdio } fails { bgit.Fault } { if x.r.after("original-oid ").is_some() { let _ = x.r.next()? } }
+priv fn Import.keep(mut x: Import, mark: u64, id: [u8; 20]) { if mark > 0 { x.marks.insert(mark, id) } }
+
+priv fn raw_date(d: [u8], loose: bool) -> bool {
+    let (n, i) = number_at(d, 0)
+    if i == 0 || (n == std.u64.MAX && std.bytes.find_byte(d, 0, i, '-') == i) || i + 2 > d.len() || d[i] != ' ' || (d[i + 1] != '+' && d[i + 1] != '-') { return false }
+    if i + 2 < d.len() && (d[i + 2] < '0' || d[i + 2] > '9') { return false }
+    let (z, to) = number_at(d, i + 2)
+    to == d.len() && (loose || z <= 1400)
+}
+/// The date at the end of the person `d`, in the form that was asked for.
+priv fn Import.moment(x: Import, w: [u8], d: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { bgit.Fault } {
+    if x.dates == .Now {
+        if !w.eq(b"now") { fail bgit.fault("Date in ident must be 'now': ${t(d)}") }
+        return date_of([])?
+    }
+    if x.dates == .Mail {
+        let r = try date_of(w)
+        if w.len() == 0 || r.is_err() { fail bgit.fault("Invalid rfc2822 date \"${t(w)}\" in ident: ${t(d)}") }
+        return r?
+    }
+    if !raw_date(w, x.dates == .Loose) { fail bgit.fault("Invalid raw date \"${t(w)}\" in ident: ${t(d)}") }
+    w.to_vec()
+}
+/// The place of the next `<` or `>`, or the end.
+priv fn angle(d: [u8], from: u64) -> u64 { let i = from; while i < d.len() && d[i] != '<' && d[i] != '>' { i += 1 }; i }
+/// `NAME <MAIL> DATE` as it goes into a commit or tag.
+priv fn Import.person(x: Import, d: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { bgit.Fault } {
+    let n = d.len()
+    let a = angle(d, 0)
+    if a == n || d[a] != '<' { fail bgit.fault("Missing < in ident string: ${t(d)}") }
+    if a > 0 && d[a - 1] != ' ' { fail bgit.fault("Missing space before < in ident string: ${t(d)}") }
+    let b = angle(d, a + 1)
+    if b == n || d[b] != '>' { fail bgit.fault("Missing > in ident string: ${t(d)}") }
+    if b + 1 == n || d[b + 1] != ' ' { fail bgit.fault("Missing space after > in ident string: ${t(d)}") }
+    let v: Vec<u8> = if a == 0 { b" ".to_vec() } else { [] }
+    v.push_bytes(d[0..b + 2])
+    v.push_bytes(x.moment(d[b + 2..n], d)?)
+    v
+}
+priv fn Import.blob(mut x: Import, f: bgit.Files) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let _ = x.r.next()?
+    let m = x.own_mark()?
+    x.skip_origin()?
+    let d = x.r.data()?
+    x.keep(m, x.w.write(f, bgit.BLOB, d)?)
+}
+priv fn header_line(mut v: Vec<u8>, word: str, d: [u8]) { v.push_bytes(std.bytes.of_str(word)); v.push(' '); v.push_bytes(d); v.push('\n') }
+priv fn Import.commit(mut x: Import, mut c: Cx, f: bgit.Files, name: [u8]) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let i = x.branch(name)?
+    let _ = x.r.next()?
+    let m = x.own_mark()?
+    x.skip_origin()?
+    let author: Option<Vec<u8>> = .None
+    if x.r.after("author ") is .Some(d) { author = .Some(x.person(d)?); let _ = x.r.next()? }
+    let .Some(d) = x.r.after("committer ") else { fail bgit.fault("Expected committer but didn't get one") }
+    let who = x.person(d)?
+    let _ = x.r.next()?
+    let code: Vec<u8> = []
+    if x.r.after("encoding ") is .Some(e) { header_line(mut code, "encoding", e); let _ = x.r.next()? }
+    let text = x.r.data()?
+    let more = x.r.next()?
+    let _ = x.from(f, i)?
+    let parents: Vec<[u8; 20]> = []
+    if x.branches[i].tip is .Some(id) { parents.push(id) }
+    while x.r.after("merge ") is .Some(d) {
+        if hex_at(d, 0) == .Some(bgit.refs.ZERO) { fail bgit.fault("Not a valid commit: ${t(d)}") }
+        // Git writes a commit here whose parent is no object.
+        let .Some(id) = x.named(f, d, true)? else { fail unsupported("fast-import of a merge with a branch that has no commits") }
+        parents.push(id)
+        let _ = x.r.next()?
+    }
+    while more && x.r.line.len() > 0 {
+        if !x.change(mut c, f, i)? { x.r.held = true; break }
+        more = x.r.next()?
+    }
+    x.w.save(f, mut x.branches[i].root)?
+    let v: Vec<u8> = []
+    header_line(mut v, "tree", std.bytes.of_str(bgit.hex(x.branches[i].root.id)))
+    for p in parents { header_line(mut v, "parent", std.bytes.of_str(bgit.hex(p))) }
+    header_line(mut v, "author", author ?? who.clone())
+    header_line(mut v, "committer", who)
+    v.push_bytes(code)
+    v.push('\n')
+    v.push_bytes(text)
+    let id = x.w.write(f, bgit.COMMIT, v)?
+    x.branches[i].tip = .Some(id)
+    x.branches[i].gone = false
+    x.keep(m, id)
+}
+priv fn Import.tag(mut x: Import, f: bgit.Files, name: [u8]) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let _ = x.r.next()?
+    let m = x.own_mark()?
+    let .Some(d) = x.r.after("from ") else { fail bgit.fault("Expected from command, got ${t(x.r.line)}") }
+    if hex_at(d, 0) == .Some(bgit.refs.ZERO) { fail bgit.fault("Not a valid object: ${t(d)}") }
+    let .Some(id) = x.named(f, d, false)? else { fail bgit.fault("Can't tag an empty branch.") }
+    let .Some(kind) = x.w.kind(f, id)? else { fail bgit.fault("Not a valid object: ${t(d)}") }
+    let _ = x.r.next()?
+    x.skip_origin()?
+    let v: Vec<u8> = []
+    header_line(mut v, "object", std.bytes.of_str(bgit.hex(id)))
+    header_line(mut v, "type", bgit.kind_name(kind))
+    header_line(mut v, "tag", name)
+    if x.r.after("tagger ") is .Some(w) { header_line(mut v, "tagger", x.person(w)?); let _ = x.r.next()? }
+    let text = x.r.data()?
+    v.push('\n')
+    v.push_bytes(text)
+    let n = x.w.write(f, bgit.TAG, v)?
+    x.keep(m, n)
+    x.tags.push((name.to_vec(), n))
+}
+priv fn Import.reset(mut x: Import, f: bgit.Files, name: [u8]) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let i = x.branch(name)?
+    x.branches[i].tip = .None
+    x.branches[i].root = no_tree()
+    x.branches[i].gone = false
+    let more = x.r.next()?
+    if x.from(f, i)? { more = x.r.line.len() > 0 }
+    if more && x.r.line.len() > 0 { x.r.held = true }
+}
+priv fn Import.alias(mut x: Import, f: bgit.Files) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let _ = x.r.next()?
+    let m = x.own_mark()?
+    if m == 0 { fail bgit.fault("Expected 'mark' command, got ${t(x.r.line)}") }
+    let .Some(d) = x.r.after("to ") else { fail bgit.fault("Expected 'to' command, got ${t(x.r.line)}") }
+    let .Some(id) = x.named(f, d, true)? else { fail bgit.fault("Not a valid commit: ${t(d)}") }
+    x.keep(m, id)
+    x.r.skip_blank()?
+}
+
+// ---- changes in a commit ----
+
+/// The path that is the rest of the line. A path that starts with a quote but is not well quoted stands for itself.
+priv fn Import.last_path(x: Import, at: u64, what: str) -> Vec<u8> fails { bgit.Fault } {
+    let l = x.r.line[0..x.r.line.len()]
+    if at < l.len() && l[at] == '"' {
+        let v: Vec<u8> = []
+        if bgit.attr.unquote(l, at, mut v) is .Some(e) { if e < l.len() { fail bgit.fault("Garbage after $what in: ${t(l)}") }; return v }
+    }
+    l[std.num.min<u64>(at, l.len())..l.len()].to_vec()
+}
+/// `:N `, 40 digits or `inline ` in front of a path: the object and where the rest starts.
+priv fn Import.object(mut x: Import, at: u64) -> (Option<[u8; 20]>, u64) fails { bgit.Fault } {
+    let l = x.r.line.clone()
+    if at < l.len() && l[at] == ':' {
+        let (n, to) = number_at(l, at + 1)
+        if to == at + 1 { fail bgit.fault("No value after ':' in mark: ${t(l)}") }
+        let .Some(id) = x.marks.get_cloned(n) else { fail bgit.fault("mark :$n not declared") }
+        if to == l.len() || l[to] != ' ' { fail bgit.fault("Missing space after mark: ${t(l)}") }
+        return (.Some(id), to + 1)
+    }
+    if bgit.starts(l, at, b"inline ") { return (.None, at + 7) }
+    let .Some(id) = hex_at(l, at) else { fail bgit.fault("Invalid dataref: ${t(l)}") }
+    if at + 40 == l.len() || l[at + 40] != ' ' { fail bgit.fault("Missing space after SHA1: ${t(l)}") }
+    (.Some(id), at + 41)
+}
+priv fn mode_at(d: [u8], at: u64) -> Option<(u32, u64)> {
+    let e = std.bytes.find_byte(d, at, d.len(), ' ')
+    let m: u32 = 0
+    if e == at || e == d.len() || e > at + 9 { return .None }
+    for k in at..e { if d[k] < '0' || d[k] > '7' { return .None }; m = (m << 3) | (d[k] - '0').to_u32() }
+    if m == 0o644 || m == 0o755 { m |= 0o100000 }
+    if [0o100644u32, 0o100755, 0o120000, 0o160000, 0o040000].any({ g => g == m }) { .Some((m, e + 1)) } else { .None }
+}
+priv fn Import.modify(mut x: Import, f: bgit.Files, i: u64) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let l = x.r.line.clone()
+    let .Some((mode, at)) = mode_at(l, 2) else { fail bgit.fault("Corrupt mode: ${t(l)}") }
+    let (found, to) = x.object(at)?
+    let path = x.last_path(to, "path")?
+    let link = mode & bgit.FMT == bgit.write.GITLINK
+    let want = bgit.write.kind_for(mode)
+    let id = match found {
+        .Some(h) => {
+            // A submodule by its id is not looked for.
+            if !link || l[at] == ':' {
+                let have = x.w.kind(f, h)?
+                let .Some(k) = have else { fail bgit.fault("${if is_dir(mode) { "Tree" } else { "Blob" }} not found: ${t(l)}") }
+                if k != want { fail bgit.fault("Not a ${t(bgit.kind_name(want))} (actually a ${t(bgit.kind_name(k))}): ${t(l)}") }
+            }
+            h
+        },
+        .None => {
+            if link { fail bgit.fault("Git links cannot be specified 'inline': ${t(l)}") }
+            if is_dir(mode) { fail bgit.fault("Directories cannot be specified 'inline': ${t(l)}") }
+            let _ = x.r.next()?
+            let d = x.r.data()?
+            x.w.write(f, bgit.BLOB, d)?
+        },
+    }
+    if is_dir(mode) && id == EMPTY && path.len() > 0 { let _ = x.w.look(f, mut x.branches[i].root, path, true)?; return }
+    x.place(f, i, path, Leaf.of([], mode, id))?
+}
+priv fn Import.place(mut x: Import, f: bgit.Files, i: u64, path: [u8], l: Leaf) needs { std.os.Libc } fails { bgit.Fault } {
+    if path.len() > 0 { return x.w.put(f, mut x.branches[i].root, path, l)? }
+    if !is_dir(l.mode) { fail bgit.fault("Root cannot be a non-directory") }
+    x.branches[i].root = l.clone()
+}
+priv fn Import.rename(mut x: Import, f: bgit.Files, i: u64, copy: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let l = x.r.line.clone()
+    let from: Vec<u8> = []
+    let at: u64 = 2
+    let quoted = l.len() > 2 && l[2] == '"'
+    if quoted { if bgit.attr.unquote(l, 2, mut from) is .Some(e) { at = e } else { quoted = false } }
+    if !quoted { at = std.bytes.find_byte(l, 2, l.len(), ' '); from = l[2..at].to_vec() }
+    if at >= l.len() || l[at] != ' ' { fail bgit.fault("Missing space after source: ${t(l)}") }
+    if at + 1 == l.len() { fail bgit.fault("Missing dest: ${t(l)}") }
+    let to = x.last_path(at + 1, "dest")?
+    let .Some(l) = x.w.look(f, mut x.branches[i].root, from, !copy && from.len() > 0)? else { fail bgit.fault("Path ${t(from)} not in branch") }
+    if from.len() == 0 {
+        l.prune()
+        // An empty root stays as a folder with nothing in it.
+        if l.bare() { l = Leaf.of([], bgit.DIR, x.w.write(f, bgit.TREE, [])?) }
+        if !copy { x.branches[i].root = no_tree() }
+    }
+    x.place(f, i, to, l)?
+}
+priv fn Import.note(mut x: Import, f: bgit.Files, i: u64) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let l = x.r.line.clone()
+    let (found, at) = x.object(2)?
+    let whom = l[at..l.len()].to_vec()
+    let id = match found { .Some(h) => h, .None => { let _ = x.r.next()?; let d = x.r.data()?; x.w.write(f, bgit.BLOB, d)? } }
+    if whom.eq(x.branches[i].name) && x.branches[i].tip.is_none() { fail bgit.fault("Can't add a note on empty branch.") }
+    let .Some(on) = x.named(f, whom, true)? else { fail bgit.fault("Not a valid commit: ${t(whom)}") }
+    if id != bgit.refs.ZERO {
+        let .Some(k) = x.w.kind(f, id)? else { fail bgit.fault("Blob not found: ${t(l)}") }
+        if k != bgit.BLOB { fail bgit.fault("Not a blob (actually a ${t(bgit.kind_name(k))}): ${t(l)}") }
+    }
+    x.w.open(f, mut x.branches[i].root)?
+    let many: u64 = 0
+    for k in x.branches[i].root.kids {
+        if k.name.len() == 2 && is_dir(k.mode) { fail unsupported("fast-import into notes that are spread over folders") }
+        if k.name.len() == 40 { many += 1 }
+    }
+    let path = std.bytes.of_str(bgit.hex(on))
+    if id == bgit.refs.ZERO { let _ = x.w.look(f, mut x.branches[i].root, path, true)?; return }
+    if many >= 255 { fail unsupported("fast-import of more than 255 notes") }
+    x.place(f, i, path, Leaf.of([], 0o100644, id))?
+}
+/// One line of a commit. False if it is none.
+priv fn Import.change(mut x: Import, mut c: Cx, f: bgit.Files, i: u64) -> bool needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    if x.r.after("M ").is_some() { x.modify(f, i)? }
+    else if x.r.after("D ").is_some() {
+        let path = x.last_path(2, "path")?
+        if path.len() == 0 { x.branches[i].root = no_tree() } else { let _ = x.w.look(f, mut x.branches[i].root, path, true)? }
+    }
+    else if x.r.after("R ").is_some() { x.rename(f, i, false)? }
+    else if x.r.after("C ").is_some() { x.rename(f, i, true)? }
+    else if x.r.after("N ").is_some() { x.note(f, i)? }
+    else if x.r.line.eq(b"deleteall") { x.branches[i].root = no_tree() }
+    else if x.r.after("ls ").is_some() { x.list(mut c, f, .Some(i))? }
+    else if x.r.after("cat-blob ") is .Some(d) { x.show(mut c, f, d)? }
+    else { return false }
+    true
+}
+
+// ---- questions ----
+
+/// The way git finds the path of an `ls`: a slash in front leads to the whole tree, and one too many further on is a fault if it comes behind a folder.
+priv fn Works.listed(mut w: Works, f: bgit.Files, mut l: Leaf, path: [u8]) -> Option<Leaf> needs { std.os.Libc } fails { bgit.Fault } {
+    if path.len() > 0 && path[0] == '/' { return .Some(l.clone()) }
+    for i in 1..path.len() + 1 {
+        if path.len() == 0 || path[i - 1] != '/' || (i < path.len() && path[i] != '/') { continue }
+        if w.look(f, mut l, path[0..i - 1], false)? is .Some(x) && is_dir(x.mode) { fail bgit.fault("Empty path component found in input") }
+        return .None
+    }
+    w.look(f, mut l, path, false)?
+}
+priv fn Import.list(mut x: Import, mut c: Cx, f: bgit.Files, branch: Option<u64>) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let l = x.r.line.clone()
+    let path: Vec<u8> = []
+    let got: Option<Leaf> = .None
+    if l.len() > 3 && l[3] == '"' {
+        let .Some(i) = branch else { fail bgit.fault("Not in a commit: ${t(l)}") }
+        let .Some(e) = bgit.attr.unquote(l, 3, mut path) else { fail bgit.fault("Invalid path: ${t(l)}") }
+        if e < l.len() { fail bgit.fault("Garbage after path in: ${t(l)}") }
+        got = x.w.listed(f, mut x.branches[i].root, path)?
+    } else {
+        let (id, at) = x.object(3)?
+        let .Some(h) = id else { fail bgit.fault("Invalid dataref: ${t(l)}") }
+        let .Some(tree) = x.w.peel(f, h, bgit.TREE)? else { fail bgit.fault("Not a tree-ish: ${t(l)}") }
+        path = x.last_path(at, "path")?
+        if path.len() > 0 && path[0] == '"' && l[at] == '"' { fail bgit.fault("Invalid path: ${t(l)}") }
+        let root = Leaf.of([], bgit.DIR, tree)
+        got = x.w.listed(f, mut root, path)?
+    }
+    if got is .Some(g) {
+        let g = g.clone()
+        x.w.save(f, mut g)?
+        c.out.push_str("${mode_text(g.mode)} ${t(bgit.kind_name(bgit.write.kind_for(g.mode)))} ${bgit.hex(g.id)}\t")
+    } else { c.out.push_str("missing ") }
+    bgit.diff.quote(mut c.out, b"", path)
+    c.out.push_byte('\n')
+    flush(mut c)?
+}
+priv fn Import.show(mut x: Import, mut c: Cx, f: bgit.Files, d: [u8]) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let id = if d.len() > 0 && d[0] == ':' {
+        x.mark(d)?
+    } else {
+        let .Some(h) = hex_at(d, 0) else { fail bgit.fault("Invalid dataref: ${t(x.r.line)}") }
+        if d.len() > 40 { fail bgit.fault("Garbage after SHA1: ${t(x.r.line)}") }
+        h
+    }
+    if x.w.kind(f, id)? is .Some(k) {
+        if k != bgit.BLOB { fail bgit.fault("Object ${bgit.hex(id)} is a ${t(bgit.kind_name(k))} but a blob was expected.") }
+        let v = x.w.read(f, id)?
+        c.line("${bgit.hex(id)} blob ${v.len()}")
+        c.out.push_bytes(v)
+        c.out.push_byte('\n')
+    } else { c.line("${bgit.hex(id)} missing") }
+    flush(mut c)?
+}
+
+// ---- the end ----
+
+/// Puts the new objects on the disk: few one by one, more as a pack.
+priv fn Import.store(mut x: Import, p: Place, mut f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.w.pack.waiting() == 0 { return }
+    let dir = bgit.join(p.repo.common, "objects")
+    if x.w.pack.waiting() <= x.few {
+        let s = bgit.write.Store.open(dir, mut f, x.level)?
+        while x.w.pack.next()? is .Some(o) { let _ = s.write(f, o.0, o.1)? }
+    } else {
+        bgit.make_dirs(bgit.join(dir, "pack"))?
+        x.w.pack.save(bgit.join(dir, "pack/pack"), x.rev)?
+    }
+    x.w.s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+}
+priv fn Import.write_marks(mut x: Import) needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(path) = x.target else { return }
+    let list = [k for k in x.marks.keys()]
+    list.sort()
+    let v: Vec<u8> = []
+    for n in list { if x.marks.get_cloned(n) is .Some(id) { v.push_bytes(std.bytes.of_str(":$n ${bgit.hex(id)}\n")) } }
+    let _ = bgit.make_dirs(bgit.parent(path)) catch { _ => {} }
+    put_file(path, v)?
+}
+priv fn Import.warn(mut x: Import, mut c: Cx, s: str) { c.err.push_str(s); c.err.push_byte('\n'); x.failed = true }
+priv fn Import.move_refs(mut x: Import, mut c: Cx, p: Place, f: bgit.Files) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = bgit.refs.Refs.open(p.repo, p.cfg)?
+    if x.tags.len() == 0 && !x.branches.any({ b => b.tip.is_some() || b.gone }) { return }
+    let note = bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: .Some(b"fast-import".to_vec()) }
+    for b in x.branches {
+        let old = r.id(b.name)?
+        let .Some(new) = b.tip else {
+            if b.gone && old.is_some() { c.change(p, mut r, [bgit.refs.Edit.delete(b.name, .Any)], bgit.refs.Note { who: note.who.clone(), message: .Some([]) }, mut x.w.s.odb, f, mut x.w.s.cache)? }
+            continue
+        }
+        if !x.force && old is .Some(o) && o != new {
+            let was = x.w.s.peel(f, o, bgit.COMMIT) catch { _ => .None }
+            let .Some(k) = was else { x.warn(mut c, "error: Branch ${t(b.name)} is missing commits."); continue }
+            let (m, n) = (x.w.s.commit(f, k)?, x.w.s.commit(f, new)?)
+            if !x.w.s.is_ancestor(f, m, n)? { x.warn(mut c, "warning: Not updating ${t(b.name)} (new tip ${bgit.hex(new)} does not contain ${bgit.hex(o)})"); continue }
+        }
+        let done = try c.change(p, mut r, [bgit.refs.Edit.set(b.name, new, .Any)], note.clone(), mut x.w.s.odb, f, mut x.w.s.cache)
+        if done is .Err(e) { x.warn(mut c, "error: ${e.msg}") }
+    }
+    let edits: Vec<bgit.refs.Edit> = []
+    for g in x.tags {
+        let name = b"refs/tags/".to_vec()
+        name.push_bytes(g.0)
+        if !bgit.refs.valid_name(name, false, false) { x.warn(mut c, "error: refusing to update ref with bad name '${t(name)}'"); return }
+        if edits.any({ e => e.name.eq(name) }) { x.warn(mut c, "error: multiple updates for ref '${t(name)}' not allowed"); return }
+        edits.push(bgit.refs.Edit.set(name, g.1, .Any))
+    }
+    if edits.len() > 0 {
+        let done = try c.change(p, mut r, edits, note.clone(), mut x.w.s.odb, f, mut x.w.s.cache)
+        if done is .Err(e) { x.warn(mut c, "error: ${e.msg}") }
+    }
+}
+priv fn Import.checkpoint(mut x: Import, mut c: Cx, p: Place, mut f: bgit.Files) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    x.store(p, mut f)?
+    x.move_refs(mut c, p, f)?
+    x.write_marks()?
+}
+/// `feature` and `option`, which come before everything else. False if the line is neither.
+priv fn Import.setting(mut x: Import, c: Cx, p: Place) -> bool fails { bgit.Fault } {
+    if x.r.after("feature ") is .Some(d) {
+        if x.begun { fail bgit.fault("Got feature command '${t(d)}' after data command") }
+        x.feature(c, p, d)?
+        return true
+    }
+    let .Some(d) = x.r.after("option ") else { return false }
+    if !bgit.starts(d, 0, b"git ") { return true }
+    if x.begun { fail bgit.fault("Got option command '${t(d[4..d.len()])}' after data command") }
+    if !tuned(d[4..d.len()])? { fail bgit.fault("This version of fast-import does not support option: ${t(d[4..d.len()])}") }
+    true
+}
+/// Runs the commands up to the end or `done`.
+priv fn Import.run(mut x: Import, mut c: Cx, p: Place, mut f: bgit.Files) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    while x.r.next()? {
+        if x.setting(c, p)? { continue }
+        x.begin(c, p, f)?
+        if x.r.line.eq(b"blob") { x.blob(f)? }
+        else if x.r.after("commit ") is .Some(d) { x.commit(mut c, f, d)? }
+        else if x.r.after("tag ") is .Some(d) { x.tag(f, d)? }
+        else if x.r.after("reset ") is .Some(d) { x.reset(f, d)? }
+        else if x.r.after("ls ").is_some() { x.list(mut c, f, .None)? }
+        else if x.r.after("cat-blob ") is .Some(d) { x.show(mut c, f, d)? }
+        else if x.r.after("get-mark ") is .Some(d) {
+            if d.len() == 0 || d[0] != ':' { fail bgit.fault("Not a mark: ${t(d)}") }
+            c.id_line(x.mark(d)?)
+            flush(mut c)?
+        }
+        else if x.r.line.eq(b"checkpoint") { x.checkpoint(mut c, p, mut f)?; x.r.skip_blank()? }
+        else if x.r.line.eq(b"alias") { x.alias(f)? }
+        else if x.r.after("progress ").is_some() { c.out.push_bytes(x.r.line); c.line(""); flush(mut c)?; x.r.skip_blank()? }
+        else if x.r.line.eq(b"done") { return }
+        else { fail bgit.fault("Unsupported command: ${t(x.r.line)}") }
+    }
+    x.begin(c, p, f)?
+    if x.must_end { fail bgit.fault("stream ends early") }
+}
+/// fast-import [OPTIONS]
+fn fast_import(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let x = Import.new(p, mut f)?
+    for a in c.args {
+        if !bgit.starts(a, 0, b"-") { fail bad_usage("git fast-import [--date-format=<f>] [--max-pack-size=<n>] [--big-file-threshold=<n>] [--depth=<n>] [--active-branches=<n>] [--export-marks=<marks.file>]") }
+        if a.eq(b"--allow-unsafe-features") { x.unsafe_ok = true }
+    }
+    let r = try x.run(mut c, p, mut f)
+    if r is .Err(e) {
+        // What came so far stays, but no ref moves.
+        if x.begun { x.store(p, mut f)?; x.write_marks()? }
+        fail e.clone()
+    }
+    x.checkpoint(mut c, p, mut f)?
+    if x.failed { 1 } else { 0 }
+}

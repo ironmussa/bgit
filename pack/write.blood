@@ -2,8 +2,9 @@
 namespace bgit.pack
 
 /// SHA-1 of a stream.
-priv struct Sum { h: [u32; 5], rest: Vec<u8>, total: u64, q: bgit.Queue }
-priv fn Sum.push(mut s: Sum, d: [u8]) {
+struct Sum { h: [u32; 5], rest: Vec<u8>, total: u64, q: bgit.Queue }
+fn Sum.new() -> Sum { Sum { h: bgit.IV, rest: [], total: 0, q: bgit.Queue.new() } }
+fn Sum.push(mut s: Sum, d: [u8]) {
     s.total += d.len()
     let at: u64 = 0
     if s.rest.len() > 0 {
@@ -17,7 +18,7 @@ priv fn Sum.push(mut s: Sum, d: [u8]) {
     if k > 0 { bgit.stream(mut s.h, d[at..at + k], 0, mut s.q) }
     s.rest.push_bytes(d[at + k..d.len()])
 }
-priv fn Sum.end(mut s: Sum) -> [u8; 20] {
+fn Sum.end(mut s: Sum) -> [u8; 20] {
     let t = std.mem.take(mut s.rest)
     let n = s.total
     bgit.close_digest(mut s.h, mut t, n, mut s.q)
@@ -51,7 +52,7 @@ pub fn Packer.new(objects: [u8], items: [Item], outer: [Item], opt: Options, mut
     let (recs, by) = gather(mut o, f, items, outer)?
     locate(mut recs, by, mut o, f, mut c, opt)?
     let made = compare(objects, mut recs, opt)?
-    let p = Packer { made, opt: opt.clone(), at: 0, off: Vec.filled<u64>(recs.len(), 0), pos: 0, sum: Sum { h: bgit.IV, rest: [], total: 0, q: bgit.Queue.new() }, done: false, z: std.compress.deflate.CompressScratch.new(), count: 0, deltas: 0, reused: 0, entries: [], id: [0; 20], times: .None, rev: true, whole: .None, from: 0, check: Sum { h: bgit.IV, rest: [], total: 0, q: bgit.Queue.new() }, recs }
+    let p = Packer { made, opt: opt.clone(), at: 0, off: Vec.filled<u64>(recs.len(), 0), pos: 0, sum: Sum.new(), done: false, z: std.compress.deflate.CompressScratch.new(), count: 0, deltas: 0, reused: 0, entries: [], id: [0; 20], times: .None, rev: true, whole: .None, from: 0, check: Sum.new(), recs }
     for r in p.recs {
         if r.outer { continue }
         p.count += 1
@@ -62,7 +63,7 @@ pub fn Packer.new(objects: [u8], items: [Item], outer: [Item], opt: Options, mut
 }
 
 @overflow(wrap)
-priv fn push_head(mut out: Vec<u8>, kind: u8, size: u64) {
+fn push_head(mut out: Vec<u8>, kind: u8, size: u64) {
     let c = (kind << 4) | (size & 15).to_u8()
     let n = size >> 4
     while n > 0 { out.push(c | 0x80); c = (n & 0x7f).to_u8(); n >>= 7 }
@@ -214,6 +215,18 @@ priv fn put_file(tmp: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } 
 /// Nothing appears under these names before it is whole and on the disk.
 pub fn Packer.save(mut p: Packer, base: [u8], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
     if p.whole.is_some() || p.from > 0 { fail bgit.fault("unsupported: files for a pack that was not looked into") }
+    let (tmp, fd) = spare_file(base)?
+    let r = try {
+        let buf: Vec<u8> = []
+        while p.next(mut buf, mut o, f, mut c)? { bgit.write_fd(fd, buf) catch { e => fail bgit.fault_io("cannot write", tmp, e) }; buf.clear() }
+        std.os.sync(fd) catch { e => fail bgit.fault_io("cannot write", tmp, e) }
+    }
+    std.os.close_quiet(move fd)
+    if r is .Err(e) { std.os.unlink_bytes_quiet(tmp); fail e.clone() }
+    publish(tmp, base, p.id, p.entries.clone(), p.rev, p.times.clone())?
+}
+/// A new file beside `base`, open for writing.
+fn spare_file(base: [u8]) -> (Vec<u8>, std.os.Fd) needs { std.os.Libc } fails { bgit.Fault } {
     let tmp: Vec<u8> = []
     let raw: i32 = -1
     for i in 0..1000 {
@@ -223,27 +236,24 @@ pub fn Packer.save(mut p: Packer, base: [u8], mut o: bgit.Odb, f: bgit.Files, mu
         break
     }
     if raw < 0 { fail bgit.fault("cannot create a file beside ${bgit.text(base)}: too many are left over") }
-    let fd = std.os.from_raw(raw)
-    let r = try {
-        let buf: Vec<u8> = []
-        while p.next(mut buf, mut o, f, mut c)? { bgit.write_fd(fd, buf) catch { e => fail bgit.fault_io("cannot write", tmp, e) }; buf.clear() }
-        std.os.sync(fd) catch { e => fail bgit.fault_io("cannot write", tmp, e) }
-    }
-    std.os.close_quiet(move fd)
+    (tmp, std.os.from_raw(raw))
+}
+/// Gives the pack `tmp`, which is whole, its files beside it and its name `<base>-<id>.pack`; returns that without the ending.
+fn publish(tmp: Vec<u8>, base: [u8], id: [u8; 20], entries: Vec<Entry>, rev: bool, times: Option<Ids>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
     let side: Vec<Vec<u8>> = []
-    let done: Result<Vec<u8>, bgit.Fault> = if r is .Err(e) { Result.Err(e.clone()) } else { try {
-        let to = with_end(base, "-${bgit.hex(p.id)}")
-        let idx = index_of(p.entries, p.id)?
+    let done: Result<Vec<u8>, bgit.Fault> = try {
+        let to = with_end(base, "-${bgit.hex(id)}")
+        let idx = index_of(entries, id)?
         let files: Vec<(str, Vec<u8>)> = []
-        if p.rev { files.push((".rev", reverse_of(p.entries, p.id)?)) }
-        if p.times is .Some(t) { files.push((".mtimes", times_of(idx, t)?)) }
+        if rev { files.push((".rev", reverse_of(entries, id)?)) }
+        if times is .Some(t) { files.push((".mtimes", times_of(idx, t)?)) }
         files.push((".idx", idx))
         for x in files { let q = with_end(tmp, x.0); side.push(q.clone()); put_file(q, x.1)? }
         bgit.rename(tmp, with_end(to, ".pack")) catch { e => fail bgit.fault_io("cannot rename", tmp, e) }
         for x in files { let q = with_end(tmp, x.0); bgit.rename(q, with_end(to, x.0)) catch { e => fail bgit.fault_io("cannot rename", q, e) } }
         std.os.sync_dir_bytes(bgit.parent(base)) catch { _ => {} }
         to
-    } }
+    }
     match move done { .Ok(v) => v, .Err(e) => { std.os.unlink_bytes_quiet(tmp); for q in side { std.os.unlink_bytes_quiet(q) }; fail e } }
 }
 priv fn with_end(p: [u8], e: str) -> Vec<u8> { let v = p.to_vec(); v.push_bytes(std.bytes.of_str(e)); v }
