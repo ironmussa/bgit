@@ -12,6 +12,8 @@ pub struct Fit {
     /// Errors in white space are mended in added lines, and don't keep a hunk from fitting. `loose`: any amount of white space is as good as
     /// another.
     pub mend: bool = false, pub loose: bool = false
+    /// No patch so far has such an error, and then git adds lines as they are: it matters for a last line that ends with a carriage return only.
+    pub spotless: bool = false
     /// Tell where a hunk went and what was looked for.
     pub chatty: bool = false, pub reverse: bool = false
 }
@@ -52,9 +54,12 @@ pub fn fit(text: [u8], d: [u8], p: Patch, o: Fit, name: str, all: bool, mut note
     Fitted { text: out, lost, mended: s.mended, ends: s.ends.clone() }
 }
 
-/// What a hunk needs of a place. `first` and `last`: the place must be at the beginning or the end of the text.
+/// What a hunk needs of a place. `at` may be before the text. `first` and `last`: the place must be at the beginning or the end of the text.
 @derive(Copy)
-priv struct Where { at: u64, first: bool, last: bool }
+priv struct Where { at: i64, first: bool, last: bool }
+/// How a hunk stands at a place: not at all, as it is (or loosely), or only once both sides are mended.
+@derive(Copy, Eq)
+priv enum Stand { No, Plain, Mended }
 
 /// Puts one hunk where it fits; false if that is nowhere. `cut`: its last line has a line feed that it should not have.
 priv fn Sheet.hunk(mut s: Sheet, h: Hunk, nr: u64, cut: bool, mut notes: Vec<str>) -> bool {
@@ -67,10 +72,14 @@ priv fn Sheet.hunk(mut s: Sheet, h: Hunk, nr: u64, cut: bool, mut notes: Vec<str
     for l in h.lines {
         let x = Row { of: 1, from: l.from, to: l.to, hash: hash_of(s.d[l.from..l.to]), fresh: true }
         if l.kind != '+' { old.push(Want { row: x, kept: l.kind == ' ' }) }
-        if l.kind == ' ' { new.push(Want { row: x, kept: true }); if !is_blank(s.d[l.from..l.to]) { blanks = 0 }; continue }
-        if l.kind == '-' || s.o.no_add { continue }
-        if is_blank(s.d[l.from..l.to]) { if blanks == 0 { blank_at = l.row }; blanks += 1 } else { blanks = 0 }
-        if s.o.mend {
+        // A line without a line feed is no blank one.
+        let blank = l.to > l.from && s.d[l.to - 1] == '\n' && is_blank(s.d[l.from..l.to])
+        if l.kind == ' ' { new.push(Want { row: x, kept: true }); if !blank { blanks = 0 }; continue }
+        // New blank lines before a line that goes are not told as such, as in git.
+        if l.kind == '-' { blanks = 0; continue }
+        if s.o.no_add { continue }
+        if blank { if blanks == 0 { blank_at = l.row }; blanks += 1 } else { blanks = 0 }
+        if s.o.mend && !s.o.spotless {
             let from = s.made.len()
             let v = std.mem.take(mut s.made)
             if mend(mut v, s.d[l.from..l.to], s.rule) { mended += 1 }
@@ -83,21 +92,22 @@ priv fn Sheet.hunk(mut s: Sheet, h: Hunk, nr: u64, cut: bool, mut notes: Vec<str
     let limit = s.o.context
     let lead = h.lead
     let trail = h.trail
-    let w = Where { at: if h.new_at > 0 { h.new_at - 1 } else { 0 }, first: h.old_at <= 1 && !s.o.zero && !(s.o.overlap && trail == 0), last: trail == 0 && !s.o.zero }
+    let w = Where { at: if h.new_at > 0 { h.new_at.to_i64() - 1 } else { 0 }, first: if s.o.zero { h.old_at == 0 } else { h.old_at <= 1 && !(s.o.overlap && trail == 0) }, last: trail == 0 && !s.o.zero }
     // Lines of context that are given up at either end.
     let a: u64 = 0
     let b: u64 = 0
     let at: u64 = 0
+    let mending = false
     loop {
-        if s.find(old.view_of()[a..old.len() - b], w) is .Some(k) { at = k; break }
+        if s.find(old.view_of()[a..old.len() - b], w) is .Some((k, how)) { at = k; mending = how is .Mended; break }
         if lead <= limit && trail <= limit { return false }
         if w.first || w.last { w.first = false; w.last = false; continue }
         let front = lead >= trail
         if trail >= lead { trail -= 1; b += 1 }
-        if front { lead -= 1; a += 1; if w.at > 0 { w.at -= 1 } }
+        if front { lead -= 1; a += 1; w.at -= 1 }
     }
-    if s.o.chatty && at != w.at {
-        let off = at.to_i64() - w.at.to_i64()
+    if s.o.chatty && at.to_i64() != w.at {
+        let off = at.to_i64() - w.at
         if s.o.reverse { off = 0 - off }
         notes.push("Hunk #$nr succeeded at ${at + 1} (offset $off line${if off == 1 { "" } else { "s" }}).")
     }
@@ -105,13 +115,21 @@ priv fn Sheet.hunk(mut s: Sheet, h: Hunk, nr: u64, cut: bool, mut notes: Vec<str
     let n = old.len() - a - b
     let count = s.img.len()
     let rows: Vec<Row> = []
-    // Context stays as the text has it, where it has it.
+    // Context stays as the text has it, where it has it; but it is mended too if the hunk only fits that way.
     let k = at
     let i = a
     for x in new.view_of()[a..new.len() - b] {
         if x.kept {
             while i < old.len() && !old[i].kept { i += 1; k += 1 }
             let y = if k < count { s.img[k] } else { x.row }
+            if mending {
+                let from = s.made.len()
+                let v = std.mem.take(mut s.made)
+                let line = if y.of == 2 { v[y.from..y.to].to_vec() } else { s.bytes(y).to_vec() }
+                let _ = mend(mut v, line, s.rule)
+                s.made = move v
+                y = Row { of: 2, from, to: s.made.len(), hash: hash_of(s.made[from..s.made.len()]), fresh: true }
+            }
             y.fresh = true
             rows.push(y)
             i += 1
@@ -138,36 +156,39 @@ priv fn Sheet.cut(s: Sheet, mut v: Vec<Want>) {
     if x.to > x.from && s.bytes(x)[x.to - x.from - 1] == '\n' { x.to -= 1; x.hash = hash_of(s.bytes(x)); v[k].row = x }
 }
 
-/// The nearest place where lines `want` stand, of two that are as near the later one.
-priv fn Sheet.find(s: Sheet, want: [Want], w: Where) -> Option<u64> {
+/// The nearest place where lines `want` stand, of two that are as near the later one, and how. From a place before the text the search begins at its end, as in git.
+priv fn Sheet.find(s: Sheet, want: [Want], w: Where) -> Option<(u64, Stand)> {
     let count = s.img.len()
-    let start = std.num.min<u64>(if w.first { 0 } else if w.last { if count > want.len() { count - want.len() } else { 0 } } else { w.at }, count)
+    let start = std.num.min<u64>(if w.first { 0 } else if w.last { if count > want.len() { count - want.len() } else { 0 } } else if w.at < 0 { count } else { w.at.to_u64() }, count)
     for off in 0..std.num.max<u64>(start, count - start) + 1 {
-        if start + off <= count { if s.stands(want, start + off, w) { return .Some(start + off) } }
-        if off > 0 && off <= start { if s.stands(want, start - off, w) { return .Some(start - off) } }
+        if start + off <= count { let how = s.stands(want, start + off, w); if how != .No { return .Some((start + off, how)) } }
+        if off > 0 && off <= start { let how = s.stands(want, start - off, w); if how != .No { return .Some((start - off, how)) } }
     }
     .None
 }
-priv fn Sheet.stands(s: Sheet, want: [Want], at: u64, w: Where) -> bool {
-    if w.first && at > 0 { return false }
+priv fn Sheet.stands(s: Sheet, want: [Want], at: u64, w: Where) -> Stand {
+    if w.first && at > 0 { return .No }
     let count = s.img.len()
-    if w.last && at + want.len() < count { return false }
-    if at + want.len() > count && !(s.o.mend && s.rule.at_eof && at < count) { return false }
+    if w.last && at + want.len() < count { return .No }
+    let beyond = at + want.len() > count
+    if beyond && !(s.o.mend && s.rule.at_eof && at < count) { return .No }
+    let plain = !beyond || s.o.loose
+    // Blank lines alone don't tell where the end of the file was.
+    let blank = beyond
     for i in 0..want.len() {
         let y = want[i]
         // The text may have fewer blank lines at its end than there were.
-        if at + i >= count { if !y.kept || !is_blank(s.bytes(y.row)) { return false }; continue }
+        if at + i >= count { if !is_blank(s.bytes(y.row)) { return .No }; continue }
         let x = s.img[at + i]
-        if x.fresh && !s.o.overlap { return false }
+        if x.fresh && !s.o.overlap { return .No }
+        if blank && !is_blank(s.bytes(y.row)) { blank = false }
         if x.hash == y.row.hash { if s.bytes(x).eq(s.bytes(y.row)) { continue } }
-        if !s.agree(s.bytes(x), s.bytes(y.row)) { return false }
+        if s.o.loose { if !loosely_same(s.bytes(x), s.bytes(y.row)) { return .No } } else if !s.o.mend || !s.mends_same(s.bytes(x), s.bytes(y.row)) { return .No } else { plain = false }
     }
-    true
+    if blank { .No } else if plain { .Plain } else { .Mended }
 }
-/// Whether lines that differ are as good as equal.
-priv fn Sheet.agree(s: Sheet, a: [u8], b: [u8]) -> bool {
-    if s.o.loose { if loosely_same(a, b) { return true } }
-    if !s.o.mend { return false }
+/// Whether lines are the same once mended.
+priv fn Sheet.mends_same(s: Sheet, a: [u8], b: [u8]) -> bool {
     // Mending changes the two ends of a line only.
     if !std.bytes.eq(core(a), core(b)) { return false }
     let v: Vec<u8> = []

@@ -60,12 +60,32 @@ priv fn apply_with(mut s: Suite, mut seen: ApplySeen, name: str, start: str, pat
     if apply_holds(y.err, "unsupported: ") { seen.unsupported += 1; s.check(title, true, ""); return }
     // git takes a line without a line feed for the beginning of a longer one, and glues lines together; bgit refuses or finds the right place.
     // It also accepts a header line that is cut in two where git does not.
-    let cut_end = apply_holds(patch, "\\ No newline")
-    if !same && name.starts_with("white") && cut_end && x.code == 0 && y.code == 1 { known = true }
+    let cut_end = apply_holds(patch, "\n\\ ")
+    if !same && name.starts_with("white") && cut_end && y.code == 1 && (x.code == 0 || x.code == 128 && apply_holds(x.err, "whitespace errors.")) { known = true }
+    // With --ignore-whitespace bgit finds the place too, but leaves the line feed that git takes away.
+    if !same && name.starts_with("white") && cut_end && x.code == 0 && y.code == 0 && args.any({ a => a == "--ignore-whitespace" || a == "--ignore-space-change" }) && apply_only_end(s, d, snaps[0], snaps[1])? { known = true }
     if !same && name.starts_with("text") && (cut_end && x.code == 0 && y.code <= 1 || x.code == 128 && y.code == 0 && !std.bytes.starts_with(patch, b"diff --git a/f b/f\n")) { known = true }
     if known { seen.known += 1; s.check(title, true, ""); return }
     let ok = same && (!how.said || same_lines(p, q))
     s.check(title, ok, if ok { "" } else { "exit ${x.code} ${y.code} ${parted(x.out, y.out)}\n  git only:${only_in(p, q)}\n  ours only:${only_in(q, p)}\n  ${files ?? ""}\n  patch ${brief(patch)}" })
+}
+
+/// Whether nothing differs but a line feed at the end of `f`, in the worktree or in the index, which only the second has. `d` holds the second.
+priv fn apply_only_end(s: Suite, d: str, a: Vec<Item>, b: Vec<Item>) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = a.clone()
+    let w = b.clone()
+    for i in 0..v.len() {
+        if i >= w.len() || !std.bytes.eq(v[i].path, w[i].path) { return false }
+        if std.bytes.eq(v[i].path, b"f") && !std.bytes.eq(v[i].data, w[i].data) { v[i].data.push('\n') }
+        if std.bytes.eq(v[i].path, b"(index)") && !std.bytes.eq(v[i].data, w[i].data) {
+            let x = s.theirs(d, ["cat-file", "blob", ":f"], [], [])?.out
+            if x.len() == 0 || x[x.len() - 1] != '\n' { return false }
+            x.truncate(x.len() - 1)
+            let ours = bytes(s.git(d, ["rev-parse", ":f"])?)
+            w[i].data = swap(w[i].data, ours, bytes(bgit.hex(bgit.object_id(bgit.BLOB, x)?)))
+        }
+    }
+    tree_diff(v, w).is_none()
 }
 
 /// The same without a repository around: below /tmp, where none is.
@@ -179,6 +199,10 @@ pub fn apply_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.S
     if s.section("rejects and merges") { for i in 0..s.few(120, 2500) { apply_merges(mut s, mut seen, i)? } }
     if s.section("outside a repository") { apply_no_repository(mut s)? }
     if s.section("hostile") { apply_hostile(mut s, mut seen, a, c)? }
+    if s.section("mending") { apply_mending(mut s, mut seen)? }
+    if s.section("places") { apply_places(mut s, mut seen)? }
+    if s.section("edges") { apply_edges(mut s, mut seen)? }
+    if s.section("headers") { apply_headers(mut s, mut seen)? }
     say("git took ${seen.ok} and refused ${seen.refused}; ${seen.unsupported} not supported, ${seen.known} known to differ")
 }
 
@@ -242,6 +266,80 @@ priv fn apply_plain(mut s: Suite, mut seen: ApplySeen, i: u64) needs { std.os.Li
     let a = cut(pick(mut s.rng, ["", "-p1", "-p0", "-R"]))
     let sub = pick(mut s.rng, [".", ".", "d"])
     apply_with(mut s, mut seen, "plain $i", w, p.out, a, ApplyHow { sub, said: false })?
+}
+
+/// One file, one patch of it, and what core.whitespace is.
+priv fn apply_small(mut s: Suite, mut seen: ApplySeen, name: str, text: str, patch: str, rule: str, args: str, said: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = apply_new(s, "t")?
+    apply_repo(s, d, [("f", bytes(text))])?
+    if rule.len() > 0 { let _ = s.git(d, ["config", "core.whitespace", rule.clone()])? }
+    apply_with(mut s, mut seen, name, d, bytes(patch), cut(args), ApplyHow { said })?
+}
+const APPLY_CUT: str = "\\ No newline at end of file\n"
+
+/// White space that is mended in what the patch adds, in the context, and at the end of the file.
+priv fn apply_mending(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let cases: Vec<(str, str, str)> = [
+        // Context stays only if all of it is the same as it is.
+        ("a \nb\nc \nd \n", "@@ -1,3 +1,4 @@\n a\n b\n+n\n c\n", ""), ("a\nb\nc\nd \n", "@@ -1,3 +1,4 @@\n a \n b\n+n\n c\n", ""),
+        ("a \nb\nc \nd \n", "@@ -1,3 +1,4 @@\n a \n b\n+n\n c \n", ""), ("a \nb\nc \nd \n", "@@ -1,3 +1,4 @@\n a  \n b\n+n\n c \n", ""),
+        ("a\nb\n", "@@ -1,2 +1,3 @@\n a \n b\n+c\n", ""), ("\ta \nb\n", "@@ -1,2 +1,3 @@\n         a\n b\n+c\n", "indent-with-non-tab"),
+        ("        a\nb \n", "@@ -1,2 +1,3 @@\n \ta\n b\n+c\n", "indent-with-non-tab"), ("a\r\nb\n", "@@ -1,2 +1,3 @@\n a\n b\n+c\n", ""),
+        ("a  x\nb \nc\n", "@@ -1,3 +1,4 @@\n a x\n b\n+n\n c\n", ""),
+        // Blank lines that the file no longer has at its end.
+        ("a\nb\n", "@@ -1,3 +1,3 @@\n a\n b\n-\n+x\n", ""), ("a\nb\n", "@@ -1,4 +1,2 @@\n a\n b\n-\n-\n", ""), ("a\nb\n", "@@ -1,4 +1,3 @@\n a\n b\n \n-\n", ""),
+        ("a\nb\n", "@@ -1,4 +1,3 @@\n a\n b\n-\n \n", ""), ("a \nb\n", "@@ -1,3 +1,3 @@\n a\n b\n-\n+x\n", ""), ("a\nb\n", "@@ -1,3 +1,4 @@\n a\n b\n-\n+\n+\n", ""),
+        ("a\nb\n", "@@ -1,4 +1,5 @@\n a\n b\n+c\n  \n \t\n", ""), ("a\nb\n", "@@ -1,4 +1,5 @@\n a\n b\n \n+\n \n", ""),
+        // New blank lines at the end.
+        ("a\n", "@@ -1 +1,3 @@\n a\n+ \n+ \n", ""), ("a\n", "@@ -1 +1,3 @@\n a\n+ \n+ \n$APPLY_CUT", ""), ("a\n", "@@ -1 +1,3 @@\n a\n+\n+ \n$APPLY_CUT", ""),
+        ("a\n", "@@ -1 +1,3 @@\n a\n+b\n+\t\n$APPLY_CUT", ""), ("a\n ", "@@ -1,2 +1,4 @@\n a\n+\n+\n  \n$APPLY_CUT", ""),
+        // New blank lines before one that goes.
+        ("a\nb\n", "@@ -1,2 +1,2 @@\n a\n+\n-b\n", ""), ("a\n\nb\n\n", "@@ -1,4 +1,4 @@\n a\n+\n \n-b\n \n", ""), ("a\n\n", "@@ -1,2 +1,2 @@\n a\n+\n-\n", ""), ("a\nb\n\n", "@@ -1,3 +1,4 @@\n a\n+\n-b\n+\n \n", ""),
+        // Files with nothing but blank lines.
+        ("\n", "@@ -1,2 +1 @@\n \n-\n", ""), (" \n", "@@ -1,2 +1 @@\n  \n-\n", ""), ("a\nb\nc\nd\n\n", "@@ -5,3 +5 @@\n \n-\n-\n", ""), ("\n", "@@ -1,2 +1,3 @@\n+x\n \n \n", ""), ("a\n\n", "@@ -1,3 +1 @@\n a\n-\n-\n", ""),
+    ]
+    for i in 0..cases.len() {
+        let (text, p, rule) = cases[i].clone()
+        for a in ["--whitespace=fix", "--whitespace=warn", "--whitespace=error", "--whitespace=fix --ignore-whitespace", "--ignore-whitespace"] { apply_small(mut s, mut seen, "context $i", text, "--- a/f\n+++ b/f\n$p", rule, a, true)? }
+    }
+    // Carriage returns, also where no line feed follows.
+    for l in ["c\r", "        b\r", "b \r", "\r", " \r", "c\r\r", "c "] { for rule in ["", "cr-at-eol", "-blank-at-eol", "-blank-at-eol,cr-at-eol"] { for (more, n) in [("", 2u64), ("+q \n", 3), ("-a\r\n+x\n", 2)] { for end in ["", APPLY_CUT.clone()] {
+        let first = if more.starts_with("-") { "" } else { " a\n" }
+        let text = if first == "" { "a\r\n" } else { "a\n" }
+        apply_small(mut s, mut seen, "return ${l.replace("\r", "^M")} after $n", text, "--- a/f\n+++ b/f\n@@ -1 +1,$n @@\n$first$more+$l\n$end", rule, "--whitespace=fix", true)?
+    } } } }
+}
+
+/// Where a hunk goes when hardly any context is left.
+priv fn apply_places(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for at in 1..5u64 { for (lines, body) in [("3", " p\n-x\n q\n"), ("4", " p\n r\n-x\n q\n"), ("4", " p\n-x\n q\n r\n"), ("3", " a\n-x\n q\n"), ("2", " p\n+N\n q\n")] { for a in ["-C0", "-C0 -v", "-C1", "-C0 -v --reject"] {
+        let n = if body.contains("+") { 3u64 } else if lines == "3" { 2 } else { 3 }
+        apply_small(mut s, mut seen, "place $at", "a\nx\nb\nx\nc\nx\nd\n", "--- a/f\n+++ b/f\n@@ -$at,$lines +$at,$n @@\n$body", "", a, true)?
+    } } }
+}
+
+/// Hunks of line 0, words after a last line without a line feed, and a hunk that is cut off.
+priv fn apply_edges(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for a in ["", "--unidiff-zero", "--unidiff-zero --allow-overlap", "--allow-overlap", "--unidiff-zero -C0"] { for text in ["a\nb\nb\n", "b\nb\n"] { for p in ["@@ -0 +2 @@\n-b\n+c\n", "@@ -0,0 +2 @@\n+c\n", "@@ -1 +2 @@\n-b\n+c\n", "@@ -0,1 +0,2 @@\n b\n+c\n"] {
+        apply_small(mut s, mut seen, "zero", text, "--- a/f\n+++ b/f\n$p", "", a, true)?
+    } } }
+    for w in ["No newline at end of file\n", "No newline\n", "No newline", "No newlin", "xxxxxxxx\n", "xxxxxxxxx\n", "xxxxxxxxxx\n", "xxxxxxxxxxx", "\n", ""] {
+        apply_small(mut s, mut seen, "words '$w'", "a\nb", "--- a/f\n+++ b/f\n@@ -1,2 +1 @@\n a\n-b\n\\ $w", "", "", true)?
+        if w.ends_with("\n") { apply_small(mut s, mut seen, "words '$w' inside", "a\nb", "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n\\ $w+c\n", "", "", true)? }
+    }
+    for x in ["@@", "@@ -", "@@ -\n", "@@ -1", "@@ -1 +1 @@\n", "@"] { apply_small(mut s, mut seen, "cut '$x'", "a\nb\n", "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+A\n b\n$x", "", "", true)? }
+}
+
+/// Modes that are odd numbers, and `diff --git` lines without a name.
+priv fn apply_headers(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let rest = "--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n b\n+c\n"
+    for m in ["+00644", "+100644", "-100644", " 100644", "\t100644", "0100644", "100644x", "0x81a4", "00000100644", "+ 100644", "--1", "9", "", "777777777777", "77777777777777777777777777", "100644 "] {
+        // Of a mode that is none git repeats the whole rest of the patch.
+        apply_small(mut s, mut seen, "mode '$m'", "b\n", "diff --git a/f b/f\nindex 6178079..9c94471 $m\n$rest", "", "", !["100644x", "0x81a4", "+ 100644", "--1", "9", ""].any({ x => x == m }))?
+    }
+    for m in ["+100755", "-1", " 100755"] { apply_small(mut s, mut seen, "new mode '$m'", "b\n", "diff --git a/f b/f\nold mode 100644\nnew mode $m\n$rest", "", "", true)? }
+    for l in ["a/f ", "a/f", "a/f b/f", "a/f b/g", "x", "", " "] { for r in ["/f\n", "\n", "foo\nindex 6178079..9c94471 100644\n", "", "@@ x\n"] { apply_small(mut s, mut seen, "line '$l'", "b\n", "diff --git $l\n$r$rest", "", "", true)? } }
+    for l in ["x", "a/f b/f", "x\nindex 6178079..9c94471 100644", "a/f b/f\nindex 6178079..9c94471 100644"] { apply_small(mut s, mut seen, "end '$l'", "b\n", "$rest\ndiff --git $l\n", "", "", true)? }
 }
 
 /// Random lines with white space at both ends.
