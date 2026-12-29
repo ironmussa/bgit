@@ -49,15 +49,68 @@ pub fn Store.candidates(s: Store, f: bgit.Files, prefix: [u8]) -> Vec<[u8; 20]> 
     out.truncate(n)
     out
 }
-/// Adds the loose objects that share `len` hex digits with `key`.
-priv fn loose_like(s: Store, key: [u8; 20], len: u64, mut out: Vec<[u8; 20]>) needs { std.os.Libc } {
-    let two = std.bytes.of_str(bgit.hex(key[0..1]))
+@inline
+priv fn hex_lo(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i32() } else { -1 }
+}
+
+/// Scans `objects/` directories once to record which `00..ff` loose subdirectories exist.
+pub fn Store.prepare_loose(mut s: Store) needs { std.os.Libc } {
+    if s.loose_ready { return }
+    s.loose_mask = [0; 32]
+    for dir in s.odb.dirs {
+        let names = bgit.list_names(dir) catch { _ => continue }
+        for name in names {
+            if name.len() != 2 { continue }
+            let hi = hex_lo(name[0])
+            let lo = hex_lo(name[1])
+            if hi >= 0 && lo >= 0 {
+                let b = ((hi << 4) | lo).to_u64()
+                s.loose_mask[b >> 3] |= 1u8 << (b & 7).to_u8()
+            }
+        }
+    }
+    s.loose_ready = true
+}
+
+/// Reads all loose object ids in bucket `b0` across all odb dirs.
+priv fn loose_bucket(s: Store, b0: u8, mut out: Vec<[u8; 20]>) needs { std.os.Libc } {
+    let hex_chars: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let two: [u8; 2] = [hex_chars[(b0 >> 4).to_u64()], hex_chars[(b0 & 15).to_u64()]]
+    let full: [u8; 40] = [0; 40]
+    full[0] = two[0]
+    full[1] = two[1]
     for dir in s.odb.dirs {
         let names = bgit.list_names(bgit.join(dir, two)) catch { _ => continue }
         for name in names {
             if name.len() != 38 { continue }
-            let full = two.clone()
-            full.push_bytes(name)
+            for i in 0u64..38 { full[2 + i] = name[i] }
+            let id = bgit.parse_id(full, 0) catch { _ => continue }
+            out.push(id)
+        }
+    }
+}
+
+/// Adds the loose objects that share `len` hex digits with `key`.
+priv fn loose_like(s: Store, key: [u8; 20], len: u64, mut out: Vec<[u8; 20]>) needs { std.os.Libc } {
+    let b0 = key[0]
+    if s.loose_ready {
+        if (s.loose_mask[b0.to_u64() >> 3] & (1u8 << (b0 & 7))) == 0 { return }
+        if s.loose_buckets.get_view(b0) is .Some(list) {
+            for id in list { if shared(id, 0, key, 0) >= len { out.push(id) } }
+            return
+        }
+    }
+    let hex_chars: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let two: [u8; 2] = [hex_chars[(b0 >> 4).to_u64()], hex_chars[(b0 & 15).to_u64()]]
+    let full: [u8; 40] = [0; 40]
+    full[0] = two[0]
+    full[1] = two[1]
+    for dir in s.odb.dirs {
+        let names = bgit.list_names(bgit.join(dir, two)) catch { _ => continue }
+        for name in names {
+            if name.len() != 38 { continue }
+            for i in 0u64..38 { full[2 + i] = name[i] }
             let id = bgit.parse_id(full, 0) catch { _ => continue }
             if shared(id, 0, key, 0) >= len { out.push(id) }
         }
@@ -108,6 +161,53 @@ pub fn Store.abbrev(s: Store, f: bgit.Files, id: [u8; 20], least: Option<u64>) -
     for x in near { if x != id { len = std.num.max<u64>(len, shared(x, 0, id, 0) + 1) } }
     len
 }
+/// Faster `abbrev` that caches loose directory presence/buckets and uses a known pack handle `handle` in O(1).
+pub fn Store.abbrev_at(mut s: Store, f: bgit.Files, id: [u8; 20], handle: Option<u32>, least: Option<u64>) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let len = least ?? (s.digits ?? s.default_abbrev())
+    if len == 0 || len >= 40 { return 40 }
+    if !s.loose_ready { s.prepare_loose() }
+    let handled_pack: u64 = std.u64.MAX
+    if handle is .Some(h) {
+        let h64 = h.to_u64()
+        if h64 < s.odb.total {
+            for k in 0..s.odb.packs.len() {
+                let p = s.odb.packs[k]
+                if h64 >= p.start && h64 < p.start + p.n {
+                    let i = h64 - p.start
+                    let d = f.idx_of(k)
+                    if std.bytes.eq(d[1032 + i * 20..1052 + i * 20], id) {
+                        if i > 0 { len = std.num.max<u64>(len, shared(d, 1032 + (i - 1) * 20, id, 0) + 1) }
+                        if i + 1 < p.n { len = std.num.max<u64>(len, shared(d, 1032 + (i + 1) * 20, id, 0) + 1) }
+                        handled_pack = k
+                    }
+                    break
+                }
+            }
+        }
+    }
+    for k in 0..s.odb.packs.len() {
+        if k == handled_pack { continue }
+        let d = f.idx_of(k)
+        let n = s.odb.packs[k].n
+        let i = lower_bound(d, 8, 1032, n, id)?
+        if i > 0 { len = std.num.max<u64>(len, shared(d, 1032 + (i - 1) * 20, id, 0) + 1) }
+        if i < n && std.bytes.eq(d[1032 + i * 20..1052 + i * 20], id) { i += 1 }
+        if i < n { len = std.num.max<u64>(len, shared(d, 1032 + i * 20, id, 0) + 1) }
+    }
+    let b0 = id[0]
+    if (s.loose_mask[b0.to_u64() >> 3] & (1u8 << (b0 & 7))) != 0 {
+        if s.loose_buckets.get_view(b0) is .Some(list) {
+            for x in list { if x != id { len = std.num.max<u64>(len, shared(x, 0, id, 0) + 1) } }
+        } else {
+            let list: Vec<[u8; 20]> = []
+            loose_bucket(s, b0, mut list)
+            for x in list { if x != id { len = std.num.max<u64>(len, shared(x, 0, id, 0) + 1) } }
+            s.loose_buckets.insert(b0, list)
+        }
+    }
+    len
+}
+
 /// The shortest unique form of `id` as hex text.
 pub fn Store.short(s: Store, f: bgit.Files, id: [u8; 20], least: Option<u64>) -> str needs { std.os.Libc } fails { bgit.Fault } {
     let n = s.abbrev(f, id, least)?

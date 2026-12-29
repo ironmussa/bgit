@@ -82,6 +82,100 @@ pub fn Index.parse(d: [u8]) -> Index fails { bgit.Fault } {
     ix
 }
 
+/// Faster read-only index parser that skips `TREE`, `REUC`, and `UNTR` extension decoding while still checking header, entries, and unsupported extensions.
+pub fn Index.parse_paths(d: [u8]) -> Index fails { bgit.Fault } {
+    if d.len() < 32 || !std.bytes.starts_with(d, "DIRC") { fail bad("no header") }
+    if d.len() > 0xfffffff0 { fail oops("unsupported: index file above 4 GiB") }
+    let end = d.len() - 20
+    let zero = true
+    for c in d[end..d.len()] { if c != 0 { zero = false } }
+    if !zero && bgit.sha1(d[0..end])? != bgit.to_id(d, end) { fail bad("wrong checksum") }
+    Index.parse_paths_nohash(d)?
+}
+
+/// Checks the trailing SHA-1 checksum of a raw `.git/index` buffer (all-zero skips, like git's `index.skipHash`).
+pub fn check_index_hash(d: [u8]) fails { bgit.Fault } {
+    if d.len() < 32 { return }
+    let end = d.len() - 20
+    let zero = true
+    for c in d[end..d.len()] { if c != 0 { zero = false } }
+    if !zero && bgit.sha1(d[0..end])? != bgit.to_id(d, end) { fail bad("wrong checksum") }
+}
+
+/// Like `Index.parse_paths`, assuming the caller verifies `check_index_hash(d)` concurrently.
+/// Only populates path, mode, stage, and skip/ita flags (leaves stat and oid zeroed).
+pub fn Index.parse_paths_nohash(d: [u8]) -> Index fails { bgit.Fault } {
+    if d.len() < 32 || !std.bytes.starts_with(d, "DIRC") { fail bad("no header") }
+    if d.len() > 0xfffffff0 { fail oops("unsupported: index file above 4 GiB") }
+    let version = b32(d, 4)
+    if version < 2 || version > 4 { fail oops("unsupported: index version $version") }
+    let end = d.len() - 20
+    let n = b32(d, 8).to_u64()
+    if n > end / 62 { fail bad("too many entries") }
+    let ix = Index.new(version)
+    ix.entries.reserve(n)
+    ix.names.reserve_u8(d.len() - n * 62)
+    let at: u64 = 12
+    for i in 0..n { read_entry_path(d, mut at, end, version, i, mut ix)? }
+    while at < end {
+        if end - at < 8 { fail bad("cut extension") }
+        let len = b32(d, at + 4).to_u64()
+        let sig = d[at..at + 4]
+        at += 8
+        if len > end - at { fail bad("cut extension") }
+        at += len
+        if std.bytes.eq(sig, "link") { fail oops("unsupported: split index") }
+        else if std.bytes.eq(sig, "sdir") { fail oops("unsupported: sparse index") }
+        else if sig[0] < 'A' || sig[0] > 'Z' { fail oops("unsupported: index extension ${bgit.text(sig)}") }
+    }
+    ix
+}
+
+priv fn read_entry_path(d: [u8], mut at: u64, end: u64, version: u32, i: u64, mut ix: Index) fails { bgit.Fault } {
+    if at + 64 > end { fail bad("cut entry") }
+    let from = at
+    let e = Entry.new(b32(d, at + 24), [0; 20], Stat { ctime: 0, ctime_ns: 0, mtime: 0, mtime_ns: 0, dev: 0, ino: 0, uid: 0, gid: 0, size: 0 })
+    let flags = be16(d, at + 60)
+    at += 62
+    e.valid = flags & 0x8000 != 0
+    e.stage = ((flags >> 12) & 3).to_u8()
+    if flags & 0x4000 != 0 {
+        if version < 3 { fail bad("version 3 flags in version 2") }
+        let x = be16(d, at)
+        at += 2
+        if x & 0x9fff != 0 { fail bad("unknown entry flags") }
+        e.skip = x & 0x4000 != 0
+        e.ita = x & 0x2000 != 0
+    }
+    e.at = ix.names.len().to_u32()
+    if version == 4 {
+        let cut = varint(d, mut at, end)?
+        let last: u64 = if i > 0 { ix.entries[i - 1].len.to_u64() } else { 0 }
+        if cut > last { fail bad("bad path prefix") }
+        let z = std.bytes.find_byte(d, at, end, 0)
+        if z == end { fail bad("cut path") }
+        let keep = last - cut
+        if keep > 0 {
+            let k = ix.names.len()
+            ix.names.resize_u8(k + keep, 0)
+            ix.names.copy_within(k, ix.entries[i - 1].at.to_u64(), keep)
+        }
+        ix.names.push_bytes(d[at..z])
+        at = z + 1
+    } else {
+        let l = (flags & 0xfff).to_u64()
+        if l == 0xfff { l = std.bytes.find_byte(d, at, end, 0) - at }
+        if at + l >= end || d[at + l] != 0 { fail bad("cut path") }
+        ix.names.push_bytes(d[at..at + l])
+        at = from + ((at - from + l + 8) & ~7u64)
+        if at > end { fail bad("cut entry") }
+    }
+    if ix.names.len() > 0xfffffff0 { fail oops("unsupported: index paths above 4 GiB") }
+    e.len = ix.names.len().to_u32() - e.at
+    if e.mode == bgit.DIR { fail oops("unsupported: sparse index") }
+    ix.entries.push(e)
+}
+
 priv fn read_entry(d: [u8], mut at: u64, end: u64, version: u32, i: u64, mut ix: Index) fails { bgit.Fault } {
     if at + 64 > end { fail bad("cut entry") }
     let from = at

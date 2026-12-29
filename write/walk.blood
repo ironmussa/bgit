@@ -42,11 +42,236 @@ pub struct Walk { o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs
 
 /// Walks through the worktree below the pathspecs.
 pub fn Walk.run(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs) -> Walk needs { std.os.Libc } fails { bgit.Fault } {
+    if !specs.wants_attributes() { return Walk.run_plain(mut w, ix, o, rules, specs)? }
     let v = Walk { o: o.clone(), rules: rules.clone(), specs: specs.clone(), home: specs.common(), names: if w.set.fold { .Some(names_of(ix)) } else { .None }, room: std.bytes.Bytes.zeroed(32768), found: [], ignored: [] }
     // No file has such a path, and `..` would lead out of the worktree.
     if v.home.len() > 0 { for x in bgit.text(v.home).split("/") { if x == "" || x == "." || x == ".." { return v } } }
     let l = v.listing(mut w, [])?
     let _ = v.visit(mut w, ix, mut s, f, [], l, Span { from: 0, to: ix.entries.len() }, false, false)?
+    v.found.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    v.ignored.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    v
+}
+
+/// Fast worktree walk when pathspecs do not require `.gitattributes` (no object store needed).
+/// Uses `DirFd` + `open_dir_at_bytes` and a sorted galloping merge against the index.
+pub fn Walk.run_plain(mut w: Worktree, ix: Index, o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs) -> Walk needs { std.os.Libc } fails { bgit.Fault } {
+    let v = Walk { o: o.clone(), rules: rules.clone(), specs: specs.clone(), home: specs.common(), names: if w.set.fold { .Some(names_of(ix)) } else { .None }, room: std.bytes.Bytes.zeroed(32768), found: [], ignored: [] }
+    if v.home.len() > 0 { for x in bgit.text(v.home).split("/") { if x == "" || x == "." || x == ".." { return v } } }
+    if v.home.len() > 0 || v.names.is_some() {
+        let l = v.listing(mut w, [])?
+        let _ = v.visit_plain_full(mut w, ix, [], l, Span { from: 0, to: ix.entries.len() }, false, false)?
+        v.found.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+        v.ignored.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+        return v
+    }
+    let root_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(std.os.DirFd.open_dir_bytes(w.top)?) } catch { e => .Err(e) }
+    let root = match move root_r {
+        .Ok(fd) => fd,
+        .Err(e) => { w.notes.push(unreadable([], reason(e.code))); return v },
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    let l = Listing { text: [], names: [] }
+    l.fill_fd(root, mut v.room) catch { e => w.notes.push(unreadable([], reason(e.code))) }
+    let _ = v.visit_fast(mut w, ix, root, [], mut l, Span { from: 0, to: ix.entries.len() }, false, false, 0)?
+    v.found.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    v.ignored.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    v
+}
+
+priv struct DirTask { idx: u64, path: Vec<u8>, kind: u8, from: u64, to: u64 }
+priv struct WalkPart { idx: u64, found: Vec<Vec<u8>>, ignored: Vec<Vec<u8>>, notes: Vec<str> }
+priv struct WalkPlan {
+    top: Vec<u8>, ix: Index, o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs,
+    tasks: Vec<DirTask>, turn: std.sync.Atomic<u64>,
+}
+
+priv fn walk_worker(p: WalkPlan) -> Vec<WalkPart> needs { std.os.Libc } fails { bgit.Fault } {
+    let root_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(std.os.DirFd.open_dir_bytes(p.top)?) } catch { e => .Err(e) }
+    let root = match move root_r { .Ok(fd) => fd, .Err(_) => return [] }
+    defer std.os.DirFd.close_quiet(move root)
+    let w = Worktree.new(p.top.clone(), bgit.Repo { git_dir: [], common: [], workdir: .None }, Settings {})
+    let v = Walk { o: p.o.clone(), rules: p.rules.clone(), specs: p.specs.clone(), home: [], names: .None, room: std.bytes.Bytes.zeroed(32768), found: [], ignored: [] }
+    let out: Vec<WalkPart> = []
+    let n = p.tasks.len()
+    loop {
+        let i = p.turn.fetch_add(1, std.sync.Ordering.Relaxed)
+        if i >= n { break }
+        let t = p.tasks[i]
+        v.found.clear()
+        v.ignored.clear()
+        w.notes.clear()
+        let place: Place = if t.kind == 2 { .Folder { span: Span { from: t.from, to: t.to } } } else if t.kind == 1 { .File } else { .Nothing }
+        let _ = v.folder_fast(mut w, p.ix, root, t.path, t.path, place, false, false, 0)?
+        if v.found.len() > 0 || v.ignored.len() > 0 || w.notes.len() > 0 {
+            out.push(WalkPart { idx: t.idx, found: std.mem.take(mut v.found), ignored: std.mem.take(mut v.ignored), notes: std.mem.take(mut w.notes) })
+        }
+    }
+    out
+}
+
+/// Scans directory `dir` (opened via `dir_fd`) for direct files (processed immediately into `v`) and child directories (pushed into `tasks`).
+priv fn Walk.collect_dir_tasks(mut v: Walk, mut w: Worktree, ix: Index, dir_fd: std.os.DirFd, dir: [u8], span: Span, mut tasks: Vec<DirTask>, mut next_idx: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    let l = Listing { text: [], names: [] }
+    l.fill_fd(dir_fd, mut v.room) catch { e => w.notes.push(unreadable(dir, reason(e.code))) }
+    l.sort()
+    let path = dir.to_vec()
+    if dir.len() > 0 { path.push('/') }
+    let base = path.len()
+    let cur = span.from
+    for i in 0..l.names.len() {
+        let name = l.name(i)
+        if std.bytes.eq(name, ".git") { continue }
+        let kind = l.names[i].2
+        cur = ix.gallop(cur, span.to, base, name)
+        if kind == bgit.REG {
+            if cur < span.to {
+                let p = ix.path(ix.entries[cur])
+                if p.len() == base + name.len() && std.bytes.eq(p[base..p.len()], name) {
+                    cur += 1
+                    while cur < span.to && std.bytes.eq(ix.path(ix.entries[cur]), p) { cur += 1 }
+                    continue
+                }
+            }
+            path.truncate(base)
+            path.push_bytes(name)
+            let _ = v.file_plain(path, false)
+            continue
+        }
+        path.truncate(base)
+        path.push_bytes(name)
+        if kind == 0 {
+            let m = bgit.lstat(full(w, path))
+            kind = match m { .Some(x) => x.mode & bgit.FMT, .None => 0 }
+        }
+        let place = v.place_from(ix, span, cur, path, name)
+        if kind == bgit.DIR {
+            match place {
+                .Repository => {},
+                .Folder { span: sub } => {
+                    if v.reach_plain(path) == .No && !v.near_shut(path) { continue }
+                    // Split very large tracked directories (e.g. `t/` with 1700 files) one level deeper so threads stay balanced.
+                    if dir.len() == 0 && sub.to - sub.from > 512 {
+                        let sub_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(dir_fd.open_dir_at_bytes(name)?) } catch { e => .Err(e) }
+                        match move sub_r {
+                            .Err(e) => w.notes.push(unreadable(path, reason(e.code))),
+                            .Ok(sub_fd) => {
+                                defer std.os.DirFd.close_quiet(move sub_fd)
+                                // Preload `.gitignore` in this expanded dir once before workers run.
+                                let probe = path.clone()
+                                probe.push_bytes(b"/x")
+                                let _ = v.rules.find(probe, false)
+                                v.collect_dir_tasks(mut w, ix, sub_fd, path, sub, mut tasks, mut next_idx)?
+                            },
+                        }
+                    } else {
+                        tasks.push(DirTask { idx: next_idx, path: path.clone(), kind: 2, from: sub.from, to: sub.to })
+                        next_idx += 1
+                    }
+                },
+                .File => { tasks.push(DirTask { idx: next_idx, path: path.clone(), kind: 1, from: 0, to: 0 }); next_idx += 1 },
+                .Nothing => { tasks.push(DirTask { idx: next_idx, path: path.clone(), kind: 0, from: 0, to: 0 }); next_idx += 1 },
+            }
+        } else if kind == bgit.REG || kind == bgit.LNK {
+            if place is .File | .Repository { continue }
+            let _ = v.file_plain(path, false)
+        }
+    }
+}
+
+/// Parallel worktree walk across top-level directories (and subdirs of huge dirs or `specs.common()`) when `!specs.wants_attributes()`.
+pub fn Walk.run_parallel(mut w: Worktree, ix: Index, o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs, nth: u64) -> Walk needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    if nth < 2 || w.set.fold || specs.wants_attributes() || o.killed || o.named {
+        return Walk.run_plain(mut w, ix, o, rules, specs)?
+    }
+    let home = specs.common()
+    let start_span = Span { from: 0, to: ix.entries.len() }
+    if home.len() > 0 {
+        for x in bgit.text(home).split("/") { if x == "" || x == "." || x == ".." { return Walk.run_plain(mut w, ix, o, rules, specs)? } }
+        // Only fast-path a subdirectory `home` when it is a plain tracked directory (not symlink/excluded).
+        let at: u64 = 0
+        while at < home.len() {
+            let sl = std.bytes.find_byte(home, at, home.len(), '/')
+            let part = home[0..sl]
+            let .Some(m) = bgit.lstat(full(w, part)) else { return Walk.run_plain(mut w, ix, o, rules, specs)? }
+            if m.mode & bgit.FMT != bgit.DIR { return Walk.run_plain(mut w, ix, o, rules, specs)? }
+            at = sl + 1
+        }
+        let i = ix.first_below(home)
+        if !ix.below(i, home) { return Walk.run_plain(mut w, ix, o, rules, specs)? }
+        let last = ix.tail(Span { from: i, to: ix.entries.len() }, 0, home, '0')
+        start_span = Span { from: i, to: last }
+    }
+    let v = Walk { o: o.clone(), rules: rules.clone(), specs: specs.clone(), home: [], names: .None, room: std.bytes.Bytes.zeroed(32768), found: [], ignored: [] }
+    let root_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(std.os.DirFd.open_dir_bytes(w.top)?) } catch { e => .Err(e) }
+    let root = match move root_r {
+        .Ok(fd) => fd,
+        .Err(e) => { w.notes.push(unreadable([], reason(e.code))); return v },
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    // Preload root (and home) `.gitignore` once so workers share it without re-reading.
+    if home.len() > 0 {
+        let probe = home.clone()
+        probe.push_bytes(b"/x")
+        let _ = v.rules.find(probe, false)
+    } else {
+        let _ = v.rules.find(b"x", false)
+    }
+    let tasks: Vec<DirTask> = []
+    let next_idx: u64 = 0
+    if home.len() > 0 {
+        let sub_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(root.open_dir_at_bytes(home)?) } catch { e => .Err(e) }
+        match move sub_r {
+            .Err(e) => { w.notes.push(unreadable(home, reason(e.code))); return v },
+            .Ok(sub_fd) => {
+                defer std.os.DirFd.close_quiet(move sub_fd)
+                v.collect_dir_tasks(mut w, ix, sub_fd, home, start_span, mut tasks, mut next_idx)?
+            },
+        }
+    } else {
+        v.collect_dir_tasks(mut w, ix, root, [], start_span, mut tasks, mut next_idx)?
+    }
+    if tasks.len() < 4 {
+        for t in tasks {
+            let place: Place = if t.kind == 2 { .Folder { span: Span { from: t.from, to: t.to } } } else if t.kind == 1 { .File } else { .Nothing }
+            let _ = v.folder_fast(mut w, ix, root, t.path, t.path, place, false, false, 0)?
+        }
+        v.found.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+        v.ignored.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+        return v
+    }
+    // Schedule largest directories first (LPT) so one big dir never leaves other threads idle at the end.
+    tasks.sort_by { (a: DirTask, b: DirTask) -> Ordering => (b.to - b.from).cmp(a.to - a.from) }
+    let workers = std.num.min<u64>(nth, tasks.len())
+    let plan = std.sync.Shared.new(move WalkPlan {
+        top: w.top.clone(), ix: ix.clone(), o: v.o.clone(), rules: v.rules.clone(), specs: v.specs.clone(),
+        tasks, turn: std.sync.Atomic.new(0u64),
+    })
+    let hs = Vec.new_linear<std.sys.Thread<Result<Vec<WalkPart>, bgit.Fault>>>()
+    for _ in 1..workers {
+        match std.sys.Thread.spawn(plan.share(), { move q =>
+            let res = q.with { x => try walk_worker(x) }
+            std.sync.Shared.release(move q)
+            res
+        }) {
+            .Ok(h) => Vec.push_linear(mut hs, move h),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
+        }
+    }
+    let all: Vec<Result<Vec<WalkPart>, bgit.Fault>> = []
+    all.push(plan.with { x => try walk_worker(x) })
+    Vec.drain_with(move hs) { move h => all.push(std.sys.Thread.join(move h)) }
+    std.sync.Shared.release(move plan)
+    let parts: Vec<WalkPart> = []
+    for r in move all {
+        match move r { .Err(e) => fail e, .Ok(list) => Vec.append_move(mut parts, move list) }
+    }
+    parts.sort_by { (a: WalkPart, b: WalkPart) -> Ordering => a.idx.cmp(b.idx) }
+    for part in move parts {
+        Vec.append_move(mut v.found, move part.found)
+        Vec.append_move(mut v.ignored, move part.ignored)
+        Vec.append_move(mut w.notes, move part.notes)
+    }
     v.found.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
     v.ignored.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
     v
@@ -76,9 +301,7 @@ priv fn Walk.listing(mut v: Walk, mut w: Worktree, dir: [u8]) -> Listing needs {
 }
 priv fn reason(code: i32) -> str { if code == std.os.ENOENT { "No such file or directory" } else if code == std.os.ENOTDIR { "Not a directory" } else if code == std.os.EACCES { "Permission denied" } else { "errno $code" } }
 priv fn unreadable(dir: [u8], why: str) -> str { "warning: could not open directory '${bgit.text(dir)}/': $why" }
-priv fn Listing.fill(mut l: Listing, dir: [u8], mut room: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
-    let fd = std.os.DirFd.open_dir_bytes(dir)?
-    defer std.os.DirFd.close_quiet(move fd)
+priv fn Listing.fill_fd(mut l: Listing, fd: std.os.DirFd, mut room: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
     let cur = std.os.DirCursor.new()
     while cur.next(fd, mut room, 32768)? is .Some(e) {
         let n = room.view_range(e.name_off, e.name_off + e.name_len)
@@ -87,10 +310,23 @@ priv fn Listing.fill(mut l: Listing, dir: [u8], mut room: std.bytes.Bytes) needs
         l.text.push_bytes(n)
     }
 }
+priv fn Listing.fill(mut l: Listing, dir: [u8], mut room: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.DirFd.open_dir_bytes(dir)?
+    defer std.os.DirFd.close_quiet(move fd)
+    l.fill_fd(fd, mut room)?
+}
+priv fn Listing.sort(mut l: Listing) {
+    if l.names.len() < 2 { return }
+    let text = std.mem.take(mut l.text)
+    l.names.sort_by { (a: (u32, u32, u32), b: (u32, u32, u32)) -> Ordering =>
+        std.bytes.cmp(text[a.0.to_u64()..(a.0 + a.1).to_u64()], text[b.0.to_u64()..(b.0 + b.1).to_u64()])
+    }
+    l.text = move text
+}
 priv fn Listing.name(l: Listing, i: u64) -> [u8] from { l } { let x = l.names[i]; l.text[x.0.to_u64()..(x.0 + x.1).to_u64()] }
 /// Whether the folder `path` with these names is the worktree of a repository.
 priv fn Listing.repository(l: Listing, w: Worktree, path: [u8]) -> bool needs { std.os.Libc } {
-    for i in 0..l.names.len() { if l.name(i).eq(b".git") { return bgit.git_dir_of(full(w, path)).is_some() } }
+    for i in 0..l.names.len() { if std.bytes.eq(l.name(i), ".git") { return bgit.git_dir_of(full(w, path)).is_some() } }
     false
 }
 
@@ -110,6 +346,44 @@ priv fn Index.tail(ix: Index, s: Span, skip: u64, name: [u8], end: u8) -> u64 {
     }
     lo
 }
+/// Exponential search from `from` for the first entry in `[from, to)` whose suffix from `skip` is `>= name`.
+priv fn Index.gallop(ix: Index, from: u64, to: u64, skip: u64, name: [u8]) -> u64 {
+    if from >= to { return to }
+    let p0 = ix.path(ix.entries[from])
+    if std.bytes.cmp(p0[skip..p0.len()], name) != .Less { return from }
+    let lo = from + 1
+    let step: u64 = 1
+    while lo + step < to {
+        let p = ix.path(ix.entries[lo + step])
+        if std.bytes.cmp(p[skip..p.len()], name) != .Less { break }
+        lo += step
+        step <<= 1
+    }
+    let hi = std.num.min<u64>(lo + step, to)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let p = ix.path(ix.entries[mid])
+        if std.bytes.cmp(p[skip..p.len()], name) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+/// Like `Walk.place`, starting from a known lower bound `cur = ix.gallop(cur, s.to, skip, name)`.
+priv fn Walk.place_from(v: Walk, ix: Index, s: Span, cur: u64, path: [u8], name: [u8]) -> Place {
+    let _ = v
+    if cur == s.to { return .Nothing }
+    let skip = path.len() - name.len()
+    let e = ix.entries[cur]
+    let p = ix.path(e)
+    if p.len() == path.len() && std.bytes.eq(p[skip..p.len()], name) { return if e.mode == GITLINK { .Repository } else { .File } }
+    let from = cur
+    if !(p.len() > path.len() && p[path.len()] == '/' && std.bytes.eq(p[skip..path.len()], name)) {
+        from = ix.tail(Span { from: cur, to: s.to }, skip, name, '/')
+        if from == s.to { return .Nothing }
+        let q = ix.path(ix.entries[from])
+        if q.len() <= path.len() || q[path.len()] != '/' || !std.bytes.eq(q[skip..path.len()], name) { return .Nothing }
+    }
+    .Folder { span: Span { from, to: ix.tail(Span { from, to: s.to }, skip, name, '0') } }
+}
 /// What is known at `path`, which ends in `name`, in a folder with the span `s`.
 priv fn Walk.place(v: Walk, ix: Index, s: Span, path: [u8], name: [u8]) -> Place {
     if v.names.is_some() {
@@ -121,16 +395,7 @@ priv fn Walk.place(v: Walk, ix: Index, s: Span, path: [u8], name: [u8]) -> Place
     }
     let skip = path.len() - name.len()
     let i = ix.tail(s, skip, name, 0)
-    if i == s.to { return .Nothing }
-    let e = ix.entries[i]
-    let p = ix.path(e)
-    if p.len() == path.len() && p[skip..p.len()].eq(name) { return if e.mode == GITLINK { .Repository } else { .File } }
-    let from = ix.tail(Span { from: i, to: s.to }, skip, name, '/')
-    if from == s.to { return .Nothing }
-    let q = ix.path(ix.entries[from])
-    if q.len() <= path.len() || q[path.len()] != '/' || !q[skip..path.len()].eq(name) { return .Nothing }
-    // `0` comes right after `/`.
-    .Folder { span: Span { from, to: ix.tail(Span { from, to: s.to }, skip, name, '0') } }
+    v.place_from(ix, s, i, path, name)
 }
 
 // ---- collecting ----
@@ -144,7 +409,7 @@ priv fn Walk.visit(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgi
     let base = path.len()
     for i in 0..l.names.len() {
         let name = l.name(i)
-        if name.eq(b".git") { continue }
+        if std.bytes.eq(name, ".git") { continue }
         path.truncate(base)
         path.push_bytes(name)
         let place = v.place(ix, span, path, name)
@@ -303,5 +568,294 @@ priv fn Walk.known_folder(v: Walk, ix: Index, path: [u8]) -> u8 {
     let at = path.to_vec()
     if v.names is .Some(n) { if n.paths.lookup(small(path)) is .Some(x) { at = x } }
     match ix.any_stage(at) { .Some(e) => if e.mode == GITLINK { 2 } else { 0 }, .None => 0 }
+}
+
+// ---- fast attribute-free walk (DirFd + sorted galloping merge) ----
+
+priv fn Walk.file_plain(mut v: Walk, path: [u8], shut: bool) -> Met needs { std.os.Libc } {
+    let meant = v.o.named || v.specs.is_empty() || v.specs.matches(path, false, .None)
+    if !meant && !v.o.only_ignored { return Met {} }
+    if shut || v.rules.excluded(path, false) {
+        if meant && v.wants_shut() && (!v.o.named || v.specs.name(path)) { v.put_shut(path.to_vec()) }
+        return Met { shut: meant }
+    }
+    if v.o.named && !v.specs.is_empty() && !v.specs.matches(path, false, .None) { return Met {} }
+    if !v.o.only_ignored { v.found.push(path.to_vec()) }
+    Met { open: true }
+}
+
+priv fn Walk.reach_plain(v: Walk, path: [u8]) -> bgit.attr.Reach {
+    if v.specs.is_empty() { return .Yes }
+    v.specs.reach(path, .None)
+}
+
+priv fn Walk.visit_fast(mut v: Walk, mut w: Worktree, ix: Index, dir_fd: std.os.DirFd, dir: [u8], mut l: Listing, span: Span, shut: bool, quick: bool, depth: u64) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    l.sort()
+    let met = Met {}
+    let path = dir.to_vec()
+    if dir.len() > 0 { path.push('/') }
+    let base = path.len()
+    let cur = span.from
+    for i in 0..l.names.len() {
+        let name = l.name(i)
+        if std.bytes.eq(name, ".git") { continue }
+        let kind = l.names[i].2
+        cur = ix.gallop(cur, span.to, base, name)
+        if kind == bgit.REG && !v.o.killed {
+            if cur < span.to {
+                let p = ix.path(ix.entries[cur])
+                if p.len() == base + name.len() && std.bytes.eq(p[base..p.len()], name) {
+                    cur += 1
+                    while cur < span.to && std.bytes.eq(ix.path(ix.entries[cur]), p) { cur += 1 }
+                    continue
+                }
+            }
+            path.truncate(base)
+            path.push_bytes(name)
+            let new = v.file_plain(path, shut)
+            if new.strayed { met.strayed = true }
+            if new.open { met.open = true; if quick { return met } }
+            if new.shut { met.shut = true; if quick && shut { return met } }
+            continue
+        }
+        path.truncate(base)
+        path.push_bytes(name)
+        let place = v.place_from(ix, span, cur, path, name)
+        if kind == bgit.REG && place is .File { continue }
+        if kind == 0 {
+            let m = bgit.lstat(full(w, path))
+            kind = match m { .Some(x) => x.mode & bgit.FMT, .None => 0 }
+        }
+        let new = Met {}
+        if kind == bgit.DIR {
+            new = v.folder_fast(mut w, ix, dir_fd, path, name, place, shut, quick, depth)?
+            if !new.open && !new.shut { met.passed = true }
+        } else if kind == bgit.REG || kind == bgit.LNK {
+            if place is .File | .Repository { continue }
+            if v.o.killed && !span.held && !(place is .Folder { .. }) { continue }
+            new = v.file_plain(path, shut)
+        }
+        if new.strayed { met.strayed = true }
+        if new.open { met.open = true; if quick { return met } }
+        if new.shut { met.shut = true; if quick && shut { return met } }
+    }
+    met
+}
+
+priv fn Walk.folder_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd: std.os.DirFd, path: [u8], name: [u8], place: Place, shut: bool, quick: bool, depth: u64) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    let span = Span { from: 0, to: 0 }
+    match place {
+        .Repository => return Met {},
+        .Folder { span } => {
+            if v.o.named && !shut && v.rules.excluded(path, true) { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+            if v.reach_plain(path) == .No && !v.near_shut(path) { return Met {} }
+            return v.enter_fast(mut w, ix, parent_fd, path, name, span, shut, quick, depth)?
+        },
+        .File => { span.held = true },
+        .Nothing => { if v.o.killed { return Met {} } },
+    }
+    if shut || v.rules.excluded(path, true) { return v.shut_folder_fast(mut w, ix, parent_fd, path, name, span, depth)? }
+    let reach = if if v.on_way(path) { v.specs.on_way(path) } else { v.specs.near(path) } { v.reach_plain(path) } else { bgit.attr.Reach.No }
+    if reach == .No { return Met {} }
+    if depth >= 64 {
+        let l = v.listing(mut w, path)?
+        if l.repository(w, path) {
+            if reach != .Yes || v.o.skip_nested { return Met {} }
+            if !v.o.only_ignored { v.found.push(slashed(path)) }
+            return Met { open: true }
+        }
+        return v.untracked_dir_plain(mut w, ix, path, l, span, reach, quick)?
+    }
+    let child_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(parent_fd.open_dir_at_bytes(name)?) } catch { e => .Err(e) }
+    let l = Listing { text: [], names: [] }
+    match move child_r {
+        .Err(e) => {
+            w.notes.push(unreadable(path, reason(e.code)))
+            return v.untracked_dir_plain(mut w, ix, path, l, span, reach, quick)?
+        },
+        .Ok(child) => {
+            defer std.os.DirFd.close_quiet(move child)
+            l.fill_fd(child, mut v.room) catch { e => w.notes.push(unreadable(path, reason(e.code))) }
+            if l.repository(w, path) {
+                if reach != .Yes || v.o.skip_nested { return Met {} }
+                if !v.o.only_ignored { v.found.push(slashed(path)) }
+                return Met { open: true }
+            }
+            if !v.o.folders || reach != .Yes {
+                let part = v.visit_fast(mut w, ix, child, path, mut l, span, false, quick, depth + 1)?
+                part.strayed = reach == .Below && !part.open
+                return part
+            }
+            let (n, m) = (v.found.len(), v.ignored.len())
+            let all = v.o.contents || v.wants_shut()
+            let met = if all || v.o.hide_empty { v.visit_fast(mut w, ix, child, path, mut l, span, false, !all, depth + 1)? } else { Met { open: true } }
+            return v.finish_untracked_dir(path, span, n, m, met)
+        },
+    }
+}
+
+priv fn Walk.enter_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd: std.os.DirFd, path: [u8], name: [u8], span: Span, shut: bool, quick: bool, depth: u64) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    if depth >= 64 {
+        let l = v.listing(mut w, path)?
+        return v.visit_plain_full(mut w, ix, path, l, span, shut, quick)?
+    }
+    let child_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(parent_fd.open_dir_at_bytes(name)?) } catch { e => .Err(e) }
+    match move child_r {
+        .Err(e) => { w.notes.push(unreadable(path, reason(e.code))); Met {} },
+        .Ok(child) => {
+            defer std.os.DirFd.close_quiet(move child)
+            let l = Listing { text: [], names: [] }
+            l.fill_fd(child, mut v.room) catch { e => w.notes.push(unreadable(path, reason(e.code))) }
+            v.visit_fast(mut w, ix, child, path, mut l, span, shut, quick, depth + 1)?
+        },
+    }
+}
+
+priv fn Walk.shut_folder_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd: std.os.DirFd, path: [u8], name: [u8], span: Span, depth: u64) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    if !v.wants_shut() || !v.specs.near(path) { return Met {} }
+    if v.o.named { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+    if depth >= 64 {
+        let l = v.listing(mut w, path)?
+        return v.shut_folder_body_plain(mut w, ix, path, l, span)?
+    }
+    let child_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(parent_fd.open_dir_at_bytes(name)?) } catch { e => .Err(e) }
+    match move child_r {
+        .Err(e) => {
+            w.notes.push(unreadable(path, reason(e.code)))
+            return v.shut_folder_body_plain(mut w, ix, path, Listing { text: [], names: [] }, span)?
+        },
+        .Ok(child) => {
+            defer std.os.DirFd.close_quiet(move child)
+            let l = Listing { text: [], names: [] }
+            l.fill_fd(child, mut v.room) catch { e => w.notes.push(unreadable(path, reason(e.code))) }
+            if l.repository(w, path) {
+                if v.o.skip_nested { return Met {} }
+                if v.tells(span) { v.put_shut(slashed(path)) }
+                return Met { shut: true }
+            }
+            if !v.o.folders && !v.o.matching { return v.visit_fast(mut w, ix, child, path, mut l, span, true, false, depth + 1)? }
+            if v.o.hide_empty && !v.o.matching {
+                let (n, m) = (v.found.len(), v.ignored.len())
+                let met = v.visit_fast(mut w, ix, child, path, mut l, span, true, true, depth + 1)?
+                v.found.truncate(n)
+                v.ignored.truncate(m)
+                if !met.shut { return met }
+            }
+            if v.tells(span) { v.put_shut(slashed(path)) }
+            Met { shut: true }
+        },
+    }
+}
+
+priv fn Walk.finish_untracked_dir(mut v: Walk, path: [u8], span: Span, n: u64, m: u64, met: Met) -> Met {
+    if v.o.only_ignored {
+        if v.o.hide_empty { v.found.truncate(n) }
+        if met.shut && !met.open { v.found.push(slashed(path)) }
+        return Met { open: met.open || (!met.shut && !v.o.hide_empty), shut: met.shut }
+    }
+    if v.o.contents && !met.open && (met.strayed || (met.passed && v.specs.by_pattern(path))) { return Met { strayed: true } }
+    if met.open || !v.o.hide_empty {
+        if !v.o.contents { v.found.truncate(n) }
+        if v.tells(span) { v.found.push(slashed(path)) }
+        return Met { open: true, shut: met.shut }
+    }
+    if met.shut && v.o.ignored && !v.o.matching { v.ignored.truncate(m); v.ignored.push(slashed(path)) }
+    met
+}
+
+priv fn Walk.untracked_dir_plain(mut v: Walk, mut w: Worktree, ix: Index, path: [u8], l: Listing, span: Span, reach: bgit.attr.Reach, quick: bool) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    if !v.o.folders || reach != .Yes {
+        let part = v.visit_plain_full(mut w, ix, path, l, span, false, quick)?
+        part.strayed = reach == .Below && !part.open
+        return part
+    }
+    let (n, m) = (v.found.len(), v.ignored.len())
+    let all = v.o.contents || v.wants_shut()
+    let met = if all || v.o.hide_empty { v.visit_plain_full(mut w, ix, path, l, span, false, !all)? } else { Met { open: true } }
+    v.finish_untracked_dir(path, span, n, m, met)
+}
+
+priv fn Walk.shut_folder_body_plain(mut v: Walk, mut w: Worktree, ix: Index, path: [u8], l: Listing, span: Span) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    if l.repository(w, path) {
+        if v.o.skip_nested { return Met {} }
+        if v.tells(span) { v.put_shut(slashed(path)) }
+        return Met { shut: true }
+    }
+    if !v.o.folders && !v.o.matching { return v.visit_plain_full(mut w, ix, path, l, span, true, false)? }
+    if v.o.hide_empty && !v.o.matching {
+        let (n, m) = (v.found.len(), v.ignored.len())
+        let met = v.visit_plain_full(mut w, ix, path, l, span, true, true)?
+        v.found.truncate(n)
+        v.ignored.truncate(m)
+        if !met.shut { return met }
+    }
+    if v.tells(span) { v.put_shut(slashed(path)) }
+    Met { shut: true }
+}
+
+priv fn Walk.visit_plain_full(mut v: Walk, mut w: Worktree, ix: Index, dir: [u8], l: Listing, span: Span, shut: bool, quick: bool) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    let met = Met {}
+    let path = dir.to_vec()
+    if dir.len() > 0 { path.push('/') }
+    let base = path.len()
+    for i in 0..l.names.len() {
+        let name = l.name(i)
+        if std.bytes.eq(name, ".git") { continue }
+        path.truncate(base)
+        path.push_bytes(name)
+        let place = v.place(ix, span, path, name)
+        let kind = l.names[i].2
+        if kind == bgit.REG && place is .File { continue }
+        if kind == 0 {
+            let m = bgit.lstat(full(w, path))
+            kind = match m { .Some(x) => x.mode & bgit.FMT, .None => 0 }
+            if kind != bgit.DIR && kind != bgit.LNK && dir.len() > 0 && !shut && v.ahead(dir).is_some() {
+                w.notes.push(unreadable(v.home, reason(if bgit.lstat(full(w, v.home)).is_none() && m.is_none() { std.os.ENOENT } else { std.os.ENOTDIR })))
+            }
+        }
+        let new = Met {}
+        if kind == bgit.DIR {
+            new = v.folder_plain_full(mut w, ix, path, place, shut, quick)?
+            if !new.open && !new.shut { met.passed = true }
+        } else if kind == bgit.REG || kind == bgit.LNK {
+            if place is .File | .Repository { continue }
+            if v.o.killed && !span.held && !(place is .Folder { .. }) { continue }
+            new = v.file_plain(path, shut)
+        }
+        if new.strayed { met.strayed = true }
+        if new.open { met.open = true; if quick { return met } }
+        if new.shut { met.shut = true; if quick && shut { return met } }
+    }
+    met
+}
+
+priv fn Walk.folder_plain_full(mut v: Walk, mut w: Worktree, ix: Index, path: [u8], place: Place, shut: bool, quick: bool) -> Met needs { std.os.Libc } fails { bgit.Fault } {
+    let span = Span { from: 0, to: 0 }
+    match place {
+        .Repository => return Met {},
+        .Folder { span } => {
+            if v.o.named && !shut && v.rules.excluded(path, true) { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+            if v.reach_plain(path) == .No && !v.near_shut(path) { return Met {} }
+            let l = v.listing(mut w, path)?
+            return v.visit_plain_full(mut w, ix, path, l, span, shut, quick)?
+        },
+        .File => { span.held = true },
+        .Nothing => { if v.o.killed { return Met {} } },
+    }
+    if shut || v.rules.excluded(path, true) {
+        if !v.wants_shut() || !v.specs.near(path) { return Met {} }
+        if v.o.named { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+        let l = v.listing(mut w, path)?
+        return v.shut_folder_body_plain(mut w, ix, path, l, span)?
+    }
+    let reach = if if v.on_way(path) { v.specs.on_way(path) } else { v.specs.near(path) } { v.reach_plain(path) } else { bgit.attr.Reach.No }
+    if reach == .No { return Met {} }
+    let l = v.listing(mut w, path)?
+    if l.repository(w, path) {
+        if reach != .Yes || v.o.skip_nested { return Met {} }
+        if !v.o.only_ignored { v.found.push(slashed(path)) }
+        return Met { open: true }
+    }
+    v.untracked_dir_plain(mut w, ix, path, l, span, reach, quick)?
 }
 
