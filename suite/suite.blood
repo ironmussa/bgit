@@ -1,0 +1,242 @@
+/// What every suite uses: programs run in a folder with fixed names and dates, files and trees, seeded choices, and the count of checks.
+namespace bgit.suite
+
+/// What a program did. One that a signal killed has 128 and the number of the signal.
+pub struct Ran { code: i32, out: Vec<u8>, err: Vec<u8> }
+
+pub struct Suite {
+    /// The folder of the checkout, that of this suite below work/, and that of the large repositories.
+    top: str, work: str, repos: str
+    /// The program under test.
+    bgit: str
+    quick: bool
+    /// The whole environment of git and bgit.
+    env: Vec<str>
+    /// What git alone gets besides: a ceiling, so that a missing fixture never means the project itself.
+    git_env: Vec<str>
+    rng: std.rand.Rng
+    n: u64 = 0, bad: u64 = 0
+}
+
+pub fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// `s`, `times` times.
+pub fn many(s: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(s) }
+    out
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b) catch { _ => {} }
+}
+
+/// Runs a program with exactly `env`. `input` empty means no input.
+pub fn spawn(prog: str, args: [str], dir: str, env: Vec<str>, input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command(prog)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    let o = std.sys.SpawnOptions { stdin: if input.len() > 0 { .Pipe } else { .Null }, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run $prog in $dir: ${e.kind}") }
+    // A program that has seen enough may close its input.
+    if input.len() > 0 { k.write_all(input) catch { _ => {} }; k.close_stdin() }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let whole = true
+    while (k.read_stdout_some(mut out) catch { _ => { whole = false; 0u64 } }) > 0 {}
+    while (k.read_stderr_some(mut err) catch { _ => { whole = false; 0u64 } }) > 0 {}
+    let end = std.sys.IoChild.close_exit(move k) catch { e => fail bgit.fault("cannot wait for $prog: ${e.kind}") }
+    if !whole { fail bgit.fault("cannot read what $prog writes") }
+    let code: i32 = match end { .Code(x) => x.to_i32(), .Signal(x) => 128 + x.to_i32(), .Unknown => fail bgit.fault("no exit code of $prog") }
+    Ran { code, out: std.bytes.Bytes.into_vec(move out), err: std.bytes.Bytes.into_vec(move err) }
+}
+
+pub fn Suite.new(name: str, quick: bool) -> Suite needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    // What the caller has set for git has no say here.
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if !k.starts_with("GIT_") && k != "PWD" && k != "OLDPWD" { env.push("$k=$v") } }
+    let top = bgit.text(spawn("pwd", ["-P"], "", env, [])?.out).trim().clone()
+    if !bgit.exists(bytes("$top/workspace.blood")) { fail bgit.fault("run it from the top folder of bgit") }
+    let program = match std.sys.Env.var("BGIT") { .Some(p) => p, .None => {
+        let r = spawn("blood", ["build", "bgit.cli.main", "--opt", "3", "--lto", "thin", "-o", "bin/bgit"], top, env, [])?
+        if r.code != 0 { fail bgit.fault("cannot build bgit: ${bgit.text(r.err)}") }
+        "$top/bin/bgit"
+    } }
+    if !program.starts_with("/") { program = "$top/$program" }
+    if !bgit.exec_ok(bytes(program)) { fail bgit.fault("no program $program") }
+    for x in ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_COUNT=0"] { env.push(x.clone()) }
+    let s = Suite { top, work: "$top/work/$name/t", repos: std.sys.Env.var("REPOS") ?? "/home/claude/bench/repos", bgit: program, quick, env, git_env: [], rng: std.rand.seeded(1) }
+    s.git_env.push("GIT_CEILING_DIRECTORIES=${s.work}")
+    remove(s.work)?
+    folder(s.work)?
+    s
+}
+
+/// Fixes who commits and when; `date` empty leaves the date to the clock.
+pub fn Suite.person(mut s: Suite, name: str, mail: str, date: str) {
+    for r in ["AUTHOR", "COMMITTER"] {
+        s.env.push("GIT_${r}_NAME=$name")
+        s.env.push("GIT_${r}_EMAIL=$mail")
+        if date.len() > 0 { s.env.push("GIT_${r}_DATE=$date") }
+    }
+}
+
+/// git in `dir`, with more variables and input.
+pub fn Suite.theirs(s: Suite, dir: str, args: [str], more: [str], input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
+    let env = s.env.clone()
+    for x in s.git_env { env.push(x.clone()) }
+    for x in more { env.push(x.clone()) }
+    spawn("git", args, dir, env, input)?
+}
+
+/// bgit in `dir`, the same way.
+pub fn Suite.ours(s: Suite, dir: str, args: [str], more: [str], input: [u8]) -> Ran needs { std.sys.Process } fails { bgit.Fault } {
+    let env = s.env.clone()
+    for x in more { env.push(x.clone()) }
+    spawn(s.bgit, args, dir, env, input)?
+}
+
+/// A step of the preparation: git has to succeed. Gives its output without the space around it.
+pub fn Suite.git(s: Suite, dir: str, args: [str]) -> str needs { std.sys.Process } fails { bgit.Fault } { s.git_with(dir, args, [])? }
+
+pub fn Suite.git_with(s: Suite, dir: str, args: [str], input: [u8]) -> str needs { std.sys.Process } fails { bgit.Fault } {
+    let r = s.theirs(dir, args, [], input)?
+    if r.code != 0 { fail bgit.fault("setup: git ${words(args)}: ${bgit.text(r.err)}") }
+    bgit.text(r.out).trim().clone()
+}
+
+pub fn words(args: [str]) -> str {
+    let out = ""
+    for a in args { if out.len() > 0 { out.push(" ") }; out.push(a) }
+    out
+}
+
+/// Counts one check. What failed is told, the first 25 times.
+pub fn Suite.check(mut s: Suite, name: str, ok: bool, info: str) needs { std.sys.Stdio } {
+    s.n += 1
+    if ok { return }
+    s.bad += 1
+    if s.bad <= 25 { say("FAIL $name $info") }
+}
+
+/// The last line and the exit code. The folder stays when something failed.
+pub fn Suite.finish(s: Suite) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    say("${s.n} checks, ${s.bad} failed")
+    if s.bad > 0 || s.n == 0 { return 1 }
+    remove(s.work)?
+    0
+}
+
+/// A number below `n`.
+pub fn Suite.below(mut s: Suite, n: u64) -> u64 { s.rng.below(n) }
+
+/// `k` different numbers below `n`, in any order; all of them when there are fewer.
+pub fn Suite.sample(mut s: Suite, n: u64, k: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..n { all.push(i) }
+    s.rng.shuffle(mut all)
+    all.truncate(std.num.min<u64>(n, k))
+    all
+}
+
+/// The start of `b` as text, for a message.
+pub fn brief(b: [u8]) -> str { bgit.text(b[0..std.num.min<u64>(b.len(), 300)]) }
+
+/// The lines of `b`, sorted.
+pub fn sorted_lines(b: [u8]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let e = std.bytes.find_byte(b, at, b.len(), '\n')
+        v.push(b[at..e].to_vec())
+        at = e + 1
+    }
+    v.sort_by { (x: Vec<u8>, y: Vec<u8>) -> Ordering => std.bytes.cmp(x, y) }
+    v
+}
+
+pub fn same_lines(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !std.bytes.eq(a[i], b[i]) { return false } }
+    true
+}
+
+/// Up to five lines of `a` that `b` has not.
+pub fn only_in(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> str {
+    let out = ""
+    let k: u64 = 0
+    for x in a { if k < 5 && !b.any({ y => std.bytes.eq(x, y) }) { out.push("\n    "); out.push(brief(x)); k += 1 } }
+    out
+}
+
+pub fn remove(p: str) needs { std.os.Libc } fails { bgit.Fault } { std.os.remove_all(p) catch { e => fail bgit.fault_io("cannot remove", bytes(p), e) } }
+pub fn folder(p: str) needs { std.os.Libc } fails { bgit.Fault } { bgit.make_dirs(bytes(p))? }
+pub fn has(p: str) -> bool needs { std.os.Libc } { bgit.lstat(bytes(p)).is_some() }
+pub fn read(p: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } { bgit.read_file(p) catch { e => fail bgit.fault_io("cannot read", p, e) } }
+
+/// Writes a file with this mode, and the folders above it.
+pub fn write_mode(p: [u8], d: [u8], mode: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    bgit.make_dirs(bgit.parent(p))?
+    let fd = std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666) catch { e => fail bgit.fault_io("cannot write", p, e) }
+    let r = try { std.os.fchmod(fd.borrow().raw_fd(), mode)?; bgit.write_fd(fd, d)? }
+    std.os.close_quiet(move fd)
+    if r is .Err(e) { fail bgit.fault_io("cannot write", p, e) }
+}
+pub fn write(p: str, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } { write_mode(bytes(p), d, 0o644)? }
+
+/// Removes a file, which may be missing.
+pub fn unlink(p: str) needs { std.os.Libc } { std.os.unlink_bytes_quiet(bytes(p)) }
+
+pub fn link(target: str, p: str) needs { std.os.Libc } fails { bgit.Fault } { std.os.symlink(target, p) catch { e => fail bgit.fault_io("cannot link", bytes(p), e) } }
+
+/// The names in a folder, sorted; none when it does not exist.
+pub fn names_in(p: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = bgit.list_names(p) catch { e => if e.code == std.os.ENOENT { return [] } else { fail bgit.fault_io("cannot list", p, e) } }
+    v.sort_by { (x: Vec<u8>, y: Vec<u8>) -> Ordering => std.bytes.cmp(x, y) }
+    v
+}
+
+/// Copies a whole folder with modes, times and links to a place that does not exist yet.
+pub fn Suite.twin(s: Suite, from: str, to: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if has(to) { fail bgit.fault("setup: $to is there already") }
+    let r = spawn("cp", ["-a", from.clone(), to.clone()], s.work, s.env, [])?
+    if r.code != 0 { fail bgit.fault("setup: cp: ${bgit.text(r.err)}") }
+}
+
+/// Something below a folder: its path, its mode, and what a file holds.
+pub struct Item { path: Vec<u8>, mode: u32, data: Vec<u8> }
+
+priv fn walk(dir: [u8], below: [u8], mut out: Vec<Item>) needs { std.os.Libc } fails { bgit.Fault } {
+    for n in names_in(dir)? {
+        let p = bgit.join(dir, n)
+        let path = bgit.join(below, n)
+        let .Some(m) = bgit.lstat(p) else { fail bgit.fault("gone: ${bgit.text(p)}") }
+        let kind = m.mode & bgit.FMT
+        let data: Vec<u8> = if kind == bgit.REG { read(p)? } else if kind == bgit.LNK { bgit.read_link_at(p) catch { e => fail bgit.fault_io("cannot read", p, e) } } else { [] }
+        out.push(Item { path: path.clone(), mode: m.mode, data })
+        if kind == bgit.DIR { walk(p, path, mut out)? }
+    }
+}
+
+/// Everything below a folder, in order.
+pub fn tree(dir: str) -> Vec<Item> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    walk(bytes(dir), [], mut out)?
+    out
+}
+
+/// The first difference of two trees, or nothing.
+pub fn tree_diff(a: Vec<Item>, b: Vec<Item>) -> Option<str> {
+    for i in 0..std.num.max<u64>(a.len(), b.len()) {
+        if i >= a.len() { return .Some("only ours: ${bgit.text(b[i].path)}") }
+        if i >= b.len() { return .Some("only git's: ${bgit.text(a[i].path)}") }
+        if !std.bytes.eq(a[i].path, b[i].path) { return .Some("git has ${bgit.text(a[i].path)}, ours ${bgit.text(b[i].path)}") }
+        if a[i].mode != b[i].mode { return .Some("modes ${a[i].mode} and ${b[i].mode}: ${bgit.text(a[i].path)}") }
+        if !std.bytes.eq(a[i].data, b[i].data) { return .Some("content of ${bgit.text(a[i].path)}: ${brief(a[i].data)} | ${brief(b[i].data)}") }
+    }
+    .None
+}

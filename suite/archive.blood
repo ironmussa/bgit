@@ -1,0 +1,189 @@
+/// archive against git: tar files byte for byte; zip and tgz by content.
+namespace bgit.suite
+
+/// What a zip file says of one member, and what the member holds.
+@derive(Eq)
+priv struct Member { name: Vec<u8>, system: u8, flags: u16, time: u16, date: u16, crc: u32, size: u32, internal: u16, external: u32, extra: Vec<u8>, data: Vec<u8> }
+
+@derive(Eq)
+priv struct Zip { comment: Vec<u8>, members: Vec<Member> }
+
+/// Reads a zip file by its directory. Fails when the directory, the header before a member and the member itself do not agree.
+priv fn unzip(b: [u8]) -> Zip fails { bgit.Fault } {
+    let .Some(end) = std.bytes.rfind(b, b"PK\x05\x06") else { fail bgit.fault("no end of the directory") }
+    if end + 22 > b.len() || end + 22 + std.bytes.load_u16_le(b, end + 20).to_u64() != b.len() { fail bgit.fault("bad end of the directory") }
+    let count = std.bytes.load_u16_le(b, end + 10).to_u64()
+    let at = std.bytes.load_u32_le(b, end + 16).to_u64()
+    if at + std.bytes.load_u32_le(b, end + 12).to_u64() != end { fail bgit.fault("bad size of the directory") }
+    let members: Vec<Member> = []
+    while at < end {
+        if at + 46 > end || !b[at..at + 4].eq(b"PK\x01\x02") { fail bgit.fault("bad directory") }
+        let n = std.bytes.load_u16_le(b, at + 28).to_u64()
+        let x = std.bytes.load_u16_le(b, at + 30).to_u64()
+        let c = std.bytes.load_u16_le(b, at + 32).to_u64()
+        if at + 46 + n + x + c > end { fail bgit.fault("bad directory") }
+        let name = b[at + 46..at + 46 + n].to_vec()
+        let method = std.bytes.load_u16_le(b, at + 10)
+        let crc = std.bytes.load_u32_le(b, at + 16)
+        let packed = std.bytes.load_u32_le(b, at + 20).to_u64()
+        let size = std.bytes.load_u32_le(b, at + 24)
+        let h = std.bytes.load_u32_le(b, at + 42).to_u64()
+        if h + 30 > end || !b[h..h + 4].eq(b"PK\x03\x04") { fail bgit.fault("no header: ${bgit.text(name)}") }
+        let from = h + 30 + std.bytes.load_u16_le(b, h + 26).to_u64() + std.bytes.load_u16_le(b, h + 28).to_u64()
+        if from + packed > end || std.bytes.load_u16_le(b, h + 26).to_u64() != n || !std.bytes.eq(b[h + 30..h + 30 + n], name) || std.bytes.load_u16_le(b, h + 8) != method { fail bgit.fault("header and directory differ: ${bgit.text(name)}") }
+        let raw = b[from..from + packed]
+        let data: Vec<u8> = if method == 0 { raw.to_vec() } else if method == 8 { std.compress.deflate.inflate_raw(raw, 1 << 30) catch { _ => fail bgit.fault("cannot inflate ${bgit.text(name)}") } } else { fail bgit.fault("method $method") }
+        if data.len() != size.to_u64() || std.hash.crc32(data) != crc { fail bgit.fault("bad size or checksum: ${bgit.text(name)}") }
+        members.push(Member {
+            name, system: b[at + 5], flags: std.bytes.load_u16_le(b, at + 8), time: std.bytes.load_u16_le(b, at + 12), date: std.bytes.load_u16_le(b, at + 14), crc, size,
+            internal: std.bytes.load_u16_le(b, at + 36), external: std.bytes.load_u32_le(b, at + 38), extra: b[at + 46 + n..at + 46 + n + x].to_vec(), data,
+        })
+        at += 46 + n + x + c
+    }
+    if members.len() & 0xffff != count { fail bgit.fault("bad count of members") }
+    Zip { comment: b[end + 22..b.len()].to_vec(), members }
+}
+
+priv fn gunzip(b: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 1 << 32 })
+    let out: Vec<u8> = []
+    try {
+        let at: u64 = 0
+        loop {
+            let (used, made) = d.push_bounded(b[at..b.len()], 1 << 24, mut out)?
+            at += used
+            if used == 0 && made == 0 { break }
+        }
+        let _ = d.finish(mut out)?
+    } catch { _ => fail bgit.fault("bad gzip file") }
+    out
+}
+
+priv fn with(first: [str], rest: [str]) -> Vec<str> {
+    let v = first.to_vec()
+    for x in rest { v.push(x.clone()) }
+    v
+}
+
+priv fn same(mut s: Suite, name: str, d: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = s.theirs(d, with(["archive"], args), [], [])?
+    let b = s.ours(d, with(["archive"], args), [], [])?
+    s.check("$name [${words(args)}]", g.code == b.code && std.bytes.eq(g.out, b.out), "exit ${g.code} ${b.code}, bytes ${g.out.len()} ${b.out.len()} ${brief(b.err)}")
+}
+
+/// What is different in two zip files, or nothing.
+priv fn zip_diff(g: [u8], b: [u8]) -> Option<str> {
+    let x = unzip(g) catch { e => return .Some("git's: ${e.msg}") }
+    let y = unzip(b) catch { e => return .Some("ours: ${e.msg}") }
+    if x == y { return .None }
+    for i in 0..std.num.min<u64>(x.members.len(), y.members.len()) { if !(x.members[i] == y.members[i]) { return .Some("${bgit.text(x.members[i].name)} | ${bgit.text(y.members[i].name)}") } }
+    .Some("members ${x.members.len()} ${y.members.len()}")
+}
+
+priv fn zips(mut s: Suite, name: str, d: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = s.theirs(d, with(["archive", "--format=zip"], args), [], [])?
+    let b = s.ours(d, with(["archive", "--format=zip"], args), [], [])?
+    let why = if g.code != 0 || b.code != 0 { Option.Some("exit ${g.code} ${b.code} ${brief(b.err)}") } else { zip_diff(g.out, b.out) }
+    s.check("$name zip [${words(args)}]", why.is_none(), why ?? "")
+}
+
+priv fn every_form(mut s: Suite, name: str, d: str, t: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    same(mut s, name, d, [t.clone()])?
+    same(mut s, name, d, ["--prefix=p-1/", t.clone()])?
+    zips(mut s, name, d, [t.clone()])?
+    zips(mut s, name, d, ["--prefix=q/", t.clone()])?
+    let g = s.theirs(d, ["archive", "--format=tgz", t.clone()], [], [])?
+    let b = s.ours(d, ["archive", "--format=tar.gz", t.clone()], [], [])?
+    let plain = gunzip(g.out)?
+    let ok = try { std.bytes.eq(plain, gunzip(b.out)?) } catch { _ => false }
+    s.check("$name tgz", ok && plain.len() > 0 && g.code == b.code, "exit ${g.code} ${b.code}")
+}
+
+/// Adds everything and a submodule, and commits.
+priv fn commit_all(s: Suite, d: str) needs { std.sys.Process } fails { bgit.Fault } {
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["update-index", "--add", "--cacheinfo", "160000,${many("1", 40)},module"])?
+    let _ = s.git(d, ["commit", "-qm", "x"])?
+}
+
+pub fn archive(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.person("a", "a@b", "1700000001 +0100")
+    s.env.retain { x => !x.starts_with("TZ=") }
+    s.env.push("TZ=America/Mexico_City")
+    let d = "${s.work}/a"
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    write("$d/a", b"hello\n")?
+    write_mode(bytes("$d/run.sh"), b"#!/bin/sh\n", 0o755)?
+    write("$d/empty", [])?
+    write("$d/sub/deep/x", bytes(many("x", 511)))?
+    write("$d/sub/y", bytes(many("y", 512)))?
+    let all: Vec<u8> = []
+    for i in 0..20u64 * 256 { all.push((i & 255).to_u8()) }
+    write("$d/bin", all)?
+    write("$d/ñandú/é", b"1")?
+    write_mode(bgit.join(bytes(d), b"raw\xff"), b"2", 0o644)?
+    for k in [90u64, 98, 99, 100, 101, 120, 155, 156, 200] {
+        write("$d/${many("l", k)}", bytes("$k"))?
+        write("$d/${many("m", k / 2)}/${many("n", k / 2)}", bytes("$k"))?
+        if k < 200 { write("$d/${many("o", k - 5)}/pppp/${many("q", 60)}", bytes("$k"))? }
+    }
+    let far = d.clone()
+    for i in 0..40u64 { far.push("/dir${i / 10}${i % 10}") }
+    write("$far/${many("z", 99)}", b"far")?
+    link("a", "$d/link")?
+    link(many("t", 100), "$d/l100")?
+    link(many("t", 101), "$d/l101")?
+    link(many("s/", 80), "$d/${many("k", 120)}")?
+    commit_all(s, d)?
+    let _ = s.git(d, ["tag", "-a", "-m", "t", "v1"])?
+    every_form(mut s, "names", d, "HEAD")?
+    same(mut s, "tag", d, ["v1"])?
+    same(mut s, "prefix without slash", d, ["--prefix=abc", "HEAD"])?
+    same(mut s, "prefix slashes", d, ["--prefix=x//", "HEAD"])?
+    same(mut s, "mtime", d, ["--mtime=@1234567 +0000", "HEAD^{tree}"])?
+    same(mut s, "list", d, ["--list"])?
+    let _ = s.git(d, ["config", "tar.umask", "027"])?
+    same(mut s, "umask", d, ["HEAD"])?
+    let _ = s.git(d, ["config", "--unset", "tar.umask"])?
+    same(mut s, "nothing", d, ["nope"])?
+    // The name of the output file chooses the format.
+    let z = "${s.work}/o.zip"
+    let r = s.ours(d, ["archive", "-o", z.clone(), "HEAD"], [], [])?
+    let want = s.theirs(d, ["archive", "--format=zip", "HEAD"], [], [])?
+    let why = if r.code != 0 || !has(z) { Option.Some("exit ${r.code} ${brief(r.err)}") } else { zip_diff(want.out, read(bytes(z))?) }
+    s.check("by name zip", why.is_none(), why ?? "")
+    let t = "${s.work}/o.tgz"
+    r = s.ours(d, ["archive", "-o", t.clone(), "HEAD"], [], [])?
+    want = s.theirs(d, ["archive", "HEAD"], [], [])?
+    s.check("by name tgz", r.code == 0 && has(t) && (try { std.bytes.eq(gunzip(read(bytes(t))?)?, want.out) } catch { _ => false }), "exit ${r.code} ${brief(r.err)}")
+    say("== attributes")
+    for i in 0..(if s.quick { 60u64 } else { 500u64 }) { attributes(mut s, i)? }
+    if !s.quick { for t in ["v2.43.0", "v1.0.0", "HEAD", "v2.20.0"] { every_form(mut s, "git.git $t", "${s.repos}/git.git", t)? } }
+}
+
+/// A small tree with random attributes in one or two files.
+priv fn attributes(mut s: Suite, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let pats = ["a", "*.t", "sub", "sub/", "/sub/x.t", "sub/*", "deep/", "*", "**/deep", "x.t", "/a", "module", "module/", "!a", "sub/deep/"]
+    let sets = ["export-ignore", "-export-ignore", "!export-ignore", "eol=crlf", "text", "text=auto", "ident", "-text", "export-ignore=x", "binary"]
+    let holds: Vec<Vec<u8>> = [b"one\ntwo\n", b"one\r\ntwo\n", bytes("$$Id$$\n"), b"\0\n", b""]
+    let d = "${s.work}/r$i"
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    for p in ["a", "b", "x.t", "sub/a", "sub/x.t", "sub/deep/y.t", "sub/deep/a", "deep/x.t", "only/x.t"] { let h = s.below(holds.len()); write("$d/$p", holds[h])? }
+    let told = ""
+    for f in 0..1 + s.below(2) {
+        let text = ""
+        for _ in 0..1 + s.below(4) {
+            text.push(pats[s.below(pats.len())])
+            let k = 1 + s.below(2)
+            for x in s.sample(sets.len(), k) { text.push(" "); text.push(sets[x]) }
+            text.push("\n")
+        }
+        write("$d/${if f == 0 { "" } else { "sub/" }}.gitattributes", bytes(text))?
+        told.push("\n  attributes $f:\n$text")
+    }
+    commit_all(s, d)?
+    let g = s.theirs(d, ["archive", "HEAD"], [], [])?
+    let b = s.ours(d, ["archive", "HEAD"], [], [])?
+    s.check("random $i", g.code == b.code && std.bytes.eq(g.out, b.out), "exit ${g.code} ${b.code}, bytes ${g.out.len()} ${b.out.len()} ${brief(b.err)}$told")
+    remove(d)?
+}
