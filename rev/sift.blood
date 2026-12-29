@@ -1,0 +1,250 @@
+/// `--filter`: which of the objects behind commits are taken, for `rev-list`, packs and clones that leave some out; and what is done about missing ones.
+namespace bgit.rev
+
+/// One condition of a filter. `Below`: files of fewer bytes. `Depth`: what stands less than so many folders deep, the tree of a commit at 0.
+/// `Kind`: only this type. `Sparse`: files that the patterns choose, as in a sparse checkout.
+/// `Named`: the same, not read yet.
+pub enum Sieve { NoFiles, Below(u64), Depth(u64), Kind(u8), Sparse(Vec<Chosen>), Named(Vec<u8>) }
+/// A pattern with its line, and whether it takes back.
+pub struct Chosen { text: Vec<u8>, pat: bgit.attr.Pat, not: bool }
+/// What to do about an object that is not there: fail, pass over it, or note it.
+@derive(Copy, Eq, Show)
+pub enum Missing { Fail, Pass, Note }
+
+/// What `Walk.sifted` takes and what it found out.
+pub struct Sift {
+    /// All of these must agree.
+    pub all: Vec<Sieve>,
+    /// The filter counts also for objects that were asked for by name.
+    pub given: bool,
+    pub missing: Missing,
+    /// Those that are not there, in the order that they were met.
+    pub lost: Vec<[u8; 20]>,
+    /// Look also at what is left out, to tell it by `omitted`.
+    pub tell: bool,
+    left: Vec<[u8; 20]>, out: Map<u32, bool>, low: Map<u32, u64>,
+}
+pub fn Sift.new() -> Sift { Sift { all: [], given: false, missing: .Fail, lost: [], tell: false, left: [], out: Map.new(), low: Map.new() } }
+
+/// Reads a size: digits with `k`, `m` or `g` behind.
+priv fn size_of(v: [u8]) -> Option<u64> {
+    let e = v.len()
+    let shift: u64 = 0
+    if e > 0 { shift = match bgit.config.lower(v[e - 1..e])[0] { 'k' => 10u64, 'm' => 20u64, 'g' => 30u64, _ => 0u64 } }
+    if shift > 0 { e -= 1 }
+    let n = plain_number(v[0..e]) ?? return .None
+    if n > std.u64.MAX >> shift { .None } else { .Some(n << shift) }
+}
+priv fn plain_number(v: [u8]) -> Option<u64> {
+    if v.len() == 0 || v.len() > 19 { return .None }
+    let n: u64 = 0
+    for c in v { if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u64() }
+    .Some(n)
+}
+priv fn hex_digit(c: u8) -> Option<u8> { if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None } }
+/// Takes back the `%` with two digits that stand for a byte.
+priv fn unescaped(v: [u8]) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == '%' && i + 2 < v.len() { if hex_digit(v[i + 1]) is .Some(a) { if hex_digit(v[i + 2]) is .Some(b) { r.push(a * 16 + b); i += 3; continue } } }
+        r.push(v[i])
+        i += 1
+    }
+    r
+}
+priv fn chosen_of(d: [u8]) -> Vec<Chosen> {
+    let r: Vec<Chosen> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e].to_vec()
+        at = e + 1
+        for p in bgit.attr.lines(l) { r.push(Chosen { text: l.clone(), pat: p, not: l[0] == '!' }) }
+    }
+    r
+}
+
+/// Reads the patterns that `sparse:oid` names.
+pub fn Sift.settle(mut k: Sift, mut s: Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    // Nothing is told of what is of another type than wanted.
+    if k.all.any({ x => match x { .Kind(_) => true, _ => false } }) { k.tell = false }
+    for n in 0..k.all.len() {
+        let spec: Vec<u8> = match k.all[n] { .Named(v) => v.clone(), _ => { continue } }
+        let name = bgit.text(spec)
+        let id = s.resolve(f, spec) catch { _ => fail bgit.fault("unable to access sparse blob in '$name'") }
+        if s.kind(f, id)? != bgit.BLOB { fail bgit.fault("unable to parse sparse filter data in ${bgit.hex(id)}") }
+        let i = s.load(f, id)?
+        k.all[n] = .Sparse(chosen_of(s.cache.bytes(i)))
+    }
+}
+/// Reads the text of a filter and adds its conditions; before use they need `settle`.
+pub fn Sift.add(mut k: Sift, text: [u8]) fails { bgit.Fault } {
+    let bad = "invalid filter-spec '${bgit.text(text)}'"
+    if text.eq(b"blob:none") { k.all.push(.NoFiles); return }
+    if bgit.starts(text, 0, b"blob:limit=") {
+        let .Some(n) = size_of(text[11..text.len()]) else { fail bgit.fault(bad) }
+        k.all.push(.Below(n))
+        return
+    }
+    if bgit.starts(text, 0, b"tree:") {
+        let .Some(n) = size_of(text[5..text.len()]) else { fail bgit.fault("expected 'tree:<depth>'") }
+        k.all.push(.Depth(n))
+        return
+    }
+    if bgit.starts(text, 0, b"object:type=") {
+        let name = bgit.text(text[12..text.len()])
+        let kind: u8 = match name { "commit" => bgit.COMMIT, "tree" => bgit.TREE, "blob" => bgit.BLOB, "tag" => bgit.TAG, _ => fail bgit.fault("'$name' for 'object:type=<type>' is not a valid object type") }
+        k.all.push(.Kind(kind))
+        return
+    }
+    if bgit.starts(text, 0, b"sparse:oid=") {
+        k.all.push(.Named(text[11..text.len()].to_vec()))
+        return
+    }
+    if bgit.starts(text, 0, b"sparse:path=") { fail bgit.fault("sparse:path filters support has been dropped") }
+    if !bgit.starts(text, 0, b"combine:") { fail bgit.fault(bad) }
+    if text.len() == 8 { fail bgit.fault("expected something after combine:") }
+    let at: u64 = 8
+    while at <= text.len() {
+        let e = std.bytes.find_byte(text, at, text.len(), '+')
+        // A `+` at the end belongs to the last one.
+        if e + 1 == text.len() { e = text.len() }
+        k.add(unescaped(text[at..e]))?
+        at = e + 1
+    }
+}
+
+pub fn Sift.idle(k: Sift) -> bool { k.all.len() == 0 }
+/// Whether git gets it right: with two conditions that look at the place it loses objects that only one took at first.
+pub fn Sift.sound(k: Sift) -> bool { k.all.filter({ x => match x { .Depth(_) | .Sparse(_) | .Named(_) => true, _ => false } }).len() < 2 }
+/// Whether the place of an object counts.
+fn Sift.placed(k: Sift) -> bool { k.all.any({ x => match x { .Depth(_) | .Sparse(_) | .Named(_) => true, _ => false } }) }
+/// Whether an object that was left out may be met again and taken. As in git, where one condition does not look at the place, the first meeting decides.
+fn Sift.again(k: Sift) -> bool { k.placed() && k.all.all({ x => match x { .Depth(_) | .Sparse(_) | .Named(_) => true, _ => false } }) }
+/// Whether a commit or a tag is taken that nobody asked for by name.
+pub fn Sift.takes_kind(k: Sift, kind: u8) -> bool { k.all.all({ x => match x { .Kind(t) => t == kind, _ => true } }) }
+/// Whether what is left out can be told: not if some conditions look at the place and others do not, nor if only one type is wanted and more.
+pub fn Sift.tellable(k: Sift) -> bool { k.all.len() < 2 || k.placed() == k.again() && k.all.all({ x => match x { .Kind(_) => false, _ => true } }) }
+
+priv fn decide(v: [Chosen], path: [u8], is_dir: bool) -> Option<bool> {
+    let name = path.len()
+    while name > 0 && path[name - 1] != '/' { name -= 1 }
+    let i = v.len()
+    while i > 0 { i -= 1; if bgit.attr.matches(v[i].text, v[i].pat, path, name, 0, is_dir, false) { return .Some(!v[i].not) } }
+    .None
+}
+priv fn chooses(v: [Chosen], path: [u8]) -> bool {
+    if path.len() == 0 { return false }
+    let yes = false
+    for i in 0..path.len() { if path[i] == '/' { yes = decide(v, path[0..i], true) ?? yes } }
+    decide(v, path, false) ?? yes
+}
+/// Whether an object at this place is taken. `h` is its number if it is there.
+priv fn Sift.takes(k: Sift, mut s: Store, f: bgit.Files, h: Option<u32>, kind: u8, path: [u8], depth: u64) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    for x in k.all {
+        let yes = match x {
+            .NoFiles => kind != bgit.BLOB,
+            .Below(n) => { let small = true; if kind == bgit.BLOB { if h is .Some(q) { small = s.odb.size(f, mut s.cache, q)? < n } }; small },
+            .Depth(n) => depth < n || kind == bgit.TAG,
+            .Kind(t) => t == kind,
+            .Sparse(v) => kind != bgit.BLOB || chooses(v, path),
+            .Named(_) => true,
+        }
+        if !yes { return false }
+    }
+    true
+}
+/// Whether to go on behind a tree at `depth`: also if only some of the conditions could take something there, for `again`.
+priv fn Sift.goes(k: Sift, depth: u64) -> bool {
+    if k.tell { return true }
+    k.idle() || k.all.any({ x => match x { .Depth(n) => depth + 1 < n, .Kind(t) => t == bgit.TREE || t == bgit.BLOB, _ => true } })
+}
+/// The number of an object; `None`, noted, if it is not there and need not be.
+priv fn Sift.look(mut k: Sift, mut s: Store, f: bgit.Files, id: [u8; 20], kind: u8) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    if s.odb.find(f, id, 0) is .Some(h) { return .Some(h) }
+    match k.missing {
+        .Fail => fail not_there(id, kind),
+        .Pass => {},
+        .Note => if !k.lost.contains(id) { k.lost.push(id) },
+    }
+    .None
+}
+/// What the filter has left out, each once, by id.
+pub fn Sift.omitted(k: Sift, mut s: Store, f: bgit.Files) -> Vec<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<[u8; 20]> = []
+    if k.all.any({ x => match x { .Kind(_) => true, _ => false } }) { return v }
+    for id in k.left { if s.odb.find(f, id, 0) is .Some(h) { if !k.out.contains(h) { v.push(id) } } else { v.push(id) } }
+    v.sort_by { (a: [u8; 20], b: [u8; 20]) -> Ordering => std.bytes.cmp(a, b) }
+    v.dedup()
+    v
+}
+
+priv fn Walk.over(w: Walk, h: u32) -> bool { let i = h.to_u64(); i < w.marks.len() && w.marks[i] != 0 }
+
+/// The same as `objects`, but only what `k` takes.
+pub fn Walk.sifted(mut w: Walk, mut s: Store, f: bgit.Files, mut k: Sift) -> Vec<Found> needs { std.os.Libc } fails { bgit.Fault } {
+    w.hide_edges(mut s, f)?
+    let out: Vec<Found> = []
+    let pending = std.mem.take(mut w.pending)
+    let trees: Vec<[u8; 20]> = []
+    let given = pending.filter({ p => p.kind == bgit.TREE }).len()
+    if given > 0 { trees = [s.commits.all[n.to_u64()].tree for n in w.shown] }
+    // Git loses count of the depth there.
+    if given > 0 && k.placed() && !k.given && (given > 1 || trees.len() > 0) { fail bgit.fault("unsupported: a filter by depth or by paths with trees that were asked for by name") }
+    for p in pending {
+        let h = s.odb.need(f, p.id, 0)?
+        if w.over(h) || k.out.contains(h) { continue }
+        // The tree of a commit does not count as asked for, even if it was.
+        if p.kind == bgit.TREE && !k.given && trees.contains(p.id) { let _ = w.sift_one(mut s, f, mut k, p.id, p.kind, p.name, 0, mut out)?; continue }
+        if !k.given || k.takes(mut s, f, .Some(h), p.kind, p.name, 0)? { out.push(Found { id: p.id, kind: p.kind, path: p.name.clone() }); let _ = k.out.insert(h, true) }
+        else if k.tell { k.left.push(p.id) }
+        let _ = w.mark(h)
+        // What was asked for by name does not count as a level of its own.
+        if p.kind == bgit.TREE { let _ = w.sift_tree(mut s, f, mut k, p.id, p.name, if k.given { 1 } else { 0 }, mut out)? }
+    }
+    for n in w.shown {
+        let id = s.commits.all[n.to_u64()].tree
+        let _ = w.sift_one(mut s, f, mut k, id, bgit.TREE, [], 0, mut out)?
+    }
+    out
+}
+/// Takes a tree or a file if it is to be taken, and what is behind it. False if something was left out that may be taken elsewhere.
+priv fn Walk.sift_one(mut w: Walk, mut s: Store, f: bgit.Files, mut k: Sift, id: [u8; 20], kind: u8, path: [u8], depth: u64, mut out: Vec<Found>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let there = s.odb.find(f, id, 0)
+    if there is .Some(h) { if w.over(h) { return true } } else if w.absent.contains(id.to_vec()) { return true }
+    if there.is_none() && kind == bgit.TREE && k.missing == .Fail { fail not_there(id, kind) }
+    let yes = k.takes(mut s, f, there, kind, path, depth)?
+    if !yes && k.tell { k.left.push(id) }
+    if !yes && (kind == bgit.BLOB || !k.goes(depth)) {
+        if !k.again() { if there is .Some(h) { let _ = w.mark(h) } }
+        return !k.again()
+    }
+    if !yes && there.is_none() { return true }
+    let .Some(h) = k.look(mut s, f, id, kind)? else { return true }
+    if yes && !k.out.contains(h) { let _ = k.out.insert(h, true); out.push(Found { id, kind, path: path.to_vec() }) }
+    if kind == bgit.BLOB { let _ = w.mark(h); return true }
+    // Git reads the tree all the same, and so meets folders that are not there.
+    if !k.goes(depth) && k.missing != .Fail { return false }
+    let sparse = k.all.any({ x => match x { .Sparse(_) => true, _ => false } })
+    if !sparse && k.again() { if k.low.get_cloned(h) is .Some(d) { if d <= depth { return false } }; let _ = k.low.insert(h, depth) }
+    let all = w.sift_tree(mut s, f, mut k, id, path, depth + 1, mut out)?
+    if all || !k.again() { let _ = w.mark(h) }
+    all
+}
+priv fn Walk.sift_tree(mut w: Walk, mut s: Store, f: bgit.Files, mut k: Sift, id: [u8; 20], base: [u8], depth: u64, mut out: Vec<Found>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let d = copy_tree(mut s, f, id, depth)?
+    let at: u64 = 0
+    let all = true
+    while at < d.len() {
+        let e = entry(d, at)?
+        at = e.end + 21
+        if e.mode == GITLINK { continue }
+        let path: Vec<u8> = Vec.with_capacity_u8(base.len() + e.end - e.name + 1)
+        path.push_bytes(base)
+        if base.len() > 0 { path.push('/') }
+        path.push_bytes(d[e.name..e.end])
+        if !w.sift_one(mut s, f, mut k, bgit.to_id(d, e.end + 1), if e.mode == bgit.DIR { bgit.TREE } else { bgit.BLOB }, path, depth, mut out)? { all = false }
+    }
+    all
+}
