@@ -51,3 +51,8 @@ Patience and histogram always follow git (gix's histogram is another algorithm),
 - Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it. A text with NUL is refused there.
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.
 - Trees deeper than 2048 folders are an error, as in git with its default `core.maxTreeDepth`.
+
+## Moved lines and anchors
+`--color-moved` (moved.blood) works on all patches of one difference together: a caller calls `Patcher.hold` before the first pair and `settle` after the last, and may write nothing out in between.
+The rules were found by experiments on random files, `bin/suite diff moved` repeats them. Refused: `--color-moved-ws=allow-indentation-change`, and moved lines together with an external program for differences.
+`--anchored` is patience whose chain has to go through the lines that begin so, if they are once on each side.
