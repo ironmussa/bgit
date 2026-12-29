@@ -20,5 +20,7 @@ Patches in mails. The judge is git 2.43 (`mailsplit`, `mailinfo`, `format-patch`
   the patch as one that does not fit; git ends with 129, or with a failed assertion for the setting.
 - `am -3 --reject`: the first try writes files again, also with the content they had. git then takes them for changed if their time is another one than before, and does not merge; bgit looks at the content.
 - `am --abort` and `--skip` go back as `reset --merge` does.
-- `format-patch`: `--cover-letter`, `--thread`, `--in-reply-to`, `--attach`, `--inline`, `--base`, `--notes`, `--signature-file`, `--ignore-if-in-upstream` and their settings are "unsupported:".
+- `format-patch`: where the description file of a cover letter or the text of a base is missing, git has already written the first line of the mail before it ends; bgit writes nothing.
+- `format-patch --range-diff=A..B` where B lies below a commit that the series leaves out: git may then take the words for the end of a range and complain; bgit compares the two ranges.
+- `format-patch --interdiff=X`: X is one commit.
 - Binary patches: another delta or compressed stream than git's, with the same result.

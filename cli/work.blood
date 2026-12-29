@@ -8,7 +8,8 @@ pub fn relative(from: [u8], path: [u8]) -> Vec<u8> {
 
 /// write-tree
 fn write_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    Opts.parse(c.args, "")?.count(0, 0)?
+    let o = Opts.parse(c.args, "--prefix: --missing-ok")?
+    o.count(0, 0)?
     let p = Place.open(c)?
     p.writable()?
     let f = bgit.Files.new()
@@ -18,40 +19,79 @@ fn write_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env
     let e = bgit.write.Edit.open(p.repo.git_dir, set.index_version)?
     let r = try bgit.write.write_tree(mut e.ix, mut s, f)
     match r {
-        .Ok(id) => { let w: Option<bgit.write.Worktree> = if p.repo.workdir is .Some(top) { .Some(bgit.write.Worktree.new(top, p.repo, move set)) } else { .None }; c.save_index(p, move e, w, p.cfg.bool(b"index.skiphash")? ?? false, mut s, f)?; c.id_line(id) },
-        .Err(x) => { bgit.write.Edit.abort(move e); fail x },
+        .Ok(id) => {
+            let w: Option<bgit.write.Worktree> = if p.repo.workdir is .Some(top) { .Some(bgit.write.Worktree.new(top, p.repo, move set)) } else { .None }
+            c.save_index(p, move e, w, p.cfg.bool(b"index.skiphash")? ?? false, mut s, f)?
+            let .Some(under) = o.get("--prefix") else { c.id_line(id); return 0 }
+            let n = under.len()
+            while n > 0 && under[n - 1] == '/' { n -= 1 }
+            let found = if n == 0 { Option.Some((bgit.DIR, id)) } else { bgit.write.tree_lookup(mut s, f, id, under[0..n])? }
+            let .Some(x) = found else { fail bgit.fault("git-write-tree: prefix ${t(under)} not found") }
+            if x.0 != bgit.DIR { fail bgit.fault("git-write-tree: prefix ${t(under)} not found") }
+            c.id_line(x.1)
+        },
+        .Err(x) => {
+            bgit.write.Edit.abort(move e)
+            if o.has("--missing-ok") && x.msg.starts_with("invalid object") { fail unsupported("write-tree --missing-ok with an object that is not there") }
+            fail x
+        },
     }
     0
 }
 
-/// read-tree TREE | read-tree --empty
+/// `read-tree --prefix`.
+priv fn Bench.bind(mut b: Bench, mut c: Cx, f: bgit.Files, trees: Vec<[u8; 20]>, at: [u8], m: bgit.worktree.TreeMove) -> u8 needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if trees.len() > 1 { fail unsupported("read-tree --prefix with several trees") }
+    if bgit.write.read_index(b.p.repo.git_dir, b.t.w.set.index_version)?.unmerged().is_some() { fail bgit.fault("You need to resolve your current index first") }
+    let under = at.to_vec()
+    if under.len() > 0 && under[under.len() - 1] != '/' { under.push('/') }
+    if b.t.bind_tree(mut b.s, f, trees[0], under, m)? is .Some(why) { c.err.push_str("error: $why\n"); return 128 }
+    return b.wrote_all(mut c)
+}
+/// What does not go together. Names of trees are looked up before the rest is said.
+priv fn read_tree_ways(o: Opts) -> u64 { (if o.has("-m") { 1 } else { 0 }) + (if o.has("--reset") { 1 } else { 0 }) + (if o.has("--prefix") { 1 } else { 0 }) }
+priv fn read_tree_asked(o: Opts) fails { bgit.Fault } {
+    for x in ["--index-output", "--recurse-submodules"] { if o.has(x) { fail unsupported("read-tree $x") } }
+    let ways = read_tree_ways(o)
+    if ways > 1 { fail bgit.fault("Which one? -m, --reset, or --prefix?") }
+    if (o.get("--prefix") ?? []).len() > 0 && (o.get("--prefix") ?? [])[0] == '/' { fail bgit.fault("Invalid prefix, prefix cannot start with '/'") }
+    if o.has("--empty") && o.words.len() > 0 { fail bgit.fault("passing trees as arguments contradicts --empty") }
+}
+priv fn read_tree_files(o: Opts, ways: u64) fails { bgit.Fault } {
+    if ways == 0 { for x in ["-u", "-i"] { if o.has(x) { fail bgit.fault("$x is meaningless without -m, --reset, or --prefix") } } }
+    if o.has("-u") && o.has("-i") { fail bgit.fault("-u and -i at the same time makes no sense") }
+}
+/// read-tree [-m | --reset | --prefix=FOLDER] [-u | -i] [-n] TREE... | read-tree --empty
 fn read_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "--empty")?
-    o.count(if o.has("--empty") { 0 } else { 1 }, if o.has("--empty") { 0 } else { 1 })?
-    let p = Place.open(c)?
-    p.writable()?
-    p.no_hook("post-index-change")?
-    let set = p.settings()?
-    let tree = bgit.write.EMPTY_TREE
-    let g = bgit.Files.new()
-    defer bgit.Files.close(move g)
-    if o.words.len() > 0 {
-        let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
-        let id = r.resolve(g, o.words[0]) catch { _ => fail bgit.fault("Not a valid object name ${t(o.words[0])}") }
-        let .Some(x) = r.peel(g, id, bgit.TREE)? else { fail bgit.fault("failed to unpack tree object ${t(o.words[0])}") }
-        tree = x
-    }
+    let o = Opts.parse(c.args, "--empty -m --reset --prefix: -u -i -n|--dry-run -v|--verbose -q|--quiet --no-sparse-checkout --aggressive --trivial --index-output: --recurse-submodules? --no-recurse-submodules")?
+    read_tree_asked(o)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
-    let s = p.store(mut f)?
-    let e = bgit.write.Edit.open(p.repo.git_dir, set.index_version)?
-    let r = try bgit.write.read_tree(mut s, f, tree, set.index_version)
-    match move r {
-        .Ok(ix) => { e.ix = move ix; c.save_index(p, move e, .None, set.skip_hash, mut s, f)? },
-        .Err(x) => { bgit.write.Edit.abort(move e); fail x },
+    let b = Bench.open(c, mut f)?
+    let ways = read_tree_ways(o)
+    let trees: Vec<[u8; 20]> = []
+    for w in o.words {
+        let id = b.g.resolve(f, b.p.spec(w)?) catch { _ => fail bgit.fault("Not a valid object name ${t(w)}") }
+        let .Some(x) = b.g.peel(f, id, bgit.TREE) catch { _ => .None } else { fail bgit.fault("failed to unpack tree object ${t(w)}") }
+        trees.push(x)
     }
-    0
+    if trees.len() == 0 && !o.has("--empty") && ways == 0 { c.err.push_str("warning: read-tree: emptying the index with no arguments is deprecated; use --empty\n") }
+    read_tree_files(o, ways)?
+    let m = bgit.worktree.TreeMove { files: o.has("-u"), blind: o.has("-i"), dry: o.has("-n") }
+    if m.files { let _ = b.p.top()? }
+    if ways == 0 { if trees.len() == 0 { trees.push(bgit.write.EMPTY_TREE) }; b.t.lay_trees(mut b.s, f, trees, m.dry)?; return 0 }
+    if trees.len() == 0 { fail bgit.fault("you must specify at least one tree to merge") }
+    if o.get("--prefix") is .Some(under) { return b.bind(mut c, f, trees, under, m)? }
+    if trees.len() > 2 { fail unsupported("read-tree with three trees") }
+    let from: Option<[u8; 20]> = if trees.len() == 2 { .Some(trees[0]) } else { .None }
+    if from.is_some() && o.has("--reset") { fail unsupported("read-tree --reset with two trees") }
+    if b.t.merge_trees(mut b.s, f, from, trees[trees.len() - 1], o.has("--reset"), m)? is .Some(x) {
+        match x { .Unmerged(_) => c.err.push_str("fatal: You need to resolve your current index first\n"), .Loss(why) => c.err.push_str("error: ${why.first()}\n") }
+        return 128
+    }
+    b.wrote_all(mut c)
 }
+priv fn Bench.wrote_all(mut b: Bench, mut c: Cx) -> u8 { c.tell(mut b.t.w.notes); if b.t.failed > 0 { 128 } else { 0 } }
 
 /// update-index [--add] [--remove] [--replace] [-q] [--refresh] [--cacheinfo MODE,ID,PATH] [--force-remove PATH] [--stdin [-z]] [PATH...]
 fn update_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
@@ -80,7 +120,7 @@ fn update_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock
     let e = bgit.write.Edit.open(p.repo.git_dir, w.set.index_version)?
     let stale: Vec<Vec<u8>> = []
     let v = bgit.attr.Converter.new(w.set.convert.clone())
-    let r = try index_steps(p, o, mut w, mut e.ix, mut s, f, mut v, mut stale)
+    let r = try index_steps(p, o, mut w, mut e.ix, mut s, f, mut v, mut stale, mut c.err)
     bgit.attr.Converter.close(move v)
     c.tell(mut w.notes)
     match r {
@@ -91,7 +131,25 @@ fn update_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock
     for x in stale { c.out.push_bytes(x); c.out.push_byte('\n') }
     if stale.len() > 0 { 1 } else { 0 }
 }
-priv fn index_steps(p: Place, o: Opts, mut w: bgit.write.Worktree, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut stale: Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+/// Tells why a path is not taken, as git does before it dies.
+priv fn index_error(e: bgit.Fault, path: [u8], mut err: std.bytes.Bytes) fails { bgit.Fault } {
+    if e.msg.starts_with("unsupported:") { fail e.clone() }
+    err.push_str("error: ${e.msg}\n")
+    if e.msg.ends_with("appears as both a file and as a directory") { err.push_str("error: ${t(path)}: cannot add to the index - missing --add option?\n") }
+}
+/// The path that `given` names from the top, unless none can stand in an index like that.
+priv fn index_takes(p: Place, given: [u8], mut err: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let path = p.lexical(given)?
+    let slash = given.len() > 0 && given[given.len() - 1] == '/'
+    if !slash && bgit.write.path_ok(path, 0) { return .Some(path) }
+    err.push_str("Ignoring path ${t(path)}${if slash && path.len() > 0 { "/" } else { "" }}\n")
+    .None
+}
+priv fn index_path(p: Place, given: [u8], mut w: bgit.write.Worktree, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, add: bool, remove: bool, replace: bool, mut err: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let .Some(path) = index_takes(p, given, mut err)? else { return }
+    bgit.write.update_named(mut w, mut ix, mut s, f, mut v, path, add, remove, replace) catch { e => { index_error(e, path, mut err)?; fail bgit.fault("Unable to process path ${t(path)}") } }
+}
+priv fn index_steps(p: Place, o: Opts, mut w: bgit.write.Worktree, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut stale: Vec<Vec<u8>>, mut err: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
     let add = false
     let remove = false
     let replace = false
@@ -99,15 +157,15 @@ priv fn index_steps(p: Place, o: Opts, mut w: bgit.write.Worktree, mut ix: bgit.
     for x in o.order {
         if x.0 == "--add" { add = true } else if x.0 == "--remove" { remove = true } else if x.0 == "--replace" { replace = true }
         else if x.0 == "--refresh" { stale.append_move(refresh(mut w, mut ix, mut s, f, mut v)?) }
-        else if x.0 == "--force-remove" { let _ = ix.remove(p.lexical(x.1)?) }
+        else if x.0 == "--force-remove" { if index_takes(p, x.1, mut err)? is .Some(q) { let _ = ix.remove(q) } }
         else if x.0 == "--cacheinfo" {
             let q = x.1
             let k = std.bytes.find_byte(q, 0, q.len(), ',')
             if k + 42 > q.len() || q[k + 41] != ',' { fail bad_usage("option 'cacheinfo' expects <mode>,<sha1>,<path>") }
             let .Some(mode) = bgit.write.octal(q[0..k]) else { fail bgit.fault("bad mode in --cacheinfo") }
-            bgit.write.update_entry(mut ix, q[k + 42..q.len()], mode, bgit.parse_id(q, k + 1)?, add, replace) catch { e => fail bgit.fault("git update-index: --cacheinfo cannot add ${t(q[k + 42..q.len()])}: ${e.msg}") }
+            bgit.write.update_entry(mut ix, q[k + 42..q.len()], mode, bgit.parse_id(q, k + 1)?, add, replace) catch { e => { index_error(e, q[k + 42..q.len()], mut err)?; fail bgit.fault("git update-index: --cacheinfo cannot add ${t(q[k + 42..q.len()])}") } }
         }
-        else if x.0 == "" { bgit.write.update_path(mut w, mut ix, mut s, f, mut v, p.lexical(x.1)?, add, remove, replace)? }
+        else if x.0 == "" { index_path(p, x.1, mut w, mut ix, mut s, f, mut v, add, remove, replace, mut err)? }
     }
     if o.has("--stdin") {
         let d = stdin()?
@@ -116,7 +174,7 @@ priv fn index_steps(p: Place, o: Opts, mut w: bgit.write.Worktree, mut ix: bgit.
         while at < d.len() {
             let e = std.bytes.find_byte(d, at, d.len(), stop)
             if stop != 0 && d[at] == '"' { fail unsupported("quoted names in update-index --stdin, use -z") }
-            if e > at { bgit.write.update_path(mut w, mut ix, mut s, f, mut v, p.lexical(d[at..e])?, add, remove, replace)? }
+            if e > at { index_path(p, d[at..e], mut w, mut ix, mut s, f, mut v, add, remove, replace, mut err)? }
             at = e + 1
         }
     }

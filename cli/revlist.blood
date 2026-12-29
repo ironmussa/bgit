@@ -1,0 +1,239 @@
+/// `rev-list` with options that choose commits, with commits in the forms of `log`, and with their objects.
+namespace bgit.cli
+
+const DRESS: str = " --notes|--show-notes? --format|--pretty? --oneline --header --commit-header --no-commit-header --abbrev-commit --no-abbrev-commit --abbrev? --no-abbrev --date: --relative-date --expand-tabs? --no-expand-tabs --color? --no-color --encoding: --graph --quiet"
+
+/// How each commit is written. `dressed`: with more than its id. `raw`: as `--header` has it, with a zero byte behind. `bare`: own formats without the line with the id.
+priv struct Written {
+    look: bgit.pretty.Look, form: Option<bgit.pretty.Form> = .None, user: Vec<u8> = [], dressed: bool = false, raw: bool = false, bare: bool = false, short: bool = false
+    stamps: bool = false, kin: bool = false, kids: bool = false, graph: Option<bgit.history.Graph> = .None
+}
+/// Reads the options. Of the configuration only `core.abbrev` and `pretty.NAME` count here.
+priv fn Written.of(p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, mut h: bgit.history.Options) -> Written needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let l = Written { look: bgit.pretty.Look { now: bgit.pretty.now(), least: digits(p)? }, stamps: o.has("--timestamp"), kin: o.has("--parents"), kids: o.has("--children") && !h.still }
+    if l.look.least == .Some(0) { l.look.whole = true }
+    let date = l.take(p, o)?
+    let color = false
+    for g in o.got { if g.0 == "--color" { color = g.1.len() == 0 || g.1.eq(b"always") || (g.1.eq(b"auto") && std.sys.Stdio.is_tty(1)) } else if g.0 == "--no-color" { color = false } }
+    if l.dressed { l.raw = false }
+    if l.raw { l.dressed = true; l.form = .Some(.Raw) }
+    if date is .Some(d) { l.look.date = bgit.pretty.DateMode.parse(d, std.sys.Stdio.is_tty(1))? }
+    // git reads --expand-tabs and leaves the tabs alone.
+    l.look.tabs = 0
+    if color { l.look.color = true; l.look.palette = bgit.pretty.Palette.of(p.cfg)? }
+    if l.dressed && l.form.is_none() { l.needs_of(p, o, mut s, f)? }
+    if o.has("--graph") { l.draw(o, color, mut h)? }
+    l
+}
+/// Reads what each option says about the form; the result is how dates are to look.
+priv fn Written.take(mut l: Written, p: Place, o: Opts) -> Option<Vec<u8>> fails { bgit.Fault } {
+    let date: Option<Vec<u8>> = .None
+    for g in o.got {
+        let v = g.1.clone()
+        match g.0 {
+            "--format" => { if v.len() == 0 && o.blank.len() == 0 { fail bad_usage("option `format' needs a value") }; let st = style(p, v, 0)?; l.dressed = true; l.form = st.form; l.user = st.user.clone(); if st.short_date && date.is_none() { date = .Some(b"short".to_vec()) } },
+            "--oneline" => { l.dressed = true; l.form = .Some(.Oneline); l.short = true },
+            "--header" => if !l.dressed { l.raw = true },
+            "--no-commit-header" => l.bare = true,
+            "--commit-header" => l.bare = false,
+            "--abbrev-commit" => l.short = true,
+            "--no-abbrev-commit" => l.short = false,
+            "--abbrev" => { l.look.whole = false; l.look.least = if v.len() == 0 { .None } else { .Some(std.num.min<u64>(std.num.max<u64>(natural(v)?, 4), 40)) } },
+            "--no-abbrev" => l.look.whole = true,
+            "--date" => date = .Some(v),
+            "--relative-date" => date = .Some(b"relative".to_vec()),
+            "--expand-tabs" => if v.len() > 0 { let _ = natural(v)? },
+            "--encoding" => { let e = bgit.config.lower(v); if !e.eq(b"utf-8") && !e.eq(b"utf8") { fail unsupported("--encoding=${t(v)}") } },
+            _ => {},
+        }
+    }
+    date
+}
+priv fn Written.draw(mut l: Written, o: Opts, color: bool, mut h: bgit.history.Options) fails { bgit.Fault } {
+    if l.raw || (l.bare && l.dressed) || o.has("--count") { fail unsupported("rev-list --graph with --header, --no-commit-header or --count") }
+    if h.reverse { fail bgit.fault("options '--reverse' and '--graph' cannot be used together") }
+    if o.has("-g") { fail bgit.fault("options '--walk-reflogs' and '--graph' cannot be used together") }
+    if h.still { fail bgit.fault("options '--no-walk' and '--graph' cannot be used together") }
+    if h.order == .Default { h.order = .Topo }
+    h.join = true
+    l.graph = .Some(bgit.history.Graph.new(if color { bgit.history.graph_colors(.None) } else { [] }))
+}
+/// What an own format asks for beside the commit.
+priv fn Written.needs_of(mut l: Written, p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if bgit.pretty.asks_proof(l.user) { fail unsupported("rev-list with signatures in the format") }
+    let (names, _, map) = bgit.pretty.needs(l.user)
+    if names { l.look.names = names_wanted(p, o, mut s, f)? }
+    if map { l.look.map = bgit.pretty.Mailmap.load(p.repo, p.cfg, mut s, f)? }
+}
+/// Writes one commit.
+priv fn Written.write(mut l: Written, mut out: std.bytes.Bytes, mut s: bgit.rev.Store, f: bgit.Files, mut w: bgit.history.History, n: u32) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    s.commits.load(mut s.odb, f, n)?
+    if l.graph.is_some() {
+        let next = w.shown_parents(mut s, f, n)?
+        let g = std.mem.replace(mut l.graph, .None) ?? bgit.history.Graph.new([])
+        g.commit(n, next, [w.dot(n)])
+        g.to_commit(mut v)
+        l.look.left = g.width()
+        l.graph = .Some(g)
+    }
+    if l.stamps { v.push_bytes(std.bytes.of_str("${s.commits.all[n.to_u64()].time} ")) }
+    let line = l.form == .Some(.Oneline)
+    let named = !(l.bare && l.dressed && l.form.is_none())
+    let id = s.id_of(n)
+    if named {
+        if l.dressed && !line && !l.raw { v.push_bytes(b"commit ") }
+        if w.sign(n) != 0 && l.graph.is_none() { v.push(w.sign(n)) }
+        v.push_bytes(std.bytes.of_str(if l.short { l.look.short(s, f, id)? } else { bgit.hex(id) }))
+    }
+    if l.kin || l.kids { for q in kin_of(w, s, n, l.kids) { v.push(' '); v.push_bytes(std.bytes.of_str(bgit.hex(s.id_of(q)))) } }
+    if !l.dressed || named { v.push(if line { ' ' } else { '\n' }) }
+    let text: Vec<u8> = []
+    if l.dressed {
+        let ids: Vec<[u8; 20]> = [s.id_of(q) for q in w.parents(s, n)]
+        let c = bgit.pretty.Commit.load(mut s, f, id, ids)?
+        c.mark = w.mark(n)
+        if l.form is .Some(form) { l.look.fixed(mut text, s, f, c, form)? } else { text = l.look.expand(mut s, f, c, l.user, bgit.pretty.Extra {})? }
+    }
+    if l.graph.is_some() { l.beside(mut v, text, line) } else {
+        v.push_bytes(text)
+        if l.raw { v.push(0) } else if text.len() > 0 || line { v.push('\n') }
+    }
+    out.push_bytes(v)
+}
+/// The text of a commit with the graph next to it.
+priv fn Written.beside(mut l: Written, mut v: Vec<u8>, text: [u8], line: bool) {
+    let g = std.mem.replace(mut l.graph, .None) ?? bgit.history.Graph.new([])
+    if text.len() == 0 { if g.rest(mut v) { v.push('\n') } } else {
+        if !line { let _ = g.line(mut v) }
+        g.text(mut v, text)
+        if text[text.len() - 1] == '\n' { g.padding(mut v) }
+        v.push('\n')
+    }
+    l.graph = .Some(g)
+}
+
+/// The objects of the commits that were chosen. `named`: with the paths.
+priv struct Things { walk: bgit.rev.Walk, only: Option<bgit.attr.Specs>, named: bool, count: u64, mute: bool, quiet: bool }
+priv fn Things.of(o: Opts, b: Begin, mut s: bgit.rev.Store, f: bgit.Files, only: Option<bgit.attr.Specs>) -> Things needs { std.os.Libc } fails { bgit.Fault } {
+    let w = s.walk(f, b.tips, bgit.rev.WalkOptions { first_parent: o.has("--first-parent"), objects: true })?
+    // To the end, so that the border to what is left out is known.
+    while w.next(mut s, f)?.is_some() {}
+    Things { walk: w, only: only.clone(), named: !(last_of(o, "--no-object-names", "--object-names")), count: 0, mute: o.has("--count") || o.has("--quiet"), quiet: o.has("--quiet") }
+}
+/// Writes what the commits `list` have and none before them.
+priv fn Things.write(mut t: Things, mut out: std.bytes.Bytes, mut s: bgit.rev.Store, f: bgit.Files, list: Vec<u32>) needs { std.os.Libc } fails { bgit.Fault } {
+    t.walk.show_instead(list.clone())
+    let only = t.only.clone()
+    for x in t.walk.objects_in(mut s, f, only)? {
+        if !t.quiet { t.count += 1 }
+        if t.mute { continue }
+        out.push_str(bgit.hex(x.id))
+        if t.named { out.push_byte(' '); out.push_bytes(x.path[0..std.bytes.find_byte(x.path, 0, x.path.len(), '\n')]) }
+        out.push_byte('\n')
+    }
+}
+
+/// The same if objects are wanted at all; how many there were.
+priv fn put_things(mut t: Option<Things>, mut out: std.bytes.Bytes, mut s: bgit.rev.Store, f: bgit.Files, list: Vec<u32>) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(x) = std.mem.replace(mut t, .None) else { return 0 }
+    let was = x.count
+    x.write(mut out, mut s, f, list)?
+    let n = x.count - was
+    t = .Some(move x)
+    n
+}
+
+/// Checks an option from the standard input. True for `--not`.
+priv fn names_tips(x: [u8]) -> bool fails { bgit.Fault } {
+    let name = t(x[0..std.bytes.find_byte(x, 0, x.len(), '=')])
+    if !["--not", "--all", "--branches", "--tags", "--remotes", "--glob", "--exclude", "--reflog"].any({ n => n == name }) { fail bgit.fault("invalid option '${t(x)}' in --stdin mode") }
+    name == "--not"
+}
+/// The place of `--stdin` in front of `--`.
+priv fn stdin_at(args: [Vec<u8>]) -> Option<u64> fails { bgit.Fault } {
+    let r: Option<u64> = .None
+    for i in 0..args.len() {
+        if args[i].eq(b"--") { break }
+        if args[i].eq(b"--stdin") { if r.is_some() { fail bgit.fault("--stdin given twice?") }; r = .Some(i) }
+    }
+    r
+}
+/// Puts the lines of the standard input in the place of `--stdin`, up to an empty one: revisions and options that name some, and paths behind `--`.
+/// A `--not` counts only for the arguments that came the same way.
+fn Cx.feed_words(mut c: Cx) needs { std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(at) = stdin_at(c.args)? else { return }
+    let v: Vec<Vec<u8>> = []
+    let fed: Vec<Vec<u8>> = []
+    let paths: Vec<Vec<u8>> = []
+    let (outer, not, behind) = (false, false, false)
+    for x in c.args[0..at] { if x.eq(b"--not") { outer = !outer }; v.push(x.clone()) }
+    if outer { v.push(b"--not".to_vec()) }
+    for l in lines_of(stdin()?, '\n') {
+        let x = l.clone()
+        if x.len() > 0 && x[x.len() - 1] == '\r' { x.truncate(x.len() - 1) }
+        if behind { paths.push(x); continue }
+        if x.len() == 0 { break }
+        if x.eq(b"--") { behind = true; continue }
+        if x.eq(b"--end-of-options") { continue }
+        if x[0] == '-' { if names_tips(x)? { not = !not } } else { fed.push(x.clone()) }
+        v.push(x)
+    }
+    if not != outer { v.push(b"--not".to_vec()) }
+    for x in c.args[at + 1..c.args.len()] { v.push(x.clone()) }
+    if paths.len() > 0 { if !c.args.any({ x => x.eq(b"--") }) { v.push(b"--".to_vec()) }; v.append_move(paths) }
+    c.args = v
+    c.fed = .Some(fed)
+}
+/// What goes together in git but not here.
+priv fn not_listed(o: Opts, h: bgit.history.Options, border: bool) fails { bgit.Fault } {
+    if o.has("--objects") {
+        if o.has("--count") && (h.choice.tell || h.choice.alike == '=') { fail bgit.fault("marked counting and '--objects' cannot be used together") }
+        // Then git takes other trees for those that the other side has.
+        for n in ["--boundary", "--ancestry-path", "--since", "--since-as-filter", "--until", "--max-age", "--min-age"] { if o.has(n) { fail unsupported("rev-list --objects with $n") } }
+        if border && h.paths.is_some() { fail unsupported("rev-list --objects with paths and a revision to leave out") }
+    }
+    if o.has("-g") && (o.has("--parents") || o.has("--children")) { fail unsupported("rev-list --walk-reflogs with --parents or --children") }
+    if o.has("--notes") { fail bgit.fault("rev-list does not support display of notes") }
+    if h.paths is .Some(q) { if o.has("--objects") && q.leaves_by_pattern() { fail unsupported("rev-list --objects that leaves out paths by a pattern") } }
+    if last_of(o, "--no-walk", "--do-walk") { for n in ["--boundary", "--cherry-mark", "--cherry-pick", "--cherry", "--ancestry-path"] { if o.has(n) { fail unsupported("rev-list --no-walk with $n") } } }
+}
+/// The commits of the tips; trees and files among them have none to show.
+fn list_from(mut s: bgit.rev.Store, f: bgit.Files, b: Begin, move h: bgit.history.Options) -> bgit.history.History needs { std.os.Libc } fails { bgit.Fault } {
+    let tips: Vec<bgit.rev.Tip> = []
+    for x in b.tips { if s.peel(f, x.id, bgit.COMMIT)?.is_some() { tips.push(x.clone()) } }
+    bgit.history.History.start(mut s, f, tips, b.lefts, move h)?
+}
+/// rev-list with all that chooses commits.
+fn rev_list_chosen(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(words_of(c.args), "--count --objects --object-names --no-object-names --in-commit-order --timestamp --left-right -g|--walk-reflogs$DRESS$TIPS$LIMITS")?
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let b = tips_and_paths(c, p, mut s, f, o)?
+    if !b.given { if c.fed.is_none() { fail bad_usage("rev-list needs a revision") }; b.tips.clear() }
+    let h = limits(p, o, b)?
+    not_listed(o, h, b.tips.any({ x => x.exclude }))?
+    h.still = c.stays(h)?
+    if o.has("--simplify-by-decoration") { h.choice.marked = .Some(names_wanted(p, o, mut s, f)?.ids()) }
+    let l = Written.of(p, o, mut s, f, mut h)?
+    let mute = o.has("--count") || o.has("--quiet")
+    h.forget = !l.dressed && l.graph.is_none()
+    let sides = h.choice.tell
+    let marks = h.choice.alike == '='
+    let things: Option<Things> = if o.has("--objects") { .Some(Things.of(o, b, mut s, f, h.paths.clone())?) } else { .None }
+    let (same, left, right) = (0u64, 0u64, 0u64)
+    let list: Vec<u32> = []
+    let each = o.has("--in-commit-order")
+    let w = if !o.has("-g") { list_from(mut s, f, b, move h)? } else { let (_, v, _) = steps_walked(p, o, mut s, f, b, mut h)?; bgit.history.History.just(s, v, move h)? }
+    while w.next(mut s, f)? is .Some(n) {
+        if o.has("--quiet") {} else if w.is_twin(n) { same += 1 } else if sides && w.on_left(n) { left += 1 } else { right += 1 }
+        if !mute { l.write(mut c.out, mut s, f, mut w, n)? }
+        if things.is_some() && w.sign(n) != '-' { if each { right += put_things(mut things, mut c.out, mut s, f, [n])? } else { list.push(n) } }
+        if c.out.len() > 1048576 { flush(mut c)? }
+    }
+    right += put_things(mut things, mut c.out, mut s, f, list)?
+    if o.has("--count") { c.line("${if sides { "$left\t" } else { "" }}$right${if marks { "\t$same" } else { "" }}") }
+    0
+}

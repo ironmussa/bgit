@@ -21,8 +21,8 @@ The command is cli/apply.blood; `apply_texts` there is also what `am` uses, with
 ## Known differences from git
 - Not supported: -N, `--inaccurate-eof` (the library has it as `Fit.odd_end`, but some cases differ from git), patches that change or remove a submodule; new ones are.
 - If writing fails half way (a folder with files stands where a file should go), what was written before stays, as in git. Files are written in the order of their names, git's in that of the patch, so another part may be there.
-- A last line without a line feed must match a last line. git 2.43 also matches it with the beginning of a longer line and then joins lines; its suite counts those cases.
-  With `--ignore-whitespace` bgit finds the place too, but keeps the line feed of the file, which git takes away.
+- A last line without a line feed must match the last line of the file, of which white space at the end may be left over. git 2.43 also takes a line further up and then joins lines; its suite counts those cases.
+- `--whitespace=fix` with a new blank line before a last blank line of context that the file lacks: git 2.43 aborts, bgit applies the patch.
 - The number of a line that a message names is that in its own patch file. git goes on counting over several files, and leaves out a `\ No newline` after the last line of a hunk.
 - Of an invalid mode only its line is told; git repeats the whole rest of the patch.
 - `--recount`: with a line that belongs to no hunk the numbers of the header count, as in git, but its warning about that line is not printed, and packed data that is damaged gets one message, not that of zlib too.

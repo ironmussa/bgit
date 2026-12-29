@@ -14,6 +14,7 @@
 - New deltas are kept in memory, compressed, until they are written: about the size of what they add to the pack.
 - In git.git, from scratch (`--no-reuse-delta`), the pack was 6 % larger than git's; with reuse, 0.1 %.
 - `save` flushes each file, writes `.rev`, and with `times` a `.mtimes` file (a cruft pack); the index comes last. `Ids` is a set of ids with a number for each.
+- `Builder` (build.blood) is for packs that grow object by object without a list in advance (`fast-import`): no deltas, all in memory, and what is in it can be read back.
 - `whole_pack` reads a `.bitmap` file (written from the description of the format) and tells whether ids lead to everything in its pack; `Packer.lead` then sends that pack as it is, in
   front of the rest, and checks its checksum on the way. upload-pack uses it for clients that have nothing. If only a part of the pack is wanted, or there is a bitmap of a multi-pack-index only,
   history is walked as without. `pack-objects` and `repack` do not use bitmaps.

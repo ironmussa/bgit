@@ -17,8 +17,18 @@ pub struct DescribeOptions {
     pub first_parent: bool = false,
     /// How many tags to compare; 0 is `--exact-match`.
     pub candidates: u64 = 10,
-    /// Patterns for the names of tags without `refs/tags/`: only those that fit one of `only`, and none that fits one of `without`.
+    /// Patterns for the names without `refs/tags/`: only those that fit one of `only`, and none that fits one of `without`.
     pub only: Vec<Vec<u8>> = [], pub without: Vec<Vec<u8>> = [],
+}
+/// Whether the patterns let the ref `name` count. With `all` they are held against tags, branches and remote branches, and leave out all others.
+priv fn DescribeOptions.fits(o: DescribeOptions, name: [u8]) -> bool {
+    if o.only.len() + o.without.len() == 0 { return true }
+    for base in ["refs/tags/", "refs/heads/", "refs/remotes/"] {
+        if !std.bytes.starts_with(name, base) { continue }
+        let n = name[base.len()..name.len()]
+        return (o.only.len() == 0 || o.only.any({ p => bgit.wildmatch(p, n, 0) })) && !o.without.any({ p => bgit.wildmatch(p, n, 0) })
+    }
+    false
 }
 
 /// A ref for a commit. `prio` is 2 for an annotated tag, 1 for another tag, 0 for any other ref.
@@ -32,10 +42,7 @@ priv fn Store.names_of(mut s: Store, f: bgit.Files, o: DescribeOptions) -> Map<u
         // Where the file of packed refs tells what a tag stands for, nothing has to be read.
         let told = r.known && r.peeled.is_some()
         if r.known && !told && !o.all && !o.tags { continue }
-        if !o.all && o.only.len() + o.without.len() > 0 {
-            let n = r.name[base.len()..r.name.len()]
-            if o.only.len() > 0 && !o.only.any({ p => bgit.wildmatch(p, n, 0) }) || o.without.any({ p => bgit.wildmatch(p, n, 0) }) { continue }
-        }
+        if !o.fits(r.name) { continue }
         if s.odb.find(f, r.id, 0).is_none() { continue }
         let annotated = told || s.kind(f, r.id)? == bgit.TAG
         let tag = std.bytes.starts_with(r.name, "refs/tags/")
@@ -53,6 +60,13 @@ priv fn Store.names_of(mut s: Store, f: bgit.Files, o: DescribeOptions) -> Map<u
         best.insert(n, Name { path: r.name[base.len()..r.name.len()].to_vec(), id: r.id, prio })
     }
     best
+}
+
+/// Fails if there is not even a light tag that the patterns take, or with `all` no such ref.
+pub fn Store.need_names(mut s: Store, f: bgit.Files, o: DescribeOptions) needs { std.os.Libc } fails { bgit.Fault } {
+    let base: [u8] = if o.all { b"refs/" } else { b"refs/tags/" }
+    for r in refs(s.repo, base)? { if o.fits(r.name) && s.odb.find(f, r.id, 0).is_some() { return } }
+    fail bgit.fault("No names found, cannot describe anything.")
 }
 
 /// A named commit that the search has met: how many commits it lacks. Its bit in the marks is that of its place in the list.
@@ -117,10 +131,7 @@ pub fn Store.describe_exact(mut s: Store, f: bgit.Files, id: [u8; 20], o: Descri
         } else if r.known {
             if r.id != cid { continue }
         }
-        if !o.all && o.only.len() + o.without.len() > 0 {
-            let n = r.name[base.len()..r.name.len()]
-            if o.only.len() > 0 && !o.only.any({ p => bgit.wildmatch(p, n, 0) }) || o.without.any({ p => bgit.wildmatch(p, n, 0) }) { continue }
-        }
+        if !o.fits(r.name) { continue }
         if s.odb.find(f, r.id, 0).is_none() { continue }
         let annotated = told || s.kind(f, r.id)? == bgit.TAG
         let tag = std.bytes.starts_with(r.name, "refs/tags/")
@@ -146,21 +157,22 @@ pub fn Store.describe(mut s: Store, f: bgit.Files, id: [u8; 20], o: DescribeOpti
     // A tag stands for its commit.
     let id = s.id_of(start)
     let names = s.names_of(f, o)?
+    if names.len() == 0 && !o.always { s.need_names(f, o)? }
     let least = o.abbrev ?? s.default_abbrev()
     if names.lookup(start) is .Some(x) { return s.finish(f, x, 0, id, least, o.long, o.all)? }
     let most = std.num.min<u64>(o.candidates, MOST_CANDIDATES)
     let found: Vec<Candidate> = []
     let h = Hunt { queue: Queue.new(), marks: [], goal: 0, open: 0 }
-    if most > 0 && names.len() > 0 {
+    if most > 0 && (names.len() > 0 || !o.always) {
         h.reach(s, start, 0)
         let seen: u64 = 0
         while h.queue.len() > 0 && (h.goal == 0 || h.open > 0) {
             let n = h.next()
             if names.contains(n) {
                 if found.len() == most {
-                    // One too many: it is only counted, before all others.
+                    // One too many: it is only counted, when its date comes again.
                     h.marks[n.to_u64()] |= WAITS
-                    h.queue.push(1, 0, n)
+                    h.queue.push(0, s.date(n), n)
                     break
                 }
                 let bit = 1u32 << found.len().to_u32()
@@ -176,16 +188,7 @@ pub fn Store.describe(mut s: Store, f: bgit.Files, id: [u8; 20], o: DescribeOpti
             h.parents(mut s, f, n, o.first_parent)?
         }
     }
-    if found.len() == 0 {
-        if o.always { return std.bytes.of_str(s.short(f, id, o.abbrev)?) }
-        if most == 0 { fail bgit.fault("no tag exactly matches '${bgit.hex(id)}'") }
-        if names.len() == 0 { fail bgit.fault("No names found, cannot describe anything.") }
-        // Whether the walk, which went to the end, has met a tag that does not count.
-        let near = !o.tags && !o.all && s.names_of(f, DescribeOptions { tags: true })?.keys_view().any { n => n.to_u64() < h.marks.len() && h.marks[n.to_u64()] & MET != 0 }
-        fail bgit.fault(if near { "No annotated tags can describe '${bgit.hex(id)}'.
-However, there were unannotated tags: try --tags." } else { "No tags can describe '${bgit.hex(id)}'.
-Try --always, or create some tags." })
-    }
+    if found.len() == 0 { return s.no_name(f, id, o, h)? }
     // The one that lacks least, and of several the one that was met first.
     let best: u64 = 0
     for i in 1..found.len() { if found[i].lacks < found[best].lacks { best = i } }
@@ -199,6 +202,16 @@ Try --always, or create some tags." })
     }
     let .Some(x) = names.lookup(found[best].at) else { fail bgit.fault("internal error: a candidate without a name") }
     s.finish(f, x, depth, id, least, true, o.all)?
+}
+/// What is said of a commit without a name behind it: its id, or a failure that tells why.
+priv fn Store.no_name(mut s: Store, f: bgit.Files, id: [u8; 20], o: DescribeOptions, h: Hunt) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if o.candidates == 0 { fail bgit.fault("no tag exactly matches '${bgit.hex(id)}'") }
+    if o.always { return std.bytes.of_str(s.short(f, id, o.abbrev)?) }
+    // Whether the walk, which went to the end, has met a tag that does not count.
+    let near = !o.tags && !o.all && s.names_of(f, DescribeOptions { tags: true, only: o.only.clone(), without: o.without.clone() })?.keys_view().any { n => n.to_u64() < h.marks.len() && h.marks[n.to_u64()] & MET != 0 }
+    fail bgit.fault(if near { "No annotated tags can describe '${bgit.hex(id)}'.
+However, there were unannotated tags: try --tags." } else { "No tags can describe '${bgit.hex(id)}'.
+Try --always, or create some tags." })
 }
 priv fn Store.finish(mut s: Store, f: bgit.Files, x: Name, depth: u64, id: [u8; 20], least: u64, long: bool, all: bool) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
     let (out, odd) = s.shown_name(f, x, all)?
@@ -221,3 +234,35 @@ priv fn Store.shown_name(mut s: Store, f: bgit.Files, n: Name, all: bool) -> (Ve
     (out, odd)
 }
 priv fn Store.tag_date(mut s: Store, f: bgit.Files, id: [u8; 20]) -> i64 needs { std.os.Libc } fails { bgit.Fault } { let i = s.load(f, id)?; parse_tag(s.cache.bytes(i))?.date }
+
+/// The oldest commit behind `head` that has the file `id`, and the path it has there; of those of one date the last that a walk meets.
+pub fn Store.first_with(mut s: Store, f: bgit.Files, id: [u8; 20], head: [u8; 20]) -> Option<([u8; 20], Vec<u8>)> needs { std.os.Libc } fails { bgit.Fault } {
+    let w = s.walk(f, [Tip { id: head, exclude: false, path: .None }], WalkOptions {})?
+    let all: Vec<u32> = []
+    while w.next(mut s, f)? is .Some(n) { all.push(n) }
+    for i in 0..all.len() {
+        let n = all[all.len() - 1 - i]
+        if s.path_in(f, id, s.commits.all[n.to_u64()].tree, [], mut w, 0)? is .Some(p) { return .Some((s.id_of(n), p.clone())) }
+    }
+    .None
+}
+/// Where `id` stands below the folder `tree`, whose own path is `base`. Folders that `w` has marked don't have it.
+priv fn Store.path_in(mut s: Store, f: bgit.Files, id: [u8; 20], tree: [u8; 20], base: [u8], mut w: Walk, depth: u64) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let h = s.odb.need(f, tree, 0)?
+    if !w.mark(h) { return .None }
+    let d = copy_tree(mut s, f, tree, depth)?
+    let at: u64 = 0
+    while at < d.len() {
+        let e = entry(d, at)?
+        at = e.end + 21
+        if e.mode == GITLINK { continue }
+        let x = bgit.to_id(d, e.end + 1)
+        let path = base.to_vec()
+        path.push_bytes(d[e.name..e.end])
+        if x == id { return .Some(path) }
+        if e.mode != bgit.DIR { continue }
+        path.push('/')
+        if s.path_in(f, id, x, path, mut w, depth + 1)? is .Some(p) { return .Some(p.clone()) }
+    }
+    .None
+}

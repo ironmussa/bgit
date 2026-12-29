@@ -1,166 +1,167 @@
-/// `config` with the options of git 2.43.
+/// `config` with the options of git 2.43: what it is asked, and what it writes. What it reads is in reading.blood.
 namespace bgit.cli
 
-const CONFIG: str = "--global --system --local --worktree -f|--file: --get --get-all --add --replace-all --unset --unset-all --rename-section --remove-section -l|--list --bool --int --path --type: -z|--null --name-only --show-origin --show-scope --fixed-value --includes --no-includes"
+const CONFIG: str = "--global --no-global --system --no-system --local --no-local --worktree --no-worktree -f|--file: --blob: --get --get-all --get-regexp --get-urlmatch --get-color --get-colorbool --add --replace-all --unset --unset-all --rename-section --remove-section -l|--list -e|--edit --bool --int --bool-or-int --bool-or-str --path --expiry-date -t|--type: --no-type -z|--null --no-null --name-only --no-name-only --includes --no-includes --show-origin --no-show-origin --show-scope --no-show-scope --default: --no-default --fixed-value --no-fixed-value"
+priv const ACTIONS: [(str, u64, u64); 15] = [("--get", 1, 2), ("--get-all", 1, 2), ("--get-regexp", 1, 2), ("--get-urlmatch", 2, 2), ("--get-color", 1, 2), ("--get-colorbool", 1, 2), ("--add", 2, 2), ("--replace-all", 2, 3),
+    ("--unset", 1, 2), ("--unset-all", 1, 2), ("--rename-section", 2, 2), ("--remove-section", 1, 1), ("-l", 0, 0), ("-e", 0, 0), ("set", 2, 3)]
+priv const TYPES: [str; 6] = ["bool", "int", "bool-or-int", "bool-or-str", "path", "expiry-date"]
 
-priv fn typed(v: bgit.config.Var, kind: str, home: bgit.config.Config) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    if kind == "bool" { return std.bytes.of_str(if v.bool()? { "true" } else { "false" }) }
-    if kind == "int" { return std.bytes.of_str("${v.int()?}") }
-    if kind == "bool-or-int" { return match (try v.int()) { .Ok(n) => std.bytes.of_str("$n"), .Err(_) => std.bytes.of_str(if v.bool()? { "true" } else { "false" }) } }
-    if kind == "path" {
-        let one = bgit.config.Config { vars: [v.clone()], origins: home.origins.clone(), home: home.home.clone(), xdg: home.xdg.clone(), format: home.format.clone() }
-        return one.path(v.name)? ?? []
-    }
-    if kind != "" { fail unsupported("config --type=$kind") }
-    match v.value { .Some(x) => x.clone(), .None => [] }
-}
+/// Where `config` reads and writes: all that git reads, one file, a blob, or standard input.
+enum Shelf { All, File { path: Vec<u8> }, Blob { name: Vec<u8> }, Input }
+/// What `config` is asked. `kind` is the type, or empty.
+struct Setting { o: Opts, action: str, kind: str, w: Vec<Vec<u8>>, repo: Option<bgit.Repo>, from: Shelf, scope: bgit.config.Scope }
+fn Setting.nul(a: Setting) -> bool { switched(a.o, "null", false) || a.o.has("-z") && !a.o.has("--no-null") }
 
-/// How git names a file that it read: it stands at the top of the worktree, or in the git folder if the user is there.
-/// `given` is what the user called it.
-priv fn origin_name(c: Cx, r: bgit.Repo, file: [u8], given: Option<Vec<u8>>) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let here = bgit.config.real_path(c.dir)?
-    let top: Vec<u8> = match r.workdir { .Some(w) => bgit.config.real_path(w)?, .None => here.clone() }
-    if given is .Some(g) {
-        if g.eq(b"") || g[0] == '/' || c.told_where() || here.len() <= top.len() || !under(here, top) { return g.clone() }
-        return bgit.join(here[top.len() + 1..here.len()], g)
+priv fn type_asked(o: Opts) -> str fails { bgit.Fault } {
+    let kind = ""
+    for g in o.got {
+        let k = if g.0 == "-t" { t(g.1) } else if g.0.starts_with("--") { g.0[2..g.0.len()].clone() } else { continue }
+        if k == "no-type" { kind = ""; continue }
+        let known = k == "color" || TYPES.any({ x => x == k })
+        if !known { if g.0 == "-t" { fail bgit.fault("unrecognized --type argument, $k") }; continue }
+        if kind != "" && kind != k { fail bad_usage("only one type at a time") }
+        kind = k.clone()
     }
-    if c.told_where() { return file.to_vec() }
-    // The shared folder first: its name can begin with that of the worktree's own.
-    for d in [r.common.clone(), r.git_dir.clone()] {
-        if !under(file, d) { continue }
-        let rest = file[d.len() + 1..file.len()]
-        let real = bgit.config.real_path(d)?
-        if real.eq(here) { return rest.to_vec() }
-        return bgit.join(if real.eq(bgit.join(top, b".git")) && !under(here, real) && r.common.eq(r.git_dir) { b".git".to_vec() } else { real }, rest)
-    }
-    file.to_vec()
+    kind
 }
-/// Whether `p` begins with the folder `d`.
-priv fn under(p: [u8], d: [u8]) -> bool { p.len() > d.len() && bgit.starts(p, 0, d) && (p[d.len()] == '/' || (d.len() > 0 && d[d.len() - 1] == '/')) }
+priv fn action_asked(o: Opts) -> str fails { bgit.Fault } {
+    let action = ""
+    for k in ACTIONS { if o.has(k.0) { if action != "" { fail bad_usage("only one action at a time") }; action = k.0.clone() } }
+    if action != "" { return action }
+    match o.words.len() { 1 => "--get", 2 | 3 => "set", _ => fail bad_usage("wrong number of arguments") }
+}
+/// Fails for options that do not go together.
+priv fn check_asked(o: Opts, action: str) fails { bgit.Fault } {
+    for k in ACTIONS { if k.0 == action && (o.words.len() < k.1 || o.words.len() > k.2) { fail bad_usage("wrong number of arguments") } }
+    if switched(o, "name-only", false) && action != "-l" && action != "--get-regexp" { fail bad_usage("--name-only is only applicable to --list or --get-regexp") }
+    let shows = action == "-l" || action == "--get" || action == "--get-all" || action == "--get-regexp"
+    if switched(o, "show-origin", false) && !shows { fail bad_usage("--show-origin is only applicable to --get, --get-all, --get-regexp, and --list") }
+    if o.get("--default").is_some() && !o.has("--no-default") && action != "--get" { fail bad_usage("--default is only applicable to --get") }
+    // The pattern for values is the last word of those that take one.
+    let filled = match action { "--get" | "--get-all" | "--get-regexp" | "--unset" | "--unset-all" => o.words.len() == 2, "set" | "--replace-all" => o.words.len() == 3, _ => false }
+    if switched(o, "fixed-value", false) && !filled { fail bad_usage("--fixed-value only applies with 'value-pattern'") }
+}
+/// The user's own file, by the environment.
+priv fn global_file() -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let e = env("GIT_CONFIG_GLOBAL")
+    if e.len() > 0 { return e }
+    let home = env("HOME")
+    if home.len() == 0 { fail bgit.fault("$$HOME not set") }
+    let a = bgit.join(home, ".gitconfig")
+    let x = env("XDG_CONFIG_HOME")
+    let b = if x.len() > 0 { bgit.join(x, "git/config") } else { bgit.join(home, ".config/git/config") }
+    if !bgit.exists(a) && bgit.exists(b) { b } else { a }
+}
+/// Which file, if any, is meant.
+priv fn Setting.choose(mut a: Setting, c: Cx) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let on = [k.clone() for k in ["global", "system", "local", "worktree"] if switched(a.o, k, false)]
+    let more: u64 = (if a.o.has("-f") { 1 } else { 0 }) + (if a.o.has("--blob") { 1 } else { 0 })
+    if on.len() + more > 1 { fail bad_usage("only one config file at a time") }
+    if a.o.get("-f") is .Some(x) { a.from = if x.eq(b"-") { Shelf.Input } else { Shelf.File { path: c.path(x) } }; return }
+    if a.o.get("--blob") is .Some(x) { a.from = Shelf.Blob { name: x.clone() }; return }
+    let which = if on.len() > 0 { on[0].clone() } else if a.reads() { return } else { "" }
+    if which == "system" { let e = env("GIT_CONFIG_SYSTEM"); a.from = Shelf.File { path: if e.len() > 0 { e } else { b"/etc/gitconfig".to_vec() } }; a.scope = .System; return }
+    if which == "global" { a.from = Shelf.File { path: global_file()? }; a.scope = .Global; return }
+    let .Some(r) = a.repo else { fail bgit.fault(if which == "local" { "--local can only be used inside a git repository" } else { "not in a git directory" }) }
+    a.scope = .Local
+    a.from = Shelf.File { path: bgit.join(r.common, "config") }
+    if which == "worktree" && bgit.config.Config.load(r)?.format.worktree_config { a.from = Shelf.File { path: bgit.join(r.git_dir, "config.worktree") }; a.scope = .Worktree }
+}
+fn Setting.reads(a: Setting) -> bool { a.action == "-l" || a.action.starts_with("--get") }
 
 /// What `pattern` says of values: an extended regular expression, after a `!` for those that do not match it, or with `fixed` just the value. `None` if it
 /// is not valid. A variable without `=` counts as an empty value; but where the file is changed (`write`), as in git, no expression matches it.
-priv fn picked(vars: [bgit.config.Var], pattern: [u8], fixed: bool, write: bool) -> Option<Vec<bgit.config.Var>> fails { bgit.Fault } {
+fn picked(vars: [bgit.config.Var], pattern: [u8], fixed: bool, write: bool) -> Option<Vec<bgit.config.Var>> fails { bgit.Fault } {
     if fixed { return .Some([v.clone() for v in vars if std.bytes.eq(v.value ?? [], pattern)]) }
     let not = pattern.len() > 0 && pattern[0] == '!'
     let from: u64 = if not { 1 } else { 0 }
     let .Some(r) = bgit.rev.Regex.new(pattern[from..pattern.len()])? else { return .None }
     .Some([v.clone() for v in vars if ((v.value.is_some() || !write) && r.matches(v.value ?? [])) != not])
 }
-priv fn no_pattern(mut c: Cx, w: [u8]) -> u8 { let pattern = if w.len() > 0 && w[0] == '!' { w[1..w.len()] } else { w }; c.err.push_str("error: invalid pattern: ${t(pattern)}\n"); 6 }
+fn no_pattern(mut c: Cx, w: [u8]) -> u8 { let pattern = if w.len() > 0 && w[0] == '!' { w[1..w.len()] } else { w }; c.err.push_str("error: invalid pattern: ${t(pattern)}\n"); 6 }
 
-/// config [SCOPE] [--get|--get-all|--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|--list] ...
-fn config(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+/// config [SCOPE] [--type=TYPE] [--get|--get-all|--get-regexp|--get-urlmatch|--get-color|--get-colorbool|--add|--replace-all|--unset|--unset-all|--rename-section|--remove-section|--list|--edit] ...
+fn config(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
     let o = Opts.parse_front(c.args, CONFIG)?
-    let kind = t(o.get("--type") ?? [])
-    for k in ["bool", "int", "path"] { if o.has("--$k") { kind = k.clone() } }
-    let action = ""
-    for k in ["--get", "--get-all", "--add", "--replace-all", "--unset", "--unset-all", "--rename-section", "--remove-section", "-l"] {
-        if o.has(k) { if action != "" { fail bad_usage("only one action at a time") }; action = k.clone() }
+    let kind = type_asked(o)?
+    let action = action_asked(o)?
+    check_asked(o, action)?
+    let a = Setting { action, kind, w: o.words.clone(), o, repo: match (try c.repo()) { .Ok(r) => .Some(r), .Err(_) => .None }, from: Shelf.All, scope: .Command }
+    a.choose(c)?
+    if a.reads() { return config_read(mut c, a)? }
+    let to = match a.from {
+        .File { path } => path.clone(),
+        .Input => fail bgit.fault(if a.action == "-e" { "editing stdin is not supported" } else { "writing to stdin is not supported" }),
+        .Blob { name: _ } => fail bgit.fault(if a.action == "-e" { "editing blobs is not supported" } else { "writing config blobs is not supported" }),
+        .All => fail bgit.fault("no config file"),
     }
-    let w = o.words.clone()
-    if action == "" {
-        if w.len() == 0 || w.len() > 3 { fail bad_usage("wrong number of arguments") }
-        action = if w.len() == 1 { "--get" } else { "set" }
+    match a.action {
+        "-e" => config_edit(mut c, a, to)?,
+        "--rename-section" | "--remove-section" => config_section(mut c, a.w, to)?,
+        "--unset" | "--unset-all" => config_unset(mut c, a, to)?,
+        _ => config_set(mut c, a, to)?,
     }
-    let repo: Option<bgit.Repo> = match (try c.repo()) { .Ok(r) => .Some(r), .Err(_) => .None }
-    // The one file that is asked for, if any.
-    let file: Option<Vec<u8>> = .None
-    let scope: bgit.config.Scope = .Command
-    let scopes: u64 = 0
-    for k in ["--global", "--system", "--local", "--worktree", "-f"] { if o.has(k) { scopes += 1 } }
-    if scopes > 1 { fail bad_usage("only one config file at a time") }
-    if o.get("-f") is .Some(x) { if x.eq(b"-") { fail unsupported("config from standard input") }; file = .Some(c.path(x)) }
-    if o.has("--system") { let e = env("GIT_CONFIG_SYSTEM"); file = .Some(if e.len() > 0 { e } else { b"/etc/gitconfig".to_vec() }); scope = .System }
-    if o.has("--global") {
-        scope = .Global
-        let e = env("GIT_CONFIG_GLOBAL")
-        if e.len() > 0 { file = .Some(e) } else {
-            let home = env("HOME")
-            if home.len() == 0 { fail bgit.fault("$$HOME not set") }
-            let a = bgit.join(home, ".gitconfig")
-            let x = env("XDG_CONFIG_HOME")
-            let b = if x.len() > 0 { bgit.join(x, "git/config") } else { bgit.join(home, ".config/git/config") }
-            file = .Some(if !bgit.exists(a) && bgit.exists(b) { b } else { a })
-        }
+}
+priv fn config_edit(mut c: Cx, a: Setting, to: [u8]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let cfg = if a.repo is .Some(r) { bgit.config.Config.load(r)? } else { bgit.config.Config.load_global()? }
+    // git fills the name and the address in by its guess of them; none is made here.
+    if a.scope is .Global { if !bgit.exists(to) { bgit.config.put_text(to, b"", b"# This is Git's per-user configuration file.\n[user]\n# Please adapt and uncomment the following lines:\n#\tname = \n#\temail = \n")? } }
+    c.say()?
+    let r = try bgit.editor.open(editor_name(cfg, false)?, bgit.config.absolute(to)?, b".", [])
+    // An editor that fails is told, no more.
+    if r is .Err(e) { c.err.push_str("error: ${e.msg}\n") }
+    0
+}
+/// `config --rename-section OLD NEW` and `config --remove-section OLD`.
+priv fn config_section(mut c: Cx, w: Vec<Vec<u8>>, to: [u8]) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    let two = w.len() == 2
+    if two && !bgit.config.section_ok(w[1]) { c.err.push_str("error: invalid section name: ${t(w[1])}\n"); return 255 }
+    let done = if two { bgit.config.rename_section(to, w[0], w[1])? } else { bgit.config.remove_section(to, w[0])? }
+    if !done { fail bgit.fault("no such section: ${t(w[0])}") }
+    0
+}
+/// The code that git ends with for a name that can't be; `None` if it can.
+priv fn wrong_name(mut c: Cx, name: [u8]) -> Option<u8> {
+    let r = try bgit.config.canonical(name)
+    let .Err(e) = r else { return .None }
+    c.err.push_str("error: ${e.msg}\n")
+    .Some(if e.msg.starts_with("key does not contain") { 2 } else { 1 })
+}
+/// Which of the values of `name` to change: those that `pattern` takes of what the file has now, or all.
+priv fn config_pick(a: Setting, to: [u8], pattern: Option<Vec<u8>>) -> Option<bgit.config.Pick> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(p) = pattern else { return .Some(.Any) }
+    let .Some(some) = picked(bgit.config.Config.of_file(to, a.scope)?.all(a.w[0]), p, switched(a.o, "fixed-value", false), true)? else { return .None }
+    .Some(bgit.config.Pick.OneOf { values: [v.value.clone() for v in some] })
+}
+priv fn config_unset(mut c: Cx, a: Setting, to: [u8]) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if wrong_name(mut c, a.w[0]) is .Some(n) { return n }
+    let .Some(pick) = config_pick(a, to, if a.w.len() == 2 { .Some(a.w[1].clone()) } else { .None })? else { return no_pattern(mut c, a.w[1]) }
+    match (try bgit.config.unset(to, a.w[0], pick, a.action == "--unset-all")) { .Ok(done) => if done { 0 } else { 5 }, .Err(e) => many_values(mut c, a.w[0], e, false)? }
+}
+/// Tells that a name has several values where one was to be changed.
+priv fn many_values(mut c: Cx, name: [u8], e: bgit.Fault, set: bool) -> u8 fails { bgit.Fault } {
+    if !e.msg.contains("has multiple values") { fail e.clone() }
+    c.err.push_str("warning: ${t(name)} has multiple values\n")
+    if set { c.err.push_str("error: cannot overwrite multiple values with a single value\n       Use a regexp, --add or --replace-all to change ${t(name)}.\n") }
+    5
+}
+/// A value as it is written if it has a type.
+priv fn to_write(mut c: Cx, name: [u8], x: [u8], kind: str) -> Vec<u8> fails { bgit.Fault } {
+    let v = bgit.config.Var { name: name.to_vec(), value: .Some(x.to_vec()), line: 0, origin: 0 }
+    if kind == "color" {
+        if bgit.pretty.color(x).is_none() { c.err.push_str("error: invalid color value: ${t(x)}\n"); fail bgit.fault("cannot parse color '${t(x)}'") }
+        return x.to_vec()
     }
-    if o.has("--local") || o.has("--worktree") || (file.is_none() && action != "--get" && action != "--get-all" && action != "-l") {
-        let .Some(r) = repo else { fail bgit.fault(if o.has("--local") { "--local can only be used inside a git repository" } else { "not in a git directory" }) }
-        scope = .Local
-        file = .Some(bgit.join(r.common, "config"))
-        if o.has("--worktree") && bgit.config.Config.load(r)?.format.worktree_config { file = .Some(bgit.join(r.git_dir, "config.worktree")); scope = .Worktree }
+    if kind == "" || kind == "path" || kind == "expiry-date" { return x.to_vec() }
+    truth_or_number(v, kind, "")?
+}
+priv fn config_set(mut c: Cx, a: Setting, to: [u8]) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let value = to_write(mut c, a.w[0], a.w[1], a.kind)?
+    if wrong_name(mut c, a.w[0]) is .Some(n) { return n }
+    let .Some(pick) = config_pick(a, to, if a.w.len() == 3 { .Some(a.w[2].clone()) } else { .None })? else { return no_pattern(mut c, a.w[2]) }
+    let r: Result<u64, bgit.Fault> = try {
+        if a.action == "--add" { bgit.config.add(to, a.w[0], value)? } else if a.action == "--replace-all" { bgit.config.replace(to, a.w[0], value, pick)? } else if a.w.len() == 3 { bgit.config.set_picked(to, a.w[0], value, pick)? } else { bgit.config.set(to, a.w[0], value)? }
+        0
     }
-    let nul = o.has("-z")
-    let stop: u8 = if nul { 0 } else { '\n' }
-    if action == "--get" || action == "--get-all" || action == "-l" {
-        if o.has("--includes") && file.is_some() { fail unsupported("config --includes with one file") }
-        if o.has("--no-includes") && file.is_none() { fail unsupported("config --no-includes") }
-        let g = if file is .Some(x) {
-            // Reading a file by name that is not there is an error for a list, and finds nothing for a name.
-            if action == "-l" && !bgit.exists(x) { fail bgit.fault("unable to read config file '${t(x)}': No such file or directory") }
-            bgit.config.Config.of_file(x, scope)?
-        } else if repo is .Some(r) { bgit.config.Config.load(r)? } else { bgit.config.Config.load_global()? }
-        let found: Vec<bgit.config.Var> = []
-        if action == "-l" { if w.len() > 0 { fail bad_usage("too many arguments") }; found = g.vars.clone() } else {
-            if w.len() == 0 { fail bad_usage("wrong number of arguments") }
-            if w.len() > 2 { fail bad_usage("wrong number of arguments") }
-            if (try bgit.config.canonical(w[0])) is .Err(e) { c.err.push_str("error: ${e.msg}\n"); return 1 }
-            found = g.all(w[0])
-            if w.len() == 2 {
-                let .Some(some) = picked(found, w[1], o.has("--fixed-value"), false)? else { return no_pattern(mut c, w[1]) }
-                found = some
-            }
-            if action == "--get" && found.len() > 1 { found = [found[found.len() - 1].clone()] }
-        }
-        for v in found {
-            let from = g.origin(v)
-            if o.has("--show-scope") { c.out.push_str(from.scope.name()); c.out.push_byte(if nul { 0 } else { '\t' }) }
-            if o.has("--show-origin") {
-                let known: Vec<u8> = if repo is .Some(r) { origin_name(c, r, from.file, o.get("-f"))? } else { from.file.clone() }
-                let n: [u8] = known
-                if n.len() == 0 { c.out.push_str("command line:") } else {
-                    c.out.push_str("file:")
-                    if nul { c.out.push_bytes(n) } else { bgit.diff.quote(mut c.out, b"", n) }
-                }
-                c.out.push_byte(if nul { 0 } else { '\t' })
-            }
-            if action == "-l" {
-                c.out.push_bytes(v.name)
-                if !o.has("--name-only") && (v.value.is_some() || kind != "") { c.out.push_byte(if nul { '\n' } else { '=' }); c.out.push_bytes(typed(v, kind, g)?) }
-            } else { c.out.push_bytes(typed(v, kind, g)?) }
-            c.out.push_byte(stop)
-        }
-        return if found.len() == 0 && action != "-l" { 1 } else { 0 }
-    }
-    if kind != "" { fail unsupported("types when config writes") }
-    let .Some(to) = file else { fail bgit.fault("no config file") }
-    if action == "--rename-section" || action == "--remove-section" {
-        let two = action == "--rename-section"
-        if w.len() != (if two { 2 } else { 1 }) { fail bad_usage("wrong number of arguments") }
-        if two && !bgit.config.section_ok(w[1]) { c.err.push_str("error: invalid section name: ${t(w[1])}\n"); return 255 }
-        let done = if two { bgit.config.rename_section(to, w[0], w[1])? } else { bgit.config.remove_section(to, w[0])? }
-        if !done { fail bgit.fault("no such section: ${t(w[0])}") }
-        return 0
-    }
-    let gone = action == "--unset" || action == "--unset-all"
-    let least: u64 = if gone { 1 } else { 2 }
-    let most: u64 = if action == "--add" { 2 } else if gone { 2 } else { 3 }
-    if w.len() < least || w.len() > most { fail bad_usage("wrong number of arguments") }
-    let pick: bgit.config.Pick = .Any
-    if (try bgit.config.canonical(w[0])) is .Err(e) { c.err.push_str("error: ${e.msg}\n"); return if e.msg.starts_with("key does not contain") { 2 } else { 1 } }
-    if w.len() == least + 1 && action != "--add" {
-        // Whatever the pattern takes of the values that the file has now.
-        let .Some(some) = picked(bgit.config.Config.of_file(to, scope)?.all(w[0]), w[least], o.has("--fixed-value"), true)? else { return no_pattern(mut c, w[least]) }
-        pick = bgit.config.Pick.OneOf { values: [v.value.clone() for v in some] }
-    }
-    let r: Result<bool, bgit.Fault> = try {
-        if gone { bgit.config.unset(to, w[0], pick, action == "--unset-all")? } else {
-            if action == "--add" { bgit.config.add(to, w[0], w[1])? } else if action == "--replace-all" { bgit.config.replace(to, w[0], w[1], pick)? } else if w.len() == 3 { bgit.config.set_picked(to, w[0], w[1], pick)? } else { bgit.config.set(to, w[0], w[1])? }
-            true
-        }
-    }
-    match r {
-        .Ok(done) => if done { 0 } else { 5 },
-        .Err(e) => { if !e.msg.contains("has multiple values") { fail e }; c.err.push_str("warning: ${t(w[0])} has multiple values\n"); 5 },
-    }
+    match r { .Ok(_) => 0, .Err(e) => many_values(mut c, a.w[0], e, true)? }
 }

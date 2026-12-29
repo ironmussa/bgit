@@ -33,6 +33,8 @@ Others:
 - An origin at another path is looked for as if this file were the only new one, so that several new files can come from one. Neither copies nor `diff.renames` nor `diff.renameLimit` count.
 - Text conversions count, each version with the driver of its path.
 - `--reverse` asks children instead of parents, from the oldest commit on; the children of a commit are in the reverse order of `rev-list`.
+  Those are children that the search between the ends meets, also if they turn out later to be behind the start or, with `--since`, behind a commit that is too old: then they are boundaries. With `--first-parent`
+  and `--since` git goes on behind older commits for a while and then gives up; that is refused as `unsupported:`.
 
 ## Lines that moved: `-M`, `-C` (moves.blood)
 The method is our own. From git's manual come the aim, the thresholds (20 and 40 letters and digits) and the files that each `-C` looks in; which files those are exactly, that the threshold itself is enough, and rules 2, 4 and
@@ -137,6 +139,7 @@ Each count is over b3, b4, r3 and r4 together.
 - Where a worktree has no `.gitattributes`, gix reads it from the index and this from HEAD. They differ only with staged attribute changes.
 - Configuration and attributes that belong to the git installation (not `/etc`) are not read.
 - Texts of errors differ from gix.
+- `--reverse --since` where a commit is older than its parent: git stops at the older one, here lines can go to a commit before it. 8 of 7600 cases made for it.
 - gix reads the index to size its cache; this does not. A missing commit that never matters may go unnoticed, as its date is not read.
 
 ## Not done

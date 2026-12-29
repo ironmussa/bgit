@@ -15,6 +15,7 @@ priv fn whence(git: [u8]) -> Whence needs { std.os.Libc } fails { bgit.Fault } {
 
 /// What a commit is to be made of, once the options are read.
 struct Making {
+    cfg: bgit.config.Config,
     o: Opts, git: Vec<u8>, whence: Whence, head: Option<[u8; 20]>, amend: bool, edit: bool, how: bgit.editor.Cleanup, comment: Option<u8>
     author: bgit.write.Signature, dated: bool, committer: bgit.write.Signature, verbose: u64
     /// The commit with the message to take, and the words that go before it.
@@ -84,7 +85,6 @@ priv fn named_commit(mut g: bgit.rev.Store, f: bgit.Files, w: [u8]) -> [u8; 20] 
 /// Reads options and settings, and refuses what doesn't go together.
 priv fn Making.of(p: Place, o: Opts, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files) -> Making needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     let git = p.repo.git_dir.clone()
-    for n in ["--trailer", "--pathspec-from-file", "--pathspec-file-nul"] { if o.has(n) { fail unsupported("commit $n") } }
     let refs = p.refs()?
     let head = refs.id(b"HEAD")?
     let w = whence(git)?
@@ -170,11 +170,11 @@ priv fn Making.of(p: Place, o: Opts, mut s: bgit.write.Store, mut g: bgit.rev.St
     }
     let verbose = o.all("-v").len()
     if verbose == 0 { if p.cfg.var(b"commit.verbose") is .Some(v) { verbose = if v.value is .Some(x) { match bgit.write.decimal(x) { .Some(n) => n, .None => if v.bool()? { 1 } else { 0 } } } else { 1 } } }
-    Making { o: o.clone(), git, whence: w, head, amend, edit, how, comment: .None, author, dated, committer: p.person(false)?, verbose, from, words, template }
+    Making { o: o.clone(), cfg: p.cfg.clone(), git, whence: w, head, amend, edit, how, comment: .None, author, dated, committer: p.person(false)?, verbose, from, words, template }
 }
 
 /// The message to start with, and what the hook `prepare-commit-msg` is told about it.
-priv fn Making.start(m: Making, mut c: Cx, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files) -> (Vec<u8>, Vec<Vec<u8>>, bool) needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+priv fn Making.start(m: Making, mut c: Cx, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files) -> (Vec<u8>, Vec<Vec<u8>>, bool) needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
     let v: Vec<u8> = []
     let args: Vec<Vec<u8>> = []
     let has_cut = false
@@ -184,7 +184,7 @@ priv fn Making.start(m: Making, mut c: Cx, mut s: bgit.write.Store, mut g: bgit.
     let merge = bgit.read_optional(bgit.join(m.git, "MERGE_MSG"))?
     let squash = bgit.read_optional(bgit.join(m.git, "SQUASH_MSG"))?
     if fix { args = [b"message".to_vec()] }
-    else if m.o.has("-m") || m.o.has("-F") { v.push_bytes(c.message(m.o, true)? ?? []); args = [b"message".to_vec()] }
+    else if m.o.has("-m") || m.o.has("-F") { v.push_bytes(c.message(m.o)? ?? []); args = [b"message".to_vec()] }
     else if m.from is .Some(id) {
         let x = bgit.pretty.Commit.load(mut g, f, id, [])?
         let d = x.message()
@@ -207,11 +207,23 @@ priv fn Making.start(m: Making, mut c: Cx, mut s: bgit.write.Store, mut g: bgit.
     for x in m.o.got { if x.0 == "-s" { sign = true } else if x.0 == "--no-signoff" { sign = false } }
     if sign { let who = m.committer.name.clone(); who.push_bytes(b" <"); who.push_bytes(m.committer.mail); who.push('>'); bgit.editor.sign_off(mut v, who, false, m.comment ?? '#') }
     let _ = s
-    (v, args, has_cut)
+    (c.with_trailers(m.cfg, v, m.o.all("--trailer"))?, args, has_cut)
 }
 
-/// The comments below the message: what is expected, who the author is, and the status.
-priv fn Making.advice(m: Making, p: Place, has_cut: bool, mut out: std.bytes.Bytes) fails { bgit.Fault } {
+/// Whether not to count commits, as the options or else the configuration says.
+priv fn quick_asked(o: Opts, usual: bool) -> bool {
+    let quick = usual
+    for x in o.got { if x.0 == "--ahead-behind" { quick = false } else if x.0 == "--no-ahead-behind" { quick = true } }
+    quick
+}
+/// git puts trailers into the text with the comments. So the empty line between stands before them if there are no words, and is missing if the words have no line end, which they get here.
+priv fn joins(o: Opts, mut text: Vec<u8>) -> bool {
+    if !o.has("--trailer") || text.len() == 0 { return false }
+    if text[text.len() - 1] != '\n' { text.push('\n'); return true }
+    text[0] == '\n'
+}
+/// The comments below the message: what is expected, who the author is, and the status. `joined`: without an empty line before.
+priv fn Making.advice(m: Making, p: Place, has_cut: bool, joined: bool, mut out: std.bytes.Bytes) fails { bgit.Fault } {
     let k = bgit.report.Style { comment: .Some(m.comment ?? '#'), hints: false }
     let ch = t([m.comment ?? '#'])
     let cut: Vec<u8> = []
@@ -220,7 +232,7 @@ priv fn Making.advice(m: Making, p: Place, has_cut: bool, mut out: std.bytes.Byt
         out.push_bytes(cut)
         k.line(mut out, "", "\nIt looks like you may be committing a ${if m.whence == .Merge { "merge" } else { "cherry-pick" }}.\nIf this is not correct, please run\n\tgit update-ref -d ${if m.whence == .Merge { "MERGE_HEAD" } else { "CHERRY_PICK_HEAD" }}\nand try again.\n")
     }
-    out.push_byte('\n')
+    if !joined { out.push_byte('\n') }
     let empty = m.o.has("--allow-empty-message")
     if m.how == .Strip { k.text(mut out, std.bytes.of_str("Please enter the commit message for your changes. Lines starting\nwith '$ch' will be ignored${if empty { ".\n" } else { ", and an empty message aborts the commit.\n" }}")) }
     else if m.how == .Scissors { if m.whence == .Usual { out.push_bytes(cut) } }
@@ -230,6 +242,21 @@ priv fn Making.advice(m: Making, p: Place, has_cut: bool, mut out: std.bytes.Byt
     if m.dated { k.line(mut out, "", "${if first { "\n" } else { "" }}Date:      ${bgit.pretty.plain_date(m.author.time ?? 0, m.author.zone.to_i64())}") }
     k.line(mut out, "", "")
     let _ = p
+}
+
+/// The paths that are to be committed, given as words or in a file.
+priv fn commit_paths(mut c: Cx, o: Opts, by_hand: bool) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    if o.has("--pathspec-from-file") {
+        if by_hand { fail bgit.fault("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together") }
+        if o.has("-a") { fail bgit.fault("options '--pathspec-from-file' and '-a' cannot be used together") }
+    }
+    c.pathspecs(o)?
+}
+/// A folder in place of a file that `commit PATH` names makes two lines.
+priv fn path_fault(mut c: Cx, x: bgit.Fault, partial: bool) -> bgit.Fault {
+    if !partial || !x.msg.ends_with(bgit.write.NO_COMMIT) { return x.clone() }
+    c.err.push_str("error: ${x.msg}\n")
+    bgit.fault("updating files failed")
 }
 
 /// commit [-a | -i | -o] [-q] [-v] [-s] [--amend] [-m TEXT... | -F FILE | -C COMMIT | -c COMMIT | --fixup=[amend:|reword:]COMMIT | --squash=COMMIT] [-e]
@@ -246,6 +273,7 @@ fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
     let m = Making.of(p, o, mut s, mut g, f)?
     let git = m.git.clone()
     let by_hand = o.has("-p") || o.has("--interactive")
+    o.words = commit_paths(mut c, o, by_hand)?
     let only = o.has("-o") || (o.words.len() > 0 && !o.has("-i") && !by_hand)
     let fix = o.has("--fixup") && !(o.get("--fixup") ?? []).any({ x => x == ':' })
     let empty = o.has("--allow-empty") || (o.has("--fixup") && !fix)
@@ -275,14 +303,12 @@ fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
         if by_hand { if e.ix.unmerged().is_none() { e.ix = commit_choice(mut c, o, e.ix.clone())? } } else if waits && !partial { if o.has("-a") { bgit.write.add_tracked(mut w, mut e.ix, mut s, f, mut v, [])? } else { let q = p.specs(o.words, false)?; bgit.write.add_named(mut w, mut e.ix, mut s, f, mut v, mut q)? } }
         if partial {
             // No paths at all: what HEAD has, whatever stands in the index.
-            if o.words.len() > 0 { unknown = bgit.write.take_paths(mut w, mut e.ix, mut s, f, mut v, base, mut specs)?.1 }
+            let named: Vec<Vec<u8>> = []
+            if o.words.len() > 0 { let (a, b) = bgit.write.take_paths(mut w, mut e.ix, mut s, f, mut v, base, mut specs)?; named = a; unknown = b }
             if unknown.len() == 0 {
                 sees = bgit.write.read_tree(mut s, f, base ?? bgit.write.EMPTY_TREE, w.set.index_version)?
-                let again = p.specs(o.words, false)?
-                let some = o.words.len() > 0
                 // Files that are new in the index count here, too.
-                for x in e.ix.entries { let q = e.ix.path(x).to_vec(); if some && x.stage == 0 && !x.skip && again.matches(q, false, .None) { bgit.write.update_path(mut w, mut sees, mut s, f, mut v, q, true, true, true)? } }
-                for x in sees.entries.clone() { let q = sees.path(x).to_vec(); if some && again.matches(q, false, .None) && !e.ix.find(q, 0).1 { let _ = sees.remove(q) } }
+                for q in named { if e.ix.find(q, 0).1 { bgit.write.take_path(mut w, mut sees, mut s, f, mut v, q)? } else { let _ = sees.remove(q) } }
             }
         }
         if unknown.len() == 0 && !(dry && e.ix.unmerged().is_some()) {
@@ -295,7 +321,8 @@ fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
     bgit.attr.Converter.close(move v)
     c.tell(mut w.notes)
     if unknown.len() > 0 { bgit.write.Edit.abort(move e); for x in unknown { c.err.push_str("error: pathspec '${t(x)}' did not match any file(s) known to git\n") }; return 1 }
-    if r is .Err(x) {
+    if r is .Err(x0) {
+        let x = path_fault(mut c, x0, partial)
         // git names the conflicts before it gives up.
         let last: Vec<u8> = []
         if x.msg.contains("unmerged files") { for y in e.ix.entries { if y.stage != 0 && !e.ix.path(y).eq(last) { last = e.ix.path(y).to_vec(); c.out.push_str("U\t"); c.out.push_bytes(last); c.out.push_byte('\n') } } }
@@ -411,6 +438,7 @@ priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit
     let (text, args, has_cut) = m.start(mut c, mut s, mut g, f)?
     if m.comment.is_none() { m.comment = .Some(bgit.editor.comment_char(p.cfg, text)?) }
     let mark = m.comment ?? '#'
+    let joined = joins(m.o, mut text)
     let file = bgit.join(git, "COMMIT_EDITMSG")
     let parents: Vec<[u8; 20]> = []
     if m.head is .Some(x) { parents = if m.amend { bgit.write.Commit.parse(s.read(f, x, bgit.COMMIT)?)?.parents()? } else { bgit.write.parents_of_merge(w, mut s, mut f, x)? } }
@@ -422,7 +450,7 @@ priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit
     let status = p.cfg.bool(b"commit.status")? ?? true
     for x in m.o.got { if x.0 == "--status" { status = true } else if x.0 == "--no-status" { status = false } }
     if m.edit && status {
-        m.advice(p, has_cut, mut b)?
+        m.advice(p, has_cut, joined, mut b)?
         let q = commit_request(p, m, .Long, index.clone(), mut s, f)?
         let r = bgit.report.collect(p.repo, mut w, mut s, mut g, f, q.options)?
         let k = commit_style(p, m, .Porcelain)?
@@ -432,7 +460,7 @@ priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit
         k.comment = .Some(mark)
         if p.cfg.bool(b"status.showstash")? ?? false { k.stash = .Some(stashes(p)?) }
         k.quick = !(p.cfg.bool(b"status.aheadbehind")? ?? true)
-        for x in m.o.got { if x.0 == "--ahead-behind" { k.quick = false } else if x.0 == "--no-ahead-behind" { k.quick = true } }
+        k.quick = quick_asked(m.o, k.quick)
         let where_ = standing(p, mut g, f, true, k.quick)?
         r.long(k, where_, m.whence == .Usual, mut g, f, mut b)?
         ready = r.committable(where_.state.merge)

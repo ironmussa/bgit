@@ -5,13 +5,17 @@ namespace bgit.history
 pub enum Merges { No, First, Each, Combined, Dense }
 
 /// The forms that `diff` knows; they stand in the order of the fields.
-pub struct Forms { pub raw: bool = false, pub status: bool = false, pub names: bool = false, pub numbers: bool = false, pub stat: bool = false, pub short: bool = false, pub summary: bool = false, pub patch: bool = false }
-pub fn Forms.any(f: Forms) -> bool { f.raw || f.status || f.names || f.numbers || f.stat || f.short || f.summary || f.patch }
+pub struct Forms { pub raw: bool = false, pub status: bool = false, pub names: bool = false, pub numbers: bool = false, pub stat: bool = false, pub short: bool = false, pub summary: bool = false, pub patch: bool = false, pub check: bool = false }
+pub fn Forms.any(f: Forms) -> bool { f.raw || f.status || f.names || f.numbers || f.stat || f.short || f.summary || f.patch || f.check }
+/// Whether a form is there that needs the numbers of lines, or stands with them.
+pub fn Forms.counts(f: Forms) -> bool { f.stat || f.numbers || f.short || f.summary }
 /// The names alone put an end to all others.
-pub fn Forms.settle(mut f: Forms) { if f.status || f.names { f = Forms { status: f.status, names: f.names } } }
+pub fn Forms.settle(mut f: Forms) { if f.status || f.names || f.check { f = Forms { status: f.status, names: f.names, check: f.check } } }
 
 pub struct Changes {
     pub forms: Forms, pub merges: Merges = .No
+    /// Whether `--check` has found something so far.
+    pub faults: bool = false
     /// Show differences of merges only.
     pub merges_only: bool = false
     pub recursive: bool = true, pub show_trees: bool = false, pub renames: Option<bgit.diff.RenameOptions> = .None
@@ -19,46 +23,67 @@ pub struct Changes {
     pub raw: bgit.diff.RawOptions, pub stat: bgit.diff.StatOptions, pub fit: bool = true, pub patcher: bgit.diff.Patcher, pub paint: Paint = Paint {}
     /// For the programs that turn files into text: where they run, and the folder for their files.
     pub top: Vec<u8> = [], pub tmp: Vec<u8> = []
-    /// Letters of `--diff-filter`, and whether all pairs stay when one fits.
-    pub only: Vec<u8> = [], pub without: Vec<u8> = [], pub all_or_none: bool = false
+    /// Which pairs are shown, and how they are called.
+    pub picks: Picks = Picks {}
     /// Look for no differences at all.
     pub off: bool = false
-    /// `-S`: text whose number of occurrences changes.
-    pub count: Option<Vec<u8>> = .None
     /// `--follow`: the one path, whose name may change on the way.
     pub follow: Option<Vec<u8>> = .None
+    /// In `joints` the pathspecs count for the first parent only. The others are compared whole, so that files can come from anywhere. So does `diff A B C -- PATH`.
+    pub first_limits: bool = false
     /// `core.quotePath`; without it paths with bytes above 127 are refused, as `bgit.diff` quotes them.
     pub numbers: bool = true
 }
 pub fn Changes.new(move o: bgit.diff.PatchOptions) -> Changes { Changes { forms: Forms {}, raw: bgit.diff.RawOptions {}, stat: bgit.diff.StatOptions {}, patcher: bgit.diff.Patcher.new(o) } }
 /// Whether a commit without differences is left out.
-pub fn Changes.choosy(c: Changes) -> bool { c.off || c.only.len() > 0 || c.without.len() > 0 || c.all_or_none || c.count.is_some() || c.follow.is_some() }
+pub fn Changes.choosy(c: Changes) -> bool { c.off || c.picks.choosy() || c.follow.is_some() }
 
-priv fn end_of(p: bgit.diff.Pair) -> [u8] { if p.new.path.len() > 0 { p.new.path.view_of() } else { p.old.path.view_of() } }
+fn end_of(p: bgit.diff.Pair) -> [u8] { if p.new.path.len() > 0 { p.new.path.view_of() } else { p.old.path.view_of() } }
 
+/// The pairs that differ and that the pathspecs `given` take.
+fn Changes.below(c: Changes, mut s: bgit.rev.Store, f: bgit.Files, old: Option<[u8; 20]>, new: Option<[u8; 20]>, given: bgit.attr.Specs) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = given.clone()
+    // Exclusions do not hide folders.
+    let meant = given.clone()
+    meant.list.retain { x => !x.exclude }
+    let v: Vec<bgit.diff.Pair> = []
+    if c.recursive && !c.show_trees && !differs(mut s, f, old, new, mut p, [], 0)? { return [] }
+    for x in bgit.diff.trees(mut s, f, old, new, bgit.diff.TreeOptions { recursive: c.recursive, show_trees: c.show_trees })? {
+        let folder = (if x.new.mode != 0 { x.new.mode } else { x.old.mode }) == bgit.DIR
+        let gone = x.new.mode == 0
+        let here = if gone { x.old.path.clone() } else { x.new.path.clone() }
+        if folder { if if c.recursive { let up = here[0..std.bytes.rfind_byte(here, '/') ?? 0]; (up.len() == 0 || !p.shut(up)) && meant.reach(here, .None, true) != .No } else { p.meets_folder(here) } { v.push(x.clone()) } } else if p.matches(here, false, .None) { v.push(x.clone()) }
+    }
+    v
+}
 /// The pairs that differ between two trees and that are asked for.
-pub fn Changes.between(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, old: Option<[u8; 20]>, new: [u8; 20]) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+pub fn Changes.between(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, from: Option<[u8; 20]>, to: [u8; 20]) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = c.found(mut s, f, from, to)?
+    c.pick(mut s, f, v)?
+}
+/// The same before the choice of pairs and their names; they are the other way round and renames are found.
+pub fn Changes.found(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, from: Option<[u8; 20]>, to: [u8; 20]) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
     let limited = false
     if c.follow is .Some(w) { c.specs = .Some(bgit.attr.Specs.parse([w.clone()], [], [], false)?) }
     if c.specs is .Some(p) { limited = !p.is_empty() }
-    if old == .Some(new) { return [] }
+    if from == .Some(to) { return [] }
+    let (old, new) = if c.picks.reverse { (Option<[u8; 20]>.Some(to), from) } else { (from, Option<[u8; 20]>.Some(to)) }
     let harder = match c.renames { .Some(r) => r.harder, .None => false }
     if c.off { return [] }
-    if !limited { let v = bgit.diff.trees(mut s, f, old, .Some(new), bgit.diff.TreeOptions { recursive: c.recursive, show_trees: c.show_trees, renames: c.renames.clone() })?; return c.chosen(mut s, f, v)? }
+    if !limited && !c.picks.limits() { let v = bgit.diff.trees(mut s, f, old, new, bgit.diff.TreeOptions { recursive: c.recursive, show_trees: c.show_trees, renames: c.renames.clone() })?; return v }
     let v: Vec<bgit.diff.Pair> = []
-    if c.specs is .Some(given) {
-        let p = given.clone()
-        if !differs(mut s, f, old, .Some(new), mut p, [], 0)? { return [] }
-        for x in bgit.diff.trees(mut s, f, old, .Some(new), bgit.diff.TreeOptions { recursive: c.recursive, show_trees: c.show_trees })? {
-            let folder = (if x.new.mode != 0 { x.new.mode } else { x.old.mode }) == bgit.DIR
-            let gone = x.new.mode == 0
-            let here = if gone { x.old.path.clone() } else { x.new.path.clone() }
-            if folder { if p.reach(here, .None) != .No { v.push(x.clone()) } } else if p.matches(here, false, .None) { v.push(x.clone()) }
-        }
-    }
-    if c.follow.is_some() { let w = c.follow.clone() ?? []; if v.any({ x => x.old.mode == 0 }) { if c.trace(mut s, f, old, new, w)? is .Some(x) { v = [x] } } }
+    if c.specs is .Some(given) { v = c.below(mut s, f, old, new, given)? } else { v = bgit.diff.trees(mut s, f, old, new, bgit.diff.TreeOptions { recursive: c.recursive, show_trees: c.show_trees })? }
+    v = c.picks.near(v)
+    if c.follow.is_some() { let w = c.follow.clone() ?? []; if v.any({ x => x.old.mode == 0 }) { if c.trace(mut s, f, from, to, w)? is .Some(x) { v = [x] } } }
     else if c.renames is .Some(r) { if harder && v.len() > 0 { v = c.beside(mut s, f, old, v)? }; let _ = bgit.diff.find_renames(mut s, f, mut v, r)?; for x in mut v { if x.status == 0 { x.status = plain(x) } } }
-    c.chosen(mut s, f, v)?
+    v
+}
+/// What of `v` is shown, with the names that are shown.
+priv fn Changes.pick(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, move v: Vec<bgit.diff.Pair>) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    if c.picks.idle() { return v }
+    let k = c.picks.chosen(mut s, f, mut c.patcher, v)?
+    c.picks.name(mut c.patcher, mut k)
+    k
 }
 priv fn fits(q: bgit.attr.Specs, path: [u8]) -> bool { let p = q.clone(); p.matches(path, false, .None) }
 priv fn plain(p: bgit.diff.Pair) -> u8 { if p.old.mode == 0 { 'A' } else if p.new.mode == 0 { 'D' } else if p.old.mode & bgit.FMT != p.new.mode & bgit.FMT { 'T' } else { 'M' } }
@@ -112,35 +137,21 @@ priv fn Changes.trace(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, old:
     .None
 }
 
-priv fn times(d: [u8], w: [u8]) -> u64 { let n: u64 = 0; let at: u64 = 0; while at < d.len() { let k = std.bytes.find(d, at, d.len(), w); if k >= d.len() { break }; n += 1; at = k + w.len() }; n }
-priv fn text_of(mut s: bgit.rev.Store, f: bgit.Files, x: bgit.diff.Side) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
-    if x.mode == 0 || x.mode == bgit.DIR { return [] }
-    if x.mode == bgit.rev.GITLINK { return std.bytes.of_str("Subproject commit ${bgit.hex(x.id)}\n") }
-    let k = s.load(f, x.id)?
-    s.cache.bytes(k).to_vec()
+/// Refuses names that `core.quotePath=false` would show as they are.
+priv fn Changes.names_fit(c: Changes, pairs: [bgit.diff.Pair]) fails { bgit.Fault } {
+    if c.numbers { return }
+    for x in pairs { if x.old.path.any({ b => b >= 128 }) || x.new.path.any({ b => b >= 128 }) { fail bgit.fault("unsupported: core.quotePath=false with the path ${bgit.text(end_of(x))}") } }
 }
-priv fn Changes.chosen(c: Changes, mut s: bgit.rev.Store, f: bgit.Files, move v: Vec<bgit.diff.Pair>) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
-    if c.count is .Some(w) {
-        let k: Vec<bgit.diff.Pair> = []
-        for x in v {
-            if x.old.mode != 0 && x.new.mode != 0 && x.old.id == x.new.id { continue }
-            let a = text_of(mut s, f, x.old)?
-            if times(a, w) != times(text_of(mut s, f, x.new)?, w) { k.push(x.clone()) }
-        }
-        v = k
-    }
-    if c.only.len() == 0 && c.without.len() == 0 && !c.all_or_none { return v }
-    let hit = [(c.only.len() == 0 || c.only.any({ l => l == x.status })) && !c.without.any({ l => l == x.status }) for x in v]
-    if c.all_or_none { return if hit.any({ x => x }) { v } else { [] } }
-    let k: Vec<bgit.diff.Pair> = []
-    for i in 0..v.len() { if hit[i] { k.push(v[i].clone()) } }
-    k
+/// `--check` of all pairs.
+priv fn Changes.check(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, pairs: [bgit.diff.Pair], mut out: std.bytes.Bytes) needs { std.os.Libc } fails { bgit.Fault } {
+    for x in pairs { if c.patcher.check(mut s, f, x, mut out)? { c.faults = true } }
 }
 
 /// Writes the pairs in all forms asked for. `width` is how many columns are left for `--stat`.
 pub fn Changes.write(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, taken: u64, mut out: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
     if pairs.len() == 0 { return }
-    if !c.numbers { for x in pairs { if x.old.path.any({ b => b >= 128 }) || x.new.path.any({ b => b >= 128 }) { fail bgit.fault("unsupported: core.quotePath=false with the path ${bgit.text(end_of(x))}") } } }
+    c.names_fit(pairs)?
+    if c.forms.check { return c.check(mut s, f, pairs, mut out)? }
     let apart = false
     if c.forms.raw || c.forms.status {
         let r = c.raw.clone()
@@ -156,11 +167,46 @@ pub fn Changes.write(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, pairs
         if c.forms.short { bgit.diff.shortstat(n, mut out) }
         apart = true
     }
-    if c.forms.summary { let k = out.len(); summary_lines(pairs, mut out); if out.len() > k { apart = true } }
+    if c.forms.summary { let k = out.len(); summary_lines(c.patcher.whole(pairs), mut out); if out.len() > k { apart = true } }
     if c.forms.patch {
         if apart { out.push_byte(if c.raw.nul { 0 } else { '\n' }) }
         for x in pairs { if c.patcher.o.textconv && c.tmp.len() > 0 { c.patcher.forget(); c.patcher.convert_for(mut s, f, x, c.top, c.tmp)? }; c.patcher.pair(mut s, f, x, mut out)? }
     }
+}
+
+/// Without a look for renames git walks all trees at once, and then knows no changes of type.
+priv fn without_types(mut v: Vec<Joint>) { for x in mut v { for o in mut x.old { if o.0 == 'T' { o.0 = 'M' } } } }
+/// The differences of `tree` from all of `parents` at once. `stop` stands before the patches. Whether there were any.
+pub fn Changes.joints(mut c: Changes, mut s: bgit.rev.Store, f: bgit.Files, tree: [u8; 20], parents: [[u8; 20]], taken: u64, stop: u8, mut d: std.bytes.Bytes) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let lists: Vec<Vec<bgit.diff.Pair>> = []
+    let deep = c.recursive
+    c.recursive = true
+    let specs = c.specs.clone()
+    for q in parents { lists.push(c.between(mut s, f, .Some(q), tree)?); if c.first_limits { c.specs = .None } }
+    c.specs = specs
+    c.recursive = deep
+    let counts = c.forms.counts()
+    if counts {
+        let all = std.mem.replace(mut c.forms, Forms {})
+        c.forms = Forms { stat: all.stat, numbers: all.numbers, short: all.short, summary: all.summary }
+        c.write(mut s, f, lists[0], taken, mut d)?
+        c.forms = all
+    }
+    let v = joint(lists)
+    if c.renames.is_none() && !c.choosy() { without_types(mut v) }
+    if v.len() == 0 { return false }
+    let short = c.raw.abbrev ?? 0
+    let lines = c.forms.raw || c.forms.status || c.forms.names
+    if lines { for x in v { x.line(s, f, if c.forms.raw { 'r' } else if c.forms.status { 's' } else { 'n' }, .Some(short), c.raw.nul, mut d)? } }
+    if !c.forms.patch { return true }
+    if lines || counts { d.push_byte(stop) }
+    let q = bgit.diff.Patcher.new(bgit.diff.PatchOptions { algorithm: c.patcher.o.algorithm, ignore: c.patcher.o.ignore, context: 0 })
+    for x in v {
+        c.patcher.forget()
+        for y in x.pairs() { c.patcher.convert_for(mut s, f, y, c.top, c.tmp)? }
+        x.patch(mut s, f, mut q, mut c.patcher, c.merges == .Dense, c.patcher.o.context, c.patcher.o.abbrev, c.paint, mut d)?
+    }
+    true
 }
 
 /// The lines of `--summary`: files that came, went, moved or changed their mode.

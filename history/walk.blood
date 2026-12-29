@@ -12,6 +12,8 @@ pub struct Options {
     pub since: Option<i64> = .None, pub from: Option<i64> = .None, pub until: Option<i64> = .None
     pub first_parent: bool = false, pub least_parents: u64 = 0, pub most_parents: Option<u64> = .None
     pub words: Option<Match> = .None
+    /// What the steps of reflogs have to say; it is up to the caller to ask that.
+    pub steps: Option<Match> = .None
     pub paths: Option<bgit.attr.Specs> = .None
     /// Follow all parents of merges also where one has the same paths.
     pub full: bool = false
@@ -23,8 +25,11 @@ pub struct Options {
     pub keep: bool = false
     /// Only the ends.
     pub still: bool = false
+    /// With `still`: in the order of the tips.
+    pub unsorted: bool = false
     /// A shown commit no longer knows its parents.
     pub forget: bool = false
+    pub choice: Choice = Choice {}
 }
 
 /// For `History.has`: excluded; and without a change in the paths.
@@ -33,7 +38,7 @@ pub const SAME: u16 = 2
 
 priv const JUDGED: u8 = 1
 priv const EQUAL: u8 = 2
-priv const LEFT: u8 = 4
+const LEFT: u8 = 4
 priv const NAMED: u8 = 8
 priv const OLD: u8 = 16
 priv const GIVEN: u8 = 32
@@ -51,26 +56,27 @@ pub struct History {
     kin: Map<u32, Vec<u32>>, goals: Vec<u32>
     /// How many parents of a merge were of interest when it was judged.
     interest: Map<u32, u64>
+    known: Known
 }
 
 fn load(mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } { if !s.commits.all[n.to_u64()].loaded { s.commits.load(mut s.odb, f, n)? } }
 
 @inline
-priv fn History.fact(h: History, n: u32, k: u8) -> bool { n.to_u64() < h.facts.len() && h.facts[n.to_u64()] & k != 0 }
+fn History.fact(h: History, n: u32, k: u8) -> bool { n.to_u64() < h.facts.len() && h.facts[n.to_u64()] & k != 0 }
 @inline
-priv fn History.note(mut h: History, n: u32, k: u8) {
+fn History.note(mut h: History, n: u32, k: u8) {
     let i = n.to_u64()
     if i >= h.facts.len() { h.facts.resize_u8(i + i / 2 + 64, 0) }
     h.facts[i] |= k
 }
 /// Whether commit `n` is excluded.
-pub fn History.hidden(h: History, n: u32) -> bool { h.walk.has(n, bgit.rev.HIDDEN) }
+pub fn History.hidden(h: History, n: u32) -> bool { h.walk.has(n, bgit.rev.HIDDEN) || h.known.apart.contains(n) }
 /// Whether commit `n` of the walk changes nothing in the paths.
 pub fn History.same(h: History, n: u32) -> bool { h.fact(n, EQUAL) }
 pub fn History.has(h: History, n: u32, f: u16) -> bool { (f & HIDDEN != 0 && h.hidden(n)) || (f & SAME != 0 && h.same(n)) }
 
 /// The parents that the walk leaves to a commit.
-priv fn History.lines(h: History, s: bgit.rev.Store, n: u32) -> Vec<u32> {
+fn History.lines(h: History, s: bgit.rev.Store, n: u32) -> Vec<u32> {
     let all = s.parents(n)
     let i = n.to_u64()
     let k = if i < h.walk.picks.len() { h.walk.picks[i] } else { bgit.rev.ALL }
@@ -85,47 +91,30 @@ pub fn History.real_parents(h: History, s: bgit.rev.Store, n: u32) -> Vec<u32> {
 /// Begins a walk from `tips`. `lefts` are the ends on the left side of `A...B`.
 pub fn History.start(mut s: bgit.rev.Store, f: bgit.Files, tips: [bgit.rev.Tip], lefts: [[u8; 20]], move o: Options) -> History needs { std.os.Libc } fails { bgit.Fault } {
     let limited = tips.any({ t => t.exclude })
-    let how = bgit.rev.WalkOptions { order: o.order, first_parent: o.first_parent }
-    let chosen = o.paths.is_some() || o.since.is_some()
+    let how = bgit.rev.WalkOptions { order: o.order, first_parent: o.first_parent, unsorted: o.unsorted }
+    let chosen = o.choice.marked.is_some() || o.paths.is_some() || o.since.is_some()
     let dated = o.until.is_some() || o.from.is_some()
     let given: Vec<bgit.rev.Tip> = [t.clone() for t in tips]
     let ordered = o.order != .Default
     // Without paths and dates `rev` knows all about the order, and needs not read all to give the first commit.
-    let simple = !chosen && !(dated && ordered) && !o.still && lefts.len() == 0 && !(limited && !ordered)
+    let whole = o.choice.needs_all(ordered)
+    let simple = !whole && o.choice.named.is_none() && !chosen && !(dated && ordered) && !o.still && lefts.len() == 0 && !(limited && !ordered)
     if !simple { how.order = .Default }
-    let set = !simple && !o.still && (limited || ordered)
+    let set = !simple && !o.still && (limited || ordered || whole)
     let walk = if simple { s.walk(f, given, move how)? } else if chosen && set || o.still { s.mark_ends(f, given, move how)? } else { s.prepare(f, given, move how)? }
-    let h = History { walk, from: if ordered { .Sorted } else { .Stream }, facts: [], left: o.max, skip: o.skip, limited, list: [], at: 0, picked: false, kin: Map.new(), goals: [], interest: Map.new(), o }
+    let h = History { walk, from: if ordered { .Sorted } else { .Stream }, facts: [], left: o.max, skip: o.skip, limited, list: [], at: 0, picked: false, kin: Map.new(), goals: [], interest: Map.new(), known: Known.new(), o }
     for t in tips { if t.exclude { h.note(s.commit(f, t.id)?, NAMED) } }
+    h.name_ends(mut s, f)?
     if h.o.still { h.list = h.walk.ends.clone(); h.from = .List }
     if set {
-        let all: Vec<u32> = []
-        if chosen {
-            // Whether a merge goes on along one parent depends on what is known when the search meets it.
-            h.walk.search(s, f, false)?
-            while h.walk.found(mut s, f)? is .Some(n) {
-                h.note(n, WALKED)
-                // An old commit is an end like the excluded ones, with all its parents.
-                if h.o.since is .Some(t) { if s.commits.all[n.to_u64()].time < t { h.note(n, OLD); h.walk.hide(s, n) } }
-                if !h.fact(n, OLD) { h.judge(mut s, f, n)? }
-                h.walk.spread(mut s, f, n)?
-                all.push(n)
-            }
-            all.retain { n => !h.hidden(n) }
-            for n in all {
-                h.walk.set(n, bgit.rev.SEEN)
-                // Now that all marks are known, a merge may turn out to change nothing after all.
-                if h.o.paths.is_some() && !h.o.first_parent && s.parents(n).len() > 1 { h.judge_again(mut s, f, n)? }
-            }
-        } else { while h.walk.any(mut s, f)? is .Some(n) { all.push(n) } }
-        // Commits that are too new or too old take no part in the order.
-        if dated { all.retain { n => h.in_time(s, n) } }
-        if ordered { h.walk.o.order = h.o.order; h.walk.sort(s, all) } else { h.from = .List }
+        let all = h.gather(mut s, f, tips, lefts, chosen)?
+        if ordered && !h.o.choice.simple { h.walk.o.order = h.o.order; h.walk.sort(s, all) } else { h.from = .List }
         // `bisect` tells by them, as git does, that dates are wrong or equal.
         for n in h.walk.mistaken { all.push(n) }
         h.list = all
     }
-    if lefts.len() > 0 { h.sides(mut s, f, lefts)? }
+    if h.o.choice.children { h.find_children(s) }
+    if lefts.len() > 0 && !set { h.sides(mut s, f, lefts)? }
     if h.o.reverse {
         let all: Vec<u32> = []
         while h.next(mut s, f)? is .Some(n) { all.push(n) }
@@ -137,10 +126,46 @@ pub fn History.start(mut s: bgit.rev.Store, f: bgit.Files, tips: [bgit.rev.Tip],
     }
     h
 }
+/// All commits of the set, chosen and simplified, by date.
+priv fn History.gather(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, tips: [bgit.rev.Tip], lefts: [[u8; 20]], chosen: bool) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let all: Vec<u32> = []
+    if chosen { all = h.search(mut s, f)? } else { while h.walk.any(mut s, f)? is .Some(n) { h.pass_name(s, n); all.push(n) } }
+    let met = all.clone()
+    // Commits that are too new or too old take no part in the order.
+    if h.o.until.is_some() || h.o.from.is_some() { all.retain { n => h.in_time(s, n) } }
+    if lefts.len() > 0 { h.sides(mut s, f, lefts)? }
+    h.narrow(mut s, f, tips, met, all)?
+    if chosen {
+        // Also what the dates leave out has been met.
+        for n in met { h.walk.set(n, bgit.rev.SEEN) }
+        for n in all {
+            // Now that all marks are known, a merge may turn out to change nothing after all.
+            if h.o.paths.is_some() && !h.o.choice.simple && !h.o.first_parent && s.parents(n).len() > 1 { h.judge_again(mut s, f, n)? }
+        }
+    }
+    if h.o.choice.simple { h.simplify(mut s, f, mut all)? }
+    all
+}
+/// The walk to all commits, each judged when it is met: whether a merge goes on along one parent depends on what is known then.
+priv fn History.search(mut h: History, mut s: bgit.rev.Store, f: bgit.Files) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let all: Vec<u32> = []
+    h.walk.search(s, f, false)?
+    while h.walk.found(mut s, f)? is .Some(n) {
+        h.note(n, WALKED)
+        // An old commit is an end like the excluded ones, with all its parents.
+        if h.o.since is .Some(t) { if s.commits.all[n.to_u64()].time < t { h.note(n, OLD); h.walk.hide(s, n) } }
+        if !h.fact(n, OLD) { h.judge(mut s, f, n)? }
+        h.pass_name(s, n)
+        h.walk.spread(mut s, f, n)?
+        all.push(n)
+    }
+    all.retain { n => !h.hidden(n) }
+    all
+}
 /// A history of given commits, in the order given.
 pub fn History.just(s: bgit.rev.Store, all: [u32], move o: Options) -> History fails { bgit.Fault } {
     let _ = s
-    History { walk: bgit.rev.Walk.none(), from: .List, facts: [], left: o.max, skip: o.skip, limited: false, list: all.to_vec(), at: 0, picked: false, kin: Map.new(), goals: [], interest: Map.new(), o }
+    History { walk: bgit.rev.Walk.none(), from: .List, facts: [], left: o.max, skip: o.skip, limited: false, list: all.to_vec(), at: 0, picked: false, kin: Map.new(), goals: [], interest: Map.new(), known: Known.new(), o }
 }
 /// Marks what the ends on the left reach.
 priv fn History.sides(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, lefts: [[u8; 20]]) needs { std.os.Libc } fails { bgit.Fault } {
@@ -149,21 +174,22 @@ priv fn History.sides(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, left
     while todo.len() > 0 {
         let n = todo[todo.len() - 1]
         todo.truncate(todo.len() - 1)
-        if h.fact(n, LEFT) || h.hidden(n) { continue }
+        if h.fact(n, LEFT) { continue }
         h.note(n, LEFT)
+        if h.hidden(n) { continue }
         load(mut s, f, n)?
         for p in s.parents(n) { todo.push(p) }
     }
 }
 /// `<` for commits of the left side, else `>`.
-pub fn History.mark(h: History, n: u32) -> u8 { if h.fact(n, LEFT) { '<' } else { '>' } }
+pub fn History.mark(h: History, n: u32) -> u8 { let x = h.sign(n); if x == 0 || x == '+' { if h.fact(n, LEFT) { '<' } else { '>' } } else { x } }
 
 /// Compares commit `n`, which is not excluded, with its parents, and tells the walk where to go on.
 priv fn History.judge(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
     if h.fact(n, JUDGED) { return }
     h.note(n, JUDGED)
     if h.o.since is .Some(t) { if s.commits.all[n.to_u64()].time < t { h.note(n, OLD) } }
-    if h.o.paths.is_none() { return }
+    if h.o.paths.is_none() && h.o.choice.marked.is_none() { return }
     let all = s.parents(n).to_vec()
     if all.len() == 0 { if !h.changed(mut s, f, .None, n)? { h.note(n, EQUAL) }; return }
     let count = if h.o.first_parent { 1 } else { all.len() }
@@ -175,7 +201,7 @@ priv fn History.judge(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u
     let equal = true
     for i in 0..count {
         if some && !good[i] { continue }
-        if h.changed(mut s, f, .Some(all[i]), n)? { equal = false } else if good[i] && !h.o.full { h.note(n, EQUAL); h.walk.pick(n, i.to_u32() + 1); return }
+        if h.changed(mut s, f, .Some(all[i]), n)? { equal = false } else if good[i] && !h.o.full && !h.o.choice.between && !h.o.choice.simple { h.note(n, EQUAL); h.walk.pick(n, i.to_u32() + 1); return }
     }
     if equal { h.note(n, EQUAL) }
 }
@@ -193,8 +219,9 @@ priv fn History.judge_again(mut h: History, mut s: bgit.rev.Store, f: bgit.Files
     if equal { h.note(n, EQUAL) }
 }
 /// Whether a parent is of interest: not excluded, or an excluded end that was given by name.
-priv fn History.counts(h: History, p: u32) -> bool { !h.hidden(p) || h.fact(p, NAMED) }
-priv fn History.changed(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, p: Option<u32>, n: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+fn History.counts(h: History, p: u32) -> bool { !h.hidden(p) || h.fact(p, NAMED) }
+fn History.changed(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, p: Option<u32>, n: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if h.o.choice.marked is .Some(m) { if p.is_some() && m.contains(s.id_of(n).to_vec()) { return true }; if h.o.paths.is_none() { return p.is_none() } }
     let old: Option<[u8; 20]> = .None
     if p is .Some(q) { load(mut s, f, q)?; old = .Some(s.commits.all[q.to_u64()].tree) }
     let new = s.commits.all[n.to_u64()].tree
@@ -278,12 +305,12 @@ priv fn History.in_time(h: History, s: bgit.rev.Store, n: u32) -> bool {
 }
 /// Whether commit `n` of the walk is to be shown.
 priv fn History.shows(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
-    if h.limited && h.hidden(n) { return false }
+    if h.out(n) { return false }
     load(mut s, f, n)?
     if !h.in_time(s, n) { return false }
     h.judge(mut s, f, n)?
-    let lines = h.lines(s, n).len()
-    let hides = h.o.paths.is_some() && !h.o.sparse
+    let lines = if h.o.choice.simple { h.parents(s, n).len() } else { h.lines(s, n).len() }
+    let hides = h.o.paths.is_some() && !h.o.sparse && !h.o.choice.simple
     if hides && h.fact(n, EQUAL) && (!h.o.join || lines < 2 || h.branches(s, n) < 2) { return false }
     if lines < h.o.least_parents { return false }
     if h.o.most_parents is .Some(m) { if lines > m { return false } }
@@ -292,33 +319,47 @@ priv fn History.shows(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u
     if hides && h.o.join { h.relate(mut s, f, n)? }
     true
 }
+/// The next commit of the walk or the list, if there is one.
+priv fn History.advance(mut h: History, mut s: bgit.rev.Store, f: bgit.Files) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    if h.from == .List {
+        if h.at == h.list.len() { return .None }
+        h.at += 1
+        return .Some(h.list[h.at - 1])
+    }
+    if h.from != .Stream || (h.o.paths.is_none() && h.o.since.is_none()) {
+        let x = h.walk.any(mut s, f)?
+        if x is .Some(n) { h.pass_name(s, n) }
+        return x
+    }
+    while h.walk.take(mut s, f)? is .Some(x) {
+        // The walk ends at an old commit, but `line_to` may have gone on from it.
+        h.judge(mut s, f, x)?
+        if h.fact(x, OLD) { continue }
+        h.go_on(mut s, f, x)?
+        h.pass_name(s, x)
+        return .Some(x)
+    }
+    .None
+}
 /// The next commit to show, which is loaded.
 pub fn History.next(mut h: History, mut s: bgit.rev.Store, f: bgit.Files) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
-    while h.left != .Some(0) || h.picked {
-        let n: u32 = 0
-        if h.from == .List {
-            if h.at == h.list.len() { return .None }
-            n = h.list[h.at]
-            h.at += 1
-            if h.picked { return .Some(n) }
-        } else if h.from == .Stream && h.o.paths.is_some() || h.from == .Stream && h.o.since.is_some() {
-            let .Some(x) = h.walk.take(mut s, f)? else { return .None }
-            // The walk ends at an old commit, but `line_to` may have gone on from it.
-            h.judge(mut s, f, x)?
-            if h.fact(x, OLD) { continue }
-            h.go_on(mut s, f, x)?
-            n = x
-        } else {
-            let .Some(x) = h.walk.any(mut s, f)? else { return .None }
-            n = x
-        }
+    loop {
+        if h.left == .Some(0) && !h.picked { if h.at_end(mut s, f)? { continue }; return .None }
+        let .Some(n) = h.advance(mut s, f)? else { if h.at_end(mut s, f)? { continue }; return .None }
+        if h.picked { return .Some(n) }
         if !h.shows(mut s, f, n)? { continue }
         if h.skip > 0 { h.skip -= 1; continue }
         if h.left is .Some(k) { h.left = .Some(k - 1) }
         if h.o.forget && h.o.join { h.note(n, GIVEN) }
+        if h.o.choice.border { h.known.given.push(n) }
         return .Some(n)
     }
-    .None
+}
+/// Whether there is more after the last commit: the border, once.
+priv fn History.at_end(mut h: History, mut s: bgit.rev.Store, f: bgit.Files) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if h.picked || !h.o.choice.border { return false }
+    h.border(mut s, f)?
+    true
 }
 /// Where in the list of `just` the last commit stood.
 pub fn History.place(h: History) -> u64 { h.at - 1 }
@@ -328,7 +369,8 @@ pub fn History.give_back(mut h: History) { if !h.picked { if h.left is .Some(k) 
 pub fn History.shown_parents(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, n: u32) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
     let v: Vec<u32> = []
     for p in h.parents(s, n) {
-        if !h.hidden(p) { if h.shows(mut s, f, p)? { v.push(p) } }
+        if h.known.border.contains(n) { if h.known.border.contains(p) || h.known.shown.contains(p) { v.push(p) }; continue }
+        if h.o.choice.border && !h.known.gone.contains(p) { v.push(p) } else if !h.hidden(p) { if h.shows(mut s, f, p)? { v.push(p) } }
         if h.o.first_parent { break }
     }
     v

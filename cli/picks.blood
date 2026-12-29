@@ -1,0 +1,136 @@
+/// The options that choose among the changed files, for every command that shows differences.
+namespace bgit.cli
+
+/// Options that `picks_of` knows, for `Opts.parse`.
+const PICKS_OF: str = " -R --diff-filter: -S: -G: --find-object: --pickaxe-all --pickaxe-regex --relative? --no-relative -O: --skip-to: --rotate-to: --ignore-submodules?"
+
+priv fn expression(text: [u8], fold: bool) -> bgit.rev.Regex fails { bgit.Fault } {
+    let .Some(r) = bgit.rev.Regex.with(text, bgit.rev.RegexOptions { fold, lines: true })? else { fail bgit.fault("invalid regex: ${t(text)}") }
+    r
+}
+/// `-S`, `-G` and `--find-object`, of which there can be only one kind.
+priv fn wanted_of(o: Opts, mut s: bgit.rev.Store, f: bgit.Files) -> Option<bgit.history.Wanted> needs { std.os.Libc } fails { bgit.Fault } {
+    for (k, name) in [("-S", "S"), ("-G", "G")] { for v in o.all(k) { if v.len() == 0 { fail bad_usage("switch `$name' requires a value") } } }
+    let (text, line) = (o.get("-S"), o.get("-G"))
+    let ids: Vec<[u8; 20]> = []
+    for v in o.all("--find-object") { ids.push(s.resolve(f, v) catch { _ => fail bad_usage("unable to resolve '${t(v)}'") }) }
+    if together(text.is_some(), line.is_some(), ids.len() > 0) { fail bgit.fault("options '-G', '-S', and '--find-object' cannot be used together") }
+    if ids.len() > 0 { if o.has("--pickaxe-all") { fail bgit.fault("options '--pickaxe-all' and '--find-object' cannot be used together, use '--pickaxe-all' with '-G' and '-S'") }; return .Some(.Object { ids }) }
+    let fold = o.has("-i")
+    if line is .Some(v) {
+        if o.has("--pickaxe-regex") { fail bgit.fault("options '-G' and '--pickaxe-regex' cannot be used together, use '--pickaxe-regex' with '-S'") }
+        return .Some(.Line { how: expression(v, fold)? })
+    }
+    let .Some(v) = text else { return .None }
+    if o.has("--pickaxe-regex") { return .Some(.Pattern { how: expression(v, fold)? }) }
+    .Some(.Text { text: v, fold })
+}
+/// The letters of `--diff-filter`.
+priv fn filter_by(mut p: bgit.history.Picks, v: [u8]) fails { bgit.Fault } {
+    for x in v {
+        let up = if x >= 'a' && x <= 'z' { x - 32 } else { x }
+        if x == '*' { p.all_or_none = true; continue }
+        if !b"ACDMRTUXB".any({ y => y == up }) { fail bad_usage("unknown change class '${t([x])}' in --diff-filter=${t(v)}") }
+        if up != x { p.without.push(up) } else { p.only.push(x) }
+    }
+}
+/// The patterns of an `-O` file.
+priv fn order_of(c: Cx, name: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = bgit.read_file(c.path(name)) catch { e => fail if e.code == std.os.ENOENT { bgit.fault("failed to read orderfile '${t(name)}': No such file or directory") } else { bgit.fault_io("failed to read orderfile", name, e) } }
+    lines_of(d, '\n').filter({ l => l.len() > 0 && l[0] != '#' })
+}
+/// What the options `PICKS_OF` ask for.
+fn picks_of(c: Cx, p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, plumbing: bool) -> bgit.history.Picks needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = bgit.history.Picks { quick: o.has("--quiet"), all: o.has("--pickaxe-all"), wanted: wanted_of(o, mut s, f)?, no_links: (ignored_links(p.cfg, o, plumbing)? ?? []).eq(b"all") }
+    // `--relative` alone keeps the folder of an earlier one.
+    let base = folder_of(p)
+    let near = !plumbing && (p.cfg.bool(b"diff.relative")? ?? false)
+    for g in o.got {
+        match g.0 {
+            "-R" => r.reverse = true,
+            "--diff-filter" => filter_by(mut r, g.1)?,
+            "--relative" => { if g.1.len() > 0 { base = g.1.clone() }; near = true },
+            "--no-relative" => near = false,
+            "-O" => r.order = order_of(c, g.1)?,
+            "--skip-to" => { r.first = .Some(g.1.clone()); r.skip = true },
+            "--rotate-to" => { r.first = .Some(g.1.clone()); r.skip = false },
+            _ => {},
+        }
+    }
+    if near { r.within = base }
+    // Letters that are all taken back do not count.
+    if r.only.len() > 0 && !r.all_or_none && r.only.all({ x => r.without.any({ y => y == x }) }) { r.only = []; r.without = [] }
+    r
+}
+priv fn folder_of(p: Place) -> Vec<u8> { if p.prefix.len() == 0 { return [] }; let v = p.prefix.clone(); v.push('/'); v }
+
+/// Options that `stat_look` knows.
+const STATS: str = " --stat? --stat-width: --stat-name-width: --stat-graph-width: --stat-count: --compact-summary --no-compact-summary"
+/// Puts `--stat` after each option that asks for it by the way.
+fn stats_too(o: Opts) -> Opts {
+    let v = o.clone()
+    v.got = []
+    for g in o.got { v.got.push(g.clone()); if g.0.starts_with("--stat-") || g.0 == "--compact-summary" { v.got.push(("--stat", [])) } }
+    v
+}
+/// How `--stat` looks, and whether its width was not given.
+fn stat_look(cfg: bgit.config.Config, o: Opts, plumbing: bool, colors: Option<bgit.diff.Colors>, high: bool) -> (bgit.diff.StatOptions, bool) needs { std.sys.Env } fails { bgit.Fault } {
+    let r = bgit.diff.StatOptions { colors: colors.clone(), high }
+    let fit = true
+    if bgit.write.decimal(env("COLUMNS")) is .Some(n) { if n > 0 { r.width = n } }
+    if !plumbing {
+        if cfg.int(b"diff.statgraphwidth")? is .Some(n) { r.graph = std.num.max<i64>(n, 0).to_u64() }
+        if cfg.int(b"diff.statnamewidth")? is .Some(n) { r.names = std.num.max<i64>(n, 0).to_u64() }
+    }
+    for g in o.got {
+        match g.0 {
+            "--stat" => {
+                let v = lines_of(g.1, ',')
+                if v.len() > 0 { r.width = natural(v[0])?; fit = false }
+                if v.len() > 1 { r.names = natural(v[1])? }
+                if v.len() > 2 { r.files = natural(v[2])? }
+            },
+            "--stat-width" => { r.width = natural(g.1)?; fit = false },
+            "--stat-name-width" => r.names = natural(g.1)?,
+            "--stat-graph-width" => r.graph = natural(g.1)?,
+            "--stat-count" => r.files = natural(g.1)?,
+            "--compact-summary" => r.compact = true,
+            "--no-compact-summary" => r.compact = false,
+            _ => {},
+        }
+    }
+    (r, fit)
+}
+/// How to look for renames: by the settings, unless it is plumbing, and the options. `None` for not at all.
+fn renames_of(cfg: bgit.config.Config, o: Opts, plumbing: bool) -> Option<bgit.diff.RenameOptions> fails { bgit.Fault } {
+    let how = bgit.diff.RenameOptions {}
+    let on = !plumbing
+    if !plumbing {
+        if cfg.var(b"diff.renames") is .Some(v) {
+            let w = bgit.config.lower(v.value ?? b"true".to_vec())
+            if w.eq(b"copies") || w.eq(b"copy") { how.copies = true } else { on = v.bool()? }
+        }
+    }
+    if cfg.int(b"diff.renamelimit")? is .Some(n) { how.limit = std.num.max<i64>(n, 0).to_u64() }
+    for g in o.got {
+        match g.0 {
+            "-M" | "-C" => {
+                on = true
+                if g.0 == "-C" { if o.all("-C").len() > 1 { how.harder = true }; how.copies = true }
+                if g.1.len() > 0 { let .Some(n) = bgit.diff.parse_score(g.1) else { fail bad_usage("invalid argument to find-renames") }; how.least = n }
+            },
+            "--find-copies-harder" => { on = true; how.copies = true; how.harder = true },
+            "--no-renames" => on = false,
+            "-l" => how.limit = natural(g.1)?,
+            _ => {},
+        }
+    }
+    if on { .Some(how) } else { .None }
+}
+/// Which submodules do not count, by `--ignore-submodules` or `diff.ignoreSubmodules`: `none`, `untracked`, `dirty` or `all`.
+fn ignored_links(cfg: bgit.config.Config, o: Opts, plumbing: bool) -> Option<Vec<u8>> fails { bgit.Fault } {
+    let r: Option<Vec<u8>> = if plumbing { .None } else { cfg.string(b"diff.ignoresubmodules")? }
+    for v in o.all("--ignore-submodules") { r = .Some(if v.len() == 0 { b"all".to_vec() } else { v.clone() }) }
+    if r is .Some(v) { if !["none", "untracked", "dirty", "all"].any({ w => v.eq(std.bytes.of_str(w)) }) { fail bgit.fault("bad --ignore-submodules argument: ${t(v)}") } }
+    r
+}

@@ -2,14 +2,21 @@
 namespace bgit.cli
 
 /// Variables that move the repository or change how paths are read. Ignoring one would work on the wrong thing.
-const REFUSED: [str; 13] = ["GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
-    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_REPLACE_REF_BASE",
+const REFUSED: [str; 9] = ["GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE",
     "GIT_SHALLOW_FILE", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS"]
 
+const PATHSPEC_VARS: [str; 4] = ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]
+
+/// What a bisection writes down for later does not know of these.
+priv fn plain_pathspecs() needs { std.sys.Env } fails { bgit.Fault } { for n in PATHSPEC_VARS { if std.sys.Env.var_bytes(n).is_some() { fail unsupported("bisect with $n") } } }
+/// The other names that two commands have.
+priv fn first_name(cmd: str) -> str { match cmd { "init-db" => "init", "stage" => "add", _ => cmd.clone() } }
 priv fn dispatch(mut c: Cx, cmd: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
     for n in REFUSED { if std.sys.Env.var_bytes(n).is_some() { fail unsupported("the environment variable $n") } }
     if c.told_where() && cmd == "init" { fail unsupported("init with GIT_DIR or GIT_WORK_TREE") }
     if cmd == "init" { return init(mut c)? }
+    c.date_words(cmd)?
     if cmd == "status" { return status(mut c)? }
     if cmd == "log" { return log(mut c)? }
     if cmd == "show" { return show(mut c)? }
@@ -69,6 +76,8 @@ priv fn dispatch(mut c: Cx, cmd: str) -> u8 needs { std.os.Libc, std.sys.Env, st
     if cmd == "archive" { return archive(mut c)? }
     if cmd == "am" { return am(mut c)? }
     if cmd == "format-patch" { return format_patch(mut c)? }
+    if cmd == "fast-export" { return fast_export(mut c)? }
+    if cmd == "fast-import" { return fast_import(mut c)? }
     if cmd == "mailsplit" { return mailsplit(mut c)? }
     if cmd == "mailinfo" { return mailinfo(mut c)? }
     if cmd == "notes" { return notes(mut c)? }
@@ -79,7 +88,7 @@ priv fn dispatch(mut c: Cx, cmd: str) -> u8 needs { std.os.Libc, std.sys.Env, st
     if cmd == "merge-file" { return merge_file(mut c)? }
     if cmd == "cherry-pick" || cmd == "revert" { return pick(mut c, cmd == "revert")? }
     if cmd == "rebase" { return rebase(mut c)? }
-    if cmd == "bisect" { return bisect(mut c)? }
+    if cmd == "bisect" { plain_pathspecs()?; return bisect(mut c)? }
     if cmd == "cherry" { return cherry(mut c)? }
     if cmd == "fmt-merge-msg" { return fmt_merge_msg(mut c)? }
     if cmd == "range-diff" { return range_diff(mut c)? }
@@ -103,6 +112,10 @@ priv fn dispatch(mut c: Cx, cmd: str) -> u8 needs { std.os.Libc, std.sys.Env, st
     if cmd == "merge-one-file" { return merge_one_file(mut c)? }
     if cmd == "for-each-repo" { return for_each_repo(mut c)? }
     if cmd == "maintenance" { return maintenance(mut c)? }
+    if cmd == "credential" { return credential(mut c)? }
+    if cmd == "credential-store" { return credential_store(mut c)? }
+    if cmd == "credential-cache" { return credential_cache(mut c)? }
+    if cmd == "credential-cache--daemon" { return credential_cache_daemon(mut c)? }
     c.err.push_str("bgit: '$cmd' is not a git command that bgit has.\n")
     1
 }
@@ -148,7 +161,57 @@ priv fn start(mut c: Cx, cmd: str) -> u8 needs { std.os.Libc, std.sys.Env, std.s
     if cmd == "upload-pack" { return provide { std.tasks.PoolTasks } { upload_pack(mut c)? } }
     if cmd == "receive-pack" { return provide { std.tasks.PoolTasks } { receive_pack(mut c)? } }
     if cmd == "clone" || cmd == "bundle" || cmd == "remote" || cmd == "fetch" || cmd == "push" || cmd == "ls-remote" || cmd == "submodule" || cmd == "pull" { return provide { std.tasks.PoolTasks } { remote(mut c, cmd)? } }
-    dispatch(mut c, cmd)?
+    dispatch(mut c, first_name(cmd))?
+}
+
+/// What the options before the command ask for, but for those in `Cx`: `set` is for GIT_CONFIG_PARAMETERS, `vars` for the environment of all that follows.
+priv struct Globals { set: Vec<u8>, given: bool = false, vars: Vec<(str, Vec<u8>)> = [] }
+/// Options without a value that become a variable of the environment.
+priv const GLOBAL_VARS: [(str, str, str); 5] = [("--literal-pathspecs", "GIT_LITERAL_PATHSPECS", "1"), ("--glob-pathspecs", "GIT_GLOB_PATHSPECS", "1"), ("--noglob-pathspecs", "GIT_NOGLOB_PATHSPECS", "1"),
+    ("--icase-pathspecs", "GIT_ICASE_PATHSPECS", "1"), ("--no-replace-objects", "GIT_NO_REPLACE_OBJECTS", "1")]
+/// `--config-env=NAME=VARIABLE`, as `NAME=value` for `-c`.
+priv fn from_variable(v: [u8]) -> Vec<u8> needs { std.sys.Env } fails { bgit.Fault } {
+    let e = v.len()
+    for i in 0..v.len() { if v[i] == '=' { e = i } }
+    if e == v.len() { fail bgit.fault("invalid config format: ${t(v)}") }
+    if e + 1 == v.len() { fail bgit.fault("missing environment variable name for configuration '${t(v[0..e])}'") }
+    let name = t(v[e + 1..v.len()])
+    let .Some(x) = std.sys.Env.var_bytes(name) else { fail bgit.fault("missing environment variable '$name' for configuration '${t(v[0..e])}'") }
+    let out = v[0..e + 1].to_vec()
+    out.push_bytes(x.view_of())
+    out
+}
+priv fn no_effect(x: [u8]) -> bool { ["-P", "--no-pager", "-p", "--paginate", "--no-optional-locks"].any({ y => y == t(x) }) || bgit.starts(x, 0, b"--exec-path=") }
+/// The options that are a variable of the environment.
+priv fn Globals.sets_variable(mut g: Globals, x: [u8]) -> bool {
+    for y in GLOBAL_VARS { if x.eq(std.bytes.of_str(y.0)) { g.vars.push((y.1.clone(), std.bytes.of_str(y.2))); return true } }
+    false
+}
+/// Takes the options before the command; gives where the command stands.
+priv fn Globals.read(mut g: Globals, mut c: Cx, mut all: Vec<Vec<u8>>) -> u64 needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let i: u64 = 0
+    while i < all.len() && all[i].len() > 0 && all[i][0] == '-' {
+        let x = all[i].clone()
+        i += 1
+        // There is no pager, no other folder of commands, and no command changes more than it is asked for.
+        if no_effect(x) { continue }
+        if x.eq(b"--bare") { c.bare = true; continue }
+        if ["--version", "-v"].any({ y => y == t(x) }) { all[i - 1] = b"version".to_vec(); return i - 1 }
+        if g.sets_variable(x) { continue }
+        let e = std.bytes.find_byte(x, 0, x.len(), '=')
+        let name = t(x[0..e])
+        if ["--namespace", "--attr-source"].any({ y => y == name }) { fail unsupported("the option $name") }
+        if !(["-C", "-c", "--git-dir", "--work-tree", "--config-env"].any({ y => y == name })) || (e < x.len() && name.len() == 2) { fail bad_usage("unknown option: ${t(x)}") }
+        let v: Vec<u8> = if e < x.len() { x[e + 1..x.len()].to_vec() } else { if i == all.len() { fail bad_usage("no value given for $name") }; i += 1; all[i - 1].clone() }
+        match name {
+            "-C" => if v.len() > 0 { c.dir = c.path(v); enter(c.dir, v)? },
+            "-c" => { parameter(mut g.set, v)?; g.given = true },
+            "--config-env" => { parameter(mut g.set, from_variable(v)?)?; g.given = true },
+            "--git-dir" => { c.git_dir = .Some(v) },
+            _ => { c.work_tree = .Some(v) },
+        }
+    }
+    i
 }
 
 /// usage: bgit [-C DIR]... [-c NAME=VALUE]... [--git-dir=DIR] [--work-tree=DIR] [--bare] [--no-pager] [--version] COMMAND [ARGUMENTS]
@@ -156,25 +219,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.F
     let all: Vec<Vec<u8>> = []
     for x in move std.os.args_bytes() { all.push(std.bytes.Bytes.into_vec(move x)) }
     let c = Cx { dir: b".".to_vec(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
-    let set: Vec<u8> = env("GIT_CONFIG_PARAMETERS")
+    let set: Vec<u8> = []
     let given = false
     let moved = false
     let i: u64 = 0
     let patch = std.sys.EnvPatch.new()
     let early = try {
-        while i < all.len() && all[i].len() > 0 && all[i][0] == '-' {
-            let x = all[i].clone()
-            i += 1
-            // There is no pager, and no command changes more than it is asked for.
-            if x.eq(b"-P") || x.eq(b"--no-pager") || x.eq(b"--no-optional-locks") { continue }
-            if x.eq(b"--bare") { c.bare = true; continue }
-            if x.eq(b"--version") || x.eq(b"-v") { all[i - 1] = b"version".to_vec(); i -= 1; break }
-            let e = std.bytes.find_byte(x, 0, x.len(), '=')
-            let name = t(x[0..e])
-            if !(["-C", "-c", "--git-dir", "--work-tree"].any({ y => y == name })) || (e < x.len() && name.len() == 2) { fail bad_usage("unknown option: ${t(x)}") }
-            let v: Vec<u8> = if e < x.len() { x[e + 1..x.len()].to_vec() } else { if i == all.len() { fail bad_usage("no value given for $name") }; i += 1; all[i - 1].clone() }
-            if name == "-C" { if v.len() > 0 { c.dir = c.path(v); provide { std.os.Libc } { enter(c.dir, v)? } } } else if name == "-c" { parameter(mut set, v)?; given = true } else if name == "--git-dir" { c.git_dir = .Some(v) } else { c.work_tree = .Some(v) }
-        }
+        let g = Globals { set: env("GIT_CONFIG_PARAMETERS") }
+        i = provide { std.os.Libc } { g.read(mut c, mut all)? }
+        given = g.given
+        set = g.set.clone()
+        for v in g.vars { patch = std.sys.EnvPatch.set_bytes(patch.clone(), std.bytes.of_str(v.0), v.1) catch { _ => fail bgit.fault("cannot set the environment") }; given = true }
         // From here on these two are known to `c` alone: programs that are started work elsewhere, or are told by us.
         for n in ["GIT_DIR", "GIT_WORK_TREE"] {
             let .Some(v) = std.sys.Env.var_bytes(n) else { continue }
@@ -206,7 +261,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.F
         .Err(e) => {
             let use_ = e.msg.starts_with("usage: ")
             code = if use_ { 129 } else { 128 }
-            c.err.push_str(if use_ { "error: ${e.msg[7..e.msg.len()]}\n" } else { "fatal: ${e.msg}\n" })
+            if e.msg != "usage: " { c.err.push_str(if use_ { "error: ${e.msg[7..e.msg.len()]}\n" } else { "fatal: ${e.msg}\n" }) }
         },
     }
     std.sys.Stdio.write_out(c.out) catch { _ => return 128 }

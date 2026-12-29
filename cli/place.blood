@@ -8,6 +8,15 @@ pub struct Cx {
     held: bool = false
     /// GIT_DIR and GIT_WORK_TREE, or the options for them; relative to `dir`. `bare` is `--bare`.
     git_dir: Option<Vec<u8>> = .None, work_tree: Option<Vec<u8>> = .None, bare: bool = false
+    /// Revisions with a date that `date_words` has written anew, and what was typed.
+    typed: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// The revisions that came with `--stdin`; those can't be paths.
+    fed: Option<Vec<Vec<u8>>> = .None
+}
+/// A word of the command line as the user wrote it, for messages and reflogs.
+fn Cx.as_typed(c: Cx, w: [u8]) -> Vec<u8> {
+    for x in c.typed { if w.eq(x.0) { return x.1.clone() } }
+    w.to_vec()
 }
 
 pub fn unsupported(what: str) -> bgit.Fault { bgit.fault("unsupported: $what") }
@@ -20,8 +29,8 @@ pub fn Cx.id_line(mut c: Cx, id: [u8; 20]) { c.line(bgit.hex(id)) }
 /// The path `p` of the command line, seen from the folder of the process.
 pub fn Cx.path(c: Cx, p: [u8]) -> Vec<u8> { if c.dir.eq(b".") || (p.len() > 0 && p[0] == '/') { p.to_vec() } else { bgit.join(c.dir, p) } }
 
-/// `prefix` is the folder the user is in, from the top of the worktree, without a slash at its end.
-pub struct Place { repo: bgit.Repo, cfg: bgit.config.Config, prefix: Vec<u8> }
+/// `prefix` is the folder the user is in, from the top of the worktree, without a slash at its end. `within`: what the names of files get in front to find their attributes.
+pub struct Place { repo: bgit.Repo, cfg: bgit.config.Config, prefix: Vec<u8>, within: Vec<u8> = [] }
 
 /// How many folders up GIT_CEILING_DIRECTORIES lets us go from `dir`: a ceiling above it is not looked into, `dir` itself always is.
 priv fn climb(dir: [u8]) -> u64 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
@@ -115,14 +124,7 @@ pub fn Place.top(p: Place) -> Vec<u8> fails { bgit.Fault } {
 pub fn Place.refs(p: Place) -> bgit.refs.Refs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { bgit.refs.Refs.open(p.repo, p.cfg)? }
 pub fn Place.objects(p: Place) -> Vec<u8> { bgit.join(p.repo.common, "objects") }
 
-/// The path from the top of the worktree for one that the user wrote. Patterns are refused, as git would expand them.
-pub fn Place.inside(p: Place, w: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    if w.len() == 0 { fail bgit.fault("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
-    if w[0] == ':' { fail unsupported("pathspec magic: '${t(w)}'") }
-    for x in w { if x == '*' || x == '?' || x == '[' || x == '\\' { fail unsupported("pathspec with a pattern: '${t(w)}'") } }
-    p.lexical(w)?
-}
-/// Like `inside`, for a word that git takes as a path and not as a pattern.
+/// The path from the top of the worktree for one that the user wrote, taken as a path and not as a pattern.
 pub fn Place.lexical(p: Place, w: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let full: Vec<u8> = if p.prefix.len() == 0 { w.to_vec() } else { bgit.join(p.prefix, w) }
     if w[0] == '/' {
@@ -248,8 +250,56 @@ priv fn sign_zone(t: i64) -> str needs { std.sys.Clock } {
 pub fn stdin() -> Vec<u8> needs { std.sys.Stdio } fails { bgit.Fault } { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(4294967296) catch { _ => fail bgit.fault("cannot read standard input") }) }
 
 /// Pathspecs as the user wrote them, for all commands. `near`: with only exclusions they count from the user's folder.
+/// The magic that GIT_LITERAL_PATHSPECS and the like, or the global options for them, give to all pathspecs.
+priv fn global_magic() -> Option<str> needs { std.sys.Env } fails { bgit.Fault } {
+    let on: Vec<str> = []
+    for x in ["LITERAL", "GLOB", "NOGLOB", "ICASE"] {
+        let v = env("GIT_${x}_PATHSPECS")
+        if v.len() == 0 { continue }
+        let .Some(b) = bgit.config.parse_bool(v) else { fail bgit.fault("bad boolean environment value '${t(v)}' for 'GIT_${x}_PATHSPECS'") }
+        if b { on.push(x.clone()) }
+    }
+    if on.len() == 0 { return .None }
+    if on.contains("LITERAL") { if on.len() > 1 { fail bgit.fault("global 'literal' pathspec setting is incompatible with all other global pathspec settings") }; return .Some("literal") }
+    if on.contains("GLOB") && on.contains("NOGLOB") { fail bgit.fault("global 'glob' and 'noglob' pathspec settings are incompatible") }
+    let icase = if on.contains("ICASE") { ",icase" } else { "" }
+    .Some(if on.contains("GLOB") { "glob$icase" } else if on.contains("NOGLOB") { "noglob$icase" } else { "icase" })
+}
+/// The pathspec `w` with that magic besides its own.
+priv fn with_magic(w: [u8], magic: str) -> Vec<u8> {
+    let own: Vec<u8> = []
+    let rest = w.to_vec()
+    if magic != "literal" && w.len() > 1 && w[0] == ':' {
+        if w[1] == '(' {
+            let e = std.bytes.find_byte(w, 0, w.len(), ')')
+            if e == w.len() { return w.to_vec() }
+            own = w[2..e].to_vec()
+            rest = w[e + 1..w.len()].to_vec()
+        } else {
+            let i: u64 = 1
+            while i < w.len() && (w[i] == '/' || w[i] == '!' || w[i] == '^') { own.push_bytes(std.bytes.of_str(if w[i] == '/' { "top," } else { "exclude," })); i += 1 }
+            if i < w.len() && w[i] == ':' { i += 1 }
+            rest = w[i..w.len()].to_vec()
+        }
+    }
+    let words = t(own).split(",").filter({ x => x.len() > 0 })
+    for m in magic.split(",") {
+        // What a pathspec says itself about wildcards counts more.
+        if m == "icase" { if !words.contains("icase") { words.push("icase") } } else if !words.contains("glob") && !words.contains("literal") { words.push(if m == "noglob" { "literal" } else { m.clone() }) }
+    }
+    let out = std.bytes.of_str(":(${std.text.join(words, ",")})")
+    out.push_bytes(rest)
+    out
+}
 pub fn Place.specs(p: Place, words: [Vec<u8>], near: bool) -> bgit.attr.Specs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let top: Vec<u8> = if words.any({ w => w.len() > 0 && (w[0] == '/' || w[0] == ':') }) && p.repo.workdir.is_some() { bgit.config.real_path(p.top()?)? } else { [] }
+    let .Some(magic) = global_magic()? else { return p.specs_of(words, near)? }
+    let s = p.specs_of([with_magic(w, magic) for w in words], near)?
+    // Messages show what was given.
+    if s.list.len() == words.len() { for i in 0..words.len() { s.list[i].given = words[i].clone() } }
+    s
+}
+priv fn Place.specs_of(p: Place, words: [Vec<u8>], near: bool) -> bgit.attr.Specs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let top: Vec<u8> = if words.any({ w => w.len() > 0 && (w[0] == '/' || w[0] == ':' || bgit.starts(w, 0, b"..")) }) && p.repo.workdir.is_some() { bgit.config.real_path(p.top()?)? } else { [] }
     bgit.attr.Specs.parse(words, p.prefix, top, near)?
 }
 
@@ -282,8 +332,8 @@ pub fn Cx.file(c: Cx, p: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Stdio } f
 }
 
 /// The message of all `-m` and `-F` in their order, each a paragraph of its own; `None` without any.
-/// With `raw` a file stays as it is; without, it too ends in a line end.
-pub fn Cx.message(c: Cx, o: Opts, raw: bool) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+/// A file stays as it is, also without a line end behind its last line.
+pub fn Cx.message(c: Cx, o: Opts) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
     let v: Vec<u8> = []
     let any = false
     for g in o.got {
@@ -291,7 +341,7 @@ pub fn Cx.message(c: Cx, o: Opts, raw: bool) -> Option<Vec<u8>> needs { std.os.L
         any = true
         if v.len() > 0 { v.push('\n') }
         v.push_bytes(if g.0 == "-m" { g.1.clone() } else { c.file(g.1)? })
-        if v.len() > 0 && v[v.len() - 1] != '\n' && (g.0 == "-m" || !raw) { v.push('\n') }
+        if v.len() > 0 && v[v.len() - 1] != '\n' && g.0 == "-m" { v.push('\n') }
     }
     if any { .Some(v) } else { .None }
 }

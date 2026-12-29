@@ -32,6 +32,8 @@ The file `shallow` has the commits whose parents are left out. `Local.shallow` i
 After a deepening all local refs and all new ones are walked again up to the new border; the older history counts as complete only without `depth`.
 - From a server that is shallow itself, a fetch leaves out refs whose history comes to its border (`RejectedShallow`, which is no failure, as in git), or takes the border over
   with `update_shallow`. A clone always takes it over. Tags that only follow are left out too, where git was seen to take one.
+- The border has every commit that the server names, also one that did not come because it lies behind another end (`--shallow-since` with dates that go back). git dies when such a
+  commit is no end any more ("error in object: unshallow"); bgit goes on.
 - `push` tells its border; the server decides (`receive.shallowUpdate`).
 - As in git, a new depth is only asked for refs that moved on the server, or for all if none did.
 - `clone --depth` of a plain path warns and copies all, as git; but through the protocol, so only tags of the cloned branch come along.
@@ -43,7 +45,7 @@ bundle talks like a server of version 0 (`open_bundle` in wire.blood). Bundles a
 A pack with deltas on objects that are not in it is completed by `thin`, which holds it in memory; servers are never asked for one.
 - `create` understands refs, ranges, `^`, `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--stdin`, a number of commits and `--since`.
 - An annotated tag that is left out by itself (`^tag`) or below another tag is no end of a bundle, without a word; one whose commit alone is left out still is. Only a commit that the limits
-  leave out gets the warning, by the name as it was given; with any `^end` also those that `--since` leaves out get none. As git.
+  leave out gets the warning, by the name as it was given; with any `^end` also those that `--since` leaves out get none, nor does a prerequisite. As git.
 - Where a bundle has several prerequisites their lines can be in another order than git's.
 - Reading a bundle from the standard input is unsupported.
 
@@ -76,7 +78,7 @@ Certificate chain, dates, host name and purpose are always checked, against GIT_
 
 ## Logins for http
 A login is only sent after a 401 that offers `Basic`, only to the scheme, host and port that it was found for, and at most once per question. It comes from the URL,
-then from git's credential helpers (`credential.helper`, `.username`, `.useHttpPath`, also for URLs), then from GIT_ASKPASS, `core.askPass` or SSH_ASKPASS;
+then from git's credential helpers (`credentials` has them as text, for the command `credential` and the file of credential-store) (`credential.helper`, `.username`, `.useHttpPath`, also for URLs), then from GIT_ASKPASS, `core.askPass` or SSH_ASKPASS;
 nothing is asked on a terminal. Helpers get `store` after success and `erase` after a refusal, as from git. Over plain http this is git's rule too: the user or a
 helper that was told `protocol=http` must have given a login for it.
 - After a redirect to another server neither the login nor `http.extraHeader` goes along (git sends the header). A redirect whose address has a user name is refused.

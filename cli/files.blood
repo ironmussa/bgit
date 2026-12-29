@@ -35,7 +35,7 @@ fn check_ignore(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio
         if x.len() == 0 { fail bgit.fault("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
         let specs = p.specs([x.clone()], false)?
         let s = specs.list[0]
-        if x[0] == ':' && (s.exclude || specs.wants_attributes()) { fail bgit.fault("${t(x)}: pathspec magic not supported by this command: 'exclude'") }
+        if x[0] == ':' && s.magic(true).len() > 0 { fail bgit.fault("${t(x)}: pathspec magic not supported by this command: ${s.magic(true)}") }
         let path = s.text.clone()
         for k in 0..path.len() {
             if path[k] != '/' || k + 1 == path.len() { continue }
@@ -149,62 +149,53 @@ priv fn attr_file(v: View, from: From, mut s: bgit.write.Store, f: bgit.Files, f
 // ---- ls-files ----
 
 /// How `ls-files` writes one line.
-priv struct Show { from: Vec<u8>, zero: bool, numbers: bool, stage: bool, eol: bool, tags: bool, lower: bool, ids: Map<Vec<u8>, str>, format: Option<Vec<u8>>, once: bool }
+priv struct Show { from: Vec<u8>, zero: bool, numbers: bool, stage: bool, eol: bool, tags: bool, lower: bool, ids: Map<Vec<u8>, str>, format: Option<Vec<u8>>, once: bool, debug: bool }
 
 /// ls-files [-z] [-t] [-v] [-c] [-d] [-m] [-o] [-i] [-s] [-u] [-k] [--directory] [--no-empty-directory] [--eol] [-x PATTERN] [-X FILE]
-/// [--exclude-per-directory=FILE] [--exclude-standard] [--error-unmatch] [--full-name] [--abbrev[=N]] [--deduplicate] [--format=FORMAT] [PATH...]
+/// [--exclude-per-directory=FILE] [--exclude-standard] [--error-unmatch] [--full-name] [--abbrev[=N]] [--deduplicate] [--format=FORMAT] [--resolve-undo] [--with-tree=TREE] [-f] [--debug] [PATH...]
 fn ls_files(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "-z -t -v -c|--cached -d|--deleted -m|--modified -o|--others -i|--ignored -s|--stage -k|--killed --directory --no-directory --eol --empty-directory --no-empty-directory -u|--unmerged -x|--exclude: -X|--exclude-from: --exclude-per-directory: --exclude-standard --full-name --error-unmatch --abbrev? --no-abbrev --deduplicate --sparse --format:")?
+    let o = Opts.parse(c.args, "-z -t -v -c|--cached -d|--deleted -m|--modified -o|--others -i|--ignored -s|--stage -k|--killed --directory --no-directory --eol --empty-directory --no-empty-directory -u|--unmerged -x|--exclude: -X|--exclude-from: --exclude-per-directory: --exclude-standard --full-name --error-unmatch --abbrev? --no-abbrev --deduplicate --sparse --format: --resolve-undo --with-tree: -f --debug")?
     let p = Place.open(c)?
     let (deleted, changed, others, killed, only) = (o.has("-d"), o.has("-m"), o.has("-o"), o.has("-k"), o.has("-i"))
-    let unmerged = o.has("-u")
+    let (unmerged, undo, overlaid) = (o.has("-u"), o.has("--resolve-undo"), o.get("--with-tree"))
     let show = Show {
-        from: if o.has("--full-name") { [] } else { p.prefix.clone() }, zero: o.has("-z"), numbers: p.numbers()?, stage: o.has("-s") || unmerged, eol: o.has("--eol"), tags: o.has("-t") || o.has("-v"), lower: o.has("-v"),
-        ids: Map.new(), format: o.get("--format"), once: false,
+        from: if o.has("--full-name") { [] } else { p.prefix.clone() }, zero: o.has("-z"), numbers: p.numbers()?, stage: o.has("-s") || unmerged, eol: o.has("--eol"), tags: o.has("-t") || o.has("-v") || o.has("-f"), lower: o.has("-v"),
+        ids: Map.new(), format: o.get("--format"), once: false, debug: o.has("--debug"),
     }
-    if show.format.is_some() && (show.stage || others || killed || o.has("--deduplicate") || show.eol || show.tags) { fail bad_usage("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol") }
+    if show.format.is_some() && (show.stage || others || killed || undo || o.has("--deduplicate") || show.eol || show.tags) { fail bad_usage("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol") }
     show.once = o.has("--deduplicate") && !o.has("-t") && !show.stage
+    let special = undo || overlaid.is_some() || show.debug
     let outside = !(changed || others || deleted || only || killed)
     if !outside { let _ = p.top()? }
     // Without a path, only the user's folder counts.
     let words = o.words.clone()
     if words.len() == 0 && p.prefix.len() > 0 { words.push(b".".to_vec()) }
     let specs = p.specs(words, true)?
+    specs.once = o.has("--error-unmatch")
     if only && !others && !o.has("-c") { fail bgit.fault("ls-files -i must be used with either -o or -c") }
-    let cached = o.has("-c") || !(show.stage || deleted || others || unmerged || killed || changed)
+    let cached = o.has("-c") || !(show.stage || deleted || others || unmerged || killed || changed || undo)
     let has_exclude_opt = o.has("-X") || o.has("-x") || o.has("--exclude-per-directory") || o.has("--exclude-standard")
     if only && !has_exclude_opt { fail bgit.fault("ls-files --ignored needs some exclude pattern") }
-    if !others && !killed && !deleted && !changed && !only && !show.eol && show.format.is_none() && o.get("--abbrev").is_none() && !specs.wants_attributes() {
+    if !special && !others && !killed && !deleted && !changed && !only && !show.eol && show.format.is_none() && o.get("--abbrev").is_none() && !specs.wants_attributes() {
         return ls_files_fast(mut c, p, show, unmerged, o.has("--error-unmatch"), mut specs)?
     }
-    if others && !killed && !cached && !show.stage && !deleted && !changed && !show.eol && show.format.is_none() && o.get("--abbrev").is_none() && !specs.wants_attributes() {
+    if !special && others && !killed && !cached && !show.stage && !deleted && !changed && !show.eol && show.format.is_none() && o.get("--abbrev").is_none() && !specs.wants_attributes() {
         return ls_files_others_fast(mut c, p, o, show, only, mut specs)?
     }
     let v = View.open(p)?
-    let ruled = false
-    let rules = bgit.attr.Rules.new(v.w.top, o.get("--exclude-per-directory") ?? [], v.w.set.fold)
-    // Order counts among the files, as each later one is stronger.
-    for g in o.got {
-        if g.0 == "-X" { ruled = true; rules.outside(g.1, bgit.read_file(if g.1.len() > 0 && g.1[0] == '/' { g.1.clone() } else { bgit.join(v.w.top, g.1) }) catch { _ => fail bgit.fault("cannot use ${t(g.1)} as exclude file") }) }
-        else if g.0 == "-x" { ruled = true; rules.give(g.1) } else if g.0 == "--exclude-per-directory" { ruled = true }
-        else if g.0 == "--exclude-standard" { ruled = true; rules.standard(v.w.set.excludes, bgit.join(p.repo.common, "info/exclude"), b".git/info/exclude")? }
-    }
-    if o.has("--exclude-per-directory") && !o.has("--exclude-standard") { rules.name = o.get("--exclude-per-directory") ?? [] }
-    if only && !ruled { fail bgit.fault("ls-files --ignored needs some exclude pattern") }
+    let rules = exclude_rules(o, p, v.w)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = p.store(mut f)?
-    if o.get("--abbrev") is .Some(x) {
-        let least: Option<u64> = if x.len() == 0 { .None } else { .Some(std.num.max<u64>(natural(x)?, 4)) }
-        let g = bgit.Files.new()
-        defer bgit.Files.close(move g)
-        let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
-        for e in v.ix.entries { show.ids.insert(e.id.to_vec(), r.short(g, e.id, least)?) }
+    if o.get("--abbrev") is .Some(x) { shorten(mut show, p, v.ix, x)? }
+    if overlaid is .Some(w) {
+        if show.stage { fail bgit.fault("options 'ls-files --with-tree' and '-s/-u' cannot be used together") }
+        v.overlay(p, mut s, f, w)?
     }
     // Like git, forget what lies elsewhere; that matters where names differ in case.
-    v.ix.keep_below(specs.common())
+    v.forget(specs, v.w.set.fold)
     if others || killed {
-        let how = bgit.write.WalkOptions { only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: killed && !others }
+        let how = bgit.write.WalkOptions { listing: true, only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: killed && !others }
         let walk = bgit.write.Walk.run(mut v.w, v.ix, mut s, f, how, rules, specs)?
         if others {
             for x in walk.found {
@@ -214,9 +205,11 @@ fn ls_files(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, st
                 line(mut c.out, show, mut v, mut s, f, "? ", x, .None)?
             }
         }
-        if killed { for x in walk.found { if in_the_way(v.ix, x) { line(mut c.out, show, mut v, mut s, f, "K ", x, .None)? } } }
+        if killed { for x in walk.found { if in_the_way(v.ix, x) { let _ = specs.matches(x, false, .None); line(mut c.out, show, mut v, mut s, f, "K ", x, .None)? } } }
     }
     c.tell(mut v.w.notes)
+    specs.once = o.has("--error-unmatch")
+    v.forget(specs, true)
     if cached || show.stage || deleted || changed {
         let conv = bgit.attr.Converter.new(v.w.set.convert.clone())
         let r = try entries(mut c, mut v, show, (cached, deleted, changed, unmerged, only), mut s, f, mut conv, mut rules, mut specs)
@@ -224,12 +217,36 @@ fn ls_files(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, st
         c.tell(mut v.w.notes)
         r?
     }
-    if o.has("--error-unmatch") {
-        let bad = false
-        for i in 0..specs.list.len() { if specs.seen[i] == 0 { c.err.push_str("error: pathspec '${t(specs.list[i].given)}' did not match any file(s) known to git\n"); bad = true } }
-        if bad { c.err.push_str("Did you forget to 'git add'?\n"); return 1 }
+    if undo { for u in v.ix.undo { if specs.matches(u.path, false, .None) { undone(mut c.out, show, u) } } }
+    if o.has("--error-unmatch") { unmatched(mut c, specs) } else { 0 }
+}
+/// The patterns that the options name.
+priv fn exclude_rules(o: Opts, p: Place, w: bgit.write.Worktree) -> bgit.attr.Rules needs { std.os.Libc } fails { bgit.Fault } {
+    let rules = bgit.attr.Rules.new(w.top, o.get("--exclude-per-directory") ?? [], w.set.fold)
+    // Order counts among the files, as each later one is stronger.
+    for g in o.got {
+        if g.0 == "-X" { rules.outside(g.1, bgit.read_file(if g.1.len() > 0 && g.1[0] == '/' { g.1.clone() } else { bgit.join(w.top, g.1) }) catch { _ => fail bgit.fault("cannot use ${t(g.1)} as exclude file") }) }
+        else if g.0 == "-x" { rules.give(g.1) }
+        else if g.0 == "--exclude-standard" { rules.standard(w.set.excludes, bgit.join(p.repo.common, "info/exclude"), b".git/info/exclude")? }
     }
+    if o.has("--exclude-per-directory") && !o.has("--exclude-standard") { rules.name = o.get("--exclude-per-directory") ?? [] }
+    rules
+}
+/// Tells which pathspecs matched nothing; the exit code for that.
+priv fn unmatched(mut c: Cx, specs: bgit.attr.Specs) -> u8 {
+    let bad = false
+    for i in 0..specs.list.len() { if specs.seen[i] == 0 { c.err.push_str("error: pathspec '${t(specs.list[i].given)}' did not match any file(s) known to git\n"); bad = true } }
+    if bad { c.err.push_str("Did you forget to 'git add'?\n"); return 1 }
     0
+}
+/// Looks up the short names of all objects for `--abbrev=<digits>`.
+priv fn shorten(mut show: Show, p: Place, ix: bgit.write.Index, digits: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let least: Option<u64> = if digits.len() == 0 { .None } else { .Some(std.num.max<u64>(natural(digits)?, 4)) }
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
+    for e in ix.entries { show.ids.insert(e.id.to_vec(), r.short(g, e.id, least)?) }
+    for u in ix.undo { for i in 0u64..3 { if u.modes[i] != 0 { show.ids.insert(u.ids[i].to_vec(), r.short(g, u.ids[i], least)?) } } }
 }
 priv const HEX_LO: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
 
@@ -288,7 +305,7 @@ priv fn ls_files_others_fast(mut c: Cx, p: Place, o: Opts, show: Show, only: boo
     if o.has("--exclude-per-directory") && !o.has("--exclude-standard") { rules.name = o.get("--exclude-per-directory") ?? [] }
     if only && !ruled { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail bgit.fault("ls-files --ignored needs some exclude pattern") }
     if w.set.fold { ix.keep_below(specs.common()) }
-    let how = bgit.write.WalkOptions { only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: false }
+    let how = bgit.write.WalkOptions { listing: true, only_ignored: only, folders: last_of(o, "--directory", "--no-directory"), hide_empty: last_of(o, "--no-empty-directory", "--empty-directory"), killed: false }
     let wr = try bgit.write.Walk.run_parallel(mut w, ix, how, rules, specs, nth)
     let hash_err: Option<bgit.Fault> = .None
     Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hash_err = .Some(e) } } }
@@ -311,18 +328,14 @@ priv fn ls_files_others_fast(mut c: Cx, p: Place, o: Opts, show: Show, only: boo
         c.out.push_byte(stop)
     }
     c.tell(mut w.notes)
-    if err_unmatch {
-        let bad = false
-        for i in 0..specs.list.len() { if specs.seen[i] == 0 { c.err.push_str("error: pathspec '${t(specs.list[i].given)}' did not match any file(s) known to git\n"); bad = true } }
-        if bad { c.err.push_str("Did you forget to 'git add'?\n"); return 1 }
-    }
-    0
+    if err_unmatch { unmatched(mut c, specs) } else { 0 }
 }
 
 /// Fast zero-copy streaming `ls-files` for index-only queries (no `-o/-d/-m/-k/-i/--eol/--format/--abbrev`).
 priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unmatch: bool, mut specs: bgit.attr.Specs) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     if p.cfg.bool(b"core.protecthfs")? ?? false { fail unsupported("core.protectHFS") }
     let raw = bgit.read_optional(bgit.join(p.repo.git_dir, "index"))?
+    specs.once = error_unmatch
     if raw is .Some(d) {
         if d.len() > 0 {
             if d.len() < 32 || !std.bytes.starts_with(d, "DIRC") { fail bgit.fault("bad index file: no header") }
@@ -333,6 +346,7 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
             let n = bgit.be32(d, 8)
             if n > end / 62 { fail bgit.fault("bad index file: too many entries") }
             let common = specs.common()
+            specs.past_common(false)
             let has_specs = !specs.is_empty()
             let has_from = show.from.len() > 0
             let stop: u8 = if show.zero { 0 } else { '\n' }
@@ -381,8 +395,8 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
                 let path: [u8] = if version == 4 { v4_path } else { d[p0..p0 + plen] }
                 if common.len() > 0 && !std.bytes.starts_with(path, common) { continue }
                 if show.once && prev_path.len() > 0 && std.bytes.eq(prev_path, path) { continue }
-                if has_specs && !specs.matches(path, mode == bgit.write.GITLINK, .None) { continue }
                 if unmerged && stage == 0 { continue }
+                if has_specs && !specs.matches(path, mode == bgit.write.GITLINK, .None) { continue }
                 if show.tags {
                     let tag: u8 = if stage != 0 { 'M' } else if skip { 'S' } else { 'H' }
                     if show.lower && valid { tag += 32 }
@@ -426,14 +440,46 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
             }
         }
     }
-    if error_unmatch {
-        let bad = false
-        for i in 0..specs.list.len() { if specs.seen[i] == 0 { c.err.push_str("error: pathspec '${t(specs.list[i].given)}' did not match any file(s) known to git\n"); bad = true } }
-        if bad { c.err.push_str("Did you forget to 'git add'?\n"); return 1 }
-    }
-    0
+    if error_unmatch { unmatched(mut c, specs) } else { 0 }
 }
 
+/// The versions of a conflict that was resolved.
+priv fn undone(mut out: std.bytes.Bytes, show: Show, u: bgit.write.Undo) {
+    let name = relative(show.from, u.path)
+    for i in 0u64..3 {
+        if u.modes[i] == 0 { continue }
+        if show.tags { out.push_str("U ") }
+        out.push_str("${six(u.modes[i])} ${short_id(u.ids[i], show)} ${i + 1}\t")
+        if show.zero { out.push_bytes(name); out.push_byte(0) } else { put_name(mut out, name, show.numbers); out.push_byte('\n') }
+    }
+}
+/// Adds what the tree `w` has and the index does not, as stage 1; conflicts all become stage 3.
+priv fn View.overlay(mut v: View, p: Place, mut s: bgit.write.Store, f: bgit.Files, w: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
+    let found: Option<[u8; 20]> = try { let id = r.resolve(g, w)?; r.peel(g, id, bgit.TREE)? } catch { _ => .None }
+    let .Some(id) = found else { fail bgit.fault("tree-ish ${t(w)} not found.") }
+    for i in 0..v.ix.entries.len() { if v.ix.entries[i].stage != 0 { v.ix.entries[i].stage = 3 } }
+    let y = bgit.write.read_tree(mut s, f, id, 2)?
+    for x in y.entries {
+        let path = y.path(x).to_vec()
+        if v.ix.find(path, 0).1 { continue }
+        let e = bgit.write.Entry.new(x.mode, x.id, bgit.write.NO_STAT)
+        e.stage = 1
+        if !(v.ix.put(path, e, true, false) is .Done) { fail unsupported("--with-tree where '${t(path)}' is a file on one side and a folder on the other") }
+    }
+}
+/// The stat data of an entry, as `--debug` tells them.
+priv fn stat_lines(mut out: std.bytes.Bytes, e: bgit.write.Entry) {
+    let st = e.st
+    let flags = e.stage.to_u32() << 12
+    if e.valid { flags |= 0x8000 }
+    if e.ita { flags |= 0x20000000 }
+    if e.skip { flags |= 0x40000000 }
+    out.push_str("  ctime: ${st.ctime}:${st.ctime_ns}\n  mtime: ${st.mtime}:${st.mtime_ns}\n  dev: ${st.dev}\tino: ${st.ino}\n  uid: ${st.uid}\tgid: ${st.gid}\n  size: ${st.size}\tflags: ${hexadecimal(flags)}\n")
+}
+priv fn hexadecimal(n: u32) -> str { let v: Vec<u8> = []; let x = n; loop { v.push(HEX_LO[(x & 15).to_u64()]); x >>= 4; if x == 0 { break } }; v.reverse(); t(v) }
 /// Whether option `a` was given after its opposite `b`.
 pub fn last_of(o: Opts, a: str, b: str) -> bool { let r = false; for g in o.got { if g.0 == a { r = true } else if g.0 == b { r = false } }; r }
 /// Whether the untracked `x` has to go before the index can be checked out.
@@ -443,26 +489,37 @@ priv fn in_the_way(ix: bgit.write.Index, x: [u8]) -> bool {
     ix.below(ix.first_below(d), d)
 }
 
+/// The letter that `ls-files -t` puts before what the index has.
+priv fn tag_of(e: bgit.write.Entry) -> str { if e.stage != 0 { "M " } else if e.skip { "S " } else { "H " } }
+/// Forgets the entries that lie in no folder of the pathspecs, if `now`.
+priv fn View.forget(mut v: View, specs: bgit.attr.Specs, now: bool) { if now { v.ix.keep_below(specs.common()) } }
+/// The line of an entry. With `once` only if the pathspecs take it, now that it gets one.
+priv fn asked_line(mut out: std.bytes.Bytes, show: Show, mut v: View, mut s: bgit.write.Store, f: bgit.Files, tag: str, path: [u8], e: bgit.write.Entry, mut specs: bgit.attr.Specs, a: Option<bgit.attr.Attributes>) needs { std.os.Libc } fails { bgit.Fault } {
+    if !specs.once || specs.matches(path, e.mode == bgit.write.GITLINK, a) { line(mut out, show, mut v, mut s, f, tag, path, .Some(e))? }
+}
 priv fn entries(mut c: Cx, mut v: View, show: Show, what: (bool, bool, bool, bool, bool), mut s: bgit.write.Store, f: bgit.Files, mut conv: bgit.attr.Converter, mut rules: bgit.attr.Rules, mut specs: bgit.attr.Specs) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let (cached, deleted, changed, unmerged, only) = what
     let done: Option<Vec<u8>> = .None
+    specs.past_common(false)
+    // With `--error-unmatch` git asks the pathspecs again for each line, and only what gets a line has met them. That holds for what the index has: of the other files each gets its line.
+    let in_index = cached || show.stage
     for i in 0..v.ix.entries.len() {
         let e = v.ix.entries[i]
         let path = v.ix.path(e).to_vec()
         if done is .Some(d) { if d.eq(path) { continue } }
         if only && !rules.excluded(path, e.mode == bgit.write.GITLINK) { continue }
         let a = bgit.write.attributes_for(specs, mut v.w, v.ix, mut s, f, path)
-        if !specs.matches(path, e.mode == bgit.write.GITLINK, a) { continue }
-        if (cached || show.stage) && (!unmerged || e.stage != 0) {
-            line(mut c.out, show, mut v, mut s, f, if e.stage != 0 { "M " } else if e.skip { "S " } else { "H " }, path, .Some(e))?
+        if !specs.once && !specs.matches(path, e.mode == bgit.write.GITLINK, a) { continue }
+        if in_index && (!unmerged || e.stage != 0) {
+            asked_line(mut c.out, show, mut v, mut s, f, tag_of(e), path, e, mut specs, a)?
             if show.once { done = .Some(path); continue }
         }
         if !(deleted || changed) || e.skip { continue }
         let there = bgit.lstat(bgit.join(v.w.top, path)).is_some()
-        if !there && deleted { line(mut c.out, show, mut v, mut s, f, "R ", path, .Some(e))?; if show.once { done = .Some(path); continue } }
+        if !there && deleted { asked_line(mut c.out, show, mut v, mut s, f, "R ", path, e, mut specs, a)?; if show.once { done = .Some(path); continue } }
         if !changed { continue }
         if there && !(v.ix.differs_now(mut v.w, mut s, f, mut conv, i)? ?? true) { continue }
-        line(mut c.out, show, mut v, mut s, f, "C ", path, .Some(e))?
+        asked_line(mut c.out, show, mut v, mut s, f, "C ", path, e, mut specs, a)?
         if show.once { done = .Some(path) }
     }
 }
@@ -486,7 +543,7 @@ priv fn short_id(id: [u8; 20], show: Show) -> str { match show.ids.lookup(id.to_
 priv fn line(mut out: std.bytes.Bytes, show: Show, mut v: View, mut s: bgit.write.Store, f: bgit.Files, tag: str, path: [u8], e: Option<bgit.write.Entry>) needs { std.os.Libc } fails { bgit.Fault } {
     let name = relative(show.from, path)
     let stop: u8 = if show.zero { 0 } else { '\n' }
-    if show.format is .Some(x) { if e is .Some(y) { formatted(mut out, show, mut v, mut s, f, x, path, name, y)?; out.push_byte(stop); return } }
+    if show.format is .Some(x) { if e is .Some(y) { formatted(mut out, show, mut v, mut s, f, x, path, name, y)?; out.push_byte(stop); if show.debug { stat_lines(mut out, y) }; return } }
     if show.tags {
         let word = tag.clone()
         if show.lower { if e is .Some(y) { if y.valid { word = tag.lower() } } }
@@ -500,6 +557,7 @@ priv fn line(mut out: std.bytes.Bytes, show: Show, mut v: View, mut s: bgit.writ
     }
     if show.zero { out.push_bytes(name) } else { put_name(mut out, name, show.numbers) }
     out.push_byte(stop)
+    if show.debug { if e is .Some(y) { stat_lines(mut out, y) } }
 }
 priv fn formatted(mut out: std.bytes.Bytes, show: Show, mut v: View, mut s: bgit.write.Store, f: bgit.Files, d: [u8], path: [u8], name: [u8], e: bgit.write.Entry) needs { std.os.Libc } fails { bgit.Fault } {
     let i: u64 = 0

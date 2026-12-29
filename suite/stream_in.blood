@@ -1,0 +1,197 @@
+/// fast-import against git: streams of fast-export over random histories, and streams of random commands.
+namespace bgit.suite
+
+/// What a program said, without the line about the report that git writes when it gives up. The order of refs is not fixed in git.
+priv fn stream_said(e: [u8]) -> str {
+    let l = [x.clone() for x in bgit.text(e).split("\n") if !x.contains("dumping crash report")]
+    l.sort()
+    let v = ""
+    for x in l { v.push(x); v.push("\n") }
+    v
+}
+priv fn stream_objects(s: Suite, d: str) -> str needs { std.sys.Process } fails { bgit.Fault } { bgit.text(s.theirs(d, ["cat-file", "--batch-all-objects", "--batch-check"], [], [])?.out) }
+
+/// Both programs read the same stream; all that is there afterwards has to agree, also when it broke off.
+priv fn stream_feed(mut t: Twin, mut s: Suite, name: str, args: [str], d: [u8], marks: str) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all = with(["fast-import", "--quiet"], args)
+    s.clock += 7
+    let a = s.theirs(t.g, all, [], d)?
+    // Some streams make git itself crash, which says nothing about what is right.
+    if a.code == 139 { remove(t.b)?; s.twin(t.g, t.b)?; return true }
+    let b = s.ours(t.b, all, [], d)?
+    t.judge(mut s, "$name fast-import", move a, move b, How {})?
+    let (x, y) = (stream_said(t.x.err), stream_said(t.y.err))
+    s.check("$name messages", x == y, "\ngit  $x\nbgit $y")
+    let (p, q) = (stream_objects(s, t.g)?, stream_objects(s, t.b)?)
+    let good = t.good && x == y && p == q
+    s.check("$name objects", p == q, "git has ${p.split("\n").len()} lines, bgit ${q.split("\n").len()}")
+    if marks != "" {
+        let f = [if has("$z/$marks") { read(bytes("$z/$marks"))? } else { b"none".to_vec() } for z in t.sides()]
+        good = good && f[0].eq(f[1])
+        s.check("$name marks", f[0].eq(f[1]), "\n${bgit.text(f[0])}\n${bgit.text(f[1])}")
+    }
+    // What one of them has too much would show up in all that follows.
+    if !good { remove(t.b)?; s.twin(t.g, t.b)? }
+    good
+}
+
+priv const STREAM_PATHS: str = "a b a/b a/c a/c/d x/y/z x/y x a.b a0 \"q\\303\\261\" \"a/s p\" .git/k ../u"
+priv struct Script { r: std.rand.Rng, out: str, blobs: Vec<u64>, commits: Vec<u64>, next: u64, wrong: u64 }
+priv fn Script.path(mut g: Script) -> str { let l = [x.clone() for x in STREAM_PATHS.split(" ")]; if g.bad() { pick(mut g.r, ["", "/a", "a//b", "a/", "\"a", "\"a\" b", "\"\"", "\"\\q\""]).clone() } else { pick(mut g.r, l).replace("\\303\\261", "\\303\\261") } }
+priv fn Script.bad(mut g: Script) -> bool { g.wrong > 0 && chance(mut g.r, g.wrong) }
+priv fn Script.data(mut g: Script) -> str {
+    let d = pick(mut g.r, ["", "x", "one\ntwo\n", "\n\n", "text ${g.r.below(40)}\n", "# no comment\n", "data 3\nabc\n"])
+    if g.bad() { return pick(mut g.r, ["data 99999\nx\n", "data <<E\nx\n", "date 3\nabc\n", "data\n", "data x\n"]).clone() }
+    if (d == "" || d.ends_with("\n")) && chance(mut g.r, 25) { return "data <<END\n${d}END\n${if chance(mut g.r, 50) { "\n" } else { "" }}" }
+    "data ${d.len()}${if chance(mut g.r, 5) { " " } else { "" }}\n$d${if chance(mut g.r, 70) { "\n" } else { "" }}"
+}
+priv fn Script.who(mut g: Script, word: str) -> str {
+    let n = pick(mut g.r, ["A <a@b>", "A <a@b>", "B B <>", "<x>", " <x>", "\u{e9} <e>"])
+    let d = "${1000000000 + g.r.below(1000)} ${pick(mut g.r, ["+0000", "-0130", "+0200", "+1400", "+2"])}"
+    if g.bad() { return "$word ${pick(mut g.r, ["A<a> $d", "A <a $d", "a> $d", "A <a>$d", "A <a> now", "A <a> 1 +9999", "A <a> 1 0", "A <a>  $d", "A", "A <a> $d "])}\n" }
+    "$word $n $d\n"
+}
+priv fn Script.mark(mut g: Script, of: u64) -> str {
+    if chance(mut g.r, 25) { return "" }
+    // Now and then a number is used again.
+    let n = if chance(mut g.r, 6) { g.r.below(g.next + 1) } else { g.next += 1; g.next }
+    g.blobs.retain { x => x != n }
+    g.commits.retain { x => x != n }
+    if n > 0 && of == 1 { g.blobs.push(n) } else if n > 0 && of == 2 { g.commits.push(n) }
+    "mark :$n\n${if chance(mut g.r, 5) { "original-oid 12\n" } else { "" }}"
+}
+priv fn Script.blob(mut g: Script) -> str { if g.bad() { pick(mut g.r, [":999", ":${pick_u64(mut g.r, g.commits)}", "78981922613b2afb6025042ff6bd878ac1994e8", "1234567890123456789012345678901234567890", ":", "zz"]).clone() } else if chance(mut g.r, 10) { "78981922613b2afb6025042ff6bd878ac1994e85" } else { ":${pick_u64(mut g.r, g.blobs)}" } }
+priv fn Script.point(mut g: Script) -> str {
+    if g.bad() { return pick(mut g.r, [":999", ":1", "none", "refs/heads/none", "main:a", "1234567890123456789012345678901234567890", "0000000000000000000000000000000000000000", ""]).clone() }
+    if chance(mut g.r, 70) { return ":${pick_u64(mut g.r, g.commits)}" }
+    pick(mut g.r, ["refs/heads/m", "refs/heads/n", "main", "main~1", "refs/heads/main", "v1", "refs/tags/v1^0", "HEAD^0"]).clone()
+}
+priv fn Script.name(mut g: Script) -> str { if g.bad() { pick(mut g.r, ["refs/heads/a..b", "refs/heads/s p", "refs/heads/x.lock"]).clone() } else { pick(mut g.r, ["refs/heads/m", "refs/heads/m", "refs/heads/n", "refs/heads/main", "refs/heads/new${g.r.below(5)}", "refs/other/x"]).clone() } }
+priv fn Script.change(mut g: Script) -> str {
+    let k = g.r.below(100)
+    if g.bad() { return pick(mut g.r, ["M 600 :1 a\n", "M 644 :1\n", "M 100644 inline\n", "M 40000 :1 a\n", "M 160000 inline a\n", "D\n", "Q\n", "R a\n", "R a \n", "N :1 zz\n", "deleteall \n", "ls zz a\n", "ls :1 a\n", "R none b\n"]).clone() }
+    if k < 45 { return "M ${pick(mut g.r, ["644", "755", "100644", "120000", "0755"])} ${g.blob()} ${g.path()}\n" }
+    if k < 55 { return "M 644 inline ${g.path()}\n${g.data()}" }
+    if k < 60 { return "M 160000 ${pick(mut g.r, ["1234567890123456789012345678901234567890", ":${pick_u64(mut g.r, g.commits)}"])} ${g.path()}\n" }
+    if k < 64 { return "M 040000 ${pick(mut g.r, ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "TREE"])} ${pick(mut g.r, ["a", "x", "\"\"", "x/y"])}\n" }
+    if k < 78 { return "D ${g.path()}\n" }
+    if k < 82 { return "deleteall\n" }
+    if k < 85 { return "# note\n" }
+    if k < 90 { return "ls \"${pick(mut g.r, ["", "a", "x", "x/y", "none", "a/c", "a\\tb"])}\"\n" }
+    if k < 92 { return "ls :${pick_u64(mut g.r, g.commits)} ${g.path()}\n" }
+    let from = pick(mut g.r, ["a", "b", "x", "x/y", "a/c", "a.b"])
+    "${if chance(mut g.r, 50) { "C" } else { "R" }} $from ${pick(mut g.r, ["a", "z", "x/w", "\"a/n w\"", "s p", "x"])}\n"
+}
+priv fn Script.commit(mut g: Script) -> str {
+    let b = "commit ${g.name()}\n${g.mark(2)}"
+    if chance(mut g.r, 40) { b.push(g.who("author")) }
+    if !g.bad() { b.push(g.who("committer")) }
+    if chance(mut g.r, 5) { b.push("encoding latin1\n") }
+    b.push(g.data())
+    // With its own mark a commit would name itself.
+    let own = if g.commits.len() > 1 { g.commits.pop() catch { _ => 0 } } else { 0 }
+    if chance(mut g.r, 45) { b.push("from ${g.point()}\n") }
+    while chance(mut g.r, 15) { b.push("merge ${if g.bad() { g.point() } else { ":${pick_u64(mut g.r, g.commits)}" }}\n") }
+    while chance(mut g.r, 72) { b.push(g.change()) }
+    if own > 0 { g.commits.push(own) }
+    if chance(mut g.r, 50) { b.push("\n") }
+    b
+}
+priv fn Script.command(mut g: Script) -> str {
+    let k = g.r.below(100)
+    if g.bad() { return pick(mut g.r, ["blobx\n", "\n", "commit\n", "tag t\n${g.data()}", "feature done\n", "get-mark x\n", "get-mark :999\n", "cat-blob xx\n", "option git quiet\n", "alias\nto :4\n"]).clone() }
+    if k < 25 { return "blob\n${g.mark(1)}${g.data()}" }
+    if k < 70 { return g.commit() }
+    if k < 78 { return "reset ${g.name()}\n${if chance(mut g.r, 70) { "from ${g.point()}\n${if chance(mut g.r, 50) { "\n" } else { "" }}" } else { "" }}" }
+    if k < 85 {
+        let b = "tag t${g.r.below(30)}\n"
+        let m = g.mark(0)
+        let to = if chance(mut g.r, 80) { g.point() } else { g.blob() }
+        b.push("${m.split("original").get(0) ?? ""}from $to\n${if chance(mut g.r, 80) { g.who("tagger") } else { "" }}${g.data()}")
+        return b
+    }
+    if k < 88 { return "progress p ${g.r.below(9)}\n" }
+    if k < 91 { return "cat-blob ${g.blob()}\n" }
+    if k < 93 { return "get-mark :${pick_u64(mut g.r, g.commits)}\n" }
+    if k < 95 { return "checkpoint\n\n" }
+    if k < 97 { g.next += 1; g.commits.push(g.next); return "alias\nmark :${g.next}\nto :${g.commits[0]}\n\n" }
+    "ls :${pick_u64(mut g.r, g.commits)} ${g.path()}\n"
+}
+
+fn stream_scripts(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = Script { r: std.rand.seeded(43), out: "", blobs: [], commits: [], next: 0, wrong: 0 }
+    let base = "blob\nmark :1\ndata 2\na\nblob\nmark :2\ndata 2\nb\nblob\nmark :3\ndata 0\n"
+    base.push("commit refs/heads/main\nmark :4\ncommitter A <a@b> 1000000000 +0000\ndata 4\none\nM 644 :1 a/b\nM 755 :2 a/c/d\nM 120000 :1 x/y/z\nM 644 :3 b\n")
+    base.push("commit refs/heads/main\nmark :5\ncommitter A <a@b> 1000000001 +0000\ndata 4\ntwo\nD b\nM 644 :2 a.b\ncommit refs/heads/m\nmark :6\ncommitter A <a@b> 1000000002 +0000\ndata 6\nthree\nfrom :4\nM 644 :1 b\n")
+    base.push("tag v1\nfrom :4\ntagger A <a@b> 1000000003 +0000\ndata 1\nx\n")
+    for k in 0..s.few(10, 100) {
+        if !s.mine(k) { continue }
+        g.r = std.rand.seeded(4300 + k)
+        let t = Twin.new(mut s, .Plain)?
+        let _ = t.both_in(mut s, ".", ["fast-import", "--quiet", "--export-marks=.git/base"], bytes(base))?
+        let _ = t.both(mut s, ["reset", "-q", "--hard"])?
+        let tree = s.git(t.g, ["rev-parse", "main:a"])?
+        for i in 0..25 {
+            g.blobs = [1, 2, 3]
+            g.commits = [4, 5, 6]
+            g.next = 6
+            g.wrong = pick_u64(mut g.r, [0, 0, 1, 4])
+            let d = ""
+            if chance(mut g.r, 10) { d.push("feature ${pick(mut g.r, ["ls", "cat-blob", "force", "done", "date-format=raw", "alias", "notes", "get-mark", "other"])}\n") }
+            if chance(mut g.r, 5) { d.push("option ${pick(mut g.r, ["git quiet", "git depth=5", "git nonsense", "hg x"])}\n") }
+            for _ in 0..between(mut g.r, 1, 12) { d.push(g.command()) }
+            if chance(mut g.r, 10) { d.push("done\nnot read\n") }
+            let args: Vec<str> = ["--import-marks=.git/base", "--export-marks=.git/new"]
+            if chance(mut g.r, 40) { args.push("--force") }
+            if chance(mut g.r, 5) { args.push("--done") }
+            if !stream_feed(mut t, mut s, "$k.$i", args, bytes(d.replace("TREE", tree)), ".git/new")? { say("--- the stream of $k.$i\n$d---") }
+        }
+    }
+}
+
+/// Streams that chance would hardly find: the whole tree as a source, and names and numbers at the edge of what is right.
+fn stream_cases(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    let base = "blob\nmark :1\ndata 2\na\ncommit refs/heads/main\nmark :2\ncommitter A <a@b> 1000000000 +0000\ndata 0\nM 644 :1 a/b\nM 644 :1 c\n\n"
+    let _ = t.both_in(mut s, ".", ["fast-import", "--quiet", "--export-marks=.git/base"], bytes(base))?
+    let n: u64 = 0
+    let args: Vec<str> = ["--import-marks=.git/base", "--export-marks=.git/new", "--force"]
+    for x in ["from :2\nR \"\" q", "from :2\nR \"\" q/r", "from :2\nC \"\" a", "from :2\nC \"\" a/b/c", "R \"\" q", "C \"\" q/r\nM 644 :1 q/r/s\nD q/r/s", "from :2\nR a \"\"", "from :2\nC a/b \"\"", "from :", "from :x", "merge :", "from :2x", "merge :2 ", "from refs/heads/m",
+        "from main:a", "merge main:a", "merge main:a/b", "from 1234567890123456789012345678901234567890", "N :1 main:a", "M 644 :x a", "M 644 :1x a", "N : :2", "N :1 :2", "N :1 :", "N :1 :2x", "N :1 main", "N 0000000000000000000000000000000000000000 :2", "from :2\nN :1 main\nN 0000000000000000000000000000000000000000 :2", "M 40000 :2 a", "M 0644 :1 a", "M 000644 :1 a",
+        "from :2\nls a", "from :2\nls \"a\"", "from :2\nls \"a/\"", "from :2\nls \"a\" ", "from :2\ncat-blob :1\nM 644 :1 z", "from :2\nget-mark :1\nM 644 :1 z", "from :2\nfrom :2", "from main\nmerge main~0\nmerge :2\nmerge :2", "from 0000000000000000000000000000000000000000\nM 644 :1 z"] {
+        n += 1
+        let _ = stream_feed(mut t, mut s, "commit $n: ${words([x.clone()])}", args, bytes("commit refs/heads/m\nmark :9\ncommitter A <a@b> 1000000001 +0000\ndata 2\nm\n$x\n"), ".git/new")?
+    }
+    for x in ["reset refs/heads/m\nfrom 0000000000000000000000000000000000000000", "reset refs/heads/m\nfrom :1", "reset refs/heads/m\nfrom :2\n\nreset refs/heads/m", "reset refs/heads/m\nreset refs/heads/o\nfrom refs/heads/m", "tag t\nfrom :2\ndata 0\ntag t\nfrom :2\ndata 1\nx",
+        "tag a b\nfrom :2\ndata 0", "tag u\nfrom :1\ndata 0", "tag v\ndata 0", "tag v\nfrom refs/heads/none\ndata 0", "alias\nmark :9\nto main", "alias\nmark :9\nto :2x", "alias\nto :2", "blob\nmark :\ndata 0", "blob\nmark :0\ndata 0", "blob\nmark :7x\ndata 0", "blob\nmark : 8\ndata  3 \nabc",
+        "blob\ndata -1", "blob\ndata <<\nabc\n", "cat-blob :", "cat-blob :1 ", "get-mark :1 ", "get-mark 1", "ls :2 ", "ls :2 a", "ls :2 \"a", "ls : a", "ls \"a\"", "ls :1 a", "feature relative-marks\nblob\nmark :7\ndata 0", "feature export-marks=x", "feature date-format=now\ncommit refs/heads/m\ncommitter A <a> 1 +0000\ndata 0",
+        "feature date-format=rfc2822\ncommit refs/heads/m\ncommitter A <a> Thu, 1 Jan 2015 10:20:30 +0100\ndata 0", "feature date-format=rfc2822\ncommit refs/heads/m\ncommitter A <a> soon\ndata 0", "feature date-format=raw-permissive\ncommit refs/heads/m\ncommitter A <a> 1 +9999\ndata 0"] {
+        n += 1
+        let _ = stream_feed(mut t, mut s, "command $n: ${words([x.clone()])}", args, bytes("$x\n"), ".git/new")?
+    }
+}
+
+fn stream_imports(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let n: u64 = 0
+    for q in history_repos(s)? {
+        let deep: u64 = [x.clone() for x in s.git(q, ["rev-list", "--first-parent", "main"])?.split("\n")].len()
+        for k in 0..s.few(6, 40) {
+            n += 1
+            if !s.mine(n) { continue }
+            let r = std.rand.seeded(4700 + n)
+            let t = Twin.new(mut s, .Plain)?
+            let o: Vec<str> = ["fast-export", "--signed-tags=strip", "--reencode=no", "--tag-of-filtered-object=drop"]
+            for (x, w) in [("--mark-tags", 40u64), ("--full-tree", 20), ("--use-done-feature", 20), ("--show-original-ids", 15), ("--fake-missing-tagger", 10), ("--progress=5", 10), ("-M", 30), ("-C", 30), ("-C -C", 8), ("--date-order", 20)] {
+                if chance(mut r, w) { o = with(o, cut(x)) }
+            }
+            // In two parts, the second on top of the first.
+            let half = s.git_with(q, with(o, ["--export-marks=${s.work}/half", "main~${r.below(deep)}"]), [])?
+            let rest = s.git_with(q, with(o, ["--import-marks=${s.work}/half", "--all"]), [])?
+            let limit = pick(mut r, ["1", "100", "100000"])
+            let _ = stream_feed(mut t, mut s, "$k first", ["--export-marks=.git/m"], bytes("$half\n"), ".git/m")?
+            t.both_try(mut s, ["config", "fastimport.unpackLimit", limit])?
+            let _ = stream_feed(mut t, mut s, "$k rest", ["--import-marks=.git/m", "--export-marks=.git/m", "--force"], bytes("$rest\n"), ".git/m")?
+            for d in t.sides() { s.check("$k fsck", s.theirs(d, ["fsck", "--strict"], [], [])?.code == 0, "") }
+        }
+    }
+}
