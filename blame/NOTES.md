@@ -139,6 +139,7 @@ Each count is over b3, b4, r3 and r4 together.
 - Where a worktree has no `.gitattributes`, gix reads it from the index and this from HEAD. They differ only with staged attribute changes.
 - Configuration and attributes that belong to the git installation (not `/etc`) are not read.
 - Texts of errors differ from gix.
+- `--reverse --since` where a commit is older than its parent: git stops at the older one, here lines can go to a commit before it. 8 of 7600 cases made for it.
 - gix reads the index to size its cache; this does not. A missing commit that never matters may go unnoticed, as its date is not read.
 
 ## Not done

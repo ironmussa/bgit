@@ -16,17 +16,19 @@ pub struct RestoreOptions {
     pub stage: u8 = 0
     /// Pass over paths with a conflict.
     pub skip_unmerged: bool = false
+    /// Conflicts are written as merged anew, with these files; those that were resolved come back first (`checkout -m`).
+    pub remade: Option<Map<Vec<u8>, (u32, [u8; 20])>> = .None
 }
-/// Errors of the paths, one line each, if nothing was done; or how many files were written.
-pub enum Restored { Files { n: u64 }, Bad { lines: Vec<str> } }
+/// Errors of the paths, one line each, if nothing was done; or how many files were written, and how many conflicts merged anew.
+pub enum Restored { Files { n: u64, made: u64 }, Bad { lines: Vec<str> } }
 
-/// `paths` are index paths; the empty one is everything.
-pub fn Site.restore(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, paths: [Vec<u8>], o: RestoreOptions) -> Restored needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+/// Brings back what `only` means.
+pub fn Site.restore(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, only: bgit.attr.Specs, o: RestoreOptions) -> Restored needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let y: Option<bgit.write.Index> = if o.tree is .Some(x) { .Some(bgit.write.read_tree(mut s, f, x, t.w.set.index_version)?) } else { .None }
     t.from = bgit.attr.Origin { ref_: t.branch_name(o.word)?, treeish: if o.named.is_some() { o.named } else { o.tree }, blob: .None }
     let e = bgit.write.Edit.open(t.repo.git_dir, t.w.set.index_version)?
     let v = t.filters()
-    let r = try t.bring_back(mut e.ix, mut s, f, mut v, y, paths, o)
+    let r = try t.bring_back(mut e.ix, mut s, f, mut v, y, only, o)
     t.close(move v)
     match r {
         .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
@@ -38,18 +40,19 @@ pub fn Site.restore(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, paths: 
         },
     }
 }
+priv fn is_link(e: bgit.write.Entry) -> bool { e.mode == bgit.write.GITLINK }
 /// Whether the index has the path without a file; such paths are not meant.
 priv fn hidden(ix: bgit.write.Index, p: [u8]) -> bool { let (i, hit) = ix.find(p, 0); hit && ix.entries[i].skip }
-priv fn Site.bring_back(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, y: Option<bgit.write.Index>, paths: [Vec<u8>], o: RestoreOptions) -> Restored needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+priv fn Site.bring_back(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, y: Option<bgit.write.Index>, only: bgit.attr.Specs, o: RestoreOptions) -> Restored needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     if t.sparse.is_some() { show_present(t.w, mut ix) }
+    if o.remade.is_some() { reopen(mut ix, only) }
     let lines: Vec<str> = []
-    for p in paths {
-        let one = [p.clone()]
-        // With a tree and `overlay`, what only the index has is not meant.
-        let hit = !(y.is_some() && o.overlay) && ix.entries.any({ e => !e.skip && covers(one, ix.path(e)) })
-        if !hit { if y is .Some(z) { hit = z.entries.any({ e => covers(one, z.path(e)) && !hidden(ix, z.path(e)) }) } }
-        if !hit { lines.push("error: pathspec '${bgit.text(if p.len() == 0 { b".".to_vec() } else { p.clone() })}' did not match any file(s) known to git") }
-    }
+    let made: u64 = 0
+    let q = only.clone()
+    // With a tree and `overlay`, what only the index has is not meant.
+    if !(y.is_some() && o.overlay) { for e in ix.entries { if !e.skip { let _ = q.matches(ix.path(e), is_link(e), .None) } } }
+    if y is .Some(z) { for e in z.entries { let p = z.path(e); if !hidden(ix, p) { let _ = q.matches(p, is_link(e), .None) } } }
+    for x in q.all_unmet() { lines.push("error: pathspec '${bgit.text(x)}' did not match any file(s) known to git") }
     if lines.len() > 0 { return .Bad { lines } }
     ix.refresh_with(mut t.w, mut s, f, mut v)?
     // The state to reach for the covered paths, what to write, and what has to go.
@@ -60,29 +63,29 @@ priv fn Site.bring_back(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write
         if !o.overlay {
             for e in ix.entries {
                 let p = ix.path(e)
-                if covers(paths, p) && !z.find(p, 0).1 { gone.push(p.to_vec()) }
+                if only.takes(p, is_link(e)) && !z.find(p, 0).1 { gone.push(p.to_vec()) }
             }
             for p in gone { let _ = next.remove(p) }
         }
         for e in z.entries {
             let p = z.path(e).to_vec()
-            if covers(paths, p) && !hidden(ix, p) { take_entry(mut next, p, e)? }
+            if only.takes(p, is_link(e)) && !hidden(ix, p) { take_entry(mut next, p, e)? }
         }
         // What the tree does not have stays as it is, changes included.
-        for e in next.entries { let p = next.path(e).to_vec(); if covers(paths, p) && z.find(p, 0).1 && e.stage == 0 && !e.fresh && !e.ita && !e.skip { put(mut files, p, e)? } }
+        for e in next.entries { let p = next.path(e).to_vec(); if only.takes(p, is_link(e)) && z.find(p, 0).1 && e.stage == 0 && !e.fresh && !e.ita && !e.skip { put(mut files, p, e)? } }
     } else {
         let i: u64 = 0
         while i < ix.entries.len() {
             let p = ix.path(ix.entries[i]).to_vec()
             let mine: Vec<bgit.write.Entry> = []
             while ix.at_path(i, p) { mine.push(ix.entries[i]); i += 1 }
-            if !covers(paths, p) || mine[0].skip { continue }
+            if !only.takes(p, is_link(mine[0])) || mine[0].skip { continue }
             if mine[0].stage == 0 { if !mine[0].fresh && !mine[0].ita { put(mut files, p, mine[0])? }; continue }
-            if o.stage != 0 {
-                let found = false
-                for e in mine { if e.stage == o.stage { found = true; put(mut files, p, bgit.write.Entry.new(e.mode, e.id, bgit.write.NO_STAT))? } }
-                if !found { lines.push("error: path '${bgit.text(p)}' does not have ${if o.stage == 2 { "our" } else { "their" }} version") }
-            } else if !o.skip_unmerged { lines.push("error: path '${bgit.text(p)}' is unmerged") }
+            match o.version(p, mine) {
+                .Ok(.Some(x)) => { if o.remade.is_some() { made += 1 }; put(mut files, p, bgit.write.Entry.new(x.0, x.1, bgit.write.NO_STAT))? },
+                .Ok(.None) => {},
+                .Err(x) => lines.push("error: path '${bgit.text(p)}' $x"),
+            }
         }
     }
     if lines.len() > 0 { return .Bad { lines } }
@@ -101,5 +104,23 @@ priv fn Site.bring_back(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write
         }
     }
     ix = next
-    .Files { n: which.len() }
+    .Files { n: which.len() - made, made }
+}
+/// What to write for the conflict `mine` of `path`, `None` for nothing, or what is wrong with it.
+priv fn RestoreOptions.version(o: RestoreOptions, path: [u8], mine: [bgit.write.Entry]) -> Result<Option<(u32, [u8; 20])>, str> {
+    if o.remade is .Some(m) { return match m.lookup(path.to_vec()) { .Some(x) => .Ok(.Some(x)), .None => .Err("does not have all necessary versions") } }
+    if o.stage == 0 { return if o.skip_unmerged { .Ok(.None) } else { .Err("is unmerged") } }
+    for e in mine { if e.stage == o.stage { return .Ok(.Some((e.mode, e.id))) } }
+    .Err("does not have ${if o.stage == 2 { "our" } else { "their" }} version")
+}
+/// Brings back the conflicts in the paths of `only` that were resolved in the index.
+pub fn reopen(mut ix: bgit.write.Index, only: bgit.attr.Specs) {
+    let kept: Vec<bgit.write.Undo> = []
+    for u in std.mem.take(mut ix.undo) {
+        if !only.takes(u.path, false) { kept.push(u.clone()); continue }
+        let _ = ix.remove(u.path)
+        for i in 0u64..3 { if u.modes[i] != 0 { let e = bgit.write.Entry.new(u.modes[i], u.ids[i], bgit.write.NO_STAT); e.stage = i.to_u8() + 1; let _ = ix.put(u.path, e, true, true) } }
+        ix.changed = true
+    }
+    ix.undo = kept
 }

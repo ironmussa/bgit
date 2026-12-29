@@ -12,7 +12,7 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - `update.blood` `plan` moves an index from tree A to tree B by the rules of `read-tree -m -u` (`Two`, `Force`, `One`), and gives a `Plan` or a `Refused` with
   the paths; `apply` carries the plan out. For two trees only the paths that differ between them are looked at (`tree_changes`, equal folders stay closed), and the table of git-read-tree(1)
   decides each (`two_trees`); for one tree the index is compared with it. Then comes what that means for the files.
-- `site.blood` `Site` is a repository with its worktree, refs and signature. `switch.blood` switch, reset, set_index. `paths.blood` restore.
+- `site.blood` `Site` is a repository with its worktree, refs and signature. `switch.blood` switch, reset, set_index. `trees.blood` read-tree. `paths.blood` restore.
   `sparse.blood` sparse checkouts: patterns, cone mode, `Site.sparsify`; `Site.sparse` holds the patterns, and `plan_with` heeds them.
   `branch.blood` upstream, rename, copy, delete. `linked.blood` linked worktrees. `changes.blood` differences as pairs for the printers of bgit.diff.
 - `move.blood` `git mv`: `plan_move` finds out and checks everything, `apply_moves` renames the files and gives the index its new names in one go; what the system refuses
@@ -34,8 +34,8 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 
 ## Refused with "unsupported:"
 core.ignoreCase (but for `mv`, `add`, `rm`); sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
-`--pathspec-from-file`, `--no-overwrite-ignore`; pathspec magic; reset `-N`, `-p`; branch.autoSetupMerge inherit/simple, `--track=inherit`; `branch --sort/--format/--column`;
-`worktree add --orphan/--track/--guess-remote`, `worktree prune --expire` with a date; diff `-R`, `--relative`, `--diff-filter`, `--ignore-submodules`, `-0..-3`,
+`--no-overwrite-ignore`; pathspecs with attributes; `checkout -m` that makes conflicts of links or submodules anew; branch.autoSetupMerge inherit/simple, `--track=inherit`; `branch --sort/--format/--column`;
+`worktree add --orphan/--track/--guess-remote`, `worktree prune --expire` with a date; diff `-0..-3`, `-R` and `--relative` with conflicts, `-R` with changes inside of submodules,
 `--find-copies-harder` with files.
 
 ## For others

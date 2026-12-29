@@ -1,0 +1,142 @@
+/// Errors in the lines that a change adds, as `git diff --check` tells them.
+namespace bgit.diff
+
+/// Where the parts of a line are: the text without trailing white space ends at `end`, the carriage return that stays begins at `cr`
+/// and the line feed at `lf`. The indentation ends at `text`, its last tab before `flat`.
+@derive(Copy)
+pub struct Parts { pub end: u64, pub cr: u64, pub lf: u64, pub text: u64, pub flat: u64 }
+pub fn parts_of(l: [u8], r: Spaces) -> Parts {
+    let lf = l.len()
+    if lf > 0 && l[lf - 1] == '\n' { lf -= 1 }
+    let cr = if r.cr && lf > 0 && l[lf - 1] == '\r' { lf - 1 } else { lf }
+    let end = cr
+    if r.at_eol { while end > 0 && is_space(l[end - 1]) { end -= 1 } }
+    let text: u64 = 0
+    let flat: u64 = 0
+    while text < end && (l[text] == ' ' || l[text] == '\t') { text += 1; if l[text - 1] == '\t' { flat = text } }
+    Parts { end, cr, lf, text, flat }
+}
+/// The errors in white space of a line, in words.
+pub fn space_errors(given: [u8], r: Spaces) -> str {
+    let p = parts_of(given, r)
+    let blanks = false
+    let tab = false
+    for i in 0..p.flat {
+        if given[i] != '\t' { continue }
+        if i > 0 && given[i - 1] == ' ' && r.before_tab { blanks = true } else if r.tab_indent { tab = true }
+    }
+    let v: Vec<str> = []
+    if p.end < p.cr { v.push("trailing whitespace") }
+    if blanks { v.push("space before tab in indent") }
+    if r.indent && p.text - p.flat >= r.tab { v.push("indent with spaces") }
+    if tab { v.push("tab in indent") }
+    std.text.join(v, ", ")
+}
+
+/// Whether a line is one that a merge left at a conflict: `size` times the same sign, then white space or the end of the text.
+priv fn is_marker(l: [u8], size: u64) -> bool {
+    if l.len() < size || size == 0 { return false }
+    let c = l[0]
+    if c != '<' && c != '=' && c != '>' && c != '|' { return false }
+    for i in 1..size { if l[i] != c { return false } }
+    l.len() == size || is_space(l[size])
+}
+/// The length that the attribute `conflict-marker-size` gives, read as `atoi` does; 7 for what is no positive number.
+pub fn marker_size(v: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < v.len() && is_space(v[i]) { i += 1 }
+    if i < v.len() && v[i] == '+' { i += 1 }
+    let n: u64 = 0
+    while i < v.len() && v[i] >= '0' && v[i] <= '9' && n < 1000000 { n = n * 10 + (v[i] - '0').to_u64(); i += 1 }
+    if n == 0 { 7 } else { n }
+}
+/// The length of the marks of conflicts in `path`.
+priv fn Drivers.marker(mut d: Drivers, path: [u8]) -> u64 {
+    match d.attributes.get(d.full(path), b"conflict-marker-size") {
+        .Value(v) => marker_size(v),
+        _ => 7,
+    }
+}
+
+/// Tells what is wrong in the lines that `x` adds: errors in white space and marks of conflicts. Whether there was any.
+pub fn Patcher.check(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Pair, mut out: std.bytes.Bytes) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if x.new.mode == 0 || x.new.mode == bgit.DIR || x.old.mode == bgit.DIR || (x.old.id == x.new.id && x.old.mode & bgit.FMT == x.new.mode & bgit.FMT) { return false }
+    let old: Vec<u8> = []
+    let new: Vec<u8> = []
+    // Another kind of file is a new one.
+    if x.old.mode & bgit.FMT == x.new.mode & bgit.FMT { content(mut s, f, x.old, mut old)? }
+    content(mut s, f, x.new, mut new)?
+    // `--text` does not count.
+    let side = p.driver(mut s, f, x.new)?
+    if p.binary(side, x.new, new) { return false }
+    let rule = Spaces.parse([])
+    let size: u64 = 7
+    if p.drivers.len() > 0 { rule = p.drivers[0].space_rule(mut s, f, x.new.path)?; size = p.drivers[0].marker(x.new.path) }
+    // What does not count in patches counts here.
+    let (ignore, blank) = (p.o.ignore, p.o.ignore_blank_lines)
+    p.o.ignore = .Nothing
+    p.o.ignore_blank_lines = false
+    let r = try p.steps(old, new)
+    p.o.ignore = ignore
+    p.o.ignore_blank_lines = blank
+    let name = x.new.path
+    let from = out.len()
+    let last: u64 = 0
+    for c in r? {
+        for i in c.y..c.y + c.add {
+            let l = line_of(new, p.new, i)
+            last = i + 1
+            if is_marker(l, size) { out.push_bytes(name); out.push_str(":$last: leftover conflict marker\n") }
+            let why = space_errors(l, rule)
+            if why.is_empty() { continue }
+            out.push_bytes(name)
+            out.push_str(":$last: $why.\n")
+            p.added(rule, l, mut out)
+        }
+    }
+    if rule.at_eof {
+        let (_, n) = before_blanks(old)
+        let (b, m) = before_blanks(new)
+        if m > n { out.push_bytes(name); out.push_str(":${b + 1}: new blank line at EOF.\n") }
+    }
+    out.len() > from
+}
+/// An added line, with colours if they are asked for.
+priv fn Patcher.added(p: Patcher, rule: Spaces, l: [u8], mut out: std.bytes.Bytes) {
+    if p.o.colors is .Some(c) { put_colored(mut out, c, c.new, b"+"); checked(mut out, c, c.new, rule, l); return }
+    out.push_byte('+')
+    out.push_bytes(l)
+    if l.len() == 0 || l[l.len() - 1] != '\n' { out.push_byte('\n') }
+}
+
+/// Whether a line that `x` adds or takes away has something that `how` fits. Binary files have no lines, unless `--text` says so.
+pub fn Patcher.touches(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Pair, how: bgit.rev.Regex) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let old: Vec<u8> = []
+    let new: Vec<u8> = []
+    content(mut s, f, x.old, mut old)?
+    content(mut s, f, x.new, mut new)?
+    if !p.o.text { for (y, d) in [(x.old.clone(), old.clone()), (x.new.clone(), new.clone())] { let i = p.driver(mut s, f, y)?; if p.binary(i, y, d) { return false } } }
+    for c in p.steps(old, new)? {
+        for i in c.x..c.x + c.del { if how.matches(bare_line(line_of(old, p.old, i))) { return true } }
+        for i in c.y..c.y + c.add { if how.matches(bare_line(line_of(new, p.new, i))) { return true } }
+    }
+    false
+}
+priv fn bare_line(l: [u8]) -> [u8] { if l.len() > 0 && l[l.len() - 1] == '\n' { l[0..l.len() - 1] } else { l[0..l.len()] } }
+/// Whether a program would turn one of the sides into text.
+pub fn Patcher.has_program(mut p: Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: Pair) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    for y in [x.old.clone(), x.new.clone()] { let i = p.driver(mut s, f, y)?; if p.converts(i, y) { return true } }
+    false
+}
+/// `short` is what `full` is called from now on; attributes are still those of `full`.
+pub fn Patcher.call(mut p: Patcher, move short: Vec<u8>, move full: Vec<u8>) { if p.drivers.len() > 0 { let _ = p.drivers[0].called.insert(move short, move full) } }
+/// The pairs with their whole names.
+pub fn Patcher.whole(p: Patcher, v: Vec<Pair>) -> Vec<Pair> {
+    if p.drivers.len() == 0 || p.drivers[0].called.len() == 0 { return v.clone() }
+    let k = v.clone()
+    for x in mut k {
+        x.old.path = p.drivers[0].called.get(x.old.path) ?? x.old.path
+        x.new.path = p.drivers[0].called.get(x.new.path) ?? x.new.path
+    }
+    k
+}

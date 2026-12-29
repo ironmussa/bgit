@@ -10,7 +10,15 @@ pub struct ExpireOptions {
     /// Set the ref to the newest entry that is left.
     pub update_ref: bool = false,
     pub dry: bool = false,
+    /// For all reflogs, a dry run says that it `would prune`; for named ones git does not say so.
+    pub all: bool = false,
+    /// Only what the worktree at hand has of its own or shares with all.
+    pub single: bool = false,
 }
+/// Refs that every worktree has for itself.
+priv fn is_own(name: [u8]) -> bool { name.eq(b"HEAD") || !bgit.starts(name, 0, b"refs/") || bgit.starts(name, 0, b"refs/bisect/") || bgit.starts(name, 0, b"refs/worktree/") || bgit.starts(name, 0, b"refs/rewritten/") }
+/// A line for `--verbose`.
+priv fn tell(mut said: Vec<u8>, what: str, e: bgit.refs.Entry) { said.push_bytes(std.bytes.of_str("$what ")); said.push_bytes(e.message); said.push('\n') }
 /// The times of one ref.
 struct Limits { total: i64, unreachable: i64 }
 
@@ -55,20 +63,19 @@ priv fn names_in(dir: [u8], top: [u8], name: [u8], mut out: Vec<(Vec<u8>, Vec<u8
 priv struct Tips { on: bool, reach: Option<Reach> }
 
 /// Expires the reflog of the ref `name` as the worktree with the git folder `git_dir` sees it. Returns how many entries went.
-/// Holds the locks of the ref and of the log, so nothing that is added meanwhile gets lost.
-pub fn expire(repo: bgit.Repo, cfg: bgit.config.Config, git_dir: [u8], name: [u8], o: ExpireOptions, now: i64, mut odb: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> u64 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+/// Holds the locks of the ref and of the log, so nothing that is added meanwhile gets lost. `said` gets a line for each entry.
+pub fn expire(repo: bgit.Repo, cfg: bgit.config.Config, git_dir: [u8], name: [u8], o: ExpireOptions, now: i64, mut said: Vec<u8>, mut odb: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> u64 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     let l = limits(cfg, name, o, now)?
     let one = bgit.Repo { git_dir: git_dir.to_vec(), common: repo.common.clone(), workdir: .None }
     let r = bgit.refs.Refs.open(one, cfg)?
-    let own = name.eq(b"HEAD") || !bgit.starts(name, 0, b"refs/") || bgit.starts(name, 0, b"refs/bisect/") || bgit.starts(name, 0, b"refs/worktree/") || bgit.starts(name, 0, b"refs/rewritten/")
-    let dir: [u8] = if own { git_dir } else { repo.common }
+    let dir: [u8] = if is_own(name) { git_dir } else { repo.common }
     let lock = bgit.Lock.take(bgit.join(dir, name))?
     let done = try {
         let at = r.resolve(name)?
         let log = bgit.join(bgit.join(dir, "logs"), name)
         let d = bgit.read_optional(log)? ?? []
         let head = std.bytes.ends_with(name, "HEAD") && !bgit.starts(name, 0, b"refs/")
-        let (v, last, n) = filter(repo, mut r, d, l, o, head, at.id, mut odb, f, mut c)?
+        let (v, last, n) = filter(repo, mut r, d, l, o, head, at.id, mut said, mut odb, f, mut c)?
         if !v.eq(d) && !o.dry {
             let k = bgit.Lock.take(log)?
             let w = try k.write(v)
@@ -89,7 +96,7 @@ pub fn expire(repo: bgit.Repo, cfg: bgit.config.Config, git_dir: [u8], name: [u8
 priv fn line(d: [u8], mut out: Vec<u8>) { out.push_bytes(d); if std.bytes.find_byte(d, 0, d.len(), '\t') == d.len() { out.truncate(out.len() - 1); out.push_bytes(b"\t\n") } }
 
 /// The lines that stay, the id of the last of them, and how many go.
-priv fn filter(repo: bgit.Repo, mut r: bgit.refs.Refs, d: [u8], l: Limits, o: ExpireOptions, head: bool, at: Option<[u8; 20]>, mut odb: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> (Vec<u8>, [u8; 20], u64) needs { std.os.Libc } fails { bgit.Fault } {
+priv fn filter(repo: bgit.Repo, mut r: bgit.refs.Refs, d: [u8], l: Limits, o: ExpireOptions, head: bool, at: Option<[u8; 20]>, mut said: Vec<u8>, mut odb: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> (Vec<u8>, [u8; 20], u64) needs { std.os.Libc } fails { bgit.Fault } {
     let out: Vec<u8> = []
     let last: [u8; 20] = [0; 20]
     let gone: u64 = 0
@@ -123,6 +130,7 @@ priv fn filter(repo: bgit.Repo, mut r: bgit.refs.Refs, d: [u8], l: Limits, o: Ex
                 }
             }
         }
+        tell(mut said, if go { if o.dry && o.all { "would prune" } else { "prune" } } else { "keep" }, e)
         if go { gone += 1; continue }
         last = e.new
         // The line as it was, but for the old value.
@@ -146,10 +154,12 @@ priv fn commit_of(id: [u8; 20], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cach
     }
 }
 
-/// `git reflog delete`: removes the entry `at`, counted from the newest, which is 0.
-pub fn delete_entry(repo: bgit.Repo, git_dir: [u8], name: [u8], at: u64, rewrite: bool, update_ref: bool, dry: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let own = !bgit.starts(name, 0, b"refs/") || bgit.starts(name, 0, b"refs/bisect/") || bgit.starts(name, 0, b"refs/worktree/") || bgit.starts(name, 0, b"refs/rewritten/")
-    let dir: [u8] = if own { git_dir } else { repo.common }
+/// One entry of a reflog: by its number, where the newest is 0, or the one before which so many stand as are not older than a time.
+@derive(Copy)
+pub enum Which { Number(u64), Before(i64) }
+/// `git reflog delete`: removes the entry `at`.
+pub fn delete_entry(repo: bgit.Repo, git_dir: [u8], name: [u8], at: Which, rewrite: bool, update_ref: bool, dry: bool, mut said: Vec<u8>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let dir: [u8] = if is_own(name) { git_dir } else { repo.common }
     let lock = bgit.Lock.take(bgit.join(dir, name))?
     let done = try {
         let log = bgit.join(bgit.join(dir, "logs"), name)
@@ -157,14 +167,17 @@ pub fn delete_entry(repo: bgit.Repo, git_dir: [u8], name: [u8], at: u64, rewrite
         let l = bgit.refs.Reflog { data: d }
         let n: u64 = 0
         let p: u64 = 0
-        while l.next(mut p).is_some() { n += 1 }
+        let newer: u64 = 0
+        while l.next(mut p) is .Some(e) { n += 1; if at is .Before(x) { if e.time >= x { newer += 1 } } }
+        let number = match at { .Number(x) => x, .Before(_) => newer }
         let out: Vec<u8> = []
         let last: [u8; 20] = [0; 20]
         p = 0
         let i = n
         while l.next(mut p) is .Some(e) {
             i -= 1
-            if i == at { continue }
+            tell(mut said, if i == number { if dry { "would prune" } else { "prune" } } else { "keep" }, e)
+            if i == number { continue }
             let from = p - 1
             while from > 0 && l.data[from - 1] != '\n' { from -= 1 }
             out.push_bytes(std.bytes.of_str(bgit.hex(if rewrite { last } else { e.old })))
