@@ -17,19 +17,22 @@ priv fn conflict(path: [u8], mode: u32) -> Changed {
 }
 
 /// Blobs of files that differ, for the printers that need content. They stay in memory up to `IN_MEMORY` bytes; more become loose objects in a folder of
-/// their own, outside the repository. Must end in `close`.
-pub linear struct Scratch { pub dir: Vec<u8>, store: bgit.write.Store, f: bgit.Files, kept: Vec<([u8; 20], Vec<u8>)>, size: u64 }
+/// their own, outside the repository (created lazily only if `IN_MEMORY` is exceeded). Must end in `close`.
+pub linear struct Scratch { tmp: Vec<u8>, pub dir: Vec<u8>, store: Option<bgit.write.Store>, f: bgit.Files, kept: Vec<([u8; 20], Vec<u8>)>, size: u64 }
 const IN_MEMORY: u64 = 67108864
-/// `tmp` is where temporary files go.
+/// `tmp` is where temporary files go if dirty blobs exceed `IN_MEMORY`.
 pub fn Scratch.open(tmp: [u8]) -> Scratch needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    Scratch { tmp: tmp.to_vec(), dir: [], store: .None, f: bgit.Files.new(), kept: [], size: 0 }
+}
+priv fn Scratch.ensure_dir(mut x: Scratch) needs { std.os.Libc } fails { bgit.Fault } {
+    if x.store.is_some() { return }
     for k in 0..1000 {
-        let dir = bgit.join(tmp, "bgit-diff-${std.os.current_pid()}-${std.sys.Clock.now()}-$k")
+        let dir = bgit.join(x.tmp, "bgit-diff-${std.os.current_pid()}-$k")
         std.os.mkdir_bytes(dir, 0o700) catch { e => { if e.code == std.os.EEXIST { continue }; fail bgit.fault_io("cannot create folder", dir, e) } }
-        let f = bgit.Files.new()
-        let r = try bgit.write.Store.open(dir, mut f, 0)
+        let r = try bgit.write.Store.open(dir, mut x.f, 0)
         match move r {
-            .Ok(store) => return Scratch { dir, store, f: move f, kept: [], size: 0 },
-            .Err(e) => { bgit.Files.close(move f); remove_tree(dir) catch { _ => {} }; fail e },
+            .Ok(store) => { x.dir = dir; x.store = .Some(move store); return },
+            .Err(e) => { remove_tree(dir) catch { _ => {} }; fail e },
         }
     }
     fail bgit.fault("cannot create a temporary folder")
@@ -37,24 +40,49 @@ pub fn Scratch.open(tmp: [u8]) -> Scratch needs { std.os.Libc, std.sys.Clock } f
 pub fn Scratch.close(move x: Scratch) needs { std.os.Libc } {
     let Scratch { dir, f, .. } = move x
     bgit.Files.close(move f)
-    remove_tree(dir) catch { _ => {} }
+    if dir.len() > 0 { remove_tree(dir) catch { _ => {} } }
 }
 /// Lets `o` find these blobs.
 pub fn Scratch.join(x: Scratch, mut o: bgit.Odb) {
     for k in x.kept { o.give(k.0, bgit.BLOB, k.1) }
-    o.dirs.push(x.dir.clone())
+    if x.dir.len() > 0 { o.dirs.push(x.dir.clone()) }
+}
+/// Stores a blob in memory (up to `IN_MEMORY`) or spills to the temporary store, returning its object id.
+pub fn Scratch.put(mut x: Scratch, move d: Vec<u8>) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let id = bgit.object_id(bgit.BLOB, d)?
+    if x.size + d.len() <= IN_MEMORY { x.size += d.len(); x.kept.push((id, move d)); return id }
+    x.ensure_dir()?
+    let st = std.mem.take(mut x.store)
+    let r: Result<[u8; 20], bgit.Fault> = match move st {
+        .Some(s) => { let res = try s.write(x.f, bgit.BLOB, d); x.store = .Some(move s); res },
+        .None => .Err(bgit.fault("missing scratch store")),
+    }
+    r?
+}
+/// Like `Scratch.put`, immediately registering the blob (or spill directory) with `o`.
+pub fn Scratch.put_into(mut x: Scratch, mut o: bgit.Odb, move d: Vec<u8>) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    let id = bgit.object_id(bgit.BLOB, d)?
+    if x.size + d.len() <= IN_MEMORY { x.size += d.len(); o.give(id, bgit.BLOB, d); return id }
+    let had_dir = x.dir.len() > 0
+    x.ensure_dir()?
+    if !had_dir && x.dir.len() > 0 { o.dirs.push(x.dir.clone()) }
+    let st = std.mem.take(mut x.store)
+    let r: Result<[u8; 20], bgit.Fault> = match move st {
+        .Some(s) => { let res = try s.write(x.f, bgit.BLOB, d); x.store = .Some(move s); res },
+        .None => .Err(bgit.fault("missing scratch store")),
+    }
+    r?
 }
 
 /// Index entry against file; `None` if there is no difference. With `contents`, a file that only has other stat data is no
 /// difference, and the blob of one that differs goes there.
 priv fn Site.file_change(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, e: bgit.write.Entry, path: [u8], mut contents: Option<Scratch>) -> Option<(u32, [u8; 20])> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    if e.valid || e.skip { return .Some((e.mode, e.id)) }
+    if e.valid || e.skip || e.fresh { return .Some((e.mode, e.id)) }
     let m: Option<bgit.write.Seen> = if real_folder(t.w, path) { bgit.write.look(full(t.w, path))? } else { .None }
     let .Some(x) = m else { return .None }
     let kind = x.mode & bgit.FMT
     if kind == bgit.DIR && e.mode != bgit.write.GITLINK { return .None }
     if kind != bgit.DIR && kind != bgit.REG && kind != bgit.LNK { return .None }
-    if e.fresh { return .Some((e.mode, e.id)) }
     if kind == bgit.DIR { return .Some((e.mode, submodule_head(t.w, path) ?? e.id)) }
     let mode = index_mode(t.w, e, x.mode)
     if contents is .None { return .Some((mode, NULL)) }
@@ -67,7 +95,13 @@ priv fn keep_blob(mut c: Option<Scratch>, id: [u8; 20], move d: Vec<u8>) needs {
     match move c {
         .Some(x) => {
             if x.size + d.len() <= IN_MEMORY { x.size += d.len(); x.kept.push((id, move d)); c = .Some(move x); return }
-            let r = try x.store.write(x.f, bgit.BLOB, d)
+            let er = try x.ensure_dir()
+            if er is .Err(e) { c = .Some(move x); fail e.clone() }
+            let st = std.mem.take(mut x.store)
+            let r: Result<[u8; 20], bgit.Fault> = match move st {
+                .Some(s) => { let res = try s.write(x.f, bgit.BLOB, d); x.store = .Some(move s); res },
+                .None => .Err(bgit.fault("missing scratch store")),
+            }
             c = .Some(move x)
             if r is .Err(e) { fail e.clone() }
         },
@@ -113,9 +147,132 @@ pub fn Site.index_to_files(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.
     out
 }
 
+/// Git tree sort order: directories compare as if followed by `'/'`.
+priv fn cmp_tree_key(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    let o = std.bytes.cmp(a[0..n], b[0..n])
+    if o != .Equal { return o }
+    if a.len() == b.len() {
+        return if a_dir == b_dir { .Equal } else if a_dir { .Greater } else { .Less }
+    }
+    if a.len() < b.len() {
+        if a_dir { return (47u8).cmp(b[n]) }
+        return .Less
+    }
+    if b_dir { return a[n].cmp(47u8) }
+    .Greater
+}
+
+priv fn emit_deleted_tree(mut s: bgit.write.Store, f: bgit.Files, tree_id: [u8; 20], prefix: [u8], paths: [Vec<u8>], mut out: Vec<Changed>) needs { std.os.Libc } fails { bgit.Fault } {
+    let entries = bgit.write.parse_tree(s.read(f, tree_id, bgit.TREE)?)?
+    for te in entries {
+        let p = if prefix.len() == 0 { te.name.clone() } else { bgit.join(prefix, te.name) }
+        if te.mode == bgit.DIR { emit_deleted_tree(mut s, f, te.id, p, paths, mut out)? }
+        else if paths.len() == 0 || covers(paths, p) { out.push(pair_of(p, (te.mode, te.id), (0, NULL), false)) }
+    }
+}
+
+priv fn find_cache_kid(ix: bgit.write.Index, node_idx: Option<u32>, name: [u8]) -> Option<u32> {
+    let .Some(ni) = node_idx else { return .None }
+    for k in ix.tree[ni.to_u64()].kids { if std.bytes.eq(ix.tree[k.to_u64()].name, name) { return .Some(k) } }
+    .None
+}
+
+/// Recursive cache-tree diff between `tree_id` and `ix.entries[ix_from..ix_to]` (for clean `stage == 0`, `!ita` index).
+/// Skips any subtree whose valid cache-tree node matches `tree_id` in O(1).
+priv fn diff_cached_dir(mut s: bgit.write.Store, f: bgit.Files, tree_id: [u8; 20], ix: bgit.write.Index, node_idx: Option<u32>, prefix: [u8], ix_from: u64, ix_to: u64, paths: [Vec<u8>], mut out: Vec<Changed>) needs { std.os.Libc } fails { bgit.Fault } {
+    if node_idx is .Some(ni) {
+        let nd = ix.tree[ni.to_u64()]
+        if nd.count >= 0 && nd.count.to_u64() == ix_to - ix_from && nd.id == tree_id { return }
+    }
+    let tree_ents = bgit.write.parse_tree(s.read(f, tree_id, bgit.TREE)?)?
+    let base: u64 = if prefix.len() == 0 { 0 } else { prefix.len() + 1 }
+    let ti: u64 = 0
+    let ii = ix_from
+    while ti < tree_ents.len() || ii < ix_to {
+        if ti == tree_ents.len() {
+            let e = ix.entries[ii]
+            let p = ix.path(e)
+            if paths.len() == 0 || covers(paths, p) { out.push(pair_of(p, (0, NULL), (e.mode, e.id), false)) }
+            ii += 1
+            continue
+        }
+        if ii == ix_to {
+            let te = tree_ents[ti]
+            let p = if prefix.len() == 0 { te.name.clone() } else { bgit.join(prefix, te.name) }
+            if te.mode == bgit.DIR { emit_deleted_tree(mut s, f, te.id, p, paths, mut out)? }
+            else if paths.len() == 0 || covers(paths, p) { out.push(pair_of(p, (te.mode, te.id), (0, NULL), false)) }
+            ti += 1
+            continue
+        }
+        let te = tree_ents[ti]
+        let t_dir = te.mode == bgit.DIR
+        let e = ix.entries[ii]
+        let ip = ix.path(e)
+        let rel = ip[base..ip.len()]
+        let sl = std.bytes.find_byte(rel, 0, rel.len(), '/')
+        let i_dir = sl < rel.len()
+        let iname = rel[0..sl]
+        match cmp_tree_key(te.name, t_dir, iname, i_dir) {
+            .Equal => {
+                if t_dir {
+                    let end = ii + 1
+                    let dlen = base + iname.len()
+                    while end < ix_to {
+                        let q = ix.path(ix.entries[end])
+                        if q.len() <= dlen || q[dlen] != '/' || !std.bytes.eq(q[base..dlen], iname) { break }
+                        end += 1
+                    }
+                    let child_prefix = if prefix.len() == 0 { te.name.clone() } else { bgit.join(prefix, te.name) }
+                    let kid = find_cache_kid(ix, node_idx, te.name)
+                    diff_cached_dir(mut s, f, te.id, ix, kid, child_prefix, ii, end, paths, mut out)?
+                    ii = end
+                } else {
+                    if te.mode != e.mode || te.id != e.id {
+                        if paths.len() == 0 || covers(paths, ip) { out.push(pair_of(ip, (te.mode, te.id), (e.mode, e.id), false)) }
+                    }
+                    ii += 1
+                }
+                ti += 1
+            },
+            .Less => {
+                let p = if prefix.len() == 0 { te.name.clone() } else { bgit.join(prefix, te.name) }
+                if t_dir { emit_deleted_tree(mut s, f, te.id, p, paths, mut out)? }
+                else if paths.len() == 0 || covers(paths, p) { out.push(pair_of(p, (te.mode, te.id), (0, NULL), false)) }
+                ti += 1
+            },
+            .Greater => {
+                if i_dir {
+                    let dlen = base + iname.len()
+                    while ii < ix_to {
+                        let ee = ix.entries[ii]
+                        let q = ix.path(ee)
+                        if q.len() <= dlen || q[dlen] != '/' || !std.bytes.eq(q[base..dlen], iname) { break }
+                        if paths.len() == 0 || covers(paths, q) { out.push(pair_of(q, (0, NULL), (ee.mode, ee.id), false)) }
+                        ii += 1
+                    }
+                } else {
+                    if paths.len() == 0 || covers(paths, ip) { out.push(pair_of(ip, (0, NULL), (e.mode, e.id), false)) }
+                    ii += 1
+                }
+            },
+        }
+    }
+}
+
 /// `git diff-index`: a tree (`None` is the empty one) against the index with `cached`, else against the files that the index knows.
 /// With `hidden`, `add -N` alone puts nothing into the index.
 pub fn Site.tree_to_index(mut t: Site, tree: Option<[u8; 20]>, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, cached: bool, hidden: bool, paths: [Vec<u8>], mut contents: Option<Scratch>) -> Vec<Changed> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    // Cache-tree fast path for `--cached`: skips any unchanged subtree (including the entire root tree in O(1)).
+    if cached && tree is .Some(root_id) && ix.tree.len() > 0 {
+        let plain = true
+        for e in ix.entries { if e.stage != 0 || e.ita { plain = false; break } }
+        if plain {
+            let out: Vec<Changed> = []
+            diff_cached_dir(mut s, f, root_id, ix, .Some(0), [], 0, ix.entries.len(), paths, mut out)?
+            return out
+        }
+    }
     let y = if tree is .Some(x) { bgit.write.read_tree(mut s, f, x, 2)? } else { bgit.write.Index.new(2) }
     let out: Vec<Changed> = []
     let i: u64 = 0

@@ -242,7 +242,7 @@ fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = p.store(mut f)?
-    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let g = bgit.rev.Store.slim(p.repo.clone(), mut f, true)?
     let m = Making.of(p, o, mut s, mut g, f)?
     let git = m.git.clone()
     let by_hand = o.has("-p") || o.has("--interactive")
@@ -267,6 +267,9 @@ fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
     let v = bgit.attr.Converter.new(w.set.convert.clone())
     let unknown: Vec<Vec<u8>> = []
     let sees = bgit.write.Index.new(w.set.index_version)
+    let nth = std.num.min<u64>(threads(), 8)
+    let first_tree: Option<[u8; 20]> = .None
+    let has_entry = false
     let r = try {
         let specs = p.specs(o.words, false)?
         if by_hand { if e.ix.unmerged().is_none() { e.ix = commit_choice(mut c, o, e.ix.clone())? } } else if waits && !partial { if o.has("-a") { bgit.write.add_tracked(mut w, mut e.ix, mut s, f, mut v, [])? } else { let q = p.specs(o.words, false)?; bgit.write.add_named(mut w, mut e.ix, mut s, f, mut v, mut q)? } }
@@ -282,8 +285,11 @@ fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
                 for x in sees.entries.clone() { let q = sees.path(x).to_vec(); if some && again.matches(q, false, .None) && !e.ix.find(q, 0).1 { let _ = sees.remove(q) } }
             }
         }
-        if unknown.len() == 0 && !(dry && e.ix.unmerged().is_some()) { let _ = bgit.write.commit_tree_of(mut w, mut e.ix, mut s, f, mut v)? }
-        if partial && unknown.len() == 0 { sees.refresh_with(mut w, mut s, f, mut v)? }
+        if unknown.len() == 0 && !(dry && e.ix.unmerged().is_some()) {
+            let tid = bgit.write.commit_tree_of_parallel(mut w, mut e.ix, mut s, f, mut v, nth)?
+            if !partial { first_tree = .Some(tid); has_entry = e.ix.entries.any({ x => !x.ita }) }
+        }
+        if partial && unknown.len() == 0 { sees.refresh_parallel(mut w, mut s, f, mut v, nth)? }
         if waits && unknown.len() == 0 { put_file(side, if partial { sees.write(w.set.skip_hash)? } else { e.ix.write(w.set.skip_hash)? })? }
     }
     bgit.attr.Converter.close(move v)
@@ -310,7 +316,7 @@ fn commit(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
     }
     let h = p.hooked() catch { x => { bgit.write.Edit.abort(move e); if waits { std.os.unlink_bytes_quiet(side) }; fail x } }
     let held: Option<bgit.write.Edit> = if waits { .Some(move e) } else { c.save_index(p, move e, .Some(w.clone()), w.set.skip_hash, mut s, f)?; .None }
-    let done = try commit_rest(mut c, p, mut w, mut s, mut g, mut f, m, mut h, name, empty)
+    let done = try commit_rest(mut c, p, mut w, mut s, mut g, mut f, m, mut h, name, empty, first_tree, has_entry)
     if move held is .Some(e2) {
         // A hook may have changed the copy.
         if done.is_ok() && !partial { let now: Option<Vec<u8>> = bgit.read_optional(side) catch { _ => .None }; if (try bgit.write.Index.parse(now ?? [])) is .Ok(x) { e2.ix = x.clone(); e2.ix.changed = true } }
@@ -385,15 +391,21 @@ priv fn dry_run(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.wri
 }
 
 /// The hooks, the message and the commit. An empty Fault is a stop that has been explained. `name` is the index that hooks see.
-priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, mut f: bgit.Files, given: Making, mut h: bgit.hooks.Hooks, name: str, empty: bool) -> [u8; 20] needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { bgit.Fault } {
+priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, mut f: bgit.Files, given: Making, mut h: bgit.hooks.Hooks, name: str, empty: bool, known_tree: Option<[u8; 20]>, known_has_entry: bool) -> [u8; 20] needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { bgit.Fault } {
     let m = given.clone()
     let git = m.git.clone()
     let at = bgit.join(git, name)
     let index: Option<Vec<u8>> = if name == "index" { .None } else { .Some(at.clone()) }
-    let ix = bgit.write.Index.parse(bgit.read_optional(at)? ?? []) catch { _ => bgit.write.Index.new(w.set.index_version) }
-    let first = bgit.write.write_tree(mut ix, mut s, f)?
+    let (first, has_entry): ([u8; 20], bool) = match known_tree {
+        .Some(tid) => (tid, known_has_entry),
+        .None => {
+            let ix = bgit.write.Index.parse(bgit.read_optional(at)? ?? []) catch { _ => bgit.write.Index.new(w.set.index_version) }
+            (bgit.write.write_tree(mut ix, mut s, f)?, ix.entries.any({ x => !x.ita }))
+        },
+    }
     let more = hook_env(p, m, name, m.edit)?
-    if !m.o.has("-n") && h.find("pre-commit").is_some() { if c.hook(mut h, "pre-commit", [], more)? != 0 { fail bgit.fault("") } }
+    let ran_pre = false
+    if !m.o.has("-n") && h.find("pre-commit").is_some() { ran_pre = true; if c.hook(mut h, "pre-commit", [], more)? != 0 { fail bgit.fault("") } }
 
     if p.cfg.string(b"core.commentchar")? is .Some(x) { if !bgit.config.lower(x).eq(b"auto") { m.comment = .Some(bgit.editor.comment_char(p.cfg, [])?) } }
     let (text, args, has_cut) = m.start(mut c, mut s, mut g, f)?
@@ -430,7 +442,14 @@ priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit
     }
     if !told {
         // Submodules and files that only have a name don't count.
-        ready = if before is .Some(x) { bgit.write.Commit.parse(s.read(f, x, bgit.COMMIT)?)?.tree()? != first } else { ix.entries.any({ x => !x.ita }) }
+        let check_tree = first
+        let check_any = has_entry
+        if ran_pre {
+            let now_ix = bgit.write.Index.parse(bgit.read_optional(at)? ?? []) catch { _ => bgit.write.Index.new(w.set.index_version) }
+            check_tree = bgit.write.write_tree(mut now_ix, mut s, f)?
+            check_any = now_ix.entries.any({ x => !x.ita })
+        }
+        ready = if before is .Some(x) { bgit.write.Commit.parse(s.read(f, x, bgit.COMMIT)?)?.tree()? != check_tree } else { check_any }
     }
     put_file(file, b.view_of())?
     if !ready && m.whence != .Merge && !empty && !(m.amend && parents.len() > 1) {
@@ -440,8 +459,10 @@ priv fn commit_rest(mut c: Cx, p: Place, mut w: bgit.write.Worktree, mut s: bgit
         else if m.whence != .Usual { c.err.push_str("The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n${if m.whence == .Pick { "Otherwise, please use 'git cherry-pick --skip'\n" } else { "Otherwise, please use 'git rebase --skip'\n" }}") }
         fail bgit.fault("")
     }
-    let now = bgit.write.Index.parse(bgit.read_optional(at)? ?? []) catch { _ => bgit.write.Index.new(w.set.index_version) }
-    let tree = bgit.write.write_tree(mut now, mut s, f)?
+    let tree = if ran_pre || m.edit {
+        let now = bgit.write.Index.parse(bgit.read_optional(at)? ?? []) catch { _ => bgit.write.Index.new(w.set.index_version) }
+        bgit.write.write_tree(mut now, mut s, f)?
+    } else { first }
 
     let word = seen_as(p, "COMMIT_EDITMSG")?
     let list: Vec<Vec<u8>> = [word.clone()]

@@ -130,8 +130,206 @@ priv fn mark_young(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files) 
     }
 }
 
+/// Opens `dir` step-by-step from `root`, verifying each component is a real directory (not a symlink).
+/// Returns `(cur, 0)` with `cur.len_linear() == 1` on success, or empty `cur` with `0` (missing/symlink) or errno.
+priv fn open_real_dir(root: std.os.DirFd, dir: [u8]) -> (Vec<std.os.DirFd>, i32) needs { std.os.Libc } {
+    let cur = Vec.new_linear<std.os.DirFd>()
+    let at: u64 = 0
+    while at < dir.len() {
+        let sl = std.bytes.find_byte(dir, at, dir.len(), '/')
+        let part = dir[at..sl]
+        let st_r: Result<std.sys.CStat, std.os.Errno> = if cur.len_linear() == 0 {
+            try { .Ok(root.fstatat_bytes(part, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { e => .Err(e) }
+        } else {
+            try { .Ok(cur.view_linear()[0].fstatat_bytes(part, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { e => .Err(e) }
+        }
+        match st_r {
+            .Err(e) => {
+                Vec.drain_with(move cur) { move fd => std.os.DirFd.close_quiet(move fd) }
+                let code = if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { 0 } else { e.code }
+                return (Vec.new_linear<std.os.DirFd>(), code)
+            },
+            .Ok(st) => {
+                if (std.sys.stat_mode(st).to_u32() & bgit.FMT) != bgit.DIR {
+                    Vec.drain_with(move cur) { move fd => std.os.DirFd.close_quiet(move fd) }
+                    return (Vec.new_linear<std.os.DirFd>(), 0)
+                }
+            },
+        }
+        let next_r: Result<std.os.DirFd, std.os.Errno> = if cur.len_linear() == 0 {
+            try { .Ok(root.open_dir_at_bytes(part)?) } catch { e => .Err(e) }
+        } else {
+            try { .Ok(cur.view_linear()[0].open_dir_at_bytes(part)?) } catch { e => .Err(e) }
+        }
+        Vec.drain_with(move cur) { move fd => std.os.DirFd.close_quiet(move fd) }
+        cur = Vec.new_linear<std.os.DirFd>()
+        match move next_r {
+            .Err(e) => {
+                let code = if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { 0 } else { e.code }
+                return (move cur, code)
+            },
+            .Ok(fd) => Vec.push_linear(mut cur, move fd),
+        }
+        at = sl + 1
+    }
+    (move cur, 0)
+}
+
+/// Fast non-gitlink stat verdict without any syscalls.
+@inline
+priv fn stat_matches(set: Settings, ix_time: u32, e: Entry, m: Seen) -> bool {
+    if !fits_kind(set, e, m.mode) { return false }
+    if e.st.size == 0 && e.id != EMPTY_BLOB { return false }
+    if e.st.size != m.st.size { return false }
+    if !untouched(set, e.st, m.st) { return false }
+    !(ix_time != 0 && m.st.mtime >= ix_time)
+}
+
+priv struct ScanOut { same: Vec<u64>, check: Vec<u64> }
+
+/// Scans `entries[from..to]` using a cached `DirFd` + `fstatat_bytes`.
+/// Entries that definitely match stat (`Same`) go into `same`; entries needing main-thread handling go into `check`.
+priv fn scan_range_raw(top: [u8], entries: [Entry], names: [u8], ix_time: u32, set: Settings, from: u64, to: u64, for_refresh: bool) -> ScanOut needs { std.os.Libc } {
+    let out = ScanOut { same: [], check: [] }
+    let root_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(std.os.DirFd.open_dir_bytes(top)?) } catch { e => .Err(e) }
+    let root = match move root_r {
+        .Ok(fd) => fd,
+        .Err(_) => { for i in from..to { out.check.push(i) }; return out },
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    let cur_dir: Vec<u8> = []
+    let cur_fd = Vec.new_linear<std.os.DirFd>()
+    let cur_bad = false
+    let cur_err: i32 = 0
+    for i in from..to {
+        let e = entries[i]
+        if e.valid || e.skip { continue }
+        if for_refresh {
+            if e.stage != 0 || e.fresh { continue }
+            if e.ita { continue }
+        } else {
+            if e.stage != 0 || e.ita { out.check.push(i); continue }
+        }
+        if e.mode == GITLINK || (e.st.size == 0 && e.id != EMPTY_BLOB) { out.check.push(i); continue }
+        let p = names[e.at.to_u64()..e.at.to_u64() + e.len.to_u64()]
+        let st_r: Result<std.sys.CStat, std.os.Errno> = match std.bytes.rfind_byte(p, '/') {
+            .None => try { .Ok(root.fstatat_bytes(p, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { err => .Err(err) },
+            .Some(sl) => {
+                let dir = p[0..sl]
+                if !std.bytes.eq(dir, cur_dir) {
+                    Vec.drain_with(move cur_fd) { move fd => std.os.DirFd.close_quiet(move fd) }
+                    cur_dir.clear()
+                    cur_dir.push_bytes(dir)
+                    let (nfd, ec) = open_real_dir(root, dir)
+                    cur_fd = move nfd
+                    if cur_fd.len_linear() > 0 { cur_bad = false; cur_err = 0 } else { cur_bad = true; cur_err = ec }
+                }
+                if cur_bad {
+                    if cur_err != 0 || !for_refresh { out.check.push(i) }
+                    continue
+                }
+                try { .Ok(cur_fd.view_linear()[0].fstatat_bytes(p[sl + 1..p.len()], std.os.AT_SYMLINK_NOFOLLOW)?) } catch { err => .Err(err) }
+            },
+        }
+        match st_r {
+            .Ok(st) => {
+                if stat_matches(set, ix_time, e, seen_of_stat(st)) {
+                    if for_refresh { out.same.push(i) }
+                } else {
+                    out.check.push(i)
+                }
+            },
+            .Err(err) => {
+                if err.code == std.os.ENOENT || err.code == std.os.ENOTDIR {
+                    if !for_refresh { out.check.push(i) }
+                } else {
+                    out.check.push(i)
+                }
+            },
+        }
+    }
+    Vec.drain_with(move cur_fd) { move fd => std.os.DirFd.close_quiet(move fd) }
+    out
+}
+
+priv struct ScanPlan { top: Vec<u8>, entries: Vec<Entry>, names: Vec<u8>, ix_time: u32, set: Settings, from: u64, to: u64, for_refresh: bool, chunk: u64, chunks: u64, turn: std.sync.Atomic<u64> }
+
+priv fn scan_worker(p: ScanPlan) -> ScanOut needs { std.os.Libc } {
+    let out = ScanOut { same: [], check: [] }
+    loop {
+        let ci = p.turn.fetch_add(1, std.sync.Ordering.Relaxed)
+        if ci >= p.chunks { break }
+        let a = p.from + ci * p.chunk
+        let b = std.num.min<u64>(a + p.chunk, p.to)
+        let part = scan_range_raw(p.top, p.entries, p.names, p.ix_time, p.set, a, b, p.for_refresh)
+        Vec.append_move(mut out.same, move part.same)
+        Vec.append_move(mut out.check, move part.check)
+    }
+    out
+}
+
+/// Scans `ix.entries[from..to]` in parallel using `DirFd` + `fstatat_bytes`.
+/// Returns `(same, check)` indices (`check` sorted ascending).
+pub fn stat_scan_parallel(top: [u8], ix: Index, set: Settings, from: u64, to: u64, for_refresh: bool, nth: u64) -> (Vec<u64>, Vec<u64>) needs { std.os.Libc, std.sys.Threads } {
+    let n = if to > from { to - from } else { 0 }
+    if n < 256 || nth < 2 {
+        let r = scan_range_raw(top, ix.entries, ix.names, ix.time, set, from, to, for_refresh)
+        return (r.same, r.check)
+    }
+    let chunk: u64 = 256
+    let chunks = (n + chunk - 1) / chunk
+    let workers = std.num.min<u64>(nth, chunks)
+    let plan = std.sync.Shared.new(move ScanPlan {
+        top: top.to_vec(), entries: ix.entries.clone(), names: ix.names.clone(), ix_time: ix.time, set: set.clone(), from, to, for_refresh, chunk, chunks, turn: std.sync.Atomic.new(0u64),
+    })
+    let hs = Vec.new_linear<std.sys.Thread<ScanOut>>()
+    for _ in 1..workers {
+        match std.sys.Thread.spawn(plan.share(), { move q =>
+            let res = q.with { x => scan_worker(x) }
+            std.sync.Shared.release(move q)
+            res
+        }) {
+            .Ok(h) => Vec.push_linear(mut hs, move h),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
+        }
+    }
+    let same: Vec<u64> = []
+    let check: Vec<u64> = []
+    let mine = plan.with { x => scan_worker(x) }
+    Vec.append_move(mut same, move mine.same)
+    Vec.append_move(mut check, move mine.check)
+    Vec.drain_with(move hs) { move h => { let r = std.sys.Thread.join(move h); Vec.append_move(mut same, move r.same); Vec.append_move(mut check, move r.check) } }
+    std.sync.Shared.release(move plan)
+    check.sort_by { (a: u64, b: u64) -> Ordering => a.cmp(b) }
+    (same, check)
+}
+
+/// Refreshes only entries not already marked `fresh` (after an earlier `stat_scan_parallel`).
+pub fn Index.refresh_unchecked(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        if e.stage != 0 || e.valid || e.skip || e.fresh { continue }
+        ix.refresh_one(mut w, mut s, f, i)?
+        if answer(mut w, ix, mut s, f, mut c, .None, false)? { ix.refresh_one(mut w, mut s, f, i)? }
+    }
+}
+
+/// Parallel version of `Index.refresh_with` using `DirFd` + `fstatat_bytes` across `nth` threads.
+pub fn Index.refresh_parallel(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, nth: u64) needs { std.os.Libc, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
+    if ix.entries.len() < 128 || nth < 2 { return ix.refresh_with(mut w, mut s, f, mut c)? }
+    let (same, check) = stat_scan_parallel(w.top, ix, w.set, 0, ix.entries.len(), true, nth)
+    for i in same { ix.entries[i].fresh = true }
+    for i in check { ix.refresh_one(mut w, mut s, f, i)?; if answer(mut w, ix, mut s, f, mut c, .None, false)? { ix.refresh_one(mut w, mut s, f, i)? } }
+}
+
 /// Brings the stat data of unchanged files up to date, as `git update-index -q --refresh`.
 pub fn Index.refresh_with(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if ix.entries.len() >= 16 {
+        let r = scan_range_raw(w.top, ix.entries, ix.names, ix.time, w.set, 0, ix.entries.len(), true)
+        for i in r.same { ix.entries[i].fresh = true }
+        for i in r.check { ix.refresh_one(mut w, mut s, f, i)?; if answer(mut w, ix, mut s, f, mut c, .None, false)? { ix.refresh_one(mut w, mut s, f, i)? } }
+        return
+    }
     for i in 0..ix.entries.len() { ix.refresh_one(mut w, mut s, f, i)?; if answer(mut w, ix, mut s, f, mut c, .None, false)? { ix.refresh_one(mut w, mut s, f, i)? } }
 }
 /// The same without filters: a file that needs one counts as changed if the time stamps don't say otherwise.

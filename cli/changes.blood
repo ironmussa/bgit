@@ -4,8 +4,8 @@ namespace bgit.cli
 priv const LOCAL_SPEC: str = "--cached|--staged --merge-base -p|-u|--patch --raw --name-status --name-only --stat --numstat --shortstat --summary --patch-with-stat --patch-with-raw -s|--no-patch -r -t -z -m -M|--find-renames? -C|--find-copies? --find-copies-harder --no-renames -l: --abbrev? --exit-code -q|--quiet --ignore-submodules? -0|--base -1 -2|--ours -3|--theirs -R --relative? --diff-filter:"
 
 /// Whether `diff` compares two revisions, which `diff` in history.blood does.
-priv fn two_revisions(c: Cx) -> bool needs { std.os.Libc, std.sys.Env } {
-    if (try Place.open(c)) is .Ok(p) { if p.repo.workdir.is_none() { return true } }
+priv fn two_revisions_in(c: Cx, p: Place) -> bool needs { std.os.Libc } {
+    if p.repo.workdir.is_none() { return true }
     let o = Opts.parse(c.args, "$LOCAL_SPEC$LOOKS") catch { _ => return true }
     if o.has("--cached") { return false }
     let n = o.dash ?? o.words.len()
@@ -17,26 +17,155 @@ priv fn two_revisions(c: Cx) -> bool needs { std.os.Libc, std.sys.Env } {
 
 /// diff [OPTIONS] [--] [PATH...] | diff [OPTIONS] --cached [COMMIT] [--] [PATH...] | diff [OPTIONS] COMMIT [--] [PATH...] | (two revisions)
 fn any_diff(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    if compares_paths(c) { return compare(mut c)? }
-    if two_revisions(c) { return diff(mut c, false)? }
-    local_diff(mut c, "diff")?
+    for a in c.args { if a.eq(b"--") { break }; if a.eq(b"--no-index") { return compare(mut c)? } }
+    let r = try Place.open(c)
+    let .Ok(p) = r else {
+        if r is .Err(e) { if e.msg.starts_with("not a git repository") { return compare(mut c)? }; fail e }
+        return compare(mut c)?
+    }
+    if compares_paths_in(c, p) { return compare(mut c)? }
+    if two_revisions_in(c, p) { return diff(mut c, false)? }
+    local_diff_with(mut c, p, "diff")?
 }
 
 /// `cmd` is `diff`, `diff-index [--cached] TREE [PATH...]` or `diff-files [PATH...]`.
 fn local_diff(mut c: Cx, cmd: str) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    local_diff_with(mut c, p, cmd)?
+}
+
+priv enum PreDiff { Clean, Loaded { ix: bgit.write.Index, scanned: bool }, Skip }
+
+/// Fast path for `bgit diff` and `bgit diff --cached` with no words/revisions:
+/// overlaps index SHA-1 verification with parallel stat-scan or cache-tree check, avoiding ODB/Store startup when clean,
+/// and returning the already-parsed (and scanned) index if dirty so nothing is done twice.
+priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64) -> PreDiff needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    if o.words.len() > 0 || (p.cfg.bool(b"core.ignorecase")? ?? false) { return .Skip }
+    if bgit.worktree.Sparse.load(p.repo.git_dir, p.cfg)?.is_some() { return .Skip }
+    let idx_path = bgit.join(p.repo.git_dir, "index")
+    let .Some(m) = bgit.write.look(idx_path)? else { return .Skip }
+    let .Some(d) = bgit.read_optional(idx_path)? else { return .Skip }
+    if d.len() == 0 { return .Skip }
+    let hash_th = Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()
+    let ix = bgit.write.Index.new(2)
+    if nth >= 2 && d.len() >= 32 {
+        let sh = std.sync.Shared.new(move d)
+        let spawned = false
+        match std.sys.Thread.spawn(sh.share(), { move q =>
+            let res = q.with { buf => try bgit.write.check_index_hash(buf) }
+            std.sync.Shared.release(move q)
+            res
+        }) {
+            .Ok(h) => { Vec.push_linear(mut hash_th, move h); spawned = true },
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
+        }
+        let parsed = sh.with { buf => try bgit.write.Index.parse_nohash(buf) }
+        if !spawned {
+            let hres = sh.with { buf => try bgit.write.check_index_hash(buf) }
+            std.sync.Shared.release(move sh)
+            if hres is .Err(e) { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e }
+        } else {
+            std.sync.Shared.release(move sh)
+        }
+        match move parsed {
+            .Ok(x) => ix = x,
+            .Err(e) => { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e },
+        }
+    } else {
+        match try bgit.write.Index.parse(d) {
+            .Ok(x) => ix = x,
+            .Err(e) => { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e },
+        }
+    }
+    ix.time = m.st.mtime
+    let clean = false
+    let scanned = false
+    if cached {
+        if ix.tree.len() > 0 && ix.tree[0].count == ix.entries.len().to_i64() {
+            let plain = true
+            for e in ix.entries { if e.stage != 0 || e.ita { plain = false; break } }
+            if plain {
+                let hres: Result<bool, bgit.Fault> = try {
+                    if p.repo.resolve(b"HEAD")? is .Some(hid) {
+                        let f = bgit.Files.new()
+                        defer bgit.Files.close(move f)
+                        let odb = bgit.Odb.open(bgit.join(p.repo.common, "objects"), mut f)?
+                        let cache = bgit.Cache.new(3, 1048576)
+                        let oh = odb.need(f, hid, 0)?
+                        let slot = odb.load(f, mut cache, oh, bgit.COMMIT, bgit.NOPIN)?
+                        let raw = cache.bytes(slot)
+                        if bgit.starts(raw, 0, b"tree ") { bgit.parse_id(raw, 5)? == ix.tree[0].id } else { false }
+                    } else { false }
+                }
+                if hres is .Ok(true) { clean = true }
+            }
+        }
+    } else {
+        let has_special = false
+        for e in ix.entries { if e.stage != 0 || e.ita || e.mode == bgit.write.GITLINK { has_special = true; break } }
+        let set_r = try p.settings()
+        if set_r is .Ok(set) {
+            let top = p.repo.workdir ?? p.repo.git_dir
+            let (same, check) = bgit.write.stat_scan_parallel(top, ix, set, 0, ix.entries.len(), true, nth)
+            for i in same { ix.entries[i].fresh = true }
+            scanned = true
+            if !has_special && check.len() == 0 { clean = true }
+        }
+    }
+    let hash_err: Option<bgit.Fault> = .None
+    Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hash_err = .Some(e) } } }
+    if hash_err is .Some(e) { fail e }
+    if clean { .Clean } else { .Loaded { ix, scanned } }
+}
+
+priv fn local_diff_with(mut c: Cx, p: Place, cmd: str) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "$LOCAL_SPEC$LOOKS")?
     refuse(o, ["--merge-base", "-m", "-0", "-1", "-2", "-3", "-R", "--relative", "--diff-filter", "--ignore-submodules"])?
     let plumbing = cmd != "diff"
-    let f = bgit.Files.new()
-    defer bgit.Files.close(move f)
-    let p = Place.open(c)?
     if !plumbing { known_settings(p.cfg)? }
     let _ = p.top()?
-    let b = Bench.open(c, mut f)?
+    let cached = o.has("--cached")
+    let nth = std.num.min<u64>(threads(), 8)
+    // Validate forms/options before short-circuiting on clean worktree/index.
+    let text = patch_options(p.cfg, o, plumbing)?
+    let forms = forms_of(o, if plumbing { "--raw" } else { "-p" })?
+    let how = bgit.diff.RenameOptions { copies: false }
+    let renames = false
+    if !plumbing {
+        renames = true
+        if p.cfg.var(b"diff.renames") is .Some(v) {
+            let w = bgit.config.lower(v.value ?? b"true".to_vec())
+            if w.eq(b"copies") || w.eq(b"copy") { how.copies = true } else { renames = v.bool()? }
+        }
+    }
+    if p.cfg.int(b"diff.renamelimit")? is .Some(n) { how.limit = std.num.max<i64>(n, 0).to_u64() }
+    for g in o.got {
+        if g.0 == "-M" || g.0 == "-C" {
+            renames = true
+            if g.0 == "-C" { if o.all("-C").len() > 1 { how.harder = true }; how.copies = true }
+            if g.1.len() > 0 { let .Some(n) = bgit.diff.parse_score(g.1) else { fail bad_usage("invalid argument to find-renames") }; how.least = n }
+        }
+        if g.0 == "--find-copies-harder" { how.harder = true; how.copies = true; renames = true }
+        if g.0 == "--no-renames" { renames = false }
+    }
+    if how.harder { fail unsupported("--find-copies-harder with the index or the worktree") }
+    if o.number("-l")? is .Some(n) { how.limit = n }
+    if o.get("--abbrev") is .Some(v) { if v.len() == 0 { fail unsupported("--abbrev without a number") }; text.abbrev = .Some(natural(v)?) }
+    let pre_ix: Option<bgit.write.Index> = .None
+    let pre_scanned = false
+    if !plumbing && o.words.len() == 0 {
+        match pre_diff(p, o, cached, nth)? {
+            .Clean => return 0,
+            .Loaded { ix, scanned } => { pre_ix = .Some(ix); pre_scanned = scanned },
+            .Skip => {},
+        }
+    }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let b = Bench.open_place(p, mut f, true)?
     // Words: a tree for `diff-index`, perhaps one for `diff`, then paths.
     let words = o.words.clone()
     let tree: Option<Vec<u8>> = .None
-    let cached = o.has("--cached")
     if words.len() > 0 && cmd != "diff-files" {
         let is_rev = if o.dash is .Some(k) { k > 0 } else {
             let known = (try b.g.resolve(f, b.unfold(words[0])?)).is_ok()
@@ -57,41 +186,22 @@ fn local_diff(mut c: Cx, cmd: str) -> u8 needs { std.sys.Threads, std.os.Libc, s
     } else if cached { if b.t.head()?.id is .Some(id) { base = .Some(bgit.worktree.tree_of(mut b.s, f, id)?) } }
     let against_tree = tree.is_some() || cached
 
-    // Options of the output, as `diff` of two revisions has them.
-    let text = patch_options(p.cfg, o, plumbing)?
     if !plumbing { mnemonic(mut text, p.cfg, o, if cached || tree.is_some() { "c/" } else { "i/" }, if cached { "i/" } else { "w/" })? }
-    let renames = false
-    let how = bgit.diff.RenameOptions { copies: false }
-    if !plumbing {
-        renames = true
-        if p.cfg.var(b"diff.renames") is .Some(v) {
-            let w = bgit.config.lower(v.value ?? b"true".to_vec())
-            if w.eq(b"copies") || w.eq(b"copy") { how.copies = true } else { renames = v.bool()? }
-        }
-    }
-    if p.cfg.int(b"diff.renamelimit")? is .Some(n) { how.limit = std.num.max<i64>(n, 0).to_u64() }
-    let forms = forms_of(o, if plumbing { "--raw" } else { "-p" })?
-    for g in o.got {
-        if g.0 == "-M" || g.0 == "-C" {
-            renames = true
-            if g.0 == "-C" { if o.all("-C").len() > 1 { how.harder = true }; how.copies = true }
-            if g.1.len() > 0 { let .Some(n) = bgit.diff.parse_score(g.1) else { fail bad_usage("invalid argument to find-renames") }; how.least = n }
-        }
-        if g.0 == "--find-copies-harder" { how.harder = true; how.copies = true; renames = true }
-        if g.0 == "--no-renames" { renames = false }
-    }
-    if how.harder { fail unsupported("--find-copies-harder with the index or the worktree") }
-    if o.number("-l")? is .Some(n) { how.limit = n }
     let raw = bgit.diff.RawOptions { nul: o.has("-z"), high: text.high }
-    if o.get("--abbrev") is .Some(v) { if v.len() == 0 { fail unsupported("--abbrev without a number") }; text.abbrev = .Some(natural(v)?); raw.abbrev = text.abbrev } else if !plumbing { raw.abbrev = .Some(b.g.default_abbrev()) }
+    if text.abbrev.is_some() { raw.abbrev = text.abbrev } else if !plumbing { raw.abbrev = .Some(b.g.default_abbrev()) }
     let deep = looks_inside(forms) || (forms[0] == "-q" && (text.ignore != .Nothing || text.ignore_blank_lines))
 
-    let ix = bgit.write.read_index(p.repo.git_dir, b.t.w.set.index_version)?
+    let ix = match pre_ix { .Some(x) => x, .None => bgit.write.read_index(p.repo.git_dir, b.t.w.set.index_version)? }
     // The plumbing believes the stat data; `diff` looks inside, as git does after bringing the index up to date.
-    if b.t.sparse.is_some() { bgit.worktree.show_present(b.t.w, mut ix) }
+    // `--cached` compares only a tree against the index and never inspects the worktree.
+    if b.t.sparse.is_some() && !cached { bgit.worktree.show_present(b.t.w, mut ix) }
     let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
     defer bgit.attr.Converter.close(move v)
-    if !plumbing { ix.refresh_with(mut b.t.w, mut b.s, f, mut v)? } else { b.t.note_fresh(mut ix, mut b.s, f, mut v)? }
+    if !cached {
+        if !plumbing {
+            if pre_scanned { ix.refresh_unchecked(mut b.t.w, mut b.s, f, mut v)? } else { ix.refresh_parallel(mut b.t.w, mut b.s, f, mut v, nth)? }
+        } else { b.t.note_fresh(mut ix, mut b.s, f, mut v)? }
+    }
     // As git: what only had old time stamps is noted, if nobody else is at the index.
     if !plumbing && !cached && ix.changed && (p.cfg.bool(b"diff.autorefreshindex")? ?? true) { note_times(mut b, f, mut v, p) }
     let content = !cached && (deep || renames)
