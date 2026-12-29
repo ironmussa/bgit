@@ -26,6 +26,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
     blood build bgit.suite.main --release -o bin/suite
     bin/suite X --quick                             # comparison with git
     QUICK=1 sh test-all.sh                          # all of them, short
+    sh complexity.sh [FILE...]                      # complexity of each function against complexity.txt; `lefthook install` runs it before each commit
 
 Finished means: `blood check` passes, and so do the test blocks and the comparison with git of each package you touched. Say what you did not run.
 
