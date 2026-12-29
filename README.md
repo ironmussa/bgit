@@ -21,18 +21,18 @@ A Git library written in Blood, designed after gitoxide's functions, with git 2.
 | `bgit.net` | clone, fetch, push, ls-remote, bundles, shallow repositories, over local processes, ssh, http and https |
 | `bgit.cli` | the program `bgit` |
 
-It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or later and lld (`apt install clang lld`). The tests also need git 2.43 and Python 3.
+It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or later and lld (`apt install clang lld`). The tests also need git 2.43; those of signatures gpg, gpgsm and ssh-keygen.
 
     blood pkg fetch                                         # once: the packages of package.lock
     blood check                                             # everything
     blood build bgit.cli.main --opt 3 --lto thin -o bin/bgit
     blood test                                              # unit and property tests
-    python3 -I X/test.py [--quick]                          # comparison with git (test.sh for blame and status; verify has only `blood test`)
-    QUICK=1 sh test-all.sh                                  # all of them, short
-    blood build bgit.suite.main --release -o bin/suite && bin/suite NAME [--quick]  # the same for archive, fsck, graph, init and notes, in Blood
+    blood build bgit.suite.main --release -o bin/suite      # the comparisons with git
+    bin/suite NAME [--quick] [SECTION...]                   # one of them; without arguments it names them
+    QUICK=1 sh test-all.sh                                  # all of them, short; JOBS is how many at once
     sh bench/repos.sh DIR                                   # test data for rev, diff, write and the benchmark: then set REPOS=DIR
     blood build bgit.bench.main --release -o bin/bench && ./bin/bench DIR "$PWD/bin/bgit"  # pure-Blood benchmark vs git
-    python3 bench/run.py                                    # speed against git and gix; fails when bgit gets slower
+    REPOS=DIR bin/bench guard                               # speed against git and gix; fails when bgit gets slower
 
 What is not supported fails with a message that starts with `unsupported:`. Each package lists its limits in `NOTES.md`; the rules for contributors are in
 `CONVENTIONS.md`. Status: experimental, on a pre-alpha language (Blood 0.0.24).
@@ -40,7 +40,7 @@ What is not supported fails with a message that starts with `unsupported:`. Each
 ## Speed
 
 Median times, git 2.43.0 and gitoxide 0.62 beside bgit, on a virtual machine with two cores (28 December 2026). The repository is that of git itself, with about 83,000 commits; `status` runs on a worktree
-of about 4,400 files. `python3 bench/run.py` checks that the results are right, measures them, and fails when bgit gets slower. See [`BENCHMARKS.md`](BENCHMARKS.md) for the pure-Blood benchmark suite (`bin/bench`) and recent before/after optimization results (`status`, `for-each-ref`, `mv`, `ls-files`, `grep`, `log`, `diff`, `add`, `commit`).
+of about 4,400 files. `bin/bench guard` checks that the results are right, measures them, and fails when bgit gets slower. See [`BENCHMARKS.md`](BENCHMARKS.md) for the pure-Blood benchmark suite (`bin/bench`) and recent before/after optimization results (`status`, `for-each-ref`, `mv`, `ls-files`, `grep`, `log`, `diff`, `add`, `commit`).
 
 | | git | gitoxide | bgit |
 |---|---|---|---|

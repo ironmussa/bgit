@@ -34,7 +34,7 @@ The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, si
 - `multi-pack-index repack` makes no pack without objects (git does if the chosen packs have none that count); with packs of the same age the one with the smaller name counts (git: the one
   that the folder lists first). As in git, what an older file says about its packs stays, but any new pack wins over it.
 
-`python3 -I gc/test.py [--quick] [random|midx|unpack|cases|kill|race]`: the same command by git and bgit on two copies, compared file by file; kills at random moments; writers
+`bin/suite gc [--quick] [random|midx|unpack|cases|kill|race]`: the same command by git and bgit on two copies, compared file by file; kills at random moments; writers
 (git and bgit) at work in linked worktrees while everything is packed and pruned.
 
 ## for core

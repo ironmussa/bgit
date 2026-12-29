@@ -47,7 +47,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - remote: complete but for remotes in `.git/remotes` and `.git/branches`, and patterns that start with `!`. A rename sets the new names first and then deletes the old ones, where git goes the other
   way. `remote show` refuses push refspecs that fit nothing.
 - pull: fetch, then our own merge or rebase.
-- Tests: `cli/mv_test.py` (mv, add, rm, sparse, submodules), `cli/where_test.py` (GIT_DIR and the like, rev-parse), `cli/small_test.py` (the small commands, grep, diff-tree), `cli/refs_test.py` (for-each-ref, lists of branch and tag, verify-tag --format), `cli/remote_test.py` (remote, fetch, pull, push with hook and submodules), `cli/blame_test.py` (blame, annotate).
+- Tests: `bin/suite mv` (mv, add, rm, sparse, submodules), `where` (GIT_DIR and the like, rev-parse), `small` (the small commands, grep, diff-tree), `lists` (for-each-ref, lists of branch and tag, verify-tag --format), `remote` (remote, fetch, pull, push with hook and submodules), `blame-cli` (blame, annotate).
 
 
 ## Choosing by hand
@@ -59,7 +59,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - The editor for a hunk does not get GIT_INDEX_FILE, as the index of `commit -p` and `stash -p` is in memory.
 - `color.ui=never` also turns the colours of `checkout`, `reset`, `restore` and `stash` off; git ignores `color.ui` there. An edited hunk keeps its line with `@@` where a filter had changed it.
 - `apply.whitespace=fix` with `stash -p`: the stash is made with the mended lines; then git also takes them out of the files, bgit says that it can't, and leaves the files.
-- What git tells on standard error about an edit that does not apply is told in part. The test is `cli/patch_test.py`.
+- What git tells on standard error about an edit that does not apply is told in part. The test is `bin/suite patch`.
 
 ## For others
 - bgit.rev: `describe --long` on a commit whose nearest tag is a tag of a tag: git shows the id of the inner tag, this that of the commit.

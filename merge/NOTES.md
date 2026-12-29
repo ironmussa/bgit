@@ -20,15 +20,25 @@ A path is a number (names.blood: folder and name). `Rec` (state.blood) is a path
 4. `settle` (entries.blood, after `pipeline.rs` and `entry.rs`) decides the paths from the last to the first, so that a file knows whether anything is left of a folder in its place.
 5. `write_folders` (trees.blood) applies the edits to the trees of our side, or to theirs for folders taken whole, deepest first.
 
-Where gitoxide and git differ, git was asked by running it; `shapes` in test.py has a small merge for each such rule. A `Merger` may be used for many merges, but knows nothing of the one before: setting
+Where gitoxide and git differ, git was asked by running it; section `shapes` of `bin/suite merge` has a small merge for each such rule. A `Merger` may be used for many merges, but knows nothing of the one before: setting
 `trees` to `.None`, as picks and rebases do, has no effect any more.
 
 These results of git look like defects but are kept, as trees and exit codes have to be the same. All but the last need files that follow a renamed folder:
 - A file that one side renamed, and that comes back to its old path with a folder which the other side renamed, is gone from the result, with `directoryRenames=true` without a conflict. So is another file
   that comes to the old path of a renamed one (both at the end of `one_moved`).
 - Files that would get below a path which was a file in one of the trees and a folder in none are not in the tree (`decide`, `is_no_folder`); as a conflict they are in the index.
-- A file of our side that took the place of a folder and then follows another folder becomes an entry without mode and id (`GHOST`). Commands refuse to go on with it before they change files.
+- A file of our side that took the place of a folder and then follows another folder becomes an entry without mode and id (`GHOST`). If something of another type is there, the index has such an entry for the base too. Commands refuse to go on with it before they change files.
 - If one side renames a file to a path that both sides have with the same content, the version of our side there is taken without looking at the other one (`settled`). The same holds when that path is one of the two targets of a rename/rename conflict: it stays in conflict, but the two versions are not merged and nothing is said about them.
+
+## Merges of `am -3` (older)
+`TreeOptions.older` takes another way from step 3 on (`settle_older`), as git 2.43 does in `am -3` only: all renames of both sides count, no file follows a folder, and one pass over the paths from the last to the first decides,
+where a file is decided at its new path. It was found by running `git am -3`. What differs from `merge`:
+- The messages come in the order of that pass and in other words; those about binary files go to the error output (`Merged.warned`).
+- rename/delete is one conflict with only the renamed version in the index; rename/rename to two paths keeps the version of each side in the index and the merged one in the files.
+- A file whose name a folder has goes to `NAME~SIDE`, but the index has it under its own name: `Merged.loose` lists what is only in the worktree. A folder that is just in the worktree counts too, also an empty one.
+- Files of two types: the regular one stays at the path, with all versions in the index.
+- If `am` starts from a file that both sides renamed to the same path, their label has the old name; where the other side added a file at the new path, the renamed file counts as ours in the inner conflict. Both look like slips of git, but are in the files.
+Contradicting renames (one side's target is part of another pair) and a link against a submodule are "unsupported:".
 
 ## Commands (work, pick, sequence, rebase, join, message)
 `Work.open(site, author, level)`, then `join` (merge), `pick_all`/`pick_continue`/`pick_skip`/`pick_abort`/`pick_quit`, `rebase` and its likes; `Work.close` gives the list of
@@ -76,8 +86,9 @@ rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fix
 - Contradicting renames on which git 2.43 dies of a failed assertion are refused ("the renames around ..."). Not all are: where one side moves a folder to where the other side had moved another one, git now and then
   stops (seed 7151 of the random trees, merge of c5 and c4) and bgit gives a conflict with all versions.
 - A file that goes although the other side has a folder of its name: git says "directory in the way", unless its search for renames made it begin again, and then sometimes for other files. bgit always says it
-  if renames were searched for on the side with the folder. 26 of the 74350 merges of random trees; trees, index and exit code are the same. `alike` in test.py accepts only that.
+  if renames were searched for on the side with the folder. 26 of the 74350 merges of random trees; trees, index and exit code are the same. `MergeRun.alike` in suite/merge.blood accepts only that.
 - The warnings about files that do not follow a folder ("Avoiding applying ...") come sorted by path; git has them in the order of a hash map. One of the 21588 merges of git.git shows it. Trees and index are the same.
+  There is none for a file at whose path a file of the other side would have come, following a folder.
 - Which `.gitattributes` tell how to normalise (`merge.renormalize`) where the worktree has none was found by trying; the rule is at `Merger.attributes`.
 - `git merge` with staged changes stashes them, fails and brings them back, with a line in the reflog of HEAD. bgit only fails.
 - An octopus that leaves a file and a folder of the same name ends without a result; git may leave the path where its helper failed.
@@ -109,5 +120,5 @@ rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fix
 - Deleting refs, git leaves a `packed-refs` with only its header; bgit does not make one.
 
 ## Tests
-`python3 -I merge/test.py [--quick] [--seed N] [--only files,trees,...]`. Fixtures run `git commit`: every run has a folder of its own, and GIT_CEILING_DIRECTORIES keeps git
+`bin/suite merge [--quick] [files|trees|...]`. Fixtures run `git commit`: every run has a folder of its own, and GIT_CEILING_DIRECTORIES keeps git
 from finding the repository of the project when one of them is missing. Keep it so.

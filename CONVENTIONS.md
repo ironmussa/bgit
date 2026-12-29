@@ -23,16 +23,20 @@ One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder 
 - Blood 0.0.24: read `skills/blood/SKILL.md` and `docs/guide/{language,ownership,effects,perf}.md` of Blood; copy idioms from core/.
 
 ## Tests
-New suites are in Blood, in the package `suite/`: `suite/X.blood` has the cases of X and `suite/suite.blood` what all use (twins, running git and bgit, trees, seeded choices, counts);
-add the name to `suite/main.blood` and to `one` in `test-all.sh`, and run it as `bin/suite X [--quick]`. Write no new Python. The rest is still to be moved:
-`X/test.py` (Python 3, run as `python3 -I X/test.py [--quick]`): builds the binary to bin/X, makes repositories below
-work/X, compares with git (and gix where noted) byte for byte, exit 0 only if all pass, prints counts. Plus `test` blocks in
-`X/X_tests.blood` for pure functions and property tests of parsers.
+The comparisons with git are in Blood, in the package `suite/`: `suite/X.blood` has the cases of X, `suite/suite.blood` what all use (running git and bgit, sections, seeded choices, counts), and two kinds of
+twin repositories stand in `suite/twins.blood` (two worktrees that get the same commands) and `suite/pairs.blood` (one worktree with two git dirs). `bin/suite X [--quick] [SECTION...]` builds what it needs,
+makes repositories below work/X, compares with git (and gix where noted) byte for byte, prints counts, and gives exit 0 only if all pass. `BGIT` names another bgit, `NO_BUILD=1` builds nothing.
+`--but SECTION...` runs all other sections, `--share K/N` one share of the cases of those sections that ask `Suite.mine`.
+`test-all.sh` runs the suites at the same time (`JOBS`), each in a folder of its own in `/tmp`, and the long ones in parts by its table `split`; what the table does not name runs in one more part. `work/times.log` has
+the seconds of each part: split a suite that takes much longer than the others. If its sections use `s.rng`, set `s.apart`, so that they choose the same cases alone as together.
+For a new suite add the name to `suite/main.blood`, to `test-all.sh` (with the package whose program it runs, if any) and to `.github/workflows/tests.yml`. All files there share one namespace: names begin with that of the suite. A program that git calls in a
+case (a filter, a server) is `suite tool NAME`; small hooks and editors are `sh`. No Python, neither in the repository nor in what a case runs.
+Plus `test` blocks in `X/X_tests.blood` for pure functions and property tests of parsers.
 Set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, fixed dates and names for determinism.
 
 ## Working in parallel (from round 1)
 - Every function also appears in the program: put it in your own file `cli/<area>.blood` and add only the dispatch and usage lines to `cli/main.blood`. Tests in
-  `X/test.py` run it through `bin/bgit` where that makes sense. Build with your own database and output while others build:
+  `suite/X.blood` run it through `bin/bgit` where that makes sense. Build with your own database and output while others build:
   `blood build ... --db work/X/db -o bin/X`; only rebuild `bin/bgit` when you need it, to `work/X/bgit`.
 - Another package may be edited only by its owner of the round, except for making an item `pub` or fixing a plain bug: then rerun its suite and say so.
 - Library first: a function takes ids, stores and options and returns values or Faults; the command line only parses and prints.

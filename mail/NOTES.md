@@ -16,6 +16,9 @@ Patches in mails. The judge is git 2.43 (`mailsplit`, `mailinfo`, `format-patch`
 - `From` headers with an unclosed quote or comment: git 2.43 puts stray bytes behind the name, bgit does not.
 - Character sets: those of bgit.pretty (UTF-8, ISO-8859-x, Windows, KOI8). Others make a mail "bad" with a message; git takes what iconv knows.
 - `am`: `-i`, `--rebasing`, `-S`, patches of StGit and Mercurial are "unsupported:", and so are `--skip` and `--abort` where there is no commit yet. `gc --auto` does not run at the end.
+- `am -3`: a merge in the manner of git's older strategy, see merge/older.blood; patches to a submodule that is there already are "unsupported:". A word that `--whitespace` or `apply.whitespace` does not know stops
+  the patch as one that does not fit; git ends with 129, or with a failed assertion for the setting.
+- `am -3 --reject`: the first try writes files again, also with the content they had. git then takes them for changed if their time is another one than before, and does not merge; bgit looks at the content.
 - `am --abort` and `--skip` go back as `reset --merge` does.
 - `format-patch`: `--cover-letter`, `--thread`, `--in-reply-to`, `--attach`, `--inline`, `--base`, `--notes`, `--signature-file`, `--ignore-if-in-upstream` and their settings are "unsupported:".
 - Binary patches: another delta or compressed stream than git's, with the same result.

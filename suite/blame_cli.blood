@@ -1,0 +1,1230 @@
+/// bgit blame and annotate against git: output byte for byte and the exit code. Random histories, with changes of our own in the worktree and the index, hand-made
+/// cases, and files of git's own repository. Where git's choice among several origins is not known (-M, -C, --ignore-rev), another answer than git's only counts as
+/// failed if it breaks the rules of blame/NOTES.md, and the share of equal lines is told. SEEDS=FROM:TO names the random histories of `fuzz` and `blocks`.
+namespace bgit.suite
+
+priv struct BlameCli {
+    /// The time of the last commit.
+    clock: i64 = 1_700_000_000
+    /// How the times of this run begin.
+    now: str
+    /// What bgit refused, and how much of what git says it says too.
+    known: Map<str, u64> = Map.new(), share: Map<str, BlameCliShare> = Map.new()
+}
+/// Of a kind of answers: lines, those that are git's; answers, those that are git's in all lines; lines that the option changes, those of them that are git's.
+@derive(Copy)
+priv struct BlameCliShare { lines: u64 = 0, same: u64 = 0, answers: u64 = 0, whole: u64 = 0, moved: u64 = 0, hit: u64 = 0 }
+/// How a commit is made.
+priv struct BlameCliMade { step: i64 = 100, zone: str = "+0130", name: str = "", mail: str = "" }
+
+/// The forms of output, the usual one last.
+const BLAME_CLI_OUT: [str; 21] = ["-s", "-p", "--line-porcelain", "--incremental", "-n -f", "-c", "-e -t", "-l -b", "--root", "-s --abbrev=5", "--show-stats", "--color-lines", "--color-by-age", "--root -b -n", "--date=short", "--date=relative",
+    "-p --root", "--no-abbrev -s", "-c -b -l -e", "--porcelain --incremental", ""]
+/// In a tree of a case: this file is taken away, or is a link to x.
+const BLAME_CLI_GONE: str = "(gone)"
+const BLAME_CLI_LINK: str = "(link)"
+const BLAME_CLI_MARKS: [str; 4] = ["-c", "blame.markUnblamableLines=true", "-c", "blame.markIgnoredLines=true"]
+
+pub fn blame_cli_suite(mut s: Suite) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.env = ["PATH=${s.value("PATH")}", "HOME=${s.work}", "TZ=Asia/Kolkata", "LC_ALL=C.UTF-8", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TEST_DATE_NOW=1750000000",
+        "GIT_AUTHOR_NAME=Ann Author", "GIT_AUTHOR_EMAIL=ann@x.org", "GIT_COMMITTER_NAME=Cid", "GIT_COMMITTER_EMAIL=cid@y.org"]
+    s.git_env = []
+    let .Some(m) = bgit.lstat(bytes(s.work)) else { fail bgit.fault("no folder ${s.work}") }
+    let c = BlameCli { now: "${m.mtime / 100000}" }
+    if s.section("options") { blame_cli_options(mut c, mut s)? }
+    if s.section("ranges") { blame_cli_ranges(mut c, mut s)? }
+    if s.section("worktree") { blame_cli_worktree(mut c, mut s)? }
+    if s.section("ignore") { blame_cli_ignore(mut c, mut s)? }
+    if s.section("filters") { blame_cli_filters(mut c, mut s)? }
+    if s.section("merges") { for i in 0..s.few(40, 300) { blame_cli_merges(mut c, mut s, i)? } }
+    if s.section("textconv") { blame_cli_textconv(mut c, mut s)? }
+    if s.section("rules") { blame_cli_rules(mut c, mut s)? }
+    if s.section("repos") { blame_cli_repos(mut c, mut s)? }
+    if s.section("fuzz") { let (a, b) = blame_cli_seeds(s.few(40, 400))?; for seed in a..b + 1 { blame_cli_fuzz(mut c, mut s, seed)? } }
+    if s.section("files") { blame_cli_files(mut c, mut s)? }
+    if s.section("moves") { blame_cli_moves(mut c, mut s)? }
+    if s.section("grafts") { blame_cli_grafts(mut c, mut s)? }
+    if s.section("guesses") { blame_cli_guesses(mut c, mut s)? }
+    if s.section("blocks") { let (a, b) = blame_cli_seeds(s.few(25, 100))?; for seed in a..b + 1 { blame_cli_blocks(mut c, mut s, seed)? } }
+    if s.section("real") { blame_cli_real(mut c, mut s)? }
+    let v = c.known.keys()
+    v.sort()
+    for k in v { say("${c.known.lookup(k) ?? 0} times $k") }
+    let v = c.share.keys()
+    v.sort()
+    for k in v {
+        let n = c.share.lookup(k) ?? BlameCliShare {}
+        say("$k: ${blame_cli_percent(n.same, n.lines)}% of ${n.lines} lines are where git says, ${blame_cli_percent(n.hit, n.moved)}% of the ${n.moved} that the option changes; ${n.whole} of ${n.answers} answers are the same in all lines")
+    }
+}
+priv fn blame_cli_percent(a: u64, b: u64) -> str {
+    let x = a * 10000 / std.num.max<u64>(b, 1)
+    "${x / 100}.${x / 10 % 10}${x % 10}"
+}
+priv fn blame_cli_seeds(last: u64) -> (u64, u64) needs { std.sys.Env } fails { bgit.Fault } {
+    let .Some(v) = std.sys.Env.var("SEEDS") else { return (1, last) }
+    let p = v.split(":")
+    if p.len() != 2 { fail bgit.fault("SEEDS is FROM:TO") }
+    try { (std.num.parse_u64(p[0])?, std.num.parse_u64(p[1])?) } catch { _ => fail bgit.fault("SEEDS is FROM:TO") }
+}
+
+priv fn blame_cli_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn blame_cli_hex(c: u8) -> bool { blame_cli_digit(c) || c >= 'a' && c <= 'f' }
+/// Behind the digits from `at` on.
+priv fn blame_cli_digits(b: [u8], at: u64) -> u64 {
+    let k = at
+    while k < b.len() && blame_cli_digit(b[k]) { k += 1 }
+    k
+}
+/// Whether something like 2024-01-31 10:20:30 is at `at`.
+priv fn blame_cli_date(b: [u8], at: u64) -> bool {
+    let form = b"0000-00-00 00:00:00"
+    if at + form.len() > b.len() { return false }
+    for i in 0..form.len() { if (if form[i] == '0' { !blame_cli_digit(b[at + i]) } else { b[at + i] != form[i] }) { return false } }
+    true
+}
+
+/// What is not committed has the time of the run: that is taken out.
+priv fn blame_cli_calm(b: [u8], now: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let words = [b"-time ".to_vec(), b"Not Committed Yet".to_vec(), b"External file (--contents)".to_vec(), b"not.committed.yet>".to_vec()]
+    let at: u64 = 0
+    while at < b.len() {
+        let found = b.len()
+        let which: u64 = 0
+        for i in 0..words.len() { let e = std.bytes.find(b, at, found, words[i]); if e < found { found = e; which = i } }
+        if found == b.len() { break }
+        let e = found + words[which].len()
+        out.push_bytes(b[at..e])
+        at = e
+        if which == 0 {
+            let k = blame_cli_digits(b, e)
+            let who = std.bytes.ends_with(b[0..found], b"author") || std.bytes.ends_with(b[0..found], b"committer")
+            if who && k > e + now.len() && std.bytes.starts_with(b[e..k], bytes(now)) { out.push_bytes(b"NOW"); at = k }
+        } else {
+            let k = e
+            while k < b.len() && std.bytes.is_space(b[k]) { k += 1 }
+            let end = if k == e { 0 } else if blame_cli_date(b, k) { k + 19 } else if blame_cli_digits(b, k) >= k + 10 { k + 10 } else { 0 }
+            if end > 0 { out.push_bytes(b[e..k]); out.push_bytes(b"NOW"); at = end }
+        }
+    }
+    out.push_bytes(b[at..b.len()])
+    out
+}
+
+/// Whether the line begins a part of the porcelain forms: an id and three numbers.
+priv fn blame_cli_head(l: [u8]) -> bool {
+    if l.len() < 46 || l[40] != ' ' { return false }
+    for i in 0..40 { if !blame_cli_hex(l[i]) { return false } }
+    let at: u64 = 40
+    for _ in 0..3 {
+        if at >= l.len() || l[at] != ' ' { return false }
+        let e = blame_cli_digits(l, at + 1)
+        if e == at + 1 { return false }
+        at = e
+    }
+    at == l.len()
+}
+/// The order in which --incremental tells the lines of one commit is our own: here they are sorted.
+priv fn blame_cli_steps(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let now: Vec<Vec<u8>> = []
+    let key: Vec<u8> = []
+    let lines = parts(b, '\n')
+    lines.push([])
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if i + 1 == lines.len() || blame_cli_head(l) && !std.bytes.eq(l[0..40], key) {
+            now.sort_by { (x: Vec<u8>, y: Vec<u8>) -> Ordering => std.bytes.cmp(x, y) }
+            for x in now { out.push_bytes(x); out.push('\n') }
+            now = []
+            if l.len() > 40 { key = l[0..40].to_vec() }
+        }
+        now.push(l.clone())
+    }
+    out
+}
+/// The numbers of --show-stats are those of our own work.
+priv fn blame_cli_stats(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in parts(b, '\n') {
+        let e = std.bytes.find(l, 0, l.len(), b": ")
+        let ok = std.bytes.starts_with(l, b"num ") && e + 2 < l.len() && blame_cli_digits(l, e + 2) == l.len()
+        if ok { for x in l[4..e] { if !(x == ' ' || x >= 'a' && x <= 'z') { ok = false } } }
+        if ok { out.push_bytes(l[0..e]); out.push_bytes(b": N") } else { out.push_bytes(l) }
+        out.push('\n')
+    }
+    out
+}
+/// Only the text of the usual form.
+priv fn blame_cli_text(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in parts(b, '\n') { let e = std.bytes.find(l, 0, l.len(), b") "); out.push_bytes(if e < l.len() { l[e + 2..l.len()] } else { l[0..l.len()] }); out.push('\n') }
+    out
+}
+
+/// The command in both. What bgit says it does not support is only counted.
+priv fn BlameCli.check(mut c: BlameCli, mut s: Suite, d: str, a: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { c.check_as(mut s, d, a, [], false)? }
+/// With input; with `text` only the lines count, not who wrote them.
+priv fn BlameCli.check_as(mut c: BlameCli, mut s: Suite, d: str, a: [str], inp: [u8], text: bool) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = s.theirs(d, a, [], inp)?
+    let b = s.ours(d, a, [], inp)?
+    if b.code == 128 && std.bytes.starts_with(b.err, b"fatal: unsupported:") && g.code == 0 {
+        let k: Vec<str> = []
+        for w in bgit.text(b.err).trim().split(" ") { k.push(if w.len() >= 40 && !bytes(w[0..40]).any({ x => !blame_cli_hex(x) }) { "ID" } else { w.clone() }) }
+        let k = "refused: ${words(k)}"
+        c.known.insert(k.clone(), (c.known.lookup(k) ?? 0) + 1)
+        return
+    }
+    // git crashes on some -L behind the end of the file.
+    if g.code > 129 { g.code = 128; g.out = [] }
+    let x = blame_cli_calm(g.out, c.now)
+    let y = blame_cli_calm(b.out, c.now)
+    if text { x = blame_cli_text(x); y = blame_cli_text(y) }
+    let all = a.to_vec()
+    if all.contains("--incremental") { x = blame_cli_steps(x); y = blame_cli_steps(y) }
+    if all.contains("--show-stats") { x = blame_cli_stats(x); y = blame_cli_stats(y) }
+    let ok = g.code == b.code && std.bytes.eq(x, y) && (g.code == 0 || b.err.len() > 0)
+    s.check("in $d [${words(a)}]", ok, if ok { "" } else { "exit ${g.code} ${b.code} ${parted(x, y)}\n  git  ${brief(g.err)}\n  bgit ${brief(b.err)}" })
+}
+/// blame with `o` and then `rest`.
+priv fn BlameCli.blame(mut c: BlameCli, mut s: Suite, d: str, o: [str], rest: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { c.check(mut s, d, with(with(["blame"], o), rest))? }
+/// The same with words before the command, such as `-c`.
+priv fn BlameCli.under(mut c: BlameCli, mut s: Suite, d: str, first: [str], o: [str], rest: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { c.check(mut s, d, with(with(first, with(["blame"], o)), rest))? }
+
+/// A step of the preparation, words by blanks.
+priv fn blame_cli_do(s: Suite, d: str, args: str) needs { std.sys.Process } fails { bgit.Fault } { let _ = s.git(d, cut(args))? }
+priv fn blame_cli_fresh(s: Suite, name: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    remove(d)?
+    folder(d)?
+    blame_cli_do(s, d, "init -q -b m")?
+    d
+}
+priv fn blame_cli_put(d: str, f: str, text: str) needs { std.os.Libc } fails { bgit.Fault } { blame_over("$d/$f", bytes(text))? }
+priv fn blame_cli_get(d: str, f: str) -> str needs { std.os.Libc } fails { bgit.Fault } { bgit.text(read(bytes("$d/$f"))?) }
+/// Commits everything there is.
+priv fn BlameCli.commit(mut c: BlameCli, s: Suite, d: str, msg: str) needs { std.sys.Process } fails { bgit.Fault } { c.commit_as(s, d, msg, BlameCliMade {})? }
+priv fn BlameCli.commit_as(mut c: BlameCli, s: Suite, d: str, msg: str, how: BlameCliMade) needs { std.sys.Process } fails { bgit.Fault } {
+    c.clock += how.step
+    blame_cli_do(s, d, "add -A")?
+    let more: Vec<str> = ["GIT_AUTHOR_DATE=${c.clock} ${how.zone}", "GIT_COMMITTER_DATE=${c.clock} -0200"]
+    if how.name != "" { more.push("GIT_AUTHOR_NAME=${how.name}") }
+    if how.mail != "" { more.push("GIT_AUTHOR_EMAIL=${how.mail}") }
+    let r = s.theirs(d, ["commit", "-q", "--allow-empty", "--allow-empty-message", "-m", msg.clone()], more, [])?
+    if r.code != 0 { fail bgit.fault("setup: git commit in $d: ${bgit.text(r.err)}") }
+}
+/// Puts these files in place, or takes them away.
+priv fn blame_cli_lay(d: str, files: [(str, str)]) needs { std.os.Libc } fails { bgit.Fault } {
+    for (n, t) in files {
+        let p = "$d/$n"
+        if t == BLAME_CLI_GONE || t == BLAME_CLI_LINK { unlink(p) }
+        if t == BLAME_CLI_LINK { link("x", p)? } else if t != BLAME_CLI_GONE { blame_over(p, bytes(t))? }
+    }
+}
+priv fn blame_cli_lines(from: u64, to: u64) -> str { blame_cli_worded(from, to, "line") }
+priv fn blame_cli_worded(from: u64, to: u64, word: str) -> str {
+    let out = ""
+    for i in from..to + 1 { out.push("$word $i of the text\n") }
+    out
+}
+
+/// One line of what blame says: its marks, its commit, the path and the number there, and its text.
+priv struct BlameCliLine { mark: str, id: str, path: str, at: u64, text: Vec<u8> }
+priv fn blame_cli_there(a: BlameCliLine, b: BlameCliLine) -> bool { a.at == b.at && a.id == b.id && a.path == b.path }
+/// Whether `b` is the line `by` lines behind `a`, in the same file at the same commit.
+priv fn blame_cli_behind(a: BlameCliLine, b: BlameCliLine, by: u64) -> bool { b.at == a.at + by && a.id == b.id && a.path == b.path }
+priv struct BlameCliSaid { code: i32, lines: Vec<BlameCliLine>, err: Vec<u8> }
+
+priv fn blame_cli_read(l: [u8]) -> BlameCliLine fails { bgit.Fault } {
+    let at: u64 = if l.len() > 0 && l[0] == '^' { 1 } else { 0 }
+    let from = at
+    while at < l.len() && (l[at] == '*' || l[at] == '?') { at += 1 }
+    let mark = bgit.text(l[from..at])
+    from = at
+    while at < l.len() && blame_cli_hex(l[at]) { at += 1 }
+    let id = bgit.text(l[from..at])
+    // The path ends where two numbers and a bracket follow.
+    from = at + 1
+    for p in from..l.len() {
+        let k = p
+        while k < l.len() && l[k] == ' ' { k += 1 }
+        let e = blame_cli_digits(l, k)
+        let m = e
+        while m < l.len() && l[m] == ' ' { m += 1 }
+        let z = blame_cli_digits(l, m)
+        if k == p || e == k || m == e || z == m || z >= l.len() || l[z] != ')' { continue }
+        let n = std.num.parse_u64(bgit.text(l[k..e])) catch { _ => fail bgit.fault("bad number") }
+        let t = if z + 1 < l.len() && l[z + 1] == ' ' { z + 2 } else { z + 1 }
+        return BlameCliLine { mark, id, path: bgit.text(l[from..p]), at: n, text: l[t..l.len()].to_vec() }
+    }
+    fail bgit.fault("cannot read the line ${brief(l)}")
+}
+priv fn blame_cli_origins(s: Suite, ours: bool, d: str, a: [str]) -> BlameCliSaid needs { std.sys.Process } fails { bgit.Fault } {
+    let all = with(with(BLAME_CLI_MARKS, cut("blame -l -n -f -s")), a)
+    let r = if ours { s.ours(d, all, [], [])? } else { s.theirs(d, all, [], [])? }
+    let v: Vec<BlameCliLine> = []
+    let lines = parts(r.out, '\n')
+    lines.truncate(lines.len() - 1)
+    for l in lines { v.push(blame_cli_read(l)?) }
+    BlameCliSaid { code: r.code, lines: v, err: r.err }
+}
+
+/// The lines of files at commits, without line ends.
+priv struct BlameCliTexts { dir: str, known: Map<str, Option<Vec<Vec<u8>>>> = Map.new() }
+/// Reads what is not known yet of these names, COMMIT:PATH, at once.
+priv fn BlameCliTexts.load(mut t: BlameCliTexts, s: Suite, names: [str]) needs { std.sys.Process } fails { bgit.Fault } {
+    let ask: Vec<str> = []
+    let inp: Vec<u8> = []
+    for n in names { if !t.known.contains(n) { t.known.insert(n.clone(), .None); ask.push(n.clone()); inp.push_bytes(bytes("$n\n")) } }
+    if ask.len() == 0 { return }
+    let out = s.theirs(t.dir, ["cat-file", "--batch"], [], inp)?.out
+    let at: u64 = 0
+    for n in ask {
+        let e = std.bytes.find_byte(out, at, out.len(), '\n')
+        let h = cut(bgit.text(out[at..e]))
+        if h.len() == 0 { fail bgit.fault("git cat-file ended early") }
+        at = e + 1
+        if h[h.len() - 1] == "missing" { continue }
+        let size = std.num.parse_u64(h[2]) catch { _ => fail bgit.fault("bad size") }
+        let v = parts(out[at..at + size], '\n')
+        if v[v.len() - 1].len() == 0 { v.truncate(v.len() - 1) }
+        t.known.insert(n.clone(), .Some(v))
+        at += size + 1
+    }
+}
+priv fn BlameCliTexts.of(mut t: BlameCliTexts, s: Suite, commit: str, path: str) -> Option<Vec<Vec<u8>>> needs { std.sys.Process } fails { bgit.Fault } {
+    let n = "$commit:$path"
+    t.load(s, [n.clone()])?
+    t.known.lookup(n) ?? .None
+}
+
+priv fn blame_cli_weight(l: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in l { if blame_cli_digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { n += 1 } }
+    n
+}
+priv fn blame_cli_squeezed(l: [u8], white: bool) -> Vec<u8> {
+    let v = l.to_vec()
+    if white { v.retain { c => !(c == ' ' || c >= 9 && c <= 13) } }
+    v
+}
+/// The heaviest block that two lists of lines share, by trying all places.
+priv fn blame_cli_block(run: [BlameCliLine], old: Vec<Vec<u8>>, white: bool) -> u64 {
+    let a: Vec<Vec<u8>> = []
+    for x in run { a.push(blame_cli_squeezed(x.text, white)) }
+    let b: Vec<Vec<u8>> = []
+    for x in old { b.push(blame_cli_squeezed(x, white)) }
+    let best: u64 = 0
+    if a.len() == 0 || b.len() == 0 { return 0 }
+    // `shift` is how far `b` begins before `a`, plus the length of `a` less one.
+    for shift in 0..a.len() + b.len() - 1 {
+        let i: u64 = if shift < a.len() - 1 { a.len() - 1 - shift } else { 0 }
+        let j: u64 = if shift < a.len() - 1 { 0 } else { shift - (a.len() - 1) }
+        let w: u64 = 0
+        while i < a.len() && j < b.len() {
+            w = if std.bytes.eq(a[i], b[j]) { w + blame_cli_weight(a[i]) } else { 0 }
+            best = std.num.max<u64>(best, w)
+            i += 1
+            j += 1
+        }
+    }
+    best
+}
+
+/// One commit and its parent, for the rules of -M and -C.
+priv struct BlameCliHop { id: str, up: str, file: str, opts: Vec<str> }
+
+/// `a` in both. Lines that are not where git says only have to be at the place that is named, and to keep the rules when there is a `hop`.
+priv fn BlameCli.like(mut c: BlameCli, mut s: Suite, kind: str, mut tx: BlameCliTexts, a: [str], hop: Option<BlameCliHop>) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = tx.dir.clone()
+    let g = blame_cli_origins(s, false, d, a)?
+    let b = blame_cli_origins(s, true, d, a)?
+    let why: Option<str> = .None
+    if g.code != 0 || b.code != 0 || g.lines.len() != b.lines.len() { why = .Some("exit ${g.code} ${b.code}, lines ${g.lines.len()} ${b.lines.len()}, ${brief(b.err)}") } else {
+        let n = c.share.lookup(kind) ?? BlameCliShare {}
+        let rest: Vec<str> = []
+        for i in 0..a.len() { if !a[i].starts_with("-M") && !a[i].starts_with("-C") && a[i] != "--ignore-rev" && (i == 0 || a[i - 1] != "--ignore-rev") { rest.push(a[i].clone()) } }
+        let plain = blame_cli_origins(s, true, d, rest)?
+        let same: u64 = 0
+        for i in 0..g.lines.len() {
+            let x = g.lines[i]
+            let y = b.lines[i]
+            let eq = blame_cli_alike(x, y)
+            if eq { same += 1 }
+            if i < plain.lines.len() && !(blame_cli_alike(x, plain.lines[i]) && blame_cli_alike(y, plain.lines[i])) { n.moved += 1; if eq { n.hit += 1 } }
+        }
+        n.lines += g.lines.len()
+        n.same += same
+        n.answers += 1
+        if same == g.lines.len() { n.whole += 1 } else { why = blame_cli_placed(s, mut tx, b.lines, a.to_vec().contains("-w"))? }
+        c.share.insert(kind.clone(), n)
+        if why.is_none() && hop is .Some(h) { why = blame_cli_ruled(s, mut tx, h, b.lines)? }
+    }
+    s.check("in $d [${words(a)}]", why.is_none(), why ?? "")
+}
+priv fn blame_cli_alike(a: BlameCliLine, b: BlameCliLine) -> bool { blame_cli_there(a, b) && a.mark == b.mark && std.bytes.eq(a.text, b.text) }
+
+/// Whether every line is at the place that is named.
+priv fn blame_cli_placed(s: Suite, mut tx: BlameCliTexts, b: Vec<BlameCliLine>, white: bool) -> Option<str> needs { std.sys.Process } fails { bgit.Fault } {
+    let names: Vec<str> = []
+    for x in b { names.push("${x.id}:${x.path}") }
+    tx.load(s, names)?
+    for i in 0..b.len() {
+        let x = b[i]
+        if tx.known.get_view(names[i]) is .Some(.Some(v)) && x.at > 0 && x.at <= v.len() {
+            if !x.mark.contains("?") && !std.bytes.eq(blame_cli_squeezed(v[x.at - 1], white), blame_cli_squeezed(x.text, white)) { return .Some("line ${i + 1} is not line ${x.at} of ${x.path} in ${x.id}") }
+        } else { return .Some("line ${i + 1}: ${x.id} has no line ${x.at} of ${x.path}") }
+    }
+    .None
+}
+
+/// The rules of -M and -C for one commit.
+priv fn blame_cli_ruled(s: Suite, mut tx: BlameCliTexts, h: BlameCliHop, b: Vec<BlameCliLine>) -> Option<str> needs { std.sys.Process } fails { bgit.Fault } {
+    let least: u64 = 20
+    let far: u64 = 40
+    let depth: u64 = 0
+    let rest: Vec<str> = []
+    for x in h.opts {
+        let n = if x.len() > 2 { std.num.parse_u64(x[2..x.len()]) catch { _ => 0 } } else { 0 }
+        if x.starts_with("-M") { least = if n > 0 { n } else { 20 } } else if x.starts_with("-C") { if n > 0 { far = n }; depth += 1 } else { rest.push(x.clone()) }
+    }
+    let white = h.opts.contains("-w")
+    let d = tx.dir.clone()
+    let range = "${h.up}..${h.id}"
+    let old = tx.of(s, h.up, h.file)?
+    let path = h.file.clone()
+    if old.is_none() { for x in blame_cli_origins(s, true, d, [range.clone(), "--", h.file.clone()])?.lines { if x.path != h.file { path = x.path.clone() } } }
+    let plain = blame_cli_origins(s, true, d, with(rest, [range, "--", h.file.clone()]))?.lines
+    if plain.len() != b.len() { return .Some("without the options there are ${plain.len()} lines") }
+    for i in 0..b.len() {
+        // What the options moved is in blocks that are heavy enough.
+        if blame_cli_there(b[i], plain[i]) { continue }
+        if i > 0 && blame_cli_behind(b[i - 1], b[i], 1) && !blame_cli_there(b[i - 1], plain[i - 1]) { continue }
+        let j = i
+        let n: u64 = 0
+        while j < b.len() && blame_cli_behind(b[i], b[j], j - i) && !blame_cli_there(b[j], plain[j]) { n += blame_cli_weight(b[j].text); j += 1 }
+        if n < (if b[i].path == path { least } else { far }) { return .Some("the block at line ${i + 1} has only $n") }
+    }
+    // And what is left has no such block.
+    let others: Vec<str> = []
+    if depth > 2 || depth > 1 && old.is_none() { others = blame_cli_split(s, d, ["ls-tree", "-r", "--name-only", "-z", h.up.clone()])? } else if depth > 0 {
+        let v = blame_cli_split(s, d, ["diff-tree", "-r", "--no-renames", "--name-status", "-z", h.up.clone(), h.id.clone()])?
+        for i in 0..v.len() / 2 { if v[2 * i] != "A" { others.push(v[2 * i + 1].clone()) } }
+    }
+    let before = tx.of(s, h.up, path)?
+    let i: u64 = 0
+    while i < b.len() {
+        let j = i + 1
+        if !h.up.starts_with(b[i].id) {
+            while j < b.len() && blame_cli_behind(b[i], b[j], j - i) { j += 1 }
+            let run = b.view_of()[i..j]
+            if before is .Some(v) && blame_cli_block(run, v, white) >= least { return .Some("lines ${i + 1} to $j have a block that is in the file before") }
+            for q in others { if q != path && tx.of(s, h.up, q)? is .Some(v) && blame_cli_block(run, v, white) >= far { return .Some("lines ${i + 1} to $j have a block that is in $q before") } }
+        }
+        i = j
+    }
+    .None
+}
+/// The parts of what git says with `-z`.
+priv fn blame_cli_split(s: Suite, d: str, a: [str]) -> Vec<str> needs { std.sys.Process } fails { bgit.Fault } { blame_names(s, d, a)?.map { x => bgit.text(x) } }
+
+/// A history in which blocks move and are copied within and between files. Gives its folder.
+priv fn blame_cli_blocks_repo(mut c: BlameCli, s: Suite, mut g: std.rand.Rng) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "blocks")?
+    let n: u64 = 0
+    let files: Vec<BlameFile> = []
+    for f in ["a.c", "b.c", "d/c.c"] { let k = between(mut g, 12, 39); files.push(BlameFile { name: f.clone(), lines: blame_cli_new(mut g, mut n, k) }) }
+    for x in files { blame_over("$d/${x.name}", blame_joined(x.lines))? }
+    c.commit(s, d, "base")?
+    for i in 0..between(mut g, 3, 6) {
+        for _ in 0..between(mut g, 1, 3) {
+            let f = g.below(files.len())
+            let to = if g.below(files.len() + 2) < 2 { f } else { g.below(files.len()) }
+            let l = files[f].lines.clone()
+            if l.len() < 4 { continue }
+            let from = g.below(l.len() - 2)
+            let end = std.num.min<u64>(l.len(), from + between(mut g, 2, 13))
+            let b = l.slice(from, end)
+            let k = g.below(100)
+            if k < 50 { files[f].lines = blame_splice(l, from, end, []) }
+            if k > 80 {
+                let tabs = chance(mut g, 50)
+                let v: Vec<Vec<u8>> = []
+                for x in b {
+                    if tabs { v.push(if std.bytes.trim_ascii(x).len() > 0 { blame_cli_tabbed(x) } else { x.clone() }) } else if chance(mut g, 80) { v.push(x.clone()) }
+                }
+                b = v
+            }
+            if chance(mut g, 30) { let at = g.below(b.len() + 1); b = blame_splice(b, at, at, blame_cli_new(mut g, mut n, 1)) }
+            if chance(mut g, 15) {
+                let name = "new$i.c"
+                if blame_at(files, name) is .Some(k) { to = k } else { let k = g.below(6); files.push(BlameFile { name, lines: blame_cli_new(mut g, mut n, k) }); to = files.len() - 1 }
+            }
+            let at = g.below(files[to].lines.len() + 1)
+            files[to].lines = blame_splice(files[to].lines, at, at, b)
+        }
+        let f = g.below(files.len())
+        let at = g.below(files[f].lines.len() + 1)
+        let end = at + g.below(3)
+        let k = between(mut g, 1, 3)
+        files[f].lines = blame_splice(files[f].lines, at, end, blame_cli_new(mut g, mut n, k))
+        if chance(mut g, 15) && files.len() > 2 {
+            let f = g.below(files.len())
+            unlink("$d/${files[f].name}")
+            let name = "r${files[f].name.replace("/", "")}"
+            let old = std.mem.take(mut files)
+            for k in 0..old.len() { if k != f && old[k].name != name { files.push(BlameFile { name: old[k].name.clone(), lines: old[k].lines.clone() }) } }
+            files.push(BlameFile { name, lines: old[f].lines.clone() })
+        }
+        for x in files { blame_over("$d/${x.name}", blame_joined(x.lines))? }
+        c.commit(s, d, "c$i")?
+    }
+    d
+}
+priv fn blame_cli_tabbed(x: [u8]) -> Vec<u8> { let v: Vec<u8> = b"\t"; v.push_bytes(x); v }
+priv fn blame_cli_new(mut g: std.rand.Rng, mut n: u64, k: u64) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for _ in 0..k { n += 1; v.push(bytes(pick(mut g, ["\tvalue_$n = call($n, ${g.below(99)});\n", "text $n of it\n", "  x$n\n", "}\n", "\n", "\treturn 0;\n", "\tbreak;\n", "{\n"]))) }
+    v
+}
+
+priv fn blame_cli_options(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "options")?
+    let five = blame_cli_lines(1, 12).replace("line 5 ", "five ")
+    blame_cli_put(d, "f", blame_cli_lines(1, 12))?
+    c.commit(s, d, "one\nsecond line\n\nbody")?
+    blame_cli_put(d, "f", five)?
+    c.commit_as(s, d, "two", BlameCliMade { name: "日本 太郎", mail: "t@jp" })?
+    let _ = s.git(d, ["mv", "f", "g h"])?
+    blame_cli_put(d, "g h", blame_cli_lines(1, 14).replace("line 5 ", "five ").replace("line 9 ", "nine "))?
+    c.commit_as(s, d, "", BlameCliMade { name: "Jörg", zone: "-0800" })?
+    blame_cli_put(d, "ä\tq", blame_cli_lines(1, 3))?
+    c.commit_as(s, d, "\n\n  odd  \nx", BlameCliMade { name: "A Very Long Name Of Someone" })?
+    for x in BLAME_CLI_OUT {
+        let o = cut(x)
+        c.blame(mut s, d, o, ["g h"])?
+        c.check(mut s, d, with(with(["annotate"], o), ["g h"]))?
+        c.blame(mut s, d, o, ["HEAD~2", "f"])?
+        c.blame(mut s, d, o, ["ä\tq"])?
+        c.blame(mut s, d, o, ["HEAD~2..", "--", "g h"])?
+    }
+    for x in ["relative", "short", "human", "default", "rfc", "rfc2822", "raw", "unix", "iso", "iso8601", "iso-strict", "local", "iso-local", "short-local", "relative-local", "default-local", "raw-local", "format:%Y%m", "format:",
+        "format:%H:%M:%S on %d.%m.%Y", "format:日", "format:日日日日日日", "format:é%Y", "format-local:%c", "bogus", "auto:short"] {
+        c.blame(mut s, d, ["--date=$x"], ["g h"])?
+        c.blame(mut s, d, ["-c", "--date=$x"], ["g h"])?
+        c.under(mut s, d, ["-c", "blame.date=$x"], [], ["g h"])?
+        c.blame(mut s, d, ["-t", "--date=$x"], ["g h"])?
+    }
+    let a: u64 = 0
+    while a < 45 {
+        c.blame(mut s, d, ["--abbrev=$a"], ["g h"])?
+        c.under(mut s, d, ["-c", "core.abbrev=$a"], [], ["g h"])?
+        c.blame(mut s, d, ["-b", "-s", "--abbrev=$a"], ["g h"])?
+        a += s.few(3, 1)
+    }
+    for x in ["blame.showRoot", "blame.blankBoundary", "blame.showEmail"] { for v in ["true", "false"] { for o in ["", "-b", "--root", "--no-root", "-e", "--no-show-email", "-c"] { c.under(mut s, d, ["-c", "$x=$v"], cut(o), ["g h"])? } } }
+    for x in ["blame.coloring=repeatedLines", "blame.coloring=highlightRecent", "blame.coloring=none", "color.blame.repeatedLines=red bold", "color.blame.highlightRecent=red,2 years ago,green,1 month ago,blue", "color.blame.highlightRecent=red",
+        "core.abbrev=no", "core.abbrev=auto", "core.abbrev=12", "log.date=short", "diff.algorithm=patience", "core.quotePath=false"] {
+        for o in ["", "--color-lines", "--color-by-age", "--color-lines --color-by-age", "-c --color-lines", "-p --color-lines", "-c --color-by-age", "-p"] { for f in ["g h", "ä\tq"] { c.under(mut s, d, ["-c", x.clone()], cut(o), [f.clone()])? } }
+    }
+    // The file is `g h`; here it is written @, so that the words can be cut.
+    for a in ["@ HEAD", "HEAD @", "-- @ HEAD", "-- HEAD @", "HEAD -- @", "@ -- HEAD", "HEAD HEAD~1 -- @", "f", "HEAD~2 f", "HEAD~2 @", "no", "HEAD no", "nope -- @", "", "--", "a b c", "--bogus @", "HEAD -- @ f", "HEAD:@", "HEAD^{tree} -- @",
+        "HEAD~1 HEAD~1 -- @", "HEAD..HEAD -- @", "HEAD...HEAD~2 -- @", "^HEAD~2 HEAD @", "HEAD^! -- @", "./@", "HEAD~3..HEAD~1 -- @"] {
+        for o in ["", "-p"] { c.blame(mut s, d, cut(o), cut(a).map { x => x.replace("@", "g h") })? }
+    }
+    c.blame(mut s, "$d/.git", [], ["HEAD", "g h"])?
+    c.blame(mut s, "$d/.git", [], ["g h"])?
+    blame_cli_put(d, ".mailmap", "Ann New <ann@new> <ann@x.org>\n<jp@new> <t@jp>\nCid New <cid@y.org>\n")?
+    for o in BLAME_CLI_OUT { c.blame(mut s, d, cut(o), ["g h"])? }
+    blame_cli_put(d, "sub/z", "1\n2\n")?
+    c.commit(s, d, "sub")?
+    c.blame(mut s, "$d/sub", [], ["z"])?
+    c.blame(mut s, "$d/sub", [], ["../g h"])?
+    c.blame(mut s, "$d/sub", [], ["-f", "HEAD", "--", "../g h"])?
+    c.blame(mut s, "$d/sub", [], ["HEAD", "sub/z"])?
+    c.blame(mut s, d, [], ["sub"])?
+    c.blame(mut s, d, [], ["HEAD", "--", "sub"])?
+    for v in ["", "a\n", "no newline", "\n\n\n", "a\0b\n\0", "\r\na\r\n"] {
+        blame_cli_put(d, "e", v)?
+        c.commit(s, d, "e")?
+        for o in ["", "-p", "-w", "--incremental"] { c.blame(mut s, d, cut(o), ["e"])? }
+    }
+}
+
+const BLAME_CLI_RANGES: [str; 78] = [
+    "/alpha/", "/alpha/,/alpha/", "/alpha/,/}/", "6,/}/", "7,/}/", "/alpha/,+2", "/alpha/,-2", ":alpha", ":beta", ":alpha2", ":alpha(", ":alpha\\|beta",
+    ":^int", "/a\\/b/,+1", ",", "", "3,,", "3x", "/zz", "/a/x", "5,+", "5,-", "5,+1000", "5,-1000", "19,30", "20", "21", "20,30", "30,20", "19", "/ALPHA/",
+    "/^$$/,+1", "/^{/,/^}$$/", "/}$$/,/^/", "1,0", "0", "0,3", "1,-1", "5,-0", "5,+0", "+3", "+3,5", ":", ":alpha:", ":alpha,5", "^5", "5,^/a/", "99,2",
+    "2,/zzz/", "/x+/,+1", "/x\\+/,+1", "/(int x)/,+1", "$$", "-1,3", "1,2,3", " 4 , 6", ",4", ",+4", ",+1", ",+2", "/^$$/", "4,/^$$/", ",/beta/", ",-3",
+    "4,", "^/alpha/", "^:alpha", "^:beta", "/[/", ":[", "/.*x/", "//", "2,2", "1", "12,3", ":= b", "/a.b/,/m[o]re/", "3,/^$$/",
+]
+priv fn blame_cli_ranges(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "ranges")?
+    let t = "#include <a>\n\n/* comment a */\nint alpha(int x)\n{\n\treturn x;\n}\n\n/* comment b */\nstatic void beta(void)\n{\n\talpha(1);\n\ta/b\n}\n\nint alpha2(int y)\n{\n\treturn 2;\n}\n"
+    blame_cli_put(d, "f.c", t)?
+    c.commit(s, d, "x")?
+    t = t.replace("return x", "return x + 1").replace("a/b", "a / b;\n\tmore();")
+    blame_cli_put(d, "f.c", t)?
+    c.commit(s, d, "x")?
+    blame_cli_lay(d, [("f.txt", t), ("e", ""), ("one", "x"), (".gitattributes", "f.c diff=cpp\nz.x diff=mine\n"), ("z.x", "= a\n1\n= b\n2\n")])?
+    let _ = s.git(d, ["config", "diff.mine.xfuncname", "^= .*"])?
+    c.commit(s, d, "x")?
+    for f in ["f.c", "f.txt", "e", "one", "z.x"] {
+        for x in BLAME_CLI_RANGES { c.blame(mut s, d, ["-s", "-L", x.clone()], [f.clone()])? }
+        let g = std.rand.seeded(5)
+        for _ in 0..s.few(60, 600) {
+            let a: Vec<str> = []
+            for _ in 0..between(mut g, 2, 4) { a.push("-L"); a.push(pick(mut g, BLAME_CLI_RANGES)) }
+            c.blame(mut s, d, with([pick(mut g, ["-s", "-p", "-n", "--incremental"])], a), [f.clone()])?
+        }
+    }
+    for a in ["-L2,3 HEAD~2 f.c", "-L :alpha HEAD~1 f.c", "f.c -L", "-L2,3 -L 5 --since=1700000200 f.txt"] { c.blame(mut s, d, [], cut(a))? }
+}
+
+/// One file in all forms, and as it is at some commits.
+priv fn BlameCli.all_of(mut c: BlameCli, mut s: Suite, d: str, f: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for o in ["", "-p", "--incremental", "-s -n", "-c", "-e", "--line-porcelain", "--since=2099-01-01", "-t", "-w", "-b", "HEAD --", "HEAD.. --", "HEAD~1.. --", "^HEAD~1 --", "--show-stats"] { c.blame(mut s, d, cut(o), [f.clone()])? }
+}
+priv fn blame_cli_worktree(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "worktree")?
+    let p = "$d/f"
+    blame_cli_put(d, "f", blame_cli_lines(1, 30))?
+    blame_cli_put(d, "k", "keep\n")?
+    c.commit(s, d, "x")?
+    blame_cli_put(d, "f", blame_cli_lines(1, 30).replace("line 3 ", "three "))?
+    c.commit(s, d, "x")?
+    blame_cli_put(d, "f", blame_cli_lines(1, 31).replace("line 7 ", "seven "))?
+    c.all_of(mut s, d, "f")?
+    blame_cli_do(s, d, "add f")?
+    c.all_of(mut s, d, "f")?
+    blame_cli_do(s, d, "mv f g")?
+    c.all_of(mut s, d, "g")?
+    c.all_of(mut s, d, "f")?
+    for a in ["reset -q", "add -N g", "add -A"] { blame_cli_do(s, d, a)?; c.all_of(mut s, d, "g")? }
+    blame_cli_put(d, "g", "all new\n")?
+    c.all_of(mut s, d, "g")?
+    unlink("$d/g")
+    c.all_of(mut s, d, "g")?
+    blame_cli_do(s, d, "reset -q --hard")?
+    unlink(p)
+    link("target", p)?
+    c.all_of(mut s, d, "f")?
+    unlink(p)
+    folder(p)?
+    c.all_of(mut s, d, "f")?
+    remove(p)?
+    blame_cli_do(s, d, "reset -q --hard")?
+    blame_cli_put(d, "f", blame_cli_lines(1, 30).replace("line", "  line "))?
+    c.all_of(mut s, d, "f")?
+    for o in ["-w -p", "-w HEAD~1 --"] { c.blame(mut s, d, cut(o), ["f"])? }
+    write_mode(bytes(p), read(bytes(p))?, 0o755)?
+    c.all_of(mut s, d, "f")?
+    blame_cli_do(s, d, "checkout -q f")?
+    for (x, t) in [("-", blame_cli_lines(5, 9)), ("k", ""), ("no", ""), ("-", blame_cli_lines(1, 30)), ("-", "")] {
+        for o in ["", "-p", "HEAD~1", "-s HEAD"] { c.check_as(mut s, d, with(with(["blame"], cut(o)), ["--contents", x.clone(), "--", "f"]), bytes(t), false)? }
+    }
+    // A merge in the works.
+    blame_cli_do(s, d, "checkout -q -b s HEAD~1")?
+    blame_cli_put(d, "f", blame_cli_lines(1, 30).replace("line 3 ", "drei ").replace("line 20 ", "zwanzig "))?
+    blame_cli_put(d, "n", blame_cli_lines(40, 60))?
+    c.commit(s, d, "side")?
+    blame_cli_do(s, d, "checkout -q m")?
+    blame_cli_put(d, "f", blame_cli_lines(0, 30))?
+    c.commit(s, d, "main")?
+    let _ = s.theirs(d, ["merge", "s"], [], [])?
+    c.all_of(mut s, d, "f")?
+    c.all_of(mut s, d, "n")?
+    blame_cli_do(s, d, "add f")?
+    c.all_of(mut s, d, "f")?
+    blame_cli_put(d, "n", blame_cli_lines(41, 62))?
+    c.all_of(mut s, d, "n")?
+    blame_cli_do(s, d, "mv n n2")?
+    c.all_of(mut s, d, "n2")?
+    c.commit(s, d, "merged")?
+    c.all_of(mut s, d, "f")?
+    c.all_of(mut s, d, "n2")?
+    blame_cli_do(s, d, "checkout -q --orphan fresh")?
+    for a in ["f", "HEAD -- f", "m -- f"] { c.blame(mut s, d, [], cut(a))? }
+}
+
+priv fn blame_cli_ignore(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "ignore")?
+    for (f, t, msg) in [("z", "z\n", "root"), ("f", "a\nb\nc\n", "made"), ("f", "a\nb\nadded\nc\nadded\n", "added")] { blame_cli_put(d, f, t)?; c.commit(s, d, msg)? }
+    let a = s.git(d, ["rev-parse", "HEAD"])?
+    blame_cli_do(s, d, "mv f g")?
+    blame_cli_put(d, "g", "0\n${blame_cli_get(d, "g")?}")?
+    c.commit(s, d, "moved")?
+    blame_cli_put(d, "z", "z\ny\n")?
+    c.commit(s, d, "other")?
+    folder("$d/s")?
+    blame_cli_do(s, d, "tag -m x tag $a")?
+    // What it added is not left, so that it can be ignored.
+    blame_cli_put(d, "g", blame_cli_get(d, "g")?.replace("added", "new"))?
+    c.commit(s, d, "added is gone")?
+    let m = BLAME_CLI_MARKS[0..2]
+    for x in BLAME_CLI_OUT {
+        if x == "--show-stats" { continue }
+        let o = cut(x)
+        for i in [a.clone(), "$a HEAD~1", "HEAD~3", "HEAD", "tag", "nope", "$a HEAD~3 HEAD~4"] {
+            let v = o.clone()
+            for k in cut(i) { v.push("--ignore-rev"); v.push(k.clone()) }
+            c.under(mut s, d, m, v, ["g"])?
+            c.blame(mut s, d, v, ["g"])?
+        }
+        c.under(mut s, d, m, o, ["--ignore-rev", "HEAD~4", "z"])?
+    }
+    let tree = s.git(d, ["rev-parse", "HEAD^{tree}"])?
+    for t in ["$a\n", "# c\n\n  $a  \n", "$a # x\n", "${a[0..10]}\n", "${many("01", 20)}\n", "junk\n", a.clone(), "${rev_upper(a)}\n", "$tree\n", ""] {
+        blame_cli_put(d, "list", t)?
+        for x in ["--ignore-revs-file list", "--ignore-revs-file=list --ignore-revs-file=", "--ignore-revs-file=list --no-ignore-revs-file", "--ignore-revs-file= --ignore-revs-file=list"] {
+            c.under(mut s, d, m, cut(x), ["g"])?
+            c.under(mut s, d, with(m, ["-c", "blame.ignoreRevsFile=list"]), cut(x), ["g"])?
+            c.under(mut s, "$d/s", m, cut(x), ["../g"])?
+        }
+        for x in ["list", "no"] { c.under(mut s, d, with(m, ["-c", "blame.ignoreRevsFile=$x"]), [], ["g"])? }
+        c.blame(mut s, d, ["--ignore-revs-file=no"], ["g"])?
+    }
+}
+
+priv fn blame_cli_filters(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let body = "a\r\nb\r\nc\r\n"
+    let bare = "a\nb\nc\n"
+    // Name, settings with | between, attributes.
+    for (name, conf, attr) in [("plain", "", ""), ("auto", "core.autocrlf=true", ""), ("input", "core.autocrlf=input", ""), ("text", "", "* text\n"), ("textauto", "", "* text=auto\n"), ("eol", "", "* eol=crlf\n"), ("off", "core.autocrlf=true", "* -text\n"),
+        ("ident", "", "* ident\n"), ("filter", "filter.up.clean=tr a-z A-Z|filter.up.smudge=tr A-Z a-z", "* filter=up\n"), ("enc", "", "f working-tree-encoding=UTF-16LE\n"), ("both", "core.autocrlf=true|filter.up.clean=tr a-z A-Z", "f filter=up\n"),
+        ("safe", "core.autocrlf=true|core.safecrlf=true", "")] {
+        for old in [body.clone(), bare.clone(), "$$Id$$\nx\n", "a\0\r\nb\r\n"] {
+            let d = blame_cli_fresh(s, "filters")?
+            blame_cli_put(d, "f", old)?
+            c.commit(s, d, "x")?
+            blame_cli_put(d, "f", "${old}d\n")?
+            c.commit(s, d, "x")?
+            for kv in conf.split("|") { if kv != "" { let k = kv.split("=")[0].clone(); let _ = s.git(d, ["config", k.clone(), kv[k.len() + 1..kv.len()].clone()])? } }
+            blame_cli_put(d, ".gitattributes", attr)?
+            blame_cli_do(s, d, "add .gitattributes")?
+            for new in [old.clone(), body.clone(), "$bare$$Id: abc $$\n", "${body}e\n", "a\r\nb\n", "${old}é\r\n"] {
+                let data = bytes(new)
+                if name == "enc" { data = []; for x in new.chars() { data.push_u16_le(x.to_u16()) } }
+                blame_over("$d/f", data)?
+                for a in ["f", "-p f", "-w f", "HEAD -- f"] { c.blame(mut s, d, [], cut(a))? }
+            }
+            unlink("$d/.gitattributes")
+            c.blame(mut s, d, [], ["f"])?
+        }
+    }
+}
+
+priv fn blame_cli_change(mut g: std.rand.Rng, t: str) -> str {
+    let l = t.split("\n")
+    l.truncate(l.len() - 1)
+    for _ in 0..between(mut g, 1, 3) {
+        let at = g.below(l.len())
+        if chance(mut g, 70) { l[at] = "new ${g.below(4)}" } else { l[at] = "more ${g.below(4)}\n${l[at]}" }
+        l = std.text.join(l, "\n").split("\n")
+    }
+    "${std.text.join(l, "\n")}\n"
+}
+/// Which parent takes what: equal files under the same and under other names, on both sides.
+priv fn blame_cli_merges(mut c: BlameCli, mut s: Suite, seed: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = std.rand.seeded(seed)
+    let d = blame_cli_fresh(s, "merges")?
+    blame_cli_put(d, "f", blame_cli_lines(1, pick_u64(mut g, [12, 30])))?
+    blame_cli_put(d, "other", blame_cli_lines(100, 130))?
+    c.commit(s, d, "base")?
+    for b in ["a", "b", "c"][0..pick_u64(mut g, [2, 2, 3])] {
+        blame_cli_do(s, d, "checkout -q -b $b m")?
+        let k = pick(mut g, ["edit", "move", "move edit", "none", "copy", "gone", "swap"])
+        let t = blame_cli_get(d, "f")?
+        let n = pick(mut g, ["g", "h", "dir/f"])
+        if k.contains("move") { folder("$d/dir")?; blame_cli_do(s, d, "mv f $n")? }
+        if k.contains("edit") { blame_cli_put(d, if k == "edit" { "f" } else { n }, blame_cli_change(mut g, t))? }
+        if k == "copy" { blame_cli_put(d, n, blame_cli_change(mut g, t))? }
+        if k == "gone" { unlink("$d/f") }
+        if k == "swap" { let o = blame_cli_get(d, "other")?; blame_cli_put(d, "f", o)?; blame_cli_put(d, "other", t)? }
+        let step: i64 = if g.below(3) == 0 { 0 } else if g.below(2) == 0 { 100 } else { -50 }
+        c.commit_as(s, d, b, BlameCliMade { step })?
+    }
+    let names: Vec<str> = []
+    let texts: Vec<Vec<str>> = []
+    let every: Vec<str> = []
+    for b in s.git(d, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.split("\n") {
+        for f in s.git(d, ["ls-tree", "-r", "--name-only", b.clone()])?.split("\n") {
+            let t = bgit.text(s.theirs(d, ["show", "$b:$f"], [], [])?.out)
+            let at = names.find_index({ x => x == f }) ?? names.len()
+            if at == names.len() { names.push(f.clone()); texts.push([]) }
+            texts[at].push(t.clone())
+            every.push(t)
+        }
+    }
+    blame_cli_do(s, d, "read-tree --empty")?
+    blame_cli_do(s, d, "clean -dfxq")?
+    for i in 0..names.len() {
+        let t = pick(mut g, with(texts[i], every))
+        blame_cli_put(d, names[i], if chance(mut g, 30) { blame_cli_change(mut g, t) } else { t })?
+    }
+    blame_cli_do(s, d, "add -A")?
+    let ps = s.git(d, ["for-each-ref", "--format=%(objectname)", "refs/heads/a", "refs/heads/b", "refs/heads/c"])?.split("\n")
+    g.shuffle(mut ps)
+    let a: Vec<str> = ["commit-tree", s.git(d, ["write-tree"])?]
+    for q in ps { a.push("-p"); a.push(q.clone()) }
+    c.clock += 100
+    let r = s.theirs(d, with(a, ["-m", "merge"]), ["GIT_AUTHOR_DATE=${c.clock} +0000", "GIT_COMMITTER_DATE=${c.clock} +0000"], [])?
+    if r.code != 0 { fail bgit.fault("setup: git commit-tree: ${bgit.text(r.err)}") }
+    let id = bgit.text(r.out).trim().clone()
+    for f in names { for o in ["-s -f", "-p", "--incremental", "--first-parent -s", "--show-stats"] { c.blame(mut s, d, cut(o), [id.clone(), "--", f.clone()])? } }
+}
+
+priv fn blame_cli_textconv(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "textconv")?
+    for (k, v) in [("up", "tr a-m A-M <"), ("cut", "sed 's/ of.*//'"), ("bad", "false")] { let _ = s.git(d, ["config", "diff.$k.textconv", v.clone()])? }
+    blame_cli_put(d, ".gitattributes", "*.u diff=up\n*.c diff=cut\n*.b diff=bad\nf diff=other\n")?
+    for n in ["a.u", "a.c", "f", "x y'.u", "a.b", "k.u"] { blame_cli_put(d, n, "${blame_cli_lines(1, 12)}$n")? }
+    c.commit(s, d, "x")?
+    for n in ["a.u", "a.c", "f", "x y'.u"] { blame_cli_put(d, n, blame_cli_lines(1, 14).replace("line 3 of the", "line 3 of a").replace("line 5 ", "LINE 5 "))? }
+    c.commit(s, d, "x")?
+    blame_cli_do(s, d, "mv a.u b.u")?
+    blame_cli_do(s, d, "mv k.u k.c")?
+    c.commit(s, d, "x")?
+    blame_cli_put(d, "b.u", blame_cli_get(d, "b.u")?.replace("line 9 ", "line 99 ").replace("text", "TEXT"))?
+    link("a line of", "$d/l.u")?
+    c.commit(s, d, "x")?
+    for dirty in [false, true] {
+        if dirty {
+            blame_cli_put(d, "b.u", "${blame_cli_get(d, "b.u")?}more of it\n")?
+            blame_cli_put(d, "a.c", blame_cli_lines(0, 14))?
+            blame_cli_put(d, "a.b", "x\n")?
+            let _ = s.git(d, ["mv", "x y'.u", "z.u"])?
+        }
+        for n in ["a.c", "b.u", "f", "x y'.u", "l.u", "a.b", "z.u"] {
+            for o in ["", "-p", "-w", "--no-textconv", "--no-textconv --textconv", "HEAD --", "HEAD~2 --"] { c.blame(mut s, d, cut(o), [n.clone()])? }
+            c.blame(mut s, d, ["-L/line 9/,+2"], [n.clone()])?
+            for o in ["-L:line", "--reverse HEAD~3 --", "--incremental"] { c.blame(mut s, d, cut(o), [n.clone()])? }
+        }
+    }
+    // An equal file that moved to a path with another driver: each version is converted by its own path here, git does otherwise. So only the text has to be git's.
+    c.check_as(mut s, d, ["blame", "k.c"], [], true)?
+}
+
+/// `want` has the subject of the commit of each line, `-` for what is not committed; git must say so, and bgit the same as git.
+priv fn BlameCli.shows(mut c: BlameCli, mut s: Suite, d: str, want: str, a: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let got: Vec<str> = []
+    for l in parts(s.theirs(d, with(["blame", "--line-porcelain"], a), [], [])?.out, '\n') {
+        if std.bytes.starts_with(l, b"summary ") { got.push(if std.bytes.starts_with(l, b"summary Version of ") { "-" } else { bgit.text(l[8..l.len()]) }) }
+    }
+    s.check("rule in $d [${words(a)}]", got == cut(want), "git shows ${words(got)}, expected $want")
+    for o in ["", "-p", "-s -f"] { c.blame(mut s, d, cut(o), a)? }
+}
+/// Two sides `one` and `two` of `base`, and their merge.
+priv fn BlameCli.merged(mut c: BlameCli, s: Suite, first: [(str, str)], second: [(str, str)], result: [(str, str)]) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "rules")?
+    blame_cli_put(d, "f", blame_cli_lines(1, 12))?
+    c.commit(s, d, "base")?
+    blame_cli_do(s, d, "checkout -q -b one m")?
+    blame_cli_lay(d, first)?
+    c.commit(s, d, "one")?
+    blame_cli_do(s, d, "checkout -q -b two m")?
+    blame_cli_lay(d, second)?
+    c.commit(s, d, "two")?
+    blame_cli_do(s, d, "checkout -q one")?
+    blame_cli_do(s, d, "merge -q --no-commit -s ours two")?
+    for n in blame_cli_split(s, d, ["ls-files", "-z"])? { unlink("$d/$n") }
+    blame_cli_lay(d, result)?
+    c.commit(s, d, "merge")?
+    d
+}
+priv fn BlameCli.twice(mut c: BlameCli, s: Suite) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "rules")?
+    blame_cli_put(d, "f", blame_cli_lines(1, 12))?
+    c.commit(s, d, "base")?
+    blame_cli_put(d, "f", "${blame_cli_lines(1, 12)}more\n")?
+    c.commit(s, d, "more")?
+    d
+}
+/// The rules of blame/NOTES.md: for each a history where another rule would give other commits, and which ones git shows.
+priv fn blame_cli_rules(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = blame_cli_lines(1, 12)
+    let new = "the same new line\n"
+    let a = "$new$base"
+    let b = "$new${base}two only\n"
+    let last = "${b}last\n"
+    let b12 = many("base ", 12)
+    let none = BLAME_CLI_GONE
+    let f: Vec<str> = ["f"]
+    // 1a. An equal file takes all lines, even if an earlier parent has the line too.
+    let d = c.merged(s, [("f", a.clone())], [("f", b.clone())], [("f", b.clone())])?
+    c.shows(mut s, d, "two ${b12}two", f)?
+    // 1b. Of two equal files the first parent's.
+    let d = c.merged(s, [("f", a.clone())], [("f", a.clone())], [("f", a.clone())])?
+    c.shows(mut s, d, "one $b12", f)?
+    // 1c. Equal at the same path comes before equal at another, whatever the order of the parents.
+    let d = c.merged(s, [("f", none.clone()), ("g", a.clone())], [("f", a.clone())], [("f", a.clone())])?
+    c.shows(mut s, d, "two $b12", f)?
+    let d = c.merged(s, [("f", a.clone())], [("f", none.clone()), ("g", a.clone())], [("f", a.clone())])?
+    c.shows(mut s, d, "one $b12", f)?
+    // 1d. Equal at another path comes before a changed file at the same.
+    let d = c.merged(s, [("f", a.clone())], [("f", none.clone()), ("g", b.clone())], [("f", b.clone())])?
+    c.shows(mut s, d, "two ${b12}two", f)?
+    // 2a. Without an equal file the parents take lines in their order.
+    let d = c.merged(s, [("f", a.clone())], [("f", b.clone())], [("f", last.clone())])?
+    c.shows(mut s, d, "one ${b12}two merge", f)?
+    let d = c.merged(s, [("f", b.clone())], [("f", a.clone())], [("f", last.clone())])?
+    c.shows(mut s, d, "one ${b12}one merge", f)?
+    // 2b. Also if the first has the file at another path.
+    let d = c.merged(s, [("f", none.clone()), ("g", a.clone())], [("f", b.clone())], [("f", last.clone())])?
+    c.shows(mut s, d, "one ${b12}two merge", f)?
+    // 3. A link at the path has no lines for the file, and then no other file is looked for.
+    let d = c.merged(s, [("f", BLAME_CLI_LINK), ("g", a.clone())], [("f", BLAME_CLI_LINK)], [("f", a.clone())])?
+    c.shows(mut s, d, many("merge ", 13), f)?
+    // What is not committed.
+    // 4a. A file without changes shows no more than HEAD; a changed line is not committed.
+    let d = c.twice(s)?
+    c.shows(mut s, d, "${b12}more", f)?
+    blame_cli_put(d, "f", "${base}more\n$new")?
+    c.shows(mut s, d, "${b12}more -", f)?
+    c.shows(mut s, d, "${b12}more", ["HEAD", "--", "f"])?
+    // 4b. What counts is the worktree, not the index.
+    blame_cli_do(s, d, "add f")?
+    blame_cli_put(d, "f", "${base}more\n")?
+    c.shows(mut s, d, "${b12}more", f)?
+    // 4c. A file that moved is followed if the index has the move, and not as long as the index has the old path.
+    let d = c.twice(s)?
+    blame_cli_do(s, d, "mv f g")?
+    c.shows(mut s, d, "${b12}more", ["g"])?
+    blame_cli_put(d, "g", "${base}more\n$new")?
+    c.shows(mut s, d, "${b12}more -", ["g"])?
+    let d = c.twice(s)?
+    move_to("$d/f", "$d/g")?
+    blame_cli_do(s, d, "add g")?
+    c.shows(mut s, d, many("- ", 13), ["g"])?
+    // 4d. In a merge that is not finished the other side has its lines, and without MERGE_HEAD not.
+    let d = c.merged(s, [("f", a.clone())], [("f", "${base}two only\n")], [("f", base.clone())])?
+    blame_cli_do(s, d, "reset -q --hard HEAD^1")?
+    blame_cli_do(s, d, "merge -q --no-commit two")?
+    c.shows(mut s, d, "one ${b12}two", f)?
+    blame_cli_put(d, "f", "${b}mine\n")?
+    c.shows(mut s, d, "one ${b12}two -", f)?
+    unlink("$d/.git/MERGE_HEAD")
+    c.shows(mut s, d, "one ${b12}- -", f)?
+    // 4e. It has the time of the run: --since a later one ends there.
+    let d = c.twice(s)?
+    c.shows(mut s, d, many("- ", 13), ["--since=2099-01-01", "f"])?
+}
+
+priv fn blame_cli_repos(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "repos")?
+    for i in 1..7u64 { blame_cli_put(d, "dir/f", blame_cli_lines(1, 10 + i).replace("line $i ", "new "))?; c.commit(s, d, "c$i")? }
+    blame_cli_put(d, ".mailmap", "Ann New <ann@x.org>\n")?
+    c.commit(s, d, "map")?
+    for a in ["tag -m x v1 HEAD~2", "branch dir/f", "update-ref refs/remotes/o/x HEAD~3"] { blame_cli_do(s, d, a)? }
+    let shallow = "${s.work}/shallow"
+    let bare = "${s.work}/bare"
+    let _ = s.git(s.work, ["clone", "-q", "--depth=3", "file://$d", shallow.clone()])?
+    let _ = s.git(s.work, ["clone", "-q", "--bare", d.clone(), bare.clone()])?
+    let _ = s.git(d, ["worktree", "add", "-q", "-f", "$d/linked", "HEAD~1"])?
+    blame_cli_put(d, "linked/dir/f", blame_cli_lines(0, 12))?
+    for e in [d.clone(), shallow, bare, "$d/linked", "$d/dir"] {
+        let f: Vec<str> = [if e.ends_with("/dir") { "f" } else { "dir/f" }]
+        for o in with(BLAME_CLI_OUT, ["HEAD --", "HEAD~1 --", "v1 --", "dir/f --", "o/x.. --", "v1~1..HEAD --", "--reverse HEAD~2 --", "HEAD~2^! --", "@{0} --", "--since=1700000300", "-L3 --first-parent"]) { c.blame(mut s, e, cut(o), f)? }
+        c.blame(mut s, e, ["--since=1 day ago"], f)?
+    }
+    // People and dates that are not as they should be.
+    let up = ""
+    let who: Vec<str> = [" <x@y> 1700000000 +0000", "A <> 1700000100 -0000", "A  B <a b@c> 5 +0000", "Z <z@z> 99999999999 +1400", "Q. \"R\" <q@r> 1700000300 -1130", "T <t@t> 1700000400 +0545", "\u{e9}\u{301} <\u{65e5}@x> 1700000500 +0000", "tab\tname <t@n> 1700000600 +0000"]
+    for i in 0..who.len() {
+        blame_cli_put(d, "dir/f", blame_cli_lines(1, 3 + i))?
+        blame_cli_do(s, d, "add dir/f")?
+        let tree = s.git(d, ["write-tree"])?
+        let msg = if i % 2 == 1 { "\n\n subject  \nmore" } else { "s \t" }
+        for end in ["", "\n"] {
+            let t = "tree $tree\n${if up == "" { "" } else { "parent $up\n" }}author ${who[i]}\ncommitter C <c@c> ${1700000000 + 100 * i} +0000\n\n$msg$end"
+            up = s.git_with(d, ["hash-object", "-t", "commit", "-w", "--stdin", "--literally"], bytes(t))?
+        }
+    }
+    let v = BLAME_CLI_OUT[0..20].to_vec()
+    for x in ["raw", "unix", "short", "rfc", "iso-strict", "human", "relative", "default", "local"] { v.push("--date=$x") }
+    for o in v { c.blame(mut s, d, cut(o), [up.clone(), "--", "dir/f"])? }
+}
+
+/// Up to three random options.
+priv fn blame_cli_some(mut g: std.rand.Rng) -> Vec<str> {
+    let a: Vec<str> = []
+    for _ in 0..pick_u64(mut g, [0, 1, 1, 2, 3]) {
+        let at = between(mut g, 1, 29)
+        let n = between(mut g, 1, 19)
+        let w = g.below(9)
+        let to = pick(mut g, ["+3", "-3", "/x/", ""])
+        let t = 1700000000 + g.below(900)
+        a.append_move(cut(pick(mut g, with(["-w", "--first-parent", "--minimal", "-L $at,+$n", "-L /word$w/,$to", "--since=$t", "--indent-heuristic", "--no-indent-heuristic", "--patience", "--diff-algorithm=histogram"], BLAME_CLI_OUT[0..20]))))
+    }
+    a
+}
+priv fn blame_cli_fuzz(mut c: BlameCli, mut s: Suite, seed: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = std.rand.seeded(seed * 7919)
+    let d = "${s.work}/fuzz"
+    blame_random(s, d, seed, s.env)?
+    let revs = s.git(d, ["rev-list", "--all"])?.split("\n")
+    let when: Map<str, u64> = Map.new()
+    let log = s.git(d, ["log", "--all", "--format=%H %ct %P"])?.split("\n").map { l => cut(l) }
+    for l in log { when.insert(l[0].clone(), std.num.parse_u64(l[1]) catch { _ => 0 }) }
+    let skewed = false
+    for l in log { for p in l.slice(2, l.len()) { if (when.lookup(p) ?? 0) > (when.lookup(l[0]) ?? 0) { skewed = true } } }
+    for f in blame_cli_split(s, d, ["ls-files", "-z"])? {
+        c.blame(mut s, d, ["-s"], [f.clone()])?
+        c.blame(mut s, d, ["-p"], [f.clone()])?
+        for _ in 0..s.few(1, 4) { c.blame(mut s, d, blame_cli_some(mut g), [f.clone()])? }
+    }
+    for _ in 0..s.few(6, 20) {
+        let v = pick(mut g, revs)
+        let f = pick(mut g, s.git(d, ["ls-tree", "-r", "--name-only", v.clone()])?.split("\n"))
+        let x = pick(mut g, revs)
+        let how = cut(pick(mut g, [v.clone(), v.clone(), "$x..$v", "^$x $v", "^$x", "$x.."]))
+        // With wrong dates git does not always know what is behind the end of a range.
+        if how[0].len() > 40 && skewed { how = [v] }
+        c.blame(mut s, d, blame_cli_some(mut g), with(how, ["--", f]))?
+    }
+    let tx = BlameCliTexts { dir: d.clone() }
+    for _ in 0..s.few(4, 12) {
+        let v = pick(mut g, revs)
+        let f = pick(mut g, s.git(d, ["ls-tree", "-r", "--name-only", v.clone()])?.split("\n"))
+        let old = pick(mut g, s.git(d, ["rev-list", v.clone()])?.split("\n"))
+        c.blame(mut s, d, with(["--reverse"], blame_cli_some(mut g)), [pick(mut g, ["$old..$v", "$old..$v", old.clone()]), "--", f.clone()])?
+        let a = cut(pick(mut g, ["", "", "-w", "-M5"]))
+        for _ in 0..between(mut g, 1, 3) { a.push("--ignore-rev"); a.push(pick(mut g, revs)) }
+        c.like(mut s, "--ignore-rev, random", mut tx, with(a, [v, "--", f]), .None)?
+    }
+    // Not committed: edits, renames in the index, files added and taken away, a merge that is not finished.
+    if revs.len() > 3 && chance(mut g, 60) {
+        blame_cli_do(s, d, "reset -q --hard")?
+        let _ = s.theirs(d, ["merge", "-q", "--no-commit", pick(mut g, revs)], [], [])?
+    }
+    for f in blame_cli_split(s, d, ["ls-files", "-z"])? {
+        let q = "$d/$f"
+        if !(bgit.stat(bytes(q)) is .Some(m) && m.mode & bgit.FMT == bgit.REG) || chance(mut g, 30) { continue }
+        let k = g.below(100)
+        let l = parts(read(bytes(q))?, '\n')
+        if l[l.len() - 1].len() == 0 { l.truncate(l.len() - 1) }
+        if k < 50 && l.len() > 0 {
+            l[g.below(l.len())] = b"changed"
+            let at = g.below(l.len())
+            l = blame_splice(l, at, at, [b"new here"])
+            let out: Vec<u8> = []
+            for x in l { out.push_bytes(x); out.push('\n') }
+            blame_over(q, out)?
+        } else if k < 80 { move_to(q, "$q-new")? }
+        if chance(mut g, 60) { let _ = s.theirs(d, ["add", "-A"], [], [])? }
+    }
+    let left = blame_cli_split(s, d, ["ls-files", "-z"])?
+    left.sort()
+    left.dedup()
+    for f in left { c.blame(mut s, d, ["-s"], [f.clone()])?; c.blame(mut s, d, blame_cli_some(mut g), [f.clone()])? }
+}
+
+priv fn blame_cli_files(mut c: BlameCli, mut s: Suite) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.repos}/wt"
+    for f in ["revision.c", "Makefile", "diff.c", "builtin/log.c", "read-cache.c", "t/test-lib.sh", "builtin/blame.c", "Documentation/git-blame.adoc", "builtin/pack-objects.c", "git-compat-util.h", "contrib/completion/git-completion.bash",
+        "git-gui/git-gui.sh", "gitk-git/gitk", "po/de.po"][0..s.few(2, 14)] {
+        for o in ["", "-w -s", "-p", "--incremental", "--first-parent -n", "--since=2015-01-01", "--show-stats --minimal", "v2.20.0..v2.40.0 --", "-L 100,+400 --no-abbrev -e", "-c v2.10.0 --"] { c.blame(mut s, d, cut(o), [f.clone()])? }
+        c.under(mut s, d, ["-c", "diff.indentHeuristic=false"], ["-s"], [f.clone()])?
+    }
+}
+
+/// The lines m0000 and so on, from `a` up to `b`.
+priv fn blame_cli_part(a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..b { out.push("m${i / 1000}${i / 100 % 10}${i / 10 % 10}${i % 10}\n") }
+    out
+}
+/// Commits with these files, one after the other; all formats of `f` have to be git's with each of the options.
+priv fn BlameCli.case(mut c: BlameCli, mut s: Suite, opts: [str], trees: Vec<Vec<(str, str)>>) -> str needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "moves")?
+    for i in 0..trees.len() { blame_cli_lay(d, trees[i])?; c.commit(s, d, "c$i")? }
+    for o in opts { for q in ["", "-p", "--incremental", "-s -n -f", "-w"] { c.blame(mut s, d, with(cut(o), cut(q)), ["f"])? } }
+    d
+}
+priv fn BlameCli.each(mut c: BlameCli, mut s: Suite, d: str, opts: [str], rest: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { for o in opts { c.blame(mut s, d, cut(o), rest)? } }
+
+const BLAME_CLI_ALL: [str; 4] = ["-M", "-C", "-C -C", "-C -C -C"]
+priv fn blame_cli_moves(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = blame_cli_worded(1, 9, "base")
+    let b = blame_cli_part(0, 12)
+    let all = BLAME_CLI_ALL
+    let none = BLAME_CLI_GONE
+    // The thresholds: 4 lines of 5 are 20.
+    for n in [3u64, 4, 5] {
+        let p = blame_cli_part(0, n)
+        let _ = c.case(mut s, ["-M", "-M${5 * n}", "-M${5 * n + 1}", "-M${5 * n - 1}", "-M0", "-M5 -M", "-M5 -M20", "-C5", "-C -M5"], [[("f", "$p$base")], [("f", "$base$p")]])?
+    }
+    for n in [7u64, 8, 9] {
+        let p = blame_cli_part(0, n)
+        let _ = c.case(mut s, ["-C", "-C${5 * n}", "-C${5 * n + 1}", "-C5 -C", "-C -C5", "-M100 -C5", "-C0"], [[("f", base.clone()), ("g", "${p}g\n")], [("f", "$base$p"), ("g", "g\n")]])?
+    }
+    for x in ["_", "-", "Z", "7", " ", "\t", "é"] { let _ = c.case(mut s, ["-M"], [[("f", "abcdefghijklmnopqrs$x\n$base")], [("f", "${base}abcdefghijklmnopqrs$x\n")]])? }
+    // Which files each -C looks in.
+    let two = "$base$b"
+    let _ = c.case(mut s, all, [[("f", base.clone()), ("g", b.clone())], [("f", two.clone())]])?
+    let _ = c.case(mut s, all, [[("f", base.clone()), ("g", b.clone())], [("f", two.clone()), ("g", "${b}x\n")]])?
+    let _ = c.case(mut s, all, [[("g", b.clone())], [("f", two.clone())]])?
+    let _ = c.case(mut s, all, [[("g", b.clone())], [("f", two.clone()), ("g", "q\n$b")]])?
+    let _ = c.case(mut s, all, [[("g", b.clone()), ("h", base.clone())], [("f", two.clone()), ("h", none.clone())]])?
+    let _ = c.case(mut s, all, [[("f", base.clone()), ("g", b.clone())], [("f", two.clone()), ("g", none.clone())]])?
+    let _ = c.case(mut s, all, [[("f", base.clone()), ("g", b.clone())], [("f", two.clone()), ("g", none.clone()), ("h", b.clone())]])?
+    let _ = c.case(mut s, all, [[("f", base.clone()), ("g", "\0\n$b")], [("f", two.clone()), ("g", "x\n")]])?
+    // Several blocks among new lines, what is left around a block, the same block twice, and more than one commit.
+    let far = blame_cli_part(50, 60)
+    let _ = c.case(mut s, all, [[("f", "$b${blame_cli_part(20, 25)}$far$base")], [("f", "${base}new1\n${far}new2\n${b}new3\n")]])?
+    let p = blame_cli_part(0, 3)
+    let q = blame_cli_part(10, 20)
+    let _ = c.case(mut s, ["-M", "-M10", "-C"], [[("f", "${p}zz\n$q$base")], [("f", "$base$p$q")]])?
+    let _ = c.case(mut s, all, [[("f", "$b$base")], [("f", "$base${b}q\n$b")]])?
+    let _ = c.case(mut s, all, [[("f", "$b$base")], [("f", "$base$b$b")]])?
+    let _ = c.case(mut s, ["", "-M -w"], [[("f", "$b$base")], [("f", "$base${b.replace("m", "  m")}")]])?
+    let _ = c.case(mut s, ["-M", "-M10"], [[("f", "${blame_cli_part(0, 4)}$base")], [("f", "$base${blame_cli_part(0, 4)}")], [("f", "$base${blame_cli_part(0, 2)}later\n${blame_cli_part(2, 4)}")]])?
+    let _ = c.case(mut s, all, [[("g", "${b}gg\n")], [("g", "new\n${b}gg\n"), ("f", base.clone())], [("g", "x\n"), ("f", two.clone())], [("f", "$b$base")]])?
+    let _ = c.case(mut s, ["-C", "-C10"], [[("f", "${blame_cli_part(3, 8)}$base"), ("g", b.clone())], [("f", two.clone()), ("g", "x\n")]])?
+    let d = c.case(mut s, [""], [[("f", "$b$base")], [("f", two.clone())]])?
+    for o in ["-L10,12", "-L10,13", "-L10,12 -L14,15", "-L10,12 -L13,15"] { c.blame(mut s, d, ["-M"], with(cut(o), ["f"]))?; c.blame(mut s, d, ["-M"], with(cut(o), ["-p", "f"]))? }
+    // The later path among equal ones; the first place, or the one with more lines.
+    let _ = c.case(mut s, ["-C", "-C -C -C"], [[("f", base.clone()), ("a/b", b.clone()), ("a.b", b.clone()), ("B", b.clone()), ("a-", b.clone())], [("f", two.clone()), ("a/b", "x\n"), ("a.b", "x\n"), ("B", "x\n"), ("a-", "x\n")]])?
+    let _ = c.case(mut s, ["-M"], [[("f", "s0\n${b}s1\n${b}s2\n$base")], [("f", "s0\n${b}s1\n${b}s2\n$base$b")]])?
+    let _ = c.case(mut s, ["-M"], [[("f", "s0\n${b}s1\n}\n$b}\ns2\n$base")], [("f", "s0\n${b}s1\n}\n$b}\ns2\n$base}\n$b}\n")]])?
+    // Not committed, a link as source, reverse.
+    let d = c.case(mut s, [""], [[("f", base.clone()), ("g", b.clone()), ("h", b.clone())]])?
+    blame_cli_put(d, "f", two)?
+    c.each(mut s, d, all, ["f"])?
+    blame_cli_put(d, "g", "x\n")?
+    c.each(mut s, d, all, ["f"])?
+    blame_cli_do(s, d, "add g")?
+    c.each(mut s, d, all, ["f"])?
+    blame_cli_put(d, "n", "$b$base")?
+    blame_cli_do(s, d, "add n")?
+    c.each(mut s, d, all, ["n"])?
+    let d = c.case(mut s, [""], [[("f", base.clone())]])?
+    let long = "${many("m", 30)}\n${many("n", 30)}\n"
+    link(long, "$d/l")?
+    c.commit(s, d, "link")?
+    blame_cli_put(d, "f", "$base$long")?
+    unlink("$d/l")
+    c.commit(s, d, "used")?
+    c.each(mut s, d, all, ["f"])?
+    let d = c.case(mut s, [""], [[("f", "$b$base")], [("f", two.clone())], [("f", "${two}x\n")], [("f", base.clone()), ("g", b.clone())]])?
+    let opts = with([""], all)
+    for w in s.git(d, ["log", "--reverse", "--format=%ct"])?.split("\n") { opts.push("--since=$w") }
+    for o in opts { for v in ["HEAD~3..HEAD", "HEAD~2..HEAD", "HEAD~3"] { for p in ["--reverse", "--reverse -p"] { c.blame(mut s, d, with(cut(p), cut(o)), [v.clone(), "--", "f"])? } } }
+    // Merges: parents in their order, and each with -M before any with -C.
+    let back = "$b$base"
+    let own = "s\n$base"
+    let cases: Vec<Vec<Vec<(str, str)>>> = [
+        [[("f", back.clone())], [("f", "s\n$back")], [("f", two.clone())]],
+        [[("f", "${blame_cli_part(0, 8)}$base")], [("f", "s\n$back")], [("f", two.clone())]],
+        [[("f", own.clone())], [("g", b.clone())], [("f", "$own$b"), ("g", "g\n")]],
+        [[("f", own.clone())], [("g", b.clone())], [("f", "$own$b"), ("g", b.clone())]],
+        [[("g", b.clone())], [("f", back.clone())], [("f", two.clone()), ("g", "x\n")]],
+        [[("g", "g\n"), ("h", b.clone())], [("n", base.clone())], [("n", two.clone())]],
+    ]
+    for x in cases {
+        let d = blame_cli_fresh(s, "moves")?
+        blame_cli_lay(d, [("f", base.clone()), ("g", "g\n"), ("h", b.clone())])?
+        c.commit(s, d, "base")?
+        for (k, name) in [(0u64, "one"), (1u64, "two")] {
+            blame_cli_do(s, d, "checkout -q -b $name m")?
+            blame_cli_lay(d, x[k])?
+            c.commit(s, d, name)?
+        }
+        blame_cli_do(s, d, "checkout -q one")?
+        blame_cli_do(s, d, "merge -q --no-commit -s ours two")?
+        blame_cli_lay(d, x[2])?
+        c.commit(s, d, "merge")?
+        for (f, _) in x[2] { for o in with(all, ["-M --first-parent"]) { c.blame(mut s, d, cut(o), ["HEAD", "--", f.clone()])?; c.blame(mut s, d, with(["-p"], cut(o)), ["HEAD", "--", f.clone()])? } }
+    }
+}
+
+priv fn blame_cli_grafts(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = blame_cli_fresh(s, "grafts")?
+    for i in 0..3u64 { blame_cli_put(d, "f", blame_cli_lines(1, 3 + i))?; c.commit(s, d, "c$i")? }
+    blame_cli_put(d, "g", "x\n")?
+    c.commit(s, d, "c3")?
+    let v = s.git(d, ["log", "--reverse", "--format=%H"])?.split("\n")
+    let a = v[0].clone()
+    let b = v[1].clone()
+    let k = v[2].clone()
+    let e = v[3].clone()
+    for t in ["", "$e $b\n", "$e $k\n$k\n", "$e\n$k\n", "$k $a\n# c\n\njunk\n$b junk\n", "$k $a $b\n", "$k $a", "${k[0..9]} $a\n", "$k  $a\n", "$k $a \n", "$k $a\n$k $b\n", "${many("01", 20)} $a\n"] {
+        blame_cli_put(d, "revs", t)?
+        for o in ["", "HEAD --", "-p", "--first-parent", "HEAD~1 --"] { c.blame(mut s, d, ["-S", "revs"], with(cut(o), ["f"]))? }
+    }
+    c.blame(mut s, d, ["-S", "none"], ["f"])?
+}
+
+/// One old line is clearly the origin, or none can be.
+priv fn blame_cli_guesses(mut c: BlameCli, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let m = BLAME_CLI_MARKS
+    // Lines with | between, before and after.
+    for (old, new) in [("int a;|int b;|int c;", "int a;|  int b;|int c;"), ("aa|bb", "aa|111|bb"), ("aa|foo(alpha, beta);|bb", "aa|foo(alpha,|    beta);|bb"), ("aa|qwerty|asdfgh|bb", "aa|111|222|333|bb"),
+        ("aa|qwerty uiop|asdfgh jkl|bb", "aa|111|222|qwerty uiop;|asdfgh jkl;|bb"), ("aa|value = compute(x);|bb", "aa|// comment|value = compute(x, y);|// more|bb"), ("aa|value = compute(x);|bb|cc", "aa|bb|value = compute(x);|cc"),
+        ("aa||xx|bb", "aa|{||bb"), ("aa|abcdef|bb", "aa|azzzzz|bb"), ("aa|ab  cd|bb", "aa|xy  zw|bb"), ("aa|ABCDEF|bb", "aa|abcdef|bb"), ("aa|b b|c c|dd", "aa|bb b|cc c|dd|new thing")] {
+        let d = blame_cli_fresh(s, "guesses")?
+        blame_cli_put(d, "f", "${old.replace("|", "\n")}\n")?
+        c.commit(s, d, "old")?
+        blame_cli_put(d, "f", "${new.replace("|", "\n")}\n")?
+        c.commit(s, d, "new")?
+        for x in ["", "-p", "--line-porcelain", "--incremental", "-c", "-s", "-n -f", "-l", "-b", "--abbrev=6", "--no-abbrev", "--color-lines", "-M"] {
+            let q = with(cut(x), ["f"])
+            for v in [m[0..0], m[0..4], m[0..2], m[2..4]] { c.under(mut s, d, v, ["--ignore-rev", "HEAD"], q)? }
+            c.under(mut s, d, m, ["--ignore-rev", "HEAD~1"], q)?
+            c.under(mut s, d, m, ["--ignore-rev", "HEAD", "--ignore-rev", "HEAD~1"], q)?
+        }
+    }
+    let d = blame_cli_fresh(s, "guesses")?
+    for x in ["", "value x = 1;\n", "value x = 12;\n", "value x = 123;\n", "value x = 1234;\n"] { blame_cli_put(d, "f", "aa\n${x}dd\n")?; c.commit(s, d, "x")? }
+    for k in 0..32u64 {
+        let a: Vec<str> = ["-n"]
+        for i in 0..5u64 { if k >> i & 1 == 1 { a.push("--ignore-rev"); a.push("HEAD~$i") } }
+        c.under(mut s, d, m, a, ["f"])?
+    }
+}
+
+priv fn blame_cli_blocks(mut c: BlameCli, mut s: Suite, seed: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let g = std.rand.seeded(seed)
+    let d = blame_cli_blocks_repo(mut c, s, mut g)?
+    let tx = BlameCliTexts { dir: d.clone() }
+    let log = s.git(d, ["log", "--format=%H %P"])?.split("\n").map { l => cut(l) }
+    for l in log {
+        if l.len() < 2 { continue }
+        for f in blame_cli_split(s, d, ["ls-tree", "-r", "--name-only", "-z", l[0].clone()])? {
+            let o = cut(pick(mut g, ["-M", "-M10", "-C", "-C -C", "-C -C -C", "-C20", "-M -w", "-C -C -C10 -w"]))
+            let a = with(o, ["${l[1]}..${l[0]}", "--", f.clone()])
+            c.like(mut s, "-M and -C, one commit", mut tx, a, .Some(BlameCliHop { id: l[0].clone(), up: l[1].clone(), file: f.clone(), opts: o }))?
+        }
+    }
+    for f in blame_cli_split(s, d, ["ls-files", "-z"])? {
+        for o in ["-M", "-C", "-C -C -C", "-M -w"] { c.like(mut s, "-M and -C, whole history", mut tx, with(cut(o), ["HEAD", "--", f.clone()]), .None)? }
+        for _ in 0..2 {
+            let a: Vec<str> = []
+            for _ in 0..between(mut g, 1, 2) { a.push("--ignore-rev"); a.push(log[g.below(log.len())][0].clone()) }
+            c.like(mut s, "--ignore-rev, blocks", mut tx, with(with(a, cut(pick(mut g, ["", "-M", "-C", "-C -w"]))), ["HEAD", "--", f.clone()]), .None)?
+        }
+    }
+}
+
+/// Only ids, paths and counts of this repository are ever shown.
+priv fn blame_cli_real(mut c: BlameCli, mut s: Suite) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.repos}/wt"
+    let tx = BlameCliTexts { dir: d.clone() }
+    for f in ["path.c", "builtin/blame.c", "wt-status.c", "revision.c", "read-cache.c", "builtin/log.c", "diff.c", "object-file.c", "t/test-lib.sh", "Makefile", "builtin/pack-objects.c", "refs.c"][0..s.few(4, 12)] {
+        let opts: Vec<str> = if s.quick { ["-M", "-C", "-C -C", "-M -w", "--reverse -M v2.30.0..v2.40.0 --"] } else { ["-M", "-M10", "-C", "-C -C", "-M -w", "-C -w", "-C10", "--reverse -C v2.20.0..v2.40.0 --"] }
+        for x in opts {
+            let o = cut(x)
+            if x.starts_with("--reverse") && s.theirs(d, ["cat-file", "-e", "${o[o.len() - 2].split("..")[0]}:$f"], [], [])?.code != 0 { continue }
+            let kind = words(o.filter { y => y.starts_with("-M") || y.starts_with("-C") || y.starts_with("-w") })
+            c.like(mut s, "real files, $kind", mut tx, with(o, [f.clone()]), .None)?
+        }
+        let log = s.git(d, ["log", "--no-merges", "--format=%H", "v2.43.0", "--", f.clone()])?.split("\n")
+        for k in some_of(mut s.rng, log, s.few(6, 40)) {
+            let range = if s.theirs(d, ["rev-parse", "-q", "--verify", "$k~1"], [], [])?.code == 0 { "$k~1..$k" } else { k.clone() }
+            c.like(mut s, "real files, --ignore-rev", mut tx, ["--ignore-rev", k.clone(), range, "--", f.clone()], .None)?
+        }
+    }
+    if s.quick { return }
+    for f in ["path.c", "builtin/blame.c"] { c.like(mut s, "real files, -C -C -C", mut tx, ["-C", "-C", "-C", f.clone()], .None)? }
+}

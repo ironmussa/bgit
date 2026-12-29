@@ -1,0 +1,880 @@
+/// Fixed sequences of commands on top of merges, in two equal repositories, one for git and one for bgit. After every command output, status, files, index, refs,
+/// reflogs and state files have to agree. A sequence ends at its first difference.
+namespace bgit.suite
+
+// A case is a pair: commands of git, or lines for the shell after `!`; and what the shell does before them, after MERGE_SETUP. A command may begin with lines that set variables.
+
+/// A command with a variable.
+priv fn merge_env(x: str, c: str) -> str { "$x\n$c" }
+/// A command that opens the todo list of a rebase, which sed changes; and the same with an editor for messages.
+priv fn merge_todo(sed: str, c: str) -> str { merge_env("GIT_SEQUENCE_EDITOR=sed -i \"$sed\"", c) }
+priv fn merge_todo_as(sed: str, editor: str, c: str) -> str { merge_env("GIT_EDITOR=$editor", merge_todo(sed, c)) }
+
+/// The variables before a command, and its words.
+priv fn merge_words(c: str) -> (Vec<str>, Vec<str>) {
+    let more: Vec<str> = []
+    let rest = c.clone()
+    while rest.starts_with("GIT_") {
+        let e = rest.find("\n") ?? 0
+        more.push(rest[0..e].clone())
+        rest = rest[e + 1..rest.len()].clone()
+    }
+    (more, rest.split(" "))
+}
+
+pub fn MergeRun.all_steps(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if s.section("steps") { merge_steps(mut s, merge_steps_cases())? }
+    if s.section("autostash") { merge_steps(mut s, merge_autostash_cases())? }
+    if s.section("octopus") { merge_steps(mut s, merge_octopus_cases())? }
+    if s.section("titles") { merge_steps(mut s, merge_titles_cases())? }
+    if s.section("drivers") { merge_steps(mut s, merge_drivers_cases())? }
+    if s.section("hooks") { merge_steps(mut s, merge_hooked_cases())? }
+    if s.section("rebases") { merge_steps(mut s, merge_rebases_cases())? }
+    if s.section("links") { merge_links(mut s)? }
+    if s.section("order") { merge_order(mut s)? }
+    if s.section("submodules") { merge_steps(mut s, merge_subs_cases())? }
+    if s.section("sparse") { merge_steps(mut s, merge_sparses_cases())? }
+    if s.section("stash") { merge_steps(mut s, merge_stash_cases())? }
+    if s.section("rerere") { merge_steps(mut s, merge_rerere_cases())? }
+    if s.section("bisect") { merge_steps(mut s, merge_bisect_cases())? }
+}
+
+// ---- what a command leaves ----
+
+/// A todo list without the explanations of the commands: programs do not read them, and those of bgit are its own. They are the one long run of comments;
+/// `# Rebase ...` at its start stays, as do all other comments.
+priv fn merge_without_help(text: [u8]) -> Vec<u8> {
+    let v = parts(text, '\n')
+    let at: u64 = 0
+    while at < v.len() {
+        let n = at
+        while n < v.len() && (v[n].len() == 0 || v[n][0] == '#') { n += 1 }
+        if n - at > 15 {
+            let new: Vec<Vec<u8>> = []
+            for i in at..n { if std.bytes.starts_with(v[i], b"# Rebase ") { new.push(v[i].clone()) } }
+            new.push(b"<help>")
+            return merge_join(merge_splice<Vec<u8>>(v, at, n - at, new), '\n')
+        }
+        at = n + 1
+    }
+    text.to_vec()
+}
+
+const MERGE_KEPT: [str; 4] = ["sequencer", "rebase-merge", "logs", "rr-cache"]
+const MERGE_PASSED: [str; 4] = [".git/HEAD", ".git/COMMIT_EDITMSG", ".git/config", ".git/description"]
+
+/// The files below `rel`; of the git directory its own files and the folders of commands that go on.
+priv fn merge_walk(d: str, rel: str, mut out: Vec<Item>) needs { std.os.Libc } fails { bgit.Fault } {
+    let marked = bytes("$d'")
+    for n in names_in(bytes("$d/$rel"))? {
+        let k = "$rel${bgit.text(n)}"
+        let p = bytes("$d/$k")
+        let .Some(m) = bgit.lstat(p) else { fail bgit.fault("gone: ${bgit.text(p)}") }
+        let kind = m.mode & bgit.FMT
+        if kind == bgit.DIR {
+            if rel == ".git/" && !MERGE_KEPT.any({ x => n.eq(bytes(x)) }) { continue }
+            if k.starts_with(".git/") && !k.contains("/logs") { out.push(Item { path: bytes("dir $k"), mode: 1, data: [] }) }
+            merge_walk(d, "$k/", mut out)?
+            continue
+        }
+        if k.ends_with(".git/index") || MERGE_PASSED.any({ x => k == x }) { continue }
+        if kind == bgit.LNK {
+            let to = bgit.read_link_at(p) catch { e => fail bgit.fault_io("cannot read", p, e) }
+            out.push(Item { path: bytes(k), mode: 2, data: to })
+            continue
+        }
+        let b = read(p)?
+        // git makes an empty one when it deletes refs.
+        if k == ".git/packed-refs" && !sorted_lines(b).any({ l => l.len() == 0 || l[0] != '#' }) { continue }
+        b = swap(b, marked, b"<D>'")
+        if m.mode & 0o100 != 0 { b.push_bytes(b" x") }
+        if [".git/rebase-merge/git-rebase-todo", ".git/rebase-merge/git-rebase-todo.backup", ".git/seen"].any({ x => k == x }) { b = merge_without_help(b) }
+        out.push(Item { path: bytes(k), mode: 0, data: b })
+    }
+}
+
+/// Everything a command may change, sorted by name.
+pub fn merge_snap(s: Suite, d: str) -> Vec<Item> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    for (name, a) in [("status", "status --porcelain=v1 -uall"), ("index", "ls-files -s"), ("refs", "for-each-ref")] { out.push(Item { path: bytes(name), mode: 3, data: s.theirs(d, cut(a), [], [])?.out }) }
+    out.push(Item { path: b"head", mode: 3, data: read(bytes("$d/.git/HEAD"))? })
+    merge_walk(d, "", mut out)?
+    out.sort_by { (x: Item, y: Item) -> Ordering => std.bytes.cmp(x.path, y.path) }
+    out
+}
+
+/// A part of what `merge_snap` gave, empty when it is not there.
+pub fn merge_part(v: Vec<Item>, name: str) -> Vec<u8> {
+    for x in v { if x.path.eq(bytes(name)) { return x.data.clone() } }
+    []
+}
+pub fn merge_drop(mut v: Vec<Item>, name: str) { v.retain { x => !x.path.eq(bytes(name)) } }
+
+/// What is not the same in two of them, git's first; empty when all is.
+pub fn merge_differences(a: Vec<Item>, b: Vec<Item>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let o: Ordering = if i == a.len() { .Greater } else if j == b.len() { .Less } else { std.bytes.cmp(a[i].path, b[j].path) }
+        match o {
+            .Less => { out.push("\n  only git has ${bgit.text(a[i].path)}: ${brief(a[i].data)}"); i += 1 }
+            .Greater => { out.push("\n  only bgit has ${bgit.text(b[j].path)}: ${brief(b[j].data)}"); j += 1 }
+            .Equal => {
+                if a[i].mode != b[j].mode || !std.bytes.eq(a[i].data, b[j].data) { out.push("\n  ${bgit.text(a[i].path)} ${parted(a[i].data, b[j].data)}") }
+                i += 1
+                j += 1
+            }
+        }
+    }
+    out
+}
+
+/// Labels of conflicts without their names, in the files of the worktree: with an octopus git has the names of its temporary files there.
+pub fn merge_unlabelled(mut v: Vec<Item>) {
+    for x in mut v {
+        if std.bytes.starts_with(x.path, b".git") || x.path.eq(b"head") { continue }
+        let l = parts(x.data, '\n')
+        for y in mut l { if y.len() > 7 && y[7] == ' ' && !y[0..7].any({ c => c != '<' && c != '>' }) { y.truncate(7) } }
+        x.data = merge_join(l, '\n')
+    }
+}
+
+// ---- messages ----
+
+priv fn merge_letter(c: u8) -> bool { c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+/// Where the word from `at` on ends.
+priv fn merge_word(b: [u8], at: u64) -> u64 {
+    let e = at
+    while e < b.len() && merge_letter(b[e]) { e += 1 }
+    e
+}
+
+/// A message of bisect without the names of good commits and of the merge base.
+priv fn merge_nameless(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let end = at
+        for h in ["commit is between ", "the merge base between ", "been fixed between "] {
+            if !bgit.starts(b, at, bytes(h)) { continue }
+            let e = merge_word(b, at + h.len())
+            if e == at + h.len() || !bgit.starts(b, e, b" and") { continue }
+            end = e + 4
+            if end < b.len() && b[end] == ' ' && merge_word(b, end + 1) > end + 1 { end = merge_word(b, end + 1) }
+        }
+        if bgit.starts(b, at, b"The merge base ") && merge_word(b, at + 15) > at + 15 { end = merge_word(b, at + 15) }
+        if end > at { at = end } else { out.push(b[at]); at += 1 }
+    }
+    out
+}
+
+/// The errors of git without what `git apply` below `stash push -S` says: warnings about blanks at line ends and the like.
+priv fn merge_unwarned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v = parts(b, '\n')
+    let i: u64 = 0
+    while i < v.len() {
+        let l: [u8] = v[i]
+        let last = i + 1 == v.len()
+        if !last && std.bytes.starts_with(l, b"<stdin>:") && i + 2 < v.len() {
+            let e = merge_word(l, 8)
+            if e > 8 && !l[8..e].any({ c => c < '0' || c > '9' }) && bgit.starts(l, e, b": ") { i += 2; continue }
+        }
+        let gone = false
+        if !last && std.bytes.starts_with(l, b"warning: ") {
+            let e = merge_word(l, 9)
+            let lines = e > 9 && !l[9..e].any({ c => c < '0' || c > '9' }) && ["line add ", "line adds ", "lines add ", "lines adds "].any({ x => bgit.starts(l, e + 1, bytes(x)) }) && l[e] == ' '
+            gone = lines || bgit.starts(l, 9, b"squelched ") || bgit.starts(l, 9, b"unable to access '") && merge_has(l, b"gitattributes': ")
+        }
+        if !last && std.bytes.starts_with(l, b"error: '") && std.bytes.ends_with(l, b"' appears as both a file and as a directory") { gone = true }
+        if !gone { out.push_bytes(l); if !last { out.push('\n') } }
+        i += 1
+    }
+    out
+}
+
+/// Without what follows "Cannot merge binary files".
+priv fn merge_unbinary(b: [u8]) -> Vec<u8> {
+    let v = parts(b, '\n')
+    for l in mut v { let k = std.bytes.find(l, 0, l.len(), b"Cannot merge binary files: "); if k < l.len() { l.truncate(k) } }
+    merge_join(v, '\n')
+}
+
+/// What differs in status, output and errors, the folders of both taken for the same; empty when nothing does.
+pub fn merge_output(g: Ran, u: Ran, dg: str, du: str) -> str {
+    let out = if g.code != u.code { "\n  status ${g.code} ${u.code}" } else { "" }
+    let x = g.err.clone()
+    let y = u.err.clone()
+    let open = std.bytes.find_byte(x, 0, x.len(), '[')
+    let close = std.bytes.find_byte(x, open, x.len(), ']')
+    if merge_has(x, b"erge base") && open < x.len() && std.bytes.count_byte(x[open..close], ' ') > 1 {
+        // With more than two good commits git has overwritten the name of the merge base before it prints it.
+        x = merge_nameless(x)
+        y = merge_nameless(y)
+    }
+    x = merge_unbinary(merge_unwarned(x))
+    y = merge_unbinary(y)
+    for (what, a, b) in [("output", g.out.clone(), u.out.clone()), ("errors", x, y)] {
+        let p = swap(a, bytes(dg), b"<D>")
+        let q = swap(b, bytes(du), b"<D>")
+        if !std.bytes.eq(p, q) { out.push("\n  $what ${parted(p, q)}") }
+    }
+    out
+}
+
+// ---- where bisect may differ ----
+
+/// What `git bisect` says about the next step: the numbers, and the commit.
+priv fn merge_next(b: [u8]) -> Option<(str, str)> {
+    let l = bgit.text(b).split("\n")
+    if l.len() != 3 || l[2].len() > 0 || !l[0].starts_with("Bisecting: ") || !l[0].contains(" left to test after this (roughly ") || !l[0].ends_with(")") { return .None }
+    if l[1].len() < 43 || !l[1].starts_with("[") || l[1].byte(41) != ']' || l[1].byte(42) != ' ' { return .None }
+    .Some((l[0].clone(), l[1][1..41].clone()))
+}
+
+/// Words as `git bisect` writes them for a shell.
+priv fn merge_unquote(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let some = false
+    let inside = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\'' { inside = !inside; some = true } else if inside { word.push(c) } else if std.bytes.is_space(c) {
+            if some { out.push(bgit.text(word)); word = []; some = false }
+        } else {
+            if c == '\\' && i + 1 < b.len() { i += 1 }
+            word.push(b[i])
+            some = true
+        }
+        i += 1
+    }
+    if some { out.push(bgit.text(word)) }
+    out
+}
+
+/// Which commit to test when the best one was skipped is left open by git's documentation, and bgit has a rule of its own (see NOTES.md). So its choice may differ
+/// there, and only there. Returns what is wrong with it; afterwards bgit's repository is where git's is, so that the next answers can be compared.
+pub fn merge_another_step(s: Suite, g: Ran, u: Ran, a: str, b: str, x1: Vec<Item>, x2: Vec<Item>) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let skipped: Vec<str> = []
+    let bad: Vec<str> = []
+    let good: Vec<str> = []
+    for l in s.git(b, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/bisect"])?.lines() {
+        let w = cut(l)
+        let known = ["/good-", "/old-", "/fine-"].any({ k => w[1].contains(k) })
+        if w[1].contains("/skip-") { skipped.push(w[0].clone()) } else if !known { bad.push(w[0].clone()) }
+        if known { good.push("^${w[0]}") }
+    }
+    let m1 = merge_next(g.out)
+    let m2 = merge_next(u.out)
+    let .Some(p) = m1 else { return "not a choice after `skip`" }
+    let .Some(q) = m2 else { return "not a choice after `skip`" }
+    if skipped.len() == 0 || p.1 == q.1 || g.code != 0 || u.code != 0 { return "not a choice after `skip`" }
+    let log = ""
+    for l in bgit.text(read(bytes("$b/.git/BISECT_LOG"))?).lines() { if log.len() == 0 && l.starts_with("git bisect start") { log = l.clone() } }
+    let names: Vec<str> = ["--"]
+    for n in merge_unquote(read(bytes("$b/.git/BISECT_NAMES"))?) { if n != "--" { names.push(n.clone()) } }
+    if names.len() == 1 { names = [] }
+    let list: Vec<str> = ["rev-list"]
+    if log.contains("--first-parent") { list.push("--first-parent") }
+    if bad.len() == 0 { return "no bad commit" }
+    let rest = with(good, names)
+    let all = merge_rows(s.theirs(b, with(with(list, [bad[0].clone()]), rest), [], [])?.out)
+    let mine = q.1.clone()
+    let out = ""
+    if bad.len() != 1 || !all.contains(mine) || skipped.contains(mine) { out.push(" $mine is not one to test") }
+    if p.0 != q.0 { out.push(" other numbers: ${p.0} ${q.0}") }
+    let best_skipped: Option<u64> = .None
+    let best: u64 = 0
+    for x in all {
+        let n = merge_rows(s.theirs(b, with(with(list, [x.clone()]), rest), [], [])?.out).len()
+        let value = std.num.min<u64>(n, all.len() - n)
+        if skipped.contains(x) { best_skipped = .Some(std.num.max<u64>(best_skipped ?? 0, value)) } else { best = std.num.max<u64>(best, value) }
+        if x == mine && best_skipped.is_none() && !all.any({ y => skipped.contains(y) }) { best_skipped = .Some(value) }
+    }
+    if (best_skipped ?? 0) < best { out.push(" the best commit was not skipped") }
+    let still = log.contains("--no-checkout")
+    let head = if still { ".git/BISECT_HEAD" } else { "head" }
+    for (x, d, id) in [(x1.clone(), a.clone(), p.1.clone()), (x2.clone(), b.clone(), mine)] {
+        let there = bgit.text(merge_part(x, head)).trim() == id && bgit.text(merge_part(x, ".git/BISECT_EXPECTED_REV")).trim() == id
+        if there && !still { there = s.theirs(d, ["diff", "--quiet", id.clone(), "--"], [], [])?.code == s.theirs(d, ["diff", "--quiet", "HEAD", "--"], [], [])?.code }
+        if !there { out.push(" $d is not at $id") }
+    }
+    if !merge_part(x1, ".git/BISECT_LOG").eq(merge_part(x2, ".git/BISECT_LOG")) || !merge_part(x1, "refs").eq(merge_part(x2, "refs")) || still && !std.bytes.eq(g.err, u.err) { out.push(" log, refs or messages differ") }
+    remove(b)?
+    s.twin(a, b)?
+    let _ = s.theirs(b, ["update-index", "-q", "--refresh"], [], [])?
+    out
+}
+/// The lines of an output.
+pub fn merge_rows(b: [u8]) -> Vec<str> {
+    let v: Vec<str> = []
+    for l in parts(b, '\n') { if l.len() > 0 { v.push(bgit.text(l)) } }
+    v
+}
+
+/// The bad commit is called good as well. If there are other good commits farther back, git no longer sees that they are ancestors and says so; bgit does.
+pub fn merge_nonsense(args: [str], g: Ran, u: Ran, x2: Vec<Item>) -> bool {
+    let w = bgit.text(u.out).split(" ")
+    // "ID was both good and bad"
+    if w.len() != 6 || w[0].len() != 40 || w[1] != "was" || w[2] != "both" || w[4] != "and" || !w[5].ends_with("\n") { return false }
+    if g.code != 1 || u.code != 1 || !merge_has(g.err, b"revs are not ancestors of the") || u.err.len() > 0 { return false }
+    if args[0] == "start" {
+        // That leaves no refs.
+        let revs: Vec<str> = []
+        for x in args[1..args.len()] { if x == "--" { break }; if !x.starts_with("--") { revs.push(x.clone()) } }
+        return revs.slice(1, revs.len()).contains(revs[0])
+    }
+    let refs = merge_part(x2, "refs")
+    ["good", "fine", "old"].any({ k => merge_has(refs, bytes("refs/bisect/$k-${w[0]}")) })
+}
+
+/// `bisect run` with skipped commits: other steps on the way, but the same result.
+priv fn merge_same_end(g: Ran, u: Ran, x1: Vec<Item>, x2: Vec<Item>) -> bool {
+    let log = merge_part(x2, ".git/BISECT_LOG")
+    let ends: Vec<Vec<u8>> = []
+    for x in [x1.clone(), x2.clone()] {
+        let l = merge_part(x, ".git/BISECT_LOG")
+        let k = std.bytes.find(l, 0, l.len(), b"# only skipped")
+        if k == l.len() { return false }
+        let from = k + 14
+        ends.push(l[from..std.bytes.find(l, from, l.len(), b"# only skipped")].to_vec())
+    }
+    merge_has(log, b"# skip: ") && g.code == u.code && std.bytes.eq(g.err, u.err) && ends[0].len() > 0 && ends[0].eq(ends[1])
+}
+
+// ---- running them ----
+
+/// Two equal repositories, git's first.
+priv fn merge_two(s: Suite, setup: str) -> (str, str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let a = merge_fresh(s, "steps/git")?
+    let b = merge_fresh(s, "steps/bgit")?
+    for d in [a.clone(), b.clone()] { merge_sh(s, d, "$MERGE_SETUP$setup")? }
+    (a, b)
+}
+
+priv fn merge_steps(mut s: Suite, all: Vec<(Vec<str>, str)>) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let octopus = s.where == "octopus"
+    let bisect = s.where == "bisect"
+    for i in 0..all.len() {
+        let (a, b) = merge_two(s, all[i].1)?
+        for c in all[i].0 {
+            if c.starts_with("!") { for d in [a.clone(), b.clone()] { merge_sh(s, d, c[1..c.len()].clone())? }; continue }
+            let (more, args) = merge_words(c)
+            let g = s.theirs(a, args, more, [])?
+            let u = merge_ours(s, b, args, more)?
+            let x1 = merge_snap(s, a)?
+            let x2 = merge_snap(s, b)?
+            if octopus {
+                merge_unlabelled(mut x1)
+                merge_unlabelled(mut x2)
+                // git puts local changes away and brings them back, which leaves traces.
+                if g.code == 2 { for k in [".git/AUTO_MERGE", ".git/logs/HEAD"] { merge_drop(mut x1, k); merge_drop(mut x2, k) } }
+            }
+            let e = "${merge_output(g, u, a, b)}${merge_differences(x1, x2)}"
+            if e.len() > 0 && bisect {
+                if merge_nonsense(args[1..args.len()], g, u, x2) {
+                    unlink("$b/.git/BISECT_ANCESTORS_OK")
+                    merge_drop(mut x2, ".git/BISECT_ANCESTORS_OK")
+                    e = merge_differences(x1, x2)
+                }
+                let running = c.starts_with("bisect run")
+                if e.len() > 0 && running && merge_same_end(g, u, x1, x2) { s.check("$i: $c", true, ""); break }
+                if e.len() > 0 && !running && !std.bytes.eq(g.out, u.out) {
+                    let why = merge_another_step(s, g, u, a, b, x1, x2)?
+                    if why.len() == 0 { e = "" } else { e.push("\n  $why") }
+                }
+            }
+            s.check("$i: [${std.text.join(all[i].0, ", ")}] at $c", e.len() == 0, e)
+            if e.len() > 0 { break }
+        }
+    }
+}
+
+/// Output and errors in one file come in the order in which git writes them.
+priv fn merge_order(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all: Vec<(Vec<str>, str)> = [
+        (["cherry-pick main~1", "cherry-pick --continue", "revert --no-edit gone"], "git branch gone $(git commit-tree main~1^{tree} -p main -m gone);"),
+        (["cherry-pick topic~3 main~1 topic", "cherry-pick --skip"], ""), (["rebase main topic", MERGE_FIX.clone(), "rebase --continue"], ""),
+        (["rebase -x true -x false main~1", "rebase --continue"], ""), (["merge --autostash topic", "merge --abort"], "echo z >>g;"), (["merge --no-ff side"], ""), (["revert --no-edit topic"], ""),
+    ]
+    for (list, setup) in all {
+        let (a, b) = merge_two(s, setup)?
+        for c in list {
+            if c.starts_with("!") { for d in [a.clone(), b.clone()] { merge_sh(s, d, c[1..c.len()].clone())? }; continue }
+            let one: Vec<str> = ["-c", r#"exec "$0" "$@" 2>&1"#]
+            let env = with(s.env, s.git_env)
+            let g = spawn("sh", with(with(one, ["git"]), c.split(" ")), a, env, [])?
+            let u = spawn("sh", with(with(one, [s.bgit.clone()]), c.split(" ")), b, env, [])?
+            let ok = std.bytes.eq(g.out, u.out)
+            s.check("[${std.text.join(list, ", ")}] at $c", ok, if ok { "" } else { parted(g.out, u.out) })
+            if !ok { break }
+        }
+    }
+}
+
+/// HEAD has a link to nowhere at all, and something is staged: git refuses the merge, then fails to bring everything back and loses files; bgit must leave all as it is.
+priv fn merge_links(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (a, b) = merge_two(s, "${MERGE_NOLINK}echo m >more; git add more; echo z >>g")?
+    let before = merge_snap(s, b)?
+    let g = s.theirs(a, ["merge", "side"], [], [])?
+    let u = merge_ours(s, b, ["merge", "side"], [])?
+    s.check("git no longer fails here", g.code == 128 && merge_has(g.err, b"unable to create symlink"), "exit ${g.code} ${brief(g.err)}")
+    let after = merge_snap(s, b)?
+    merge_drop(mut before, ".git/ORIG_HEAD")
+    merge_drop(mut after, ".git/ORIG_HEAD")
+    let e = merge_differences(before, after)
+    s.check("bgit", u.code == 2 && e.len() == 0, "exit ${u.code} ${brief(u.err)} $e")
+}
+
+// ---- the sequences ----
+
+const MERGE_SETUP: str = r#"git init -q -b main . && printf 'a\nb\nc\nd\ne\nf\ng\n' >f && printf 'x\n' >g && git add . && git commit -qm base
+git checkout -q -b topic; sed -i s/b/B/ f; git commit -qam "topic one"; echo new >n; git add n; git commit -qm "topic two
+
+body text"; sed -i s/g/G/ f; git commit -qam "topic three"
+git checkout -q main; sed -i s/b/bb/ f; git commit -qam "main one"; echo y >>g; git commit -qam "main two"
+git branch side main~1; git checkout -q side; echo s >s; git add s; git commit -qm side1; echo s2 >>s; git commit -qam side2; git checkout -q main
+"#
+const MERGE_FIX: str = "!echo resolved >f; git add f"
+/// Commits without a message, with a sign-off and with a comment only.
+const MERGE_EMPTY: str = r#"git checkout -q topic~3; for x in 'em:' 'so:Signed-off-by: C O Mitter <c@x>\n' 'cm:# only\n'; do git branch ${x%%:*} $(printf "${x#*:}" | git commit-tree side^{tree} -p HEAD); done
+echo a >a; git add a; git commit -qm a;"#
+/// merge, cherry-pick, revert and rebase.
+priv fn merge_steps_cases() -> Vec<(Vec<str>, str)> {
+    let v: Vec<(Vec<str>, str)> = []
+    // The sign-off goes before comments and an old list of conflicts at the end. A pick takes any message, also none.
+    for x in ["merge --no-commit -F .git/n side", "merge --no-commit -F .git/q side", "merge --no-commit --log -F .git/n side", "merge -F .git/n topic", "merge --no-ff -F .git/q side"] { v.push(([x.clone()], r"printf 'a\n' >.git/n; printf 'a\n\n' >.git/q;")) }
+    for x in ["merge --no-ff -F .git/e side", "merge --no-commit -F .git/e side", "merge -F .git/e topic", "merge --no-ff --signoff -F .git/e side"] { v.push(([x.clone()], ": >.git/e;")) }
+    for x in ["merge --signoff --no-ff --no-edit -F .git/m side", "merge --signoff --no-commit -F .git/m side"] { v.push(([x.clone()], r"printf 't\n\nbody\n\n# a comment\n\nConflicts:\n\tf\n' >.git/m;")) }
+    for x in ["cherry-pick em", "cherry-pick -s em", "cherry-pick -s so", "cherry-pick -x -s em", "cherry-pick -e em", "cherry-pick --cleanup=strip cm", "cherry-pick -s em so topic~2"] { v.push(([x.clone(), "cherry-pick --abort"], MERGE_EMPTY.clone())) }
+    v.append_move([
+        (["merge -m text k", "merge -m text topic~3"], "git branch k $(git commit-tree side^{tree} -p main -m k);"),
+        (["cherry-pick main", "revert --no-edit gone"], "git branch gone $(git commit-tree main~1^{tree} -p main -m gone);"),
+        (["cherry-pick topic~2 topic~1", "!git add f; git commit -qm x", "revert --no-edit main~1"], ""),
+        // What earlier commands have left: a text stays above the conflicts of --squash; other merges clear it away.
+        (["merge --squash topic"], "echo old >.git/MERGE_MSG;"), (["merge --squash topic"], "printf old >.git/MERGE_MSG;"),
+        (["merge --squash side"], "echo old >.git/MERGE_MSG;"),
+    ])
+    for x in ["merge k", "merge --squash k", "merge side", "merge topic~3"] { v.push(([x.clone()], r"git branch k $(git commit-tree side^{tree} -p main -m k); for f in MERGE_MSG AUTO_MERGE MERGE_MODE; do echo old >.git/$f; done; : >.git/MERGE_RR;")) }
+    v.append_move([
+        (["merge topic main", "merge --abort", "merge main side~1 side"], ""), (["merge topic topic", "merge --abort", "merge main"], ""),
+        (["cherry-pick -n topic~2", "cherry-pick -n topic", "revert -n topic"], "git config merge.conflictStyle merge;"),
+        (["cherry-pick -m 1 root", "cherry-pick --abort", "revert --no-edit -m 2 root"], "git tag root $(git rev-list --max-parents=0 main);"),
+        (["cherry-pick odd", "cherry-pick --abort", "cherry-pick -x odd"], r"t=$(git rev-parse topic~2^{tree}); git branch odd $(printf 'odd  one\n\n\n# x\nno end' | git commit-tree $t -p topic~3); git config commit.cleanup strip;"),
+        (["cherry-pick topic~2 mm", "!git checkout -q -f topic~2 f; git add f", "cherry-pick --continue"], "git checkout -q -b mm main~1; git merge -q --no-ff --no-edit side; git checkout -q main;"),
+        (["merge side~1", "merge side"], ""), (["merge --ff-only main", "merge -q side", "merge side"], ""), (["merge side~1 --no-ff"], ""),
+        (["merge -m msg side", "merge side"], ""), (["merge topic", "merge topic", MERGE_FIX.clone(), "merge --continue"], ""),
+        (["merge topic", "merge --abort"], ""), (["merge topic", "merge --quit"], ""), (["merge --abort"], ""), (["merge --continue"], ""),
+        (["merge --squash side"], ""), (["merge --squash topic"], ""), (["merge --no-commit side", "merge --continue"], ""), (["merge --ff-only topic"], ""),
+        (["merge topic~2"], ""), (["merge topic^^^ --no-ff"], ""), (["!echo z >>g", "merge side"], ""), (["!echo z >n", "merge topic"], ""),
+        (["merge v1"], r#"git tag -a -m "tag text" v1 side"#), (["merge -X ours topic"], ""), (["merge -n side"], ""), (["merge --signoff side"], ""),
+        (["merge nothing"], ""), (["merge -"], "git checkout -q side; git checkout -q main"),
+        (["merge other", "merge --allow-unrelated-histories other"], "git checkout -q --orphan other; git commit -qm other; git checkout -q main"),
+        (["cherry-pick side"], ""), (["cherry-pick -x side"], ""), (["cherry-pick -s side~1"], ""), (["cherry-pick -n side~1"], ""),
+        (["cherry-pick --ff side"], ""), (["cherry-pick --ff side"], "git reset -q --hard side~1"),
+        (["cherry-pick topic~2", MERGE_FIX.clone(), "cherry-pick --continue"], ""), (["cherry-pick topic~2", "cherry-pick --abort"], ""),
+        (["cherry-pick topic~2", "cherry-pick --skip"], ""), (["cherry-pick topic~2", "cherry-pick --quit"], ""),
+        (["cherry-pick topic~3..topic", "cherry-pick topic", MERGE_FIX.clone(), "cherry-pick --continue"], ""),
+        (["cherry-pick side~2..side topic~3..topic", MERGE_FIX.clone(), "cherry-pick --continue"], ""),
+        (["cherry-pick -x side~1 topic~2 side", "cherry-pick --skip"], ""), (["cherry-pick side~1 topic~2 side", "cherry-pick --abort"], ""),
+        (["cherry-pick side~1 topic~2 side", "${MERGE_FIX}; git commit -qm mine", "cherry-pick --skip", "cherry-pick --continue"], ""),
+        (["cherry-pick side~1 topic~2 side", "${MERGE_FIX}; git commit -qm mine", "cherry-pick --abort"], ""),
+        (["cherry-pick -X theirs --allow-empty topic~3..topic"], ""), (["cherry-pick side~1 topic~2 side", "cherry-pick --quit", "cherry-pick --continue"], ""),
+        (["cherry-pick main~1", "cherry-pick --skip"], ""), (["cherry-pick --allow-empty --keep-redundant-commits main~1"], ""), (["cherry-pick nothing"], ""),
+        (["cherry-pick --continue"], ""), (["cherry-pick --abort"], ""), (["cherry-pick --skip"], ""), (["revert main"], ""),
+        (["revert --no-edit main~1 main", "revert --no-edit HEAD", "revert --no-edit HEAD", "revert --no-edit HEAD"], ""), (["revert -n main"], ""),
+        (["revert --no-edit main~2..main"], ""), (["revert --no-edit topic~2", MERGE_FIX.clone(), "revert --continue"], ""),
+        (["revert topic~2", "revert --abort"], ""), (["revert main", "revert -m 1 main"], "git merge -q side~1 --no-ff -m M"),
+        (["cherry-pick -m 1 mm", "cherry-pick -m 3 mm"], "git checkout -q -b mm side; git merge -q --no-ff -m M main; git checkout -q main"),
+        (["!echo q >>g; git add g", "cherry-pick side"], ""),
+        (["rebase mm tt", "rebase --continue"], "git checkout -q -b tt main~2; seq 1 30 >R; seq 1 99 >G; mkdir k; echo k >k/k; git add .; git commit -qm more; git branch mm; sed -i s/^3$/three/ R; git commit -qam t1; git mv G H; git commit -qm t2; git checkout -q mm; git mv R k/x; sed -i s/^9$/nine/ G; git commit -qam m1"),
+        (["rebase side"], ""), (["rebase main topic", "rebase --abort"], ""),
+        (["rebase main topic", MERGE_FIX.clone(), "rebase --continue", MERGE_FIX.clone(), "rebase --continue"], ""),
+        (["rebase main topic", "rebase --continue", "rebase side"], ""), (["rebase main topic", "rebase --skip"], ""),
+        (["rebase main topic", "rebase --quit"], ""), (["rebase main~1", "rebase main~1 side"], ""), (["rebase --onto main topic~2 topic"], ""),
+        (["rebase -f main~2"], ""), (["rebase --root"], ""), (["rebase --onto side --root"], ""), (["rebase --exec true main~2"], ""),
+        (["!echo z >>g", "rebase side"], ""), (["!git checkout -q --detach", "rebase side"], ""), (["rebase --signoff side"], ""),
+        (["rebase --keep-base side"], ""), (["rebase topic"], "git cherry-pick topic~1"), (["rebase --reapply-cherry-picks topic"], "git cherry-pick topic~1"),
+        (["rebase side"], "git commit -q --allow-empty -m emp"), (["rebase --stat side"], ""), (["rebase"], "git branch -q -u side"),
+        (["rebase -X ours main topic"], ""), (["rebase --continue"], ""), (["rebase --abort"], ""),
+        (["rebase -i --autosquash main~2"], r#"echo 1 >>g; git commit -qam "fixup! main one"; echo 2 >>g; git commit -qam "squash! main two"; echo 3 >>s3; git add s3; git commit -qm "fixup! main two""#),
+        ([merge_todo("1s/pick/edit/;2s/pick/squash/", "rebase -i main~2"), "!echo ed >>n2; git add n2", "rebase --continue"], ""),
+        ([merge_todo_as("1s/pick/reword/;2s/pick/drop/", r#"sed -i "1s/^/RE /""#, "rebase -i main~2")], ""),
+        ([merge_todo("1a break", "rebase -i main~2"), merge_todo("", "rebase --edit-todo"), "rebase --continue"], ""),
+        ([merge_todo("1i exec false", "rebase -i main~2"), "rebase --continue"], ""), ([merge_todo("1s/pick/blah/", "rebase -i main~2"), "rebase --abort"], ""),
+        ([merge_todo("d", "rebase -i main~2")], ""), ([merge_todo("2s/pick/fixup/", "rebase -i main~2")], ""),
+        ([merge_todo("1s/pick/edit/;2,3s/pick/squash/", "rebase -i topic~3 topic"), "rebase --continue"], ""),
+        ([merge_todo("2,3s/pick/fixup/", "rebase -i main topic"), "rebase --skip", "rebase --continue"], ""),
+    ])
+    v
+}
+
+/// Local changes put away before a merge or a rebase, and brought back.
+priv fn merge_autostash_cases() -> Vec<(Vec<str>, str)> {
+    [
+        // The changes do not fit any more, with rerere at work: nothing may be left of that.
+        (["merge --autostash k"], "git config rerere.enabled true; git checkout -q -b k; sed -i s/x/kk/ g; git commit -qam k; git checkout -q main; sed -i s/x/ww/ g; git add g;"),
+        (["merge --autostash --no-ff k"], "git config rerere.enabled true; git checkout -q -b k; sed -i s/x/kk/ g; git commit -qam k; git checkout -q main; sed -i s/x/ww/ g; git add g;"),
+        (["merge --autostash --squash k"], "git config rerere.enabled true; git checkout -q -b k; sed -i s/x/kk/ g; git commit -qam k; git checkout -q main; sed -i s/x/ww/ g; git add g;"),
+        (["merge --autostash topic"], ""), (["merge --autostash --squash side"], ""),
+        (["!echo z >>g", "merge --autostash topic", MERGE_FIX.clone(), "stash", "stash list"], ""),
+        (["!echo z >>g", "merge --autostash side~1", "merge --autostash side"], ""), (["!echo z >>g; git add g; echo y >>g", "merge --autostash side"], ""),
+        (["!echo z >>g", "merge --autostash --no-ff side"], ""), (["merge --autostash side"], ""), (["!echo z >s; git add s", "merge --autostash side"], ""),
+        (["!echo z >>g", "merge --autostash topic", "merge --abort"], ""), (["!echo z >>g", "merge --autostash topic", "merge --quit", "stash list"], ""),
+        (["!echo z >>g", "merge --autostash topic", MERGE_FIX.clone(), "merge --continue"], ""),
+        (["!echo z >>f", "merge --autostash topic", MERGE_FIX.clone(), "merge --continue", "stash list"], ""),
+        (["!echo z >>g", "merge --squash side", "merge --autostash --squash side"], ""),
+        (["!echo z >>g", "merge --no-commit side", "merge --continue"], "git config merge.autostash true"),
+        (["!echo z >>g; echo u >s", "merge --autostash side"], ""), (["!git reset -q --hard main~2; echo z >>g; echo u >s", "merge --autostash side"], ""),
+        (["!echo z >>g", "merge --autostash --ff-only topic"], ""), (["!echo z >>g", "merge --autostash main"], ""),
+        (["!echo z >>g", "rebase --autostash side"], ""), (["!echo z >>g; git add g", "rebase side"], "git config rebase.autostash true"),
+        (["!echo z >>f", "rebase --autostash main topic", "rebase --abort"], ""),
+        (["!echo z >>g", "rebase --autostash main topic", "rebase --quit", "stash list"], ""),
+        (["!echo z >>g", "rebase --autostash main topic", MERGE_FIX.clone(), "rebase --continue", MERGE_FIX.clone(), "rebase --continue"], ""),
+        (["!echo z >>f", "rebase --autostash topic~3 topic"], ""), (["!echo z >>g", "rebase --autostash main~1"], ""),
+        (["!echo z >>g", merge_todo("d", "rebase -i --autostash main~2")], ""), (["!echo z >>g", "rebase --autostash nothing"], ""),
+        (["rebase --autostash side"], ""), (["!git checkout -q topic; echo z >>f", "rebase --autostash --onto main topic~1", "stash list"], ""),
+        (["!echo z >>f; echo q >>g", "rebase --autostash side main"], ""),
+    ]
+}
+
+/// Two more branches.
+const MERGE_MANY: str = "git branch far main~2; git checkout -q far; echo q >q; git add q; git commit -qm far1; git checkout -q -b low main~2; echo l >l; echo 2 >>g; git add l g; git commit -qm low1; git checkout -q main;"
+/// Merges of more than one branch.
+priv fn merge_octopus_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["merge far d3"], "${MERGE_MANY}git checkout -q -b top main~2; mkdir b; echo 1 >b/a; echo 1 >b/c; git add b; git commit -qm top; git checkout -q -b d3; git rm -qr b; echo b >b; git add b; git commit -qm d3; git checkout -q -b m1 top; echo 2 >>b/a; git commit -qam m1;"),
+        (["merge side far"], MERGE_MANY.clone()), (["merge side far low"], MERGE_MANY.clone()), (["merge low side far"], MERGE_MANY.clone()),
+        (["merge side topic"], MERGE_MANY.clone()), (["merge topic side"], MERGE_MANY.clone()), (["merge side side~1 far"], MERGE_MANY.clone()),
+        (["merge side main~1"], MERGE_MANY.clone()), (["merge main~1 main~2"], MERGE_MANY.clone()), (["merge --squash side far"], MERGE_MANY.clone()),
+        (["merge --no-commit side far", "merge --continue"], MERGE_MANY.clone()), (["merge -m msg side far"], MERGE_MANY.clone()),
+        (["merge --ff-only side far"], MERGE_MANY.clone()), (["!git reset -q --hard main~2", "merge side far"], MERGE_MANY.clone()),
+        (["!git reset -q --hard main~2", "merge --no-ff side far"], MERGE_MANY.clone()), (["!echo z >>g; git add g", "merge side far"], MERGE_MANY.clone()),
+        (["!echo z >>g", "merge --autostash side far"], MERGE_MANY.clone()), (["merge side v1 far~0"], "${MERGE_MANY}git tag -a -m \"tag text\" v1 low~0;"),
+        (["merge v1 v2"], "${MERGE_MANY}git tag -a -m \"tag text\" v1 side; git tag -a -m \"other text\" v2 far;"),
+        (["merge -s octopus side far"], MERGE_MANY.clone()), (["merge -s ours side"], MERGE_MANY.clone()), (["merge -s ours side far"], MERGE_MANY.clone()),
+        (["merge side nothing"], MERGE_MANY.clone()), (["merge side far~1^{tree}"], MERGE_MANY.clone()), (["merge --log side far low"], MERGE_MANY.clone()),
+        (["merge side far --no-log"], "${MERGE_MANY}git config merge.log 1;"),
+        (["merge side chg"], "${MERGE_MANY}git checkout -q -b chg main~2; chmod +x g; git rm -q f; git commit -qam chg; git checkout -q main;"),
+        (["merge side d1"], "${MERGE_MANY}git checkout -q -b d1 main~2; git rm -q g; mkdir g; echo x >g/x; git add g; git commit -qam d1; git checkout -q main;"),
+        (["merge side d2"], "${MERGE_MANY}git checkout -q -b d2 main~2; git rm -q f; mkdir f; echo x >f/x; git add f; git commit -qam d2; git checkout -q main;"),
+        (["merge side bb"], "${MERGE_MANY}git hash-object -w /dev/null; git checkout -q -b bb main~2; echo s >s; chmod +x s; git add s; git commit -qam bb; git checkout -q main;"),
+    ]
+}
+
+const MERGE_LOG: str = r#"git branch feature side; git config branch.feature.description "what it is
+for";"#
+/// The messages of merges.
+priv fn merge_titles_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["merge --log topic~1 -X ours"], ""), (["merge --log=1 topic -X theirs"], ""), (["merge --log -m text side"], ""),
+        (["merge side"], "git config merge.log true"), (["merge side"], "git config merge.log 1"), (["merge --no-log side"], "git config merge.log 1"),
+        (["merge --log feature"], "${MERGE_LOG}git config merge.branchdesc true"), (["!git checkout -q -b new", "merge side"], ""),
+        (["!git checkout -q -b new", "merge --into-name main side"], ""), (["!git checkout -q -b new", "merge side"], r#"git config merge.suppressDest "n*""#),
+        (["merge refs/heads/side"], ""), (["merge heads/side"], ""), (["merge origin/side"], "git update-ref refs/remotes/origin/side side"),
+        (["merge", "merge"], "git branch -q -u side"), (["merge"], ""), (["merge --log v1"], r#"git tag -a -m "tag text" v1 side"#),
+        (["merge FETCH_HEAD"], "git fetch -q . side"), (["merge FETCH_HEAD"], "git fetch -q . side topic~3"),
+        (["merge FETCH_HEAD"], "${MERGE_MANY}git fetch -q . side far tag v1; git tag -a -m t v1 far; git fetch -q . side far v1"),
+        (["merge FETCH_HEAD"], "git fetch -q ./.git HEAD side"), (["merge FETCH_HEAD"], ""),
+        (["fmt-merge-msg -F .git/FETCH_HEAD", "fmt-merge-msg --log -F .git/FETCH_HEAD", "fmt-merge-msg --log=1 -m text -F .git/FETCH_HEAD", "fmt-merge-msg --into-name x -F .git/FETCH_HEAD"], "${MERGE_MANY}git tag -a -m t v1 far; git fetch -q . side low v1"),
+        (["fmt-merge-msg --log -F .git/FETCH_HEAD"], r#"git checkout -q side; for p in ann bob ann cy; do echo $p >>s; GIT_AUTHOR_NAME=$p git commit -qam "by $p"; done; git checkout -q main; git fetch -q . side"#),
+        // Lines that name their repository or not, twice the same one, two tags, a description, names of committers, and lines that mean nothing.
+        (["fmt-merge-msg -F l", "fmt-merge-msg --log=1 -F l", "fmt-merge-msg --log -m \"text\n\n\" -F l", "fmt-merge-msg --into-name main -F l"], "${MERGE_MANY}git tag -a -m one t1 side; git tag -a -m \"\" t2 far; for x in \"side:branch 'side' of /x\" \"far:tag 'q' of /x\" \"low:/x\" \"low:/y\" \"t1:tag 't1' of .\" \"t2:tag 't2' of .\" \"far:'odd' of /x\" \"side:branch 'side'\"; do printf \"%s\t\t%s\n\" $(git rev-parse $${x%%:*}) \"$${x#*:}\"; done >l"),
+        (["-c core.bare=true fmt-merge-msg --log -F l"], "printf \"%s\t\tbranch 'side' of .\n\" $(git rev-parse side) >l"),
+        (["fmt-merge-msg --log -F l"], "${MERGE_LOG}git config merge.branchdesc true; printf \"%s\t\tbranch 'feature' of .\n\" $(git rev-parse feature) >l"),
+        (["fmt-merge-msg --log=3 -F l", "fmt-merge-msg --log=9 -F l"], "git checkout -q side; for p in ann bob cy bob; do echo $$p >>s; GIT_AUTHOR_NAME=$$p GIT_COMMITTER_NAME=by-$$p git commit -qam \"by $$p\"; done; GIT_COMMITTER_NAME=joiner git merge -q --no-ff -m j topic; git checkout -q main; printf \"%s\t\tbranch 'side' of .\n\" $(git rev-parse side) >l"),
+        (["fmt-merge-msg -F l", "fmt-merge-msg -F m", "fmt-merge-msg -F n", "fmt-merge-msg -F o"], "i=$(git rev-parse side); printf \"$$i\n\" >l; printf \"$$i\tx\ty\n\" >m; printf \"$$i\t\tbranch 'side'\n\n\" >n; printf \"$$i\tnot-for-merge\tbranch 'side'\n\" >o"),
+    ]
+}
+
+const MERGE_ATTR: str = r"printf 'f merge=mine
+' >.gitattributes; git add .gitattributes; git commit -qm attr; git config merge.mine.name 'my own';"
+const MERGE_RENORM: str = r"git checkout -q main; git checkout -q -b lf main~2; printf '* text=auto
+' >.gitattributes; git add .gitattributes; git commit -qm attr; printf 'a\r\nb\r\nc\r\n' >w; git -c core.autocrlf=false add w; git commit -qm w; git checkout -q -b one; printf 'a
+B
+c
+' >w; git add w; git commit -qm lines; git checkout -q -f lf; rm .gitattributes; printf 'a\r\nb\r\nc\r\nd\r\n' >w; git rm -q --cached .gitattributes; git add w; git commit -qm more; git checkout -q -f one;"
+/// Merge drivers, and ends of lines.
+priv fn merge_drivers_cases() -> Vec<(Vec<str>, str)> {
+    let v: Vec<(Vec<str>, str)> = []
+    v.append_move([
+        (["merge topic"], "${MERGE_ATTR}git config merge.mine.driver 'cat %A %B >x.tmp; mv x.tmp %A; echo said %P %L; echo loud >&2'"),
+        (["merge topic", MERGE_FIX.clone(), "merge --continue"], "${MERGE_ATTR}git config merge.mine.driver 'echo mine >>%A; exit 1'"),
+        (["merge topic"], "${MERGE_ATTR}git config merge.mine.driver 'exit 200'"), (["merge topic"], MERGE_ATTR.clone()),
+        (["merge topic"], "${MERGE_ATTR}git config merge.mine.driver ''"),
+        (["merge topic"], "${MERGE_ATTR}git config merge.mine.driver 'head -n 1 %O >>%A; echo 100%%%% %z >>%A'"),
+        (["cherry-pick topic~2", "cherry-pick topic"], "${MERGE_ATTR}git config merge.mine.driver 'cp %B %A'"),
+        (["rebase main topic"], "${MERGE_ATTR}git config merge.mine.driver 'cp %B %A; echo ran'"),
+        (["merge topic"], "git config merge.default mine; git config merge.mine.driver 'cp %B %A'"),
+        (["merge-tree --write-tree main topic"], "${MERGE_ATTR}git config merge.mine.driver 'cp %B %A; echo ran'"), (["merge lf"], MERGE_RENORM.clone()),
+        (["merge -X renormalize lf"], MERGE_RENORM.clone()), (["merge lf"], "${MERGE_RENORM}git config merge.renormalize true"),
+        (["merge -X no-renormalize lf"], "${MERGE_RENORM}git config merge.renormalize true"),
+    ])
+    for x in ["ours", "ignore-space-change", "ignore-all-space", "ignore-space-at-eol", "ignore-cr-at-eol"] { v.push((["merge -X ${x} blank"], "git checkout -q -b blank main~2; sed -i 's/$/ /; s/d/d  d/; s/e/E/' f; git commit -qam blank; git checkout -q main; sed -i 's/d/d d/; s/f/F /' f; git commit -qam ours")) }
+    v
+}
+
+const MERGE_HOOKS: str = r#"mkdir -p .git/hooks; for h in pre-merge-commit commit-msg prepare-commit-msg post-merge post-rewrite pre-rebase post-commit pre-commit post-checkout; do
+cat >.git/hooks/$h <<'E'
+#!/bin/sh
+n=${0##*/}
+echo "$n $* [$GIT_INDEX_FILE|$GIT_EDITOR|$GIT_AUTHOR_NAME]" >>.git/hooklog
+cat >>.git/hooklog
+echo "out of $n"; echo "err of $n" >&2
+test -f .git/fail-$n && exit 3
+case $n in prepare-commit-msg) test -f .git/add-line && echo "line from hook" >>$1;; esac
+exit 0
+E
+chmod +x .git/hooks/$h; done; rm -f .git/hooklog;"#
+/// What the hook for refs is told, without git's deletions of refs that are not there.
+const MERGE_REFS: str = r#"mkdir -p .git/hooks; cat >.git/hooks/reference-transaction <<'E'
+#!/bin/sh
+l=$(grep -v '^00* 00* '); test -n "$l" && test $1 != aborted && echo "$1 $l" >>.git/reflog-seen
+test $1 = prepared && test -f .git/fail && echo "$l" | grep -q "$(cat .git/fail)" && exit 1
+exit 0
+E
+chmod +x .git/hooks/reference-transaction; rm -f .git/reflog-seen;"#
+/// What hooks are told, and what they stop.
+priv fn merge_hooked_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["merge --no-ff side", "merge topic", "merge --abort"], MERGE_REFS.clone()), (["cherry-pick side~1", "revert --no-edit HEAD"], MERGE_REFS.clone()),
+        (["rebase side"], MERGE_REFS.clone()), (["rebase side~1 topic", "rebase --abort"], MERGE_REFS.clone()),
+        (["!echo z >>g", "stash", "stash pop"], MERGE_REFS.clone()), (["merge side"], "${MERGE_REFS}echo HEAD >.git/fail"),
+        (["cherry-pick side~1"], "${MERGE_REFS}echo \"HEAD$\" >.git/fail"), (["merge side~1", "merge side"], MERGE_HOOKS.clone()),
+        (["merge --no-ff side"], "${MERGE_HOOKS}touch .git/add-line"),
+        (["merge --no-ff side", "merge --continue"], "${MERGE_HOOKS}touch .git/fail-pre-merge-commit"),
+        (["merge --no-ff side", "merge --continue"], "${MERGE_HOOKS}touch .git/fail-commit-msg"),
+        (["merge --no-ff side"], "${MERGE_HOOKS}touch .git/fail-prepare-commit-msg"), (["merge --no-verify side"], "${MERGE_HOOKS}touch .git/fail-commit-msg"),
+        (["merge --squash side"], MERGE_HOOKS.clone()), (["merge --squash topic"], MERGE_HOOKS.clone()), (["merge --ff-only main"], MERGE_HOOKS.clone()),
+        (["merge topic", MERGE_FIX.clone(), "merge --continue"], MERGE_HOOKS.clone()), (["cherry-pick side"], "${MERGE_HOOKS}touch .git/add-line"),
+        (["cherry-pick side"], "${MERGE_HOOKS}touch .git/fail-prepare-commit-msg"),
+        (["cherry-pick topic~2", MERGE_FIX.clone(), "cherry-pick --continue"], MERGE_HOOKS.clone()),
+        (["cherry-pick topic~2", MERGE_FIX.clone(), "cherry-pick --continue"], "${MERGE_HOOKS}touch .git/fail-pre-commit"),
+        (["revert --no-edit main"], MERGE_HOOKS.clone()), (["cherry-pick -e side~1"], MERGE_HOOKS.clone()),
+        (["cherry-pick --ff side"], "${MERGE_HOOKS}git reset -q --hard side~1; rm .git/hooklog"), (["rebase side"], MERGE_HOOKS.clone()),
+        (["rebase side"], "${MERGE_HOOKS}touch .git/fail-pre-rebase"), (["rebase --no-verify side"], "${MERGE_HOOKS}touch .git/fail-pre-rebase"),
+        (["rebase side topic"], MERGE_HOOKS.clone()),
+        (["rebase main topic", MERGE_FIX.clone(), "rebase --continue", MERGE_FIX.clone(), "rebase --continue"], MERGE_HOOKS.clone()),
+        (["rebase main topic", "rebase --abort"], MERGE_HOOKS.clone()), (["rebase --root --onto side"], MERGE_HOOKS.clone()),
+        (["rebase main~1"], MERGE_HOOKS.clone()), (["!echo z >>g", "merge --autostash side", "stash", "stash list"], MERGE_HOOKS.clone()),
+        ([merge_todo("1s/pick/reword/;2s/pick/fixup/", "rebase -i main~2")], MERGE_HOOKS.clone()),
+        ([merge_todo("2s/pick/squash/", "rebase -i main~2")], MERGE_HOOKS.clone()), (["merge --no-ff side"], "${MERGE_HOOKS}chmod -x .git/hooks/*"),
+        (["merge --autostash side"], "${MERGE_HOOKS}git config core.hooksPath nowhere"),
+    ]
+}
+
+/// A history with branches and merges on top of `main~2`.
+const MERGE_WEB: str = r#"git checkout -q -b web main~2; for i in 1 2 3; do echo $i >w$i; git add w$i; git commit -qm "web $i"; done; git checkout -q -b arm web~1; echo a >a1; git add a1; git commit -qm "arm 1"; echo b >a2; git add a2; git commit -qm "arm 2"
+git checkout -q web; git merge -q --no-ff -m "Merge branch 'arm'" arm; echo t >t; git add t; git commit -qm tail; git checkout -q -b old main~2; echo o >o; git add o; git commit -qm old; git checkout -q web; git merge -q --no-ff --no-edit old; git branch -D old arm -q; git branch mid web~2; git tag tip web;"#
+/// A branch merged right where it began; the message of the merge has a comment and no line end.
+const MERGE_TIP: str = r"git checkout -q -b tip main~2; git checkout -q -b leg; echo l >l; git add l; git commit -qm leg; git checkout -q tip
+git update-ref refs/heads/tip $(printf 'joined\n\n# note\n\n\nend' | git commit-tree -p tip -p leg leg^{tree}); git reset -q --hard;"
+const MERGE_RE: str = r#"sed -i "1s/^/# RE\n\n/""#
+/// A branch with a merge whose conflict was resolved, and a commit on it.
+const MERGE_CLASH: str = r#"git checkout -q -b w main~1; echo 1 >c; git add c; git commit -qm w1; git checkout -q -b v; echo v >c; git commit -qam v1; git checkout -q w
+echo w >c; git commit -qam w2; git merge v; echo vw >c; git add c; git commit -qm "merge v"; echo t >t; git add t; git commit -qm tl;"#
+const MERGE_MINE: str = "!echo vw >c; git add c"
+/// Rebases that make merges anew, change the message or move branches.
+priv fn merge_rebases_cases() -> Vec<(Vec<str>, str)> {
+    let v: Vec<(Vec<str>, str)> = []
+    // The files of an earlier merge go where steps are made, not where there is nothing to do.
+    for x in ["rebase main side", "rebase main main~1", "rebase -f side side", "rebase --autostash topic~3 side", "rebase side topic"] { v.push(([x.clone()], r"git rev-parse main~1 >.git/MERGE_HEAD; for f in MERGE_MODE MERGE_MSG; do echo old >.git/$f; done;")) }
+    v.append_move([
+        (["rebase -r --onto w v"], MERGE_CLASH.clone()), (["rebase -r --onto v~1 main"], MERGE_CLASH.clone()),
+    ])
+    // The merge that is made anew stops at the conflict: author, message and the other files have to be there for --continue.
+    for x in ["rebase -r main", "rebase -r --signoff main", "rebase -r -X patience main", merge_todo("s/^merge -C [^ ]*/merge/", "rebase -r -i main")] { v.push(([x.clone(), MERGE_MINE.clone(), "rebase --continue"], MERGE_CLASH.clone())) }
+    v.append_move([
+        (["rebase -r main", MERGE_MINE.clone(), "!git commit -qm mine", "rebase --continue"], MERGE_CLASH.clone()),
+        (["rebase -r main", "rebase --skip"], MERGE_CLASH.clone()), (["rebase -r -X ours main"], MERGE_CLASH.clone()),
+        (["!git merge topic; git add f", "rebase --autostash side"], ""),
+        // A merge that is made anew goes through rerere, even without conflicts.
+        (["rebase -r main"], "${MERGE_WEB}git config rerere.enabled true; git checkout -q web;"),
+        (["rebase -r main~1 web"], "${MERGE_WEB}mkdir .git/rr-cache;"),
+        (["rebase -f topic topic~2", "rebase --signoff topic topic~1", "rebase main~1 main"], ""),
+        (["rebase --update-refs main topic"], "git branch mid topic~1;"), (["rebase --update-refs main topic"], "git checkout -q -b mid topic~1;"),
+        (["rebase --signoff main odd"], r"t=$(git rev-parse topic~2^{tree}); git branch odd $(printf 'odd  one\n\n\n# x\nno end' | git commit-tree $t -p topic~3); git config commit.cleanup strip;"),
+        (["rebase -x false --reschedule-failed-exec topic~2 topic", "rebase --continue", "rebase --skip", "rebase --abort"], ""),
+        (["!git merge topic", "rebase --autostash side"], ""), (["rebase -r main"], MERGE_TIP.clone()), (["rebase -r --signoff main"], MERGE_TIP.clone()),
+        (["rebase -r main", "!echo r >l; git add l", "rebase --continue"], "${MERGE_TIP}git checkout -q main; echo m >l; git add l; git commit -qm ml; git checkout -q tip; git config commit.cleanup strip;"),
+        ([merge_todo_as("s/^merge -C/merge -c/;s/^pick/reword/", MERGE_RE.clone(), "rebase -r -i main")], "${MERGE_TIP}git config commit.cleanup strip;"),
+        ([merge_todo_as("s/^merge -C/merge -c/;s/^pick/reword/", MERGE_RE.clone(), "rebase -r -i main~2")], MERGE_TIP.clone()),
+        ([merge_todo_as("s/^merge -C/merge -c/;s/^pick/reword/", r#"printf "own\n# kept\n\n\n" >"#, "rebase -r -i main~2")], "${MERGE_TIP}git config commit.cleanup whitespace;"),
+        ([merge_todo_as("s/^merge -C/merge -c/;s/^pick/reword/", r#"printf "own\n# kept\n\n\n" >"#, "rebase -r -i main~2")], "${MERGE_TIP}git config commit.cleanup verbatim;"),
+    ])
+    for how in ["strip", "whitespace", "verbatim"] {
+        v.push((["rebase -r main"], "${MERGE_TIP}git config commit.cleanup ${how};"))
+        v.push((["rebase -r main"], "${MERGE_MANY}git checkout -q -b three main~2; git merge -q -m octo far low; git config commit.cleanup ${how};"))
+    }
+    v.append_move([
+        (["rebase -r main"], MERGE_WEB.clone()), (["rebase --rebase-merges=rebase-cousins main"], MERGE_WEB.clone()), (["rebase main"], MERGE_WEB.clone()),
+        (["rebase -r main~2"], MERGE_WEB.clone()), (["rebase -r --force-rebase main~2"], MERGE_WEB.clone()), (["rebase -r --root"], MERGE_WEB.clone()),
+        (["rebase -r --root --onto main"], MERGE_WEB.clone()), (["rebase -r --onto main web~4"], MERGE_WEB.clone()),
+        ([merge_env("GIT_SEQUENCE_EDITOR=cat >.git/seen <", "rebase -r -i main"), "rebase --abort"], MERGE_WEB.clone()),
+        ([merge_todo("/^pick.*arm 1/a break", "rebase -r -i main"), "rebase --continue"], MERGE_WEB.clone()),
+        ([merge_todo_as("s/^merge -C/merge -c/", r#"sed -i "1s/^/RE /""#, "rebase -r -i main")], MERGE_WEB.clone()),
+        ([merge_todo("s/^merge -C [0-9a-f]*/merge/", "rebase -r -i main")], MERGE_WEB.clone()),
+        ([merge_todo(r"\$a merge mid # joined", "rebase -r -i main")], MERGE_WEB.clone()),
+        ([merge_todo(r"\$a label #", "rebase -r -i main"), "rebase --abort"], MERGE_WEB.clone()),
+        ([merge_todo(r"\$a merge nothing", "rebase -r -i main"), "rebase --abort"], MERGE_WEB.clone()),
+        ([merge_todo(r"\$a reset nothing", "rebase -r -i main"), "rebase --skip", "rebase --quit"], MERGE_WEB.clone()),
+        (["rebase -r main", MERGE_FIX.clone(), "rebase --continue"], "${MERGE_WEB}git checkout -q -b clash web~1; echo c >f; git commit -qam clash; git checkout -q web; git merge -q --no-ff --no-edit clash;"),
+        (["rebase -r main", "!echo r >w1; git add w1", "rebase --continue"], "${MERGE_WEB}git checkout -q main; echo m >w1; git add w1; git commit -qm mw; git checkout -q web;"),
+        (["rebase -r main", "rebase --abort"], "${MERGE_WEB}git checkout -q main; echo m >a1; git add a1; git commit -qm ma; git checkout -q web;"),
+        (["rebase -r main"], "${MERGE_WEB}git config rebase.maxLabelLength 3;"), (["rebase main"], "${MERGE_WEB}git config rebase.rebaseMerges true;"),
+        (["rebase --no-rebase-merges main"], "${MERGE_WEB}git config rebase.rebaseMerges rebase-cousins;"), (["rebase -r --exec true main"], MERGE_WEB.clone()),
+        (["rebase --rebase-merges=nonsense main"], MERGE_WEB.clone()),
+        (["rebase -r main", "rebase -r main"], "${MERGE_WEB}${MERGE_MANY}git checkout -q web; git merge -q -m octo far low;"),
+        (["rebase -r -i --autosquash main"], "${MERGE_WEB}echo x >>t; git commit -qam \"fixup! tail\"; echo y >>a1; git commit -qam \"squash! arm 1\";"),
+        (["rebase --update-refs main"], MERGE_WEB.clone()), (["rebase -r --update-refs main"], MERGE_WEB.clone()),
+        (["rebase --update-refs main web"], "${MERGE_WEB}git branch b1 web~4; git branch b2 web~4; git checkout -q main;"),
+        (["rebase main"], "${MERGE_WEB}git config rebase.updateRefs true;"),
+        (["rebase --no-update-refs main"], "${MERGE_WEB}git config rebase.updateRefs true;"),
+        ([merge_todo("/^update-ref/d", "rebase -i --update-refs main")], MERGE_WEB.clone()),
+        ([merge_todo("1i break", "rebase -i --update-refs main"), merge_todo(r"\$a update-ref refs/heads/made", "rebase --edit-todo"), "rebase --continue"], MERGE_WEB.clone()),
+        ([merge_todo(r"\$a update-ref bad", "rebase -i --update-refs main"), "rebase --abort"], MERGE_WEB.clone()),
+        ([merge_todo("1i break", "rebase -i --update-refs main"), "!git update-ref refs/heads/mid main", "rebase --continue"], MERGE_WEB.clone()),
+        (["rebase --update-refs main", "rebase --abort"], "${MERGE_WEB}git checkout -q main; echo m >w1; git add w1; git commit -qm mw; git checkout -q web;"),
+        (["rebase --update-refs topic~3 topic"], "git branch t2 topic~1"),
+    ])
+    v
+}
+
+const MERGE_JOIN: str = "git merge -q -m both left; git branch both;"
+/// A submodule with the branches left and right, and s1 and s2 of the outer repository, which have it at `one` and `two`.
+priv fn merge_sub(more: str, sides: [str], end: str) -> str {
+    "git init -q -b main sub; cd sub; for i in 1 2; do echo $$i >x; git add x; git commit -qm \"s$$i\"; done; git checkout -q -b left; echo l >l; git add l; git commit -qm l; git checkout -q -b right main; echo r >r; git add r; git commit -qm r; ${more} git checkout -q -f main; cd ..;\ngit add sub; git commit -qm sub; git checkout -q -b s1; git -C sub checkout -q ${sides[0]}; git add sub; git commit -qm s1; git checkout -q -b s2 main; git -C sub checkout -q ${sides[1]}; git add sub; git commit -qm s2; ${end}"
+}
+/// Submodules that both sides have moved.
+priv fn merge_subs_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["merge s1"], merge_sub("", ["left", "right"], "")), (["merge s1", "merge --abort"], merge_sub(MERGE_JOIN.clone(), ["left", "right"], "")),
+        (["merge s1"], merge_sub("", ["left", "main~1"], "")), (["merge s1"], merge_sub(MERGE_JOIN.clone(), ["left", "both"], "")),
+        (["merge s1"], merge_sub(MERGE_JOIN.clone(), ["both", "left"], "")),
+        (["merge s1"], merge_sub("${MERGE_JOIN}git checkout -q left; git merge -q -m again right; git branch b2;", ["left", "right"], "")),
+        (["merge s1"], merge_sub("", ["left", "right"], "rm -rf sub")), (["cherry-pick s1"], merge_sub("", ["left", "right"], "")),
+        (["rebase s1"], merge_sub(MERGE_JOIN.clone(), ["left", "both"], "")),
+        (["merge-tree --write-tree s1 s2"], merge_sub(MERGE_JOIN.clone(), ["left", "right"], "")),
+        (["merge s1"], merge_sub("", ["left", "right"], "git -C sub checkout -q right; git -C sub branch -D left -q; git -C sub reflog expire --expire=now --all; git -C sub gc -q --prune=now")),
+    ]
+}
+
+/// A sparse checkout; `last` is what main has done.
+priv fn merge_sparse(last: str) -> str {
+    "mkdir in out; echo i >in/i; seq 1 9 >out/o; git add .; git commit -qm dirs; git checkout -q -b there; seq 2 9 >out/o; echo n >out/n; echo i2 >in/i; git add .; git commit -qm there; git checkout -q main; ${last} git sparse-checkout set in;"
+}
+/// Merges with files that are not checked out.
+priv fn merge_sparses_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["merge there"], merge_sparse("echo m >m; git add m; git commit -qm m;")),
+        (["merge there", "merge --abort"], merge_sparse("seq 3 9 >out/o; git commit -qam m;")), (["merge there"], merge_sparse("")),
+        (["cherry-pick there"], merge_sparse("echo m >m; git add m; git commit -qm m;")),
+        (["rebase main there"], merge_sparse("echo m >out/m; git add out/m; git commit -qm m;")),
+        (["rebase main there", "!echo r >out/o; git add --sparse out/o", "rebase --continue"], merge_sparse("seq 3 9 >out/o; git commit -qam m;")),
+        (["revert --no-edit HEAD"], merge_sparse("seq 3 9 >out/o; git commit -qam m;")),
+    ]
+}
+
+/// A link that cannot be made.
+const MERGE_NOLINK: str = "git update-index --add --cacheinfo 120000,$(git hash-object -w /dev/null),alink; git commit -qm link;"
+/// stash.
+priv fn merge_stash_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["!echo z >>g", "stash push -S", "stash push -q -S", "!git add g; echo y >>f", "stash push -S -- f", "stash list"], ""),
+        (["!echo z >>g; echo y >>f; git add f", "stash push -S -- g", "stash pop"], ""), (["!git merge topic", "stash create", "stash"], ""),
+        (["!echo z >>g", "stash"], MERGE_NOLINK.clone()), (["!echo z >>g", "stash -k", "stash list"], MERGE_NOLINK.clone()),
+        (["revert --no-edit HEAD~1 HEAD~2", "revert --skip"], MERGE_NOLINK.clone()),
+        (["cherry-pick topic~2", "!git rm -q --cached alink", "cherry-pick --abort"], MERGE_NOLINK.clone()),
+        (["!echo z >>g", "stash", "stash list", "stash show", "stash show -p", "stash pop"], ""),
+        (["stash", "stash list", "stash pop", "stash drop", "stash show", "stash clear"], ""),
+        (["!echo z >>g; echo q >u; echo s >s; git add s", "stash push -u -m text", "stash show -u", "stash show --only-untracked", "stash show", "stash apply", "stash clear"], ""),
+        (["!echo z >>g; git add g; echo y >>g", "stash -k", "stash apply", "!git reset -q --hard", "stash pop --index"], ""),
+        (["!echo z >>g; git add g; echo y >>f", "stash push -S", "stash pop"], ""),
+        (["!sed -i 1d f; git add f; echo z >>f", "stash push --staged", "stash pop --index"], ""),
+        (["!sed -i 1d f; git add f; sed -i 1,3d f", "stash push --staged"], ""),
+        (["!echo z >>g; echo z >>f", "stash push g", "stash push -m x -- f", "stash list", "stash drop 1", "stash drop stash@{0}"], ""),
+        (["!echo z >>g; echo n >n; git add n", "stash push -q n", "stash list", "stash pop"], ""),
+        (["!echo z >>g", "stash save some words", "!echo x >g; git commit -qam c", "stash pop", "stash pop"], ""),
+        (["!echo z >>g; echo z >>f", "stash", "!echo x >g", "stash pop"], ""),
+        (["!sed -i 1d f; git add f; echo z >>f", "stash", "!sed -i 7d f; git commit -qam c", "stash apply --index"], ""),
+        (["!sed -i 1d f; git add f; echo z >>f", "stash", "!sed -i 1s/a/Q/ f; git commit -qam c", "stash apply --index"], ""),
+        (["!echo z >>g; echo n >n; git add n; echo k >u", "stash -u", "!echo other >u", "stash pop", "stash list"], ""),
+        (["!echo z >>g", "stash", "stash branch new", "stash list"], ""), (["!git rm -q g; echo b >b; git add b", "stash", "stash apply --index"], ""),
+        (["!rm g; mkdir g; echo i >g/i", "stash -u", "stash pop"], ""), (["!git rm -q --cached g", "stash", "stash pop"], ""),
+        (["!echo u >u; echo ign >.gitignore; echo x >ign", "stash -u", "stash pop", "stash -a", "stash pop"], ""),
+        (["!echo 1 >>g", "stash", "!echo 2 >>g", "stash", "!echo 3 >>g", "stash", "stash drop 1", "stash pop 1", "stash apply 7", "stash drop nothing", "stash apply main", "stash drop main~1"], ""),
+        (["stash create", "!echo z >>g", "stash create a message", "stash list"], ""),
+        (["stash nonsense", "stash branch", "stash push nothing", "stash store", "stash store main"], ""),
+        (["!chmod +x g; ln -s g l; git add l", "stash", "stash pop"], ""), (["!git rm -q g; mkdir g; echo i >g/i; git add g", "stash push -S"], ""),
+        (["!git checkout -q --detach; echo z >>g", "stash", "stash pop --index"], ""),
+        (["!echo z >>g; git add g", "stash", "!echo w >>f; git add f", "stash pop", "stash pop"], ""),
+    ]
+}
+
+const MERGE_RR: str = "git config rerere.enabled true;"
+const MERGE_DONE: str = "!sed -i '/^[<=>]/d' f; git add f"
+/// rerere.
+priv fn merge_rerere_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["merge topic", "rerere", "rerere status", "rerere remaining", "rerere diff", MERGE_DONE.clone(), "rerere diff", "rerere remaining", "rerere status", "merge --continue", "rerere status", "!git reset -q --hard HEAD~1", "merge topic", "rerere remaining", "rerere diff"], MERGE_RR.clone()),
+        (["merge topic", MERGE_DONE.clone(), "rerere", "!git reset -q --hard", "merge --rerere-autoupdate topic", "rerere forget f", "rerere status", "rerere"], MERGE_RR.clone()),
+        (["merge topic", MERGE_DONE.clone(), "commit -qm x", "!git reset -q --hard HEAD~1; git config rerere.autoupdate true", "merge topic", "rerere forget .", "!git checkout -q -m f", "rerere"], MERGE_RR.clone()),
+        (["merge topic", MERGE_DONE.clone(), "commit -m x", "!git reset -q --hard HEAD~1", "merge --no-rerere-autoupdate topic", "rerere clear", "rerere status"], MERGE_RR.clone()),
+        (["merge topic", "rerere clear", "rerere clear", "rerere remaining"], MERGE_RR.clone()),
+        (["merge topic", "!echo x >f", "rerere", "!git reset -q --hard; git merge topic; echo y >f", "rerere", "merge --abort", "merge topic", "rerere forget f", "rerere"], MERGE_RR.clone()),
+        (["cherry-pick topic~2", MERGE_DONE.clone(), "cherry-pick --continue", "!git reset -q --hard HEAD~1", "cherry-pick --rerere-autoupdate topic~2", "cherry-pick --continue"], MERGE_RR.clone()),
+        (["cherry-pick topic~2", "cherry-pick --abort", "cherry-pick topic~3..topic", "cherry-pick --skip"], MERGE_RR.clone()),
+        (["rebase main topic", MERGE_DONE.clone(), "rebase --continue", "!git checkout -q -f -B topic ORIG_HEAD", "rebase main topic", "rebase --skip"], MERGE_RR.clone()),
+        (["rebase main topic", "rebase --abort", "rebase --rerere-autoupdate main topic", MERGE_DONE.clone(), "rebase --continue"], MERGE_RR.clone()),
+        (["!sed -i s/b/QQ/ f", "stash", "!sed -i s/bb/ZZ/ f; git commit -qam z", "stash pop", MERGE_DONE.clone(), "rerere", "!git reset -q --hard", "stash pop"], MERGE_RR.clone()),
+        (["!git rm -q f; git commit -qm rm", "merge topic", "rerere", "rerere remaining", "rerere status"], MERGE_RR.clone()),
+        (["rerere", "rerere status", "rerere diff", "rerere forget f", "rerere clear", "merge topic", "rerere"], "mkdir .git/rr-cache;"),
+        (["rerere", "rerere clear", "merge topic", "rerere remaining"], ""), (["merge topic", "rerere forget"], MERGE_RR.clone()),
+        (["merge topic", MERGE_DONE.clone(), "commit -qm x", "!git reset -q --hard HEAD~1; git config merge.conflictstyle diff3", "merge topic", "!git reset -q --hard; sed -i 1d f; git commit -qam c", "merge topic", MERGE_DONE.clone(), "rerere"], MERGE_RR.clone()),
+        (["merge topic", "!sed -i /====/d f", "rerere", "rerere remaining", "!rm f", "rerere"], MERGE_RR.clone()),
+        (["merge topic", "rerere", MERGE_DONE.clone(), "rerere"], "${MERGE_RR}echo \"f conflict-marker-size=9\" >.gitattributes;"),
+    ]
+}
+
+/// Twenty commits with a merge, the change comes with number 13.
+const MERGE_LINE: str = r#"for i in $(seq 1 20); do echo $i >count; test $i -ge 13 && echo bug >bug; mkdir -p d$((i % 3)); echo $i >d$((i % 3))/x; git add -A; git commit -qm "number $i"; git tag n$i; done
+git checkout -q -b arm n8; echo a >arm; git add arm; git commit -qm arm1; echo b >>arm; git commit -qam arm2; git tag a2; git checkout -q main; git merge -q --no-ff -m joined arm; git tag top; echo t >t; git add t; git commit -qm tail; git tag tail;"#
+/// A program for `bisect run`.
+priv fn merge_script(line: str) -> str {
+    "printf '#!/bin/sh\n${line}\n' >t.sh; chmod +x t.sh;"
+}
+/// bisect.
+priv fn merge_bisect_cases() -> Vec<(Vec<str>, str)> {
+    [
+        (["bisect start", "bisect bad", "bisect good n1", "bisect bad", "bisect good", "bisect good", "bisect log", "bisect terms", "bisect bad", "bisect good", "bisect good", "bisect reset", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start tail n1", "bisect skip", "bisect skip", "bisect good", "bisect skip n9..n12", "bisect bad", "bisect skip", "bisect skip", "bisect skip", "bisect skip", "bisect skip", "bisect skip", "bisect log", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start --term-new=broken --term-old fine tail n1", "bisect terms --term-good", "bisect terms --term-new", "bisect terms --what", "bisect broken", "bisect fine", "bisect fine n12", "bisect reset n3"], MERGE_LINE.clone()),
+        (["bisect start tail n1 -- d1 d2/x", "bisect good", "bisect bad", "bisect good", "bisect good", "bisect bad"], MERGE_LINE.clone()),
+        (["bisect start tail n1 -- nothing here"], MERGE_LINE.clone()),
+        (["bisect start tail n1 bug", "bisect good", "bisect good", "bisect good"], MERGE_LINE.clone()),
+        (["bisect start --first-parent top n5", "bisect good", "bisect good", "bisect bad", "bisect bad", "bisect bad"], MERGE_LINE.clone()),
+        (["bisect start --no-checkout top n5", "bisect good", "bisect bad HEAD~3", "bisect good", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start n12 a2", "bisect good", "bisect bad", "bisect good", "bisect good"], MERGE_LINE.clone()),
+        (["bisect start n12 a2", "bisect bad", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start n12 a2", "bisect skip", "bisect good", "bisect good", "bisect good"], MERGE_LINE.clone()),
+        (["bisect start n3 n9", "bisect start n3", "bisect log", "bisect good n5", "bisect next", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect new", "bisect start", "bisect new", "bisect old n4", "bisect new", "bisect old", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start", "bisect good n3", "bisect good n4", "bisect next", "bisect bad n4 n5", "bisect bad nothing", "bisect bad n9", "bisect visualize --oneline", "bisect start n12 n2", "bisect reset nothing", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start --term-good=good --term-bad=good", "bisect reset", "bisect start --term-good=bad", "bisect start --term-good=a..b", "bisect start --term-new=skip", "bisect start --nonsense", "bisect start nothing --", "bisect start --term-new", "bisect log", "bisect reset", "bisect terms", "bisect next"], MERGE_LINE.clone()),
+        (["bisect start n12 n2", "!git bisect good; git bisect bad; cp .git/BISECT_LOG log; git bisect reset", "bisect replay log", "bisect replay", "bisect replay nowhere", "bisect good", "bisect good", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start tail n1", "!echo x >>count", "bisect good", "bisect bad", "bisect reset", "!git checkout -q -f .", "bisect reset"], MERGE_LINE.clone()),
+        (["bisect start tail n1", "!git checkout -q n4", "bisect good", "bisect good n10"], MERGE_LINE.clone()),
+        (["bisect run ./t.sh", "bisect start tail n1", "bisect run ./t.sh", "bisect log", "bisect run", "bisect reset"], "${MERGE_LINE}${merge_script("test ! -f bug")}"),
+        (["bisect start tail n1", "bisect run ./t.sh a b", "bisect log"], "${MERGE_LINE}${merge_script("grep -q 1[0-5] count && exit 125; test ! -f bug")}"),
+        (["bisect start tail n1", "bisect run ./nowhere", "bisect run ./t.sh"], "${MERGE_LINE}${merge_script("exit 130")}"),
+        (["bisect start tail n1", "bisect run ./t.sh"], "${MERGE_LINE}${merge_script("exit 126")}"),
+        (["bisect start tail n1", "bisect run ./t.sh"], "${MERGE_LINE}${merge_script("test -f bug || exit 0; exit 127")}"),
+        (["bisect start tail n1", "bisect run false"], MERGE_LINE.clone()), (["bisect start tail n1", "bisect run true"], MERGE_LINE.clone()),
+        (["bisect start n12 a2", "bisect run true"], MERGE_LINE.clone()),
+        (["bisect start HEAD", "bisect good n1", "bisect reset"], "${MERGE_LINE}git checkout -q --detach;"),
+        (["bisect start", "bisect good n2", "bisect bad", "checkout -q n5", "bisect good", "bisect bad v", "bisect good v"], "${MERGE_LINE}git tag -a -m v v n9;"),
+    ]
+}

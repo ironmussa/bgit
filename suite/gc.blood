@@ -1,0 +1,795 @@
+/// repack, prune, gc and their like against git on copies of the same repository; then kills at random moments, and writers of both kinds at work meanwhile.
+/// GC_NOW sets the time that all ages count from.
+namespace bgit.suite
+
+const GC_DAY: i64 = 86400
+
+/// The time that all ages count from.
+@derive(Copy)
+pub struct GcWorld { now: i64 }
+
+pub fn gc_suite(mut s: Suite) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
+    s.person("a", "a", "")
+    for x in ["HOME=${s.work}", "TZ=UTC", "LC_ALL=C"] { s.set(x) }
+    let w = GcWorld { now: std.sys.Clock.wall().ns / 1_000_000_000 }
+    if std.sys.Env.var("GC_NOW") is .Some(t) { w.now = std.num.parse_i64(t) catch { _ => fail bgit.fault("GC_NOW is no number") } }
+    folder("${s.work}/x")?
+    if s.section("random") { for i in 0..s.few(8, 60) { gc_random(mut s, w, i)? } }
+    if s.section("midx") { for i in 0..s.few(6, 40) { gc_midx(mut s, w, i)? } }
+    if s.section("unpack") { for i in 0..s.few(4, 25) { gc_unpack(mut s, w, i)? } }
+    if s.section("cases") { gc_cases(mut s, w)? }
+    if s.section("kill") { for i in 0..s.few(3, 12) { gc_kill(mut s, w, i)? } }
+    if s.section("race") { for i in 0..s.few(3, 12) { gc_race(mut s, w, i)? } }
+    if s.bad > 0 { say("GC_NOW=${w.now}") }
+}
+
+// Repositories.
+
+/// git with more variables and input, which has to succeed.
+priv fn gc_git(s: Suite, d: str, args: [str], more: [str], input: [u8]) -> str needs { std.sys.Process } fails { bgit.Fault } {
+    let r = s.theirs(d, args, more, input)?
+    if r.code != 0 { fail bgit.fault("setup: git ${words(args)} in $d: ${brief(r.err)}") }
+    bgit.text(r.out).trim().clone()
+}
+/// git with the words of a line, which has to succeed.
+priv fn gc_do(s: Suite, d: str, line: str) needs { std.sys.Process } fails { bgit.Fault } { let _ = gc_git(s, d, cut(line), [], [])? }
+/// The same, committed so many days ago.
+priv fn gc_do_at(s: Suite, w: GcWorld, d: str, line: str, days: i64) needs { std.sys.Process } fails { bgit.Fault } { let _ = gc_git(s, d, cut(line), ["GIT_COMMITTER_DATE=${w.now - days * GC_DAY} +0000"], [])? }
+/// Writes a blob and gives its id.
+priv fn gc_blob(s: Suite, d: str, text: str) -> str needs { std.sys.Process } fails { bgit.Fault } { gc_git(s, d, ["hash-object", "-w", "--stdin"], [], bytes(text))? }
+
+/// The git directory.
+priv fn gc_dir(d: str) -> str needs { std.os.Libc } { if has("$d/.git") { "$d/.git" } else { d.clone() } }
+
+/// A copy in place of what is there.
+priv fn gc_copy(s: Suite, from: str, to: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    remove(to)?
+    folder(bgit.text(bgit.parent(bytes(to))))?
+    s.twin(from, to)?
+    to.clone()
+}
+
+/// Makes a file or folder as old as so many hundredths of a day.
+priv fn gc_age(w: GcWorld, p: str, hundredths: i64) needs { std.os.Libc } fails { bgit.Fault } { set_time(p, w.now - hundredths * GC_DAY / 100)? }
+
+priv fn gc_commit(mut s: Suite, w: GcWorld, d: str, i: u64, date: i64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for _ in 0..pick_u64(mut s.rng, [1, 1, 2]) {
+        let f = "$d/${pick(mut s.rng, ["a", "b", "c/d", "c/e/f", "g h"])}"
+        let lines: Vec<str> = []
+        for l in (if has(f) { bgit.text(read(bytes(f))?) } else { "" }).split("\n") { lines.push(l.clone()) }
+        lines.push("line ${s.below(1 << 30)}")
+        let keep = std.num.min<u64>(pick_u64(mut s.rng, [5, 60, 200]), lines.len())
+        lines = lines.slice(lines.len() - keep, lines.len())
+        let at = s.below(lines.len() + 1)
+        let new = "new $i ${s.below(1 << 30)}"
+        write(f, bytes(std.text.join(with(with(lines[0..at], [new]), lines[at..lines.len()]), "\n")))?
+    }
+    gc_do(s, d, "add -A")?
+    let t = "${if date > 0 { date } else { w.now - 1000 + i.to_i64() }} +0000"
+    let _ = gc_git(s, d, ["commit", "-q", "--allow-empty", "-m", "c$i"], ["GIT_AUTHOR_DATE=$t", "GIT_COMMITTER_DATE=$t"], [])?
+}
+
+/// A repository with history, garbage of several ages, reflogs, linked worktrees, an index with new files, packs with and without marks.
+priv fn gc_make(mut s: Suite, w: GcWorld, d: str, seed: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    s.rng = std.rand.seeded(seed)
+    folder(d)?
+    for l in ["init -q -b main", "config gc.autoDetach false", "config maintenance.auto false", "config gc.auto 0"] { gc_do(s, d, l)? }
+    for i in 0..pick_u64(mut s.rng, [3, 8, 20]) {
+        let days = pick_u64(mut s.rng, [200, 100, 60, 40, 10, 1]).to_i64()
+        gc_commit(mut s, w, d, i, w.now - days * GC_DAY + i.to_i64())?
+        match s.below(12) {
+            0 => gc_do(s, d, "branch b$i")?,
+            1 => gc_do_at(s, w, d, "tag -a -m t t$i", 100)?,
+            2 => if i > 0 { let old = pick_u64(mut s.rng, [1, 35, 95]).to_i64(); gc_do_at(s, w, d, "reset -q --hard HEAD~1", old)? },
+            3 => gc_do_at(s, w, d, "checkout -q -b s$i", 50)?,
+            4 => gc_do(s, d, "repack -q -d")?,
+            5 => { let _ = gc_blob(s, d, "garbage ${s.below(1 << 30)}")? },
+            6 => gc_do(s, d, "tag blob$i ${gc_blob(s, d, "tagged $i")?}")?,
+            7 => gc_do(s, d, if gc_git(s, d, ["branch", "--list", "gone"], [], [])? != "" { "branch -D -q gone" } else { "branch gone" })?,
+            8 => if !has("$d/.git/worktrees") { gc_do(s, d, "worktree add -q --detach $d-wt")? },
+            9 => {
+                let text = if has("$d/a") { read(bytes("$d/a"))? } else { [] }
+                text.push_bytes(b"stash\n")
+                write("$d/a", text)?
+                gc_do(s, d, "add -A")?
+                gc_do(s, d, "stash -q")?
+            },
+            10 => { let v = gc_packs(w, d)?; if v.len() > 0 { write("$d/.git/objects/pack/${v[s.below(v.len())].name}.keep", [])? } },
+            _ => if gc_packs(w, d)?.len() > 0 { gc_do(s, d, "repack -q -A -d")? },
+        }
+    }
+    if chance(mut s.rng, 50) {
+        write("$d/only-index", bytes("staged $seed"))?
+        gc_do(s, d, "add -A")?
+        unlink("$d/only-index")
+    }
+    if chance(mut s.rng, 30) { gc_do(s, d, "commit-tree -m lost ${gc_git(s, d, ["write-tree"], [], [])?}")? }
+    for x in gc_loose(d)? { gc_age(w, gc_file(d, x.id), pick_u64(mut s.rng, [1, 100, 1300, 1500, 3000]).to_i64())? }
+    for x in gc_packs(w, d)? { gc_age(w, "$d/.git/objects/pack/${x.name}.pack", pick_u64(mut s.rng, [1, 100, 1500, 3000]).to_i64())? }
+    if chance(mut s.rng, 40) {
+        let o = "$d/.git/objects"
+        folder("$o/tmp_objdir-incoming-x")?
+        gc_age(w, "$o/tmp_objdir-incoming-x", 2000)?
+        for (p, days) in [("pack/tmp_pack_x", 20i64), ("pack/tmp_pack_y", 1), ("17/tmp_obj_x", 20), ("pack/pack-junk.idx.old", 20)] { write("$o/$p", [])?; gc_age(w, "$o/$p", days * 100)? }
+    }
+}
+
+// What a repository holds.
+
+/// A loose object and when its file was written.
+priv struct GcLoose { id: str, time: i64 }
+/// The file of a loose object.
+priv fn gc_file(d: str, id: str) -> str { "$d/.git/objects/${id[0..2]}/${id[2..id.len()]}" }
+priv fn gc_loose(d: str) -> Vec<GcLoose> needs { std.os.Libc } fails { bgit.Fault } {
+    let o = "${gc_dir(d)}/objects"
+    let v: Vec<GcLoose> = []
+    for x in names_in(bytes(o))? {
+        if x.len() != 2 { continue }
+        for y in names_in(bytes("$o/${bgit.text(x)}"))? {
+            let id = "${bgit.text(x)}${bgit.text(y)}"
+            // It may go at any moment.
+            if bgit.lstat(bytes("$o/${bgit.text(x)}/${bgit.text(y)}")) is .Some(m) { v.push(GcLoose { id, time: m.mtime }) }
+        }
+    }
+    v
+}
+
+/// A pack: its name without an ending, its marks, its objects in order, and for a cruft pack their times as text.
+priv struct GcPack { name: str, keep: bool, rev: bool, ids: Vec<str>, times: Option<str> }
+priv fn gc_packs(w: GcWorld, d: str) -> Vec<GcPack> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = "${gc_dir(d)}/objects/pack"
+    let v: Vec<GcPack> = []
+    for f in names_in(bytes(p))? {
+        let name = bgit.text(f)
+        if !name.ends_with(".idx") { continue }
+        name = name[0..name.len() - 4].clone()
+        if !has("$p/$name.pack") { continue }
+        let idx = read(bytes("$p/$name.idx"))?
+        v.push(GcPack { keep: has("$p/$name.keep"), rev: has("$p/$name.rev"), ids: gc_idx_ids(idx), times: if has("$p/$name.mtimes") { .Some(gc_times(w, read(bytes("$p/$name.mtimes"))?, idx)?) } else { .None }, name })
+    }
+    v
+}
+priv fn gc_idx_ids(idx: [u8]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..bgit.be32(idx, 1028) { ids.push(bgit.hex(idx[1032 + 20 * i..1052 + 20 * i])) }
+    ids
+}
+/// The times of a cruft pack, or what is wrong with the file.
+priv fn gc_times(w: GcWorld, m: [u8], idx: [u8]) -> str fails { bgit.Fault } {
+    let n = bgit.be32(idx, 1028)
+    if m.len() != 52 + 4 * n || !std.bytes.starts_with(m, b"MTME\0\0\0\x01\0\0\0\x01") || !gc_sum_ok(m)? || !std.bytes.eq(m[m.len() - 40..m.len() - 20], idx[idx.len() - 40..idx.len() - 20]) { return "a damaged .mtimes" }
+    let out = ""
+    for i in 0..n {
+        let t = bgit.be32(m, 12 + 4 * i).to_i64()
+        // git gives old objects that a young one needs the limit itself, which the clock moves between the two runs.
+        for k in [14i64, 7, 1] { let late = t - (w.now - k * GC_DAY); if late > 0 && late < 7200 { t = -k; break } }
+        out.push(" $t")
+    }
+    out
+}
+priv fn gc_sum_ok(b: [u8]) -> bool fails { bgit.Fault } { std.bytes.eq(bgit.sha1(b[0..b.len() - 20])?, b[b.len() - 20..b.len()]) }
+/// The bytes with the right sum in place of the last twenty.
+priv fn gc_summed(b: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let v = b[0..b.len() - std.num.min<u64>(b.len(), 20)].to_vec()
+    v.push_bytes(bgit.sha1(v)?)
+    v
+}
+
+/// The ids of all objects, loose and packed, sorted.
+priv fn gc_ids(w: GcWorld, d: str) -> Vec<str> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<str> = []
+    for x in gc_loose(d)? { v.push(x.id.clone()) }
+    for p in gc_packs(w, d)? { for x in p.ids { v.push(x.clone()) } }
+    gc_set(v)
+}
+/// Sorted, each once.
+priv fn gc_set(move v: Vec<str>) -> Vec<str> { v.sort(); v.dedup(); v }
+
+/// One part of what a repository is, and what to tell of it.
+priv struct GcPart { name: str, data: str, short: str }
+priv fn gc_part(name: str, data: str) -> GcPart { GcPart { name: name.clone(), data: data.clone(), short: brief(bytes(data)) } }
+priv fn gc_part_of(name: str, file: str) -> GcPart needs { std.os.Libc } fails { bgit.Fault } {
+    if !has(file) { return gc_part(name, "(none)") }
+    let b = read(bytes(file))?
+    GcPart { name: name.clone(), data: bgit.hex(b), short: brief(b) }
+}
+/// The names in a folder that `ok` takes, one to a line.
+priv fn gc_names(dir: str, ok: |str| -> bool) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let out = ""
+    for n in names_in(bytes(dir))? { let x = bgit.text(n); if ok(x) { out.push(x); out.push("\n") } }
+    out
+}
+
+/// `since`: loose objects written after this time only count as new, since the two programs run one after the other.
+priv fn gc_state(w: GcWorld, d: str, since: i64) -> Vec<GcPart> needs { std.os.Libc } fails { bgit.Fault } {
+    let g = gc_dir(d)
+    let o = "$g/objects"
+    let v: Vec<GcPart> = []
+    let full: Vec<str> = []
+    let short: Vec<str> = []
+    for p in gc_packs(w, d)? {
+        let t = p.times ?? "none"
+        full.push("${p.keep} ${p.rev} ${words(p.ids)} times $t")
+        short.push("(${p.ids.len()} objects, keep ${p.keep}, rev ${p.rev}, times ${brief(bytes(t))[0..std.num.min<u64>(t.len(), 40)]})")
+    }
+    full.sort()
+    short.sort()
+    v.push(GcPart { name: "packs", data: std.text.join(full, "\n"), short: words(short) })
+    let loose = ""
+    for x in gc_loose(d)? { loose.push("${x.id} ${if x.time >= since { "new" } else { "${x.time}" }}\n") }
+    v.push(gc_part("loose", loose))
+    for (name, f) in [("packed-refs", "$g/packed-refs"), ("info/refs", "$g/info/refs"), ("graph", "$o/info/commit-graph"), ("shallow", "$g/shallow")] { v.push(gc_part_of(name, f)?) }
+    let refs = ""
+    for x in tree("$g/refs")? { if x.mode & bgit.FMT != bgit.DIR { refs.push(bgit.text(x.path)); refs.push("\n") } }
+    v.push(gc_part("refs", refs))
+    let logs = ""
+    let of: Vec<str> = ["logs"]
+    for n in names_in(bytes("$g/worktrees"))? { of.push("worktrees/${bgit.text(n)}/logs") }
+    for l in of { for x in tree("$g/$l")? { if x.mode & bgit.FMT != bgit.DIR { logs.push("$l/${bgit.text(x.path)}:\n${bgit.text(x.data)}") } } }
+    v.push(gc_part("logs", logs))
+    v.push(gc_part("tmp", "${gc_names(o, { x => x.starts_with("tmp_") })?}${gc_names("$o/pack", { x => x.starts_with("tmp_") })?}"))
+    v.push(gc_part("folders", gc_names(o, { x => x.len() == 2 })?))
+    v.push(gc_part("lists", "${if has("$o/info/packs") { parts(read(bytes("$o/info/packs"))?, '\n').len() } else { 1 }}"))
+    v.push(gc_part("worktrees", gc_names("$g/worktrees", { _ => true })?))
+    v.push(gc_part("rr", gc_names("$g/rr-cache", { _ => true })?))
+    v.push(gc_part("pid", "${has("$g/gc.pid")}"))
+    v
+}
+
+// Comparisons.
+
+/// Whether both repositories hold the same, and git finds bgit's sound. What `skip` names does not count.
+priv fn gc_same(mut s: Suite, w: GcWorld, name: str, a: str, b: str, skip: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // The copy for git was made last thing before the commands.
+    let .Some(m) = bgit.lstat(bytes(a)) else { fail bgit.fault("gone: $a") }
+    let x = gc_state(w, a, m.ctime)?
+    let y = gc_state(w, b, m.ctime)?
+    let why = ""
+    for i in 0..x.len() { if x[i].data != y[i].data && x[i].name != skip { why.push("\n  ${x[i].name}\n    git  ${x[i].short}\n    bgit ${y[i].short}") } }
+    s.check(name, why == "", why)
+    let r = s.theirs(b, cut("fsck --connectivity-only --no-dangling --no-progress"), [], [])?
+    s.check("$name fsck", r.code == 0, brief(r.err))
+    let bad = ""
+    for p in gc_packs(w, b)? { if s.theirs(b, ["verify-pack", "${gc_dir(b)}/objects/pack/${p.name}.idx"], [], [])?.code != 0 { bad.push(" ${p.name}") } }
+    s.check("$name verify", bad == "", bad)
+}
+
+/// What of a command counts besides the repository afterwards.
+priv struct GcLook { skip: str = "", out: bool = false, inp: Vec<u8> = [] }
+
+/// The same command by both programs, each on its copy of `base`.
+priv fn gc_both(mut s: Suite, w: GcWorld, name: str, base: str, args: [str], k: GcLook) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let a = gc_copy(s, base, "${s.work}/x/git/r")?
+    let b = gc_copy(s, base, "${s.work}/x/bgit/r")?
+    let x = s.theirs(a, args, [], k.inp)?
+    let y = s.ours(b, args, [], k.inp)?
+    let what = "$name ${words(args)}"
+    if x.code != y.code { s.check("$what code", false, "${x.code} ${y.code}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}"); return }
+    if k.out { let p = sorted_lines(x.out); let q = sorted_lines(y.out); s.check("$what output", same_lines(p, q), "only git:${only_in(p, q)}\n  only bgit:${only_in(q, p)}") }
+    gc_same(mut s, w, what, a, b, k.skip)?
+}
+priv fn gc_line(mut s: Suite, w: GcWorld, name: str, base: str, line: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { gc_both(mut s, w, name, base, cut(line), GcLook {})? }
+
+const GC_REPACKS: [str; 19] = ["-d", "-a", "-a -d", "-A -d", "-a -d -f", "-a -d -F", "-a -d -l", "-a -d -n", "-a -d -k", "-A -d --unpack-unreachable=2.weeks.ago", "-a -d --pack-kept-objects", "--cruft -d",
+    "--cruft -d --cruft-expiration=2.weeks.ago", "--cruft -d --cruft-expiration=now", "--geometric=2 -d", "-g 3 -d", "--geometric=2", "-a -d --window=0", ""]
+const GC_EXPIRES: [str; 9] = ["--all", "--all --expire=30.days.ago", "--all --expire=now", "--all --expire-unreachable=now", "--all --expire=now --expire-unreachable=now", "--all --expire-unreachable=5.days.ago --rewrite",
+    "--all --expire=20.days.ago --updateref --rewrite", "--expire=now main", "--dry-run --all --expire=now"]
+
+priv fn gc_random(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = "${s.work}/r$i"
+    gc_make(mut s, w, base, i)?
+    let some = if s.quick { some_of(mut s.rng, GC_REPACKS, 4) } else { GC_REPACKS.to_vec() }
+    for a in some { gc_line(mut s, w, "$i", base, "repack -q $a")? }
+    let k = gc_packs(w, base)?
+    if k.len() > 0 { gc_line(mut s, w, "$i", base, "repack -q -a -d --keep-pack=${k[0].name}.pack")? }
+    for a in ["", "-n", "-v", "--expire=2.weeks.ago", "-v --expire 2.weeks.ago", "--expire=now", "--expire=never"] {
+        gc_both(mut s, w, "$i", base, cut("prune $a"), GcLook { skip: "info/refs", out: a == "-n" || a.starts_with("-v") })?
+    }
+    for a in ["prune-packed", "prune-packed -n", "count-objects", "count-objects -v", "count-objects -H", "count-objects -v -H"] { gc_both(mut s, w, "$i", base, cut(a), GcLook { out: true })? }
+    for a in GC_EXPIRES { gc_line(mut s, w, "$i", base, "reflog expire $a")? }
+    gc_line(mut s, w, "$i", base, "reflog delete HEAD@{0}")?
+    gc_line(mut s, w, "$i", base, "reflog delete --rewrite --updateref main@{1}")?
+    for a in ["", "--prune=now", "--no-prune", "--prune=1.day.ago", "--no-cruft", "--aggressive", "--keep-largest-pack", "--auto"] { gc_line(mut s, w, "$i", base, "gc -q $a")? }
+    gc_line(mut s, w, "$i", base, "update-server-info")?
+    // A second time over the results of the first.
+    let c = gc_copy(s, base, "${s.work}/x/two")?
+    let _ = s.theirs(c, ["gc", "-q"], [], [])?
+    for x in gc_loose(c)? { gc_age(w, gc_file(c, x.id), 100)? }
+    for a in ["gc -q", "gc -q --prune=now", "prune --expire=1.week.ago", "repack -q -a -d", "repack -q --cruft -d --cruft-expiration=1.week.ago"] { gc_line(mut s, w, "$i again", c, a)? }
+    for x in [base.clone(), c, "$base-wt"] { remove(x)? }
+}
+
+// The index over several packs.
+
+priv struct GcMidx { data: Vec<u8>, mode: u32 }
+priv fn gc_midx_of(d: str) -> Option<GcMidx> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bytes("${gc_dir(d)}/objects/pack/multi-pack-index")
+    let .Some(m) = bgit.lstat(p) else { return .None }
+    .Some(GcMidx { data: read(p)?, mode: m.mode })
+}
+/// The index is the same, byte for byte, or there is none on either side.
+priv fn gc_midx_same(mut s: Suite, name: str, a: str, b: str) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let x = gc_midx_of(a)?
+    let y = gc_midx_of(b)?
+    let ok = if x is .Some(p) && y is .Some(q) { p.mode == q.mode && std.bytes.eq(p.data, q.data) } else { x.is_none() && y.is_none() }
+    s.check("$name bytes", ok, "${gc_midx_told(x)} ${gc_midx_told(y)}")
+}
+priv fn gc_midx_told(m: Option<GcMidx>) -> str { if m is .Some(x) { "${x.data.len()} bytes, mode ${x.mode}" } else { "none" } }
+
+/// `multi-pack-index` by both programs, each on its copy, which it gives.
+priv fn gc_two(mut s: Suite, name: str, from: str, line: str, input: str) -> (str, str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let a = gc_copy(s, from, "${s.work}/x/git/r")?
+    let b = gc_copy(s, from, "${s.work}/x/bgit/r")?
+    let args = cut("multi-pack-index $line")
+    let x = s.theirs(a, args, [], bytes(input))?
+    let y = s.ours(b, args, [], bytes(input))?
+    s.check("$name $line code", x.code == y.code, "${x.code} ${y.code}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}")
+    (a, b)
+}
+priv fn gc_midx_verify(mut s: Suite, name: str, d: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = s.theirs(d, ["multi-pack-index", "verify"], [], [])?
+    s.check("$name verify", r.code == 0, brief(r.err))
+}
+priv fn gc_pack_names(w: GcWorld, d: str) -> Vec<str> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<str> = []
+    for p in gc_packs(w, d)? { v.push(p.name.clone()) }
+    v
+}
+
+priv fn gc_midx(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = "${s.work}/m$i"
+    gc_make(mut s, w, base, 1200 + i)?
+    for j in 0..pick_u64(mut s.rng, [0, 1, 3, 6]) {
+        gc_commit(mut s, w, base, 900 + j, 0)?
+        gc_do(s, base, "repack -q -d")?
+        if chance(mut s.rng, 30) { gc_do(s, base, "repack -q -a --pack-kept-objects")? }
+    }
+    let ks = gc_pack_names(w, base)?
+    s.rng.shuffle(mut ks)
+    for j in 0..ks.len() { gc_age(w, "$base/.git/objects/pack/${ks[j]}.pack", (j.to_i64() + 1) * 100)? }
+    let name = "$i"
+    let (a, b) = gc_two(mut s, name, base, "write", "")?
+    gc_midx_same(mut s, "$name write", a, b)?
+    if ks.len() == 0 { return }
+    let _ = gc_two(mut s, name, base, "write --preferred-pack=${ks[0]}.pack", "")?
+    gc_midx_same(mut s, "$name preferred", a, b)?
+    let _ = gc_two(mut s, name, base, "write --stdin-packs", "${ks[0]}.idx\n${if ks.len() > 1 { "${ks[1]}.idx\n" } else { "" }}")?
+    gc_midx_same(mut s, "$name stdin", a, b)?
+    let m = gc_copy(s, a, "${s.work}/x/m")?
+    let _ = s.theirs(m, ["multi-pack-index", "write"], [], [])?
+    let _ = gc_two(mut s, name, m, "write", "")?
+    gc_midx_same(mut s, "$name write again", a, b)?
+    let _ = gc_two(mut s, name, m, "verify", "")?
+    let _ = gc_two(mut s, name, m, "expire", "")?
+    gc_midx_same(mut s, "$name expire", a, b)?
+    gc_same(mut s, w, "$name expire", a, b, "")?
+    for z in ["", "--batch-size=1", "--batch-size=2000", "--batch-size=100000000"] {
+        let _ = gc_two(mut s, name, m, "repack $z", "")?
+        // git made a pack without objects.
+        if gc_packs(w, a)?.any({ p => p.ids.len() == 0 }) { continue }
+        let what = "$name repack $z"
+        gc_same(mut s, w, what, a, b, "")?
+        let x = gc_midx_of(a)?
+        let y = gc_midx_of(b)?
+        let ok = if x is .Some(p) && y is .Some(q) { p.data.len() == q.data.len() && std.bytes.eq(p.data[8..12], q.data[8..12]) } else { false }
+        s.check("$what objects", ok, "${gc_midx_told(x)} ${gc_midx_told(y)}")
+        gc_midx_verify(mut s, what, b)?
+        for d in [a.clone(), b.clone()] {
+            for k in gc_pack_names(w, d)? {
+                let at = ks.find_index({ x => x == k })
+                gc_age(w, "$d/.git/objects/pack/$k.pack", if at is .Some(j) { (j.to_i64() + 1) * 100 } else { 50 })?
+            }
+        }
+        let _ = s.theirs(a, ["multi-pack-index", "expire"], [], [])?
+        let _ = s.ours(b, ["multi-pack-index", "expire"], [], [])?
+        gc_same(mut s, w, "$what expire", a, b, "")?
+    }
+    for z in ["-a -d", "-d", "--geometric=2 -d"] {
+        let _ = gc_copy(s, m, a)?
+        let _ = gc_copy(s, m, b)?
+        let _ = s.theirs(a, cut("repack -q $z"), [], [])?
+        let _ = s.ours(b, cut("repack -q $z"), [], [])?
+        let what = "$name then repack $z"
+        gc_same(mut s, w, what, a, b, "lists")?
+        gc_midx_verify(mut s, what, b)?
+        // git may make the very pack that is there already, and then nothing goes; packs of bgit have other bytes.
+        let x = gc_midx_of(a)?.is_some()
+        let y = gc_midx_of(b)?.is_some()
+        s.check("$what there", x == y || x && gc_pack_names(w, a)? == gc_pack_names(w, m)?, "$x $y: ${words(gc_pack_names(w, a)?)} | ${words(gc_pack_names(w, m)?)} | ${words(gc_pack_names(w, b)?)}")
+    }
+    gc_midx_damage(mut s, name, base, m)?
+}
+
+/// Damage is found by both or by neither, and never ends in a trap.
+priv fn gc_midx_damage(mut s: Suite, name: str, base: str, m: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let list = cut("rev-list --objects --all")
+    let every = s.ours(base, with(["-c", "core.multiPackIndex=false"], list), [], [])?.out
+    s.check("$name reading", every.len() > 0 && std.bytes.eq(s.ours(m, list, [], [])?.out, every), "")
+    let g = "${gc_dir(m)}/objects/pack/multi-pack-index"
+    let good = read(bytes(g))?
+    for j in 0..s.few(15, 60) {
+        let x = good.clone()
+        for _ in 0..pick_u64(mut s.rng, [1, 1, 5]) { let at = s.below(x.len()); x[at] = x[at] ^ (1u8 << s.below(8).to_u8()) }
+        if j % 5 == 0 { x.truncate(s.below(x.len())) }
+        if j % 3 == 0 { x = gc_summed(x)? }
+        // What a program wrote is read only.
+        unlink(g)
+        write(g, x)?
+        let what = "$name damage $j"
+        let p = s.theirs(m, ["multi-pack-index", "verify"], [], [])?
+        let q = s.ours(m, ["multi-pack-index", "verify"], [], [])?
+        s.check(what, (p.code == 0 || q.code != 0) && gc_fine(q), "${p.code} ${q.code}\n  git  ${brief(p.err)}\n  bgit ${brief(q.err)}")
+        let r = s.ours(m, list, [], [])?
+        s.check("$what reading", std.bytes.eq(r.out, every), "exit ${r.code} ${brief(r.err)}")
+        if j % 5 != 0 { continue }
+        for c in ["expire", "repack", "write"] {
+            let r = s.ours(m, ["multi-pack-index", c.clone()], [], [])?
+            s.check("$what $c", gc_fine(r), "exit ${r.code} ${brief(r.err)}")
+            let f = s.theirs(m, cut("-c core.multiPackIndex=false fsck --connectivity-only --no-dangling"), [], [])?
+            s.check("$what $c whole", f.code == 0, brief(f.err))
+        }
+    }
+}
+/// Whether a program ended by itself.
+priv fn gc_fine(r: Ran) -> bool { r.code == 0 || r.code == 1 || r.code == 128 }
+
+// Objects out of packs.
+
+priv fn gc_unpack(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = "${s.work}/u$i"
+    gc_make(mut s, w, base, 4000 + i)?
+    gc_commit(mut s, w, base, 900, 0)?
+    let e = "${s.work}/u$i-e"
+    folder(e)?
+    gc_do(s, e, "init -q")?
+    let ids = bytes(std.text.join(gc_reached(s, base)?, "\n"))
+    let full = s.theirs(base, cut("pack-objects --stdout -q ${if i % 2 == 1 { "--delta-base-offset" } else { "" }}"), [], ids)?.out
+    let half = s.theirs(base, cut("pack-objects --stdout -q --revs --thin"), [], b"HEAD\n^HEAD~1\n")?.out
+    if full.len() == 0 || half.len() == 0 { fail bgit.fault("setup: no packs of $base") }
+    let name = "$i"
+    gc_both(mut s, w, name, e, ["unpack-objects", "-q"], GcLook { inp: full.clone(), skip: "info/refs" })?
+    gc_both(mut s, w, "$name dry", e, ["unpack-objects", "-n", "-q"], GcLook { inp: full.clone() })?
+    gc_both(mut s, w, "$name there", base, ["unpack-objects", "-q"], GcLook { inp: full.clone() })?
+    let d = gc_copy(s, base, "${s.work}/x/thin")?
+    gc_do(s, d, "update-ref HEAD HEAD~1")?
+    gc_do(s, d, "reflog expire --all --expire=now")?
+    gc_both(mut s, w, "$name thin", d, ["unpack-objects", "-q"], GcLook { inp: half.clone() })?
+    for j in 0..s.few(20, 100) {
+        let x = if s.below(2) == 0 { full.clone() } else { half.clone() }
+        let k = s.below(3)
+        if k == 0 { x.truncate(s.below(x.len())) }
+        for _ in 0..k { let at = s.below(x.len()); x[at] = x[at] ^ (1u8 << s.below(8).to_u8()) }
+        if j % 2 == 1 && x.len() > 32 { x = gc_summed(x)? }
+        let p = s.theirs(gc_copy(s, e, "${s.work}/x/badg")?, ["unpack-objects", "-q"], [], x)?
+        let q = s.ours(gc_copy(s, e, "${s.work}/x/bad")?, ["unpack-objects", "-q"], [], x)?
+        s.check("$name damage $j", q.code == 128 || q.code == 0 && p.code == 0, "${p.code} ${q.code}\n  git  ${brief(p.err)}\n  bgit ${brief(q.err)}")
+    }
+    let args: Vec<str> = ["unpack-file", if has("$base/a") { "HEAD:a" } else { many("0", 40) }]
+    let x = s.theirs(base, args, [], [])?
+    let y = s.ours(base, args, [], [])?
+    s.check("$name unpack-file", x.code == y.code, "${x.code} ${y.code} ${brief(y.err)}")
+    if y.code != 0 || x.code != 0 { return }
+    let f = "$base/${bgit.text(x.out).trim()}"
+    let g = "$base/${bgit.text(y.out).trim()}"
+    let ok = f.len() == g.len() && std.bytes.eq(read(bytes(f))?, read(bytes(g))?) && (if bgit.lstat(bytes(f)) is .Some(p) && bgit.lstat(bytes(g)) is .Some(q) { p.mode == q.mode } else { false })
+    s.check("$name unpack-file content", ok, "$f $g")
+    unlink(f)
+    unlink(g)
+}
+
+// Single cases.
+
+const GC_JOBS: [str; 6] = ["gc -q", "gc -q --prune=now", "repack -q -a -d", "repack -q -A -d", "repack -q --cruft -d --cruft-expiration=now", "prune"]
+const GC_SETTINGS: [str; 15] = ["gc.reflogExpire=never", "gc.reflogExpire=now gc.reflogExpireUnreachable=now", "gc.refs/heads/*.reflogExpire=now", "gc.refs/stash.reflogExpire=now", "gc.pruneExpire=now", "gc.pruneExpire=never",
+    "gc.cruftPacks=false", "gc.packRefs=false", "gc.packRefs=notbare", "gc.writeCommitGraph=false", "gc.bigPackThreshold=1", "pack.writeReverseIndex=false", "repack.updateServerInfo=false", "repack.packKeptObjects=true",
+    "extensions.preciousObjects=true"]
+
+priv fn gc_cases(mut s: Suite, w: GcWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = "${s.work}/c"
+    gc_make(mut s, w, base, 5000)?
+    let tree = gc_roots(mut s, w, base)?
+    gc_missing(mut s, base, tree)?
+    gc_locks(mut s, w, base)?
+    gc_thresholds(mut s, w)?
+    for z in GC_SETTINGS {
+        let d = gc_copy(s, base, "${s.work}/x/set")?
+        for x in cut(z) { let at = x.find("=") ?? 0; gc_do(s, d, "config ${x[0..at]} ${x[at + 1..x.len()]}")? }
+        if z.contains("precious") { gc_do(s, d, "config core.repositoryFormatVersion 1")? }
+        gc_both(mut s, w, "setting $z", d, ["gc", "-q"], GcLook { skip: "rr" })?
+        for a in ["repack -q -a -d", "prune"] { gc_line(mut s, w, "setting $z", d, a)? }
+    }
+    // Recorded resolutions.
+    let d = gc_copy(s, base, "${s.work}/x/rr")?
+    for (j, before, after) in [("0", 10i64, 0i64), ("1", 20, 0), ("2", 50, 50), ("3", 90, 70), ("4", 90, 20)] {
+        let q = "$d/.git/rr-cache/${many("0", 39)}$j"
+        write("$q/preimage", b"x")?
+        gc_age(w, "$q/preimage", before * 100)?
+        if after > 0 { write("$q/postimage", b"x")?; gc_age(w, "$q/postimage", after * 100)? }
+    }
+    gc_line(mut s, w, "rerere", d, "gc -q")?
+    gc_line(mut s, w, "rerere", d, "-c gc.rerereResolved=100 -c gc.rerereUnresolved=5 gc -q")?
+    // Borrowed objects.
+    d = "${s.work}/x/bor"
+    gc_do(s, s.work, "clone -q -s $base $d")?
+    gc_do(s, d, "config gc.auto 0")?
+    gc_commit(mut s, w, d, 1, 0)?
+    gc_do(s, d, "repack -q -d")?
+    gc_commit(mut s, w, d, 2, 0)?
+    for z in ["repack -q -a -d", "repack -q -a -d -l", "repack -q -d -l", "repack -q -d", "repack -q --cruft -d -l", "gc -q", "prune-packed"] { gc_line(mut s, w, "borrowed", d, z)? }
+    gc_both(mut s, w, "borrowed", d, ["count-objects", "-v"], GcLook { out: true })?
+    // A shallow history.
+    d = "${s.work}/x/sh"
+    gc_do(s, s.work, "clone -q --depth=1 file://$base $d")?
+    gc_do(s, d, "config gc.auto 0")?
+    gc_commit(mut s, w, d, 1, 0)?
+    for z in ["gc -q", "gc -q --prune=now", "prune", "repack -q -a -d"] { gc_line(mut s, w, "shallow", d, z)? }
+    gc_do(s, d, "checkout -q --orphan new")?
+    gc_do(s, d, "commit -q -m n")?
+    for x in gc_git(s, d, ["for-each-ref", "--format=%(refname)"], [], [])?.split("\n") { if x != "" && x != "refs/heads/new" { gc_do(s, d, "update-ref -d $x")? } }
+    let _ = s.theirs(d, cut("symbolic-ref -d refs/remotes/origin/HEAD"), [], [])?
+    gc_do(s, d, "reflog expire --all --expire=now")?
+    gc_line(mut s, w, "shallow, end forgotten", d, "prune")?
+    // A linked worktree that is gone.
+    for days in [1i64, 80, 100] {
+        d = gc_copy(s, base, "${s.work}/x/wt")?
+        write("$d/.git/worktrees/c-l/gitdir", bytes("${s.work}/nowhere/.git\n"))?
+        gc_age(w, "$d/.git/worktrees/c-l/index", days * 100)?
+        gc_line(mut s, w, "worktree gone $days", d, "gc -q")?
+    }
+    gc_pack_objects(mut s, base)?
+}
+
+/// Objects that are named in one place only stay, and with a root that cannot be read nothing goes. Gives the id of a tree that only a ref names.
+priv fn gc_roots(mut s: Suite, w: GcWorld, base: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let wt = "$base-l"
+    let linked = "$base/.git/worktrees/c-l"
+    gc_do(s, base, "worktree add -q -b linked $wt")?
+    let tree = gc_git(s, base, ["rev-parse", "HEAD^{tree}"], [], [])?
+    let lost: Vec<str> = []
+    for m in ["detached", "logged", "stash", "bisect"] { lost.push(gc_git(s, base, ["commit-tree", "-m", m.clone(), tree.clone()], [], [])?) }
+    let index = gc_blob(s, base, "in the index")?
+    gc_do(s, wt, "update-index --add --cacheinfo 100644,$index,zz")?
+    gc_do(s, wt, "checkout -q --detach ${lost[0]}")?
+    gc_do(s, wt, "reset -q --soft ${lost[1]}")?
+    gc_do(s, wt, "reset -q --soft ${lost[0]}")?
+    gc_do(s, base, "update-ref refs/stash ${lost[2]}")?
+    let blob = gc_blob(s, base, "ref")?
+    gc_do(s, base, "update-ref refs/x/blob $blob")?
+    let deep = gc_blob(s, base, "deep")?
+    let named = gc_git(s, base, ["mktree"], [], bytes("100644 blob $deep\tq\n"))?
+    gc_do(s, base, "update-ref refs/x/tree $named")?
+    write("$linked/refs/bisect/bad", bytes("${lost[3]}\n"))?
+    for x in gc_loose(base)? { gc_age(w, gc_file(base, x.id), 10000)? }
+    let names = [("index of a linked worktree", index), ("HEAD of a linked worktree", lost[0].clone()), ("reflog of a linked worktree", lost[1].clone()), ("stash", lost[2].clone()), ("blob ref", blob),
+        ("tree ref", named.clone()), ("blob in a tree", deep), ("bisect of a linked worktree", lost[3].clone())]
+    for z in GC_JOBS {
+        let d = gc_copy(s, base, "${s.work}/x/c")?
+        let r = s.ours(d, cut(z), [], [])?
+        s.check("named once: $z", r.code == 0, brief(r.err))
+        for (k, v) in names { s.check("named once: $z: $k", s.theirs(d, ["cat-file", "-e", v.clone()], [], [])?.code == 0, "is gone") }
+    }
+    for (f, t) in [("HEAD", "rubbish\n"), ("refs/heads/main", "rubbish\n"), ("index", "rubbish"), ("worktrees/c-l/HEAD", "rubbish\n"), ("worktrees/c-l/index", "rubbish")] {
+        for z in GC_JOBS {
+            let d = gc_copy(s, base, "${s.work}/x/c")?
+            write("$d/.git/$f", bytes(t))?
+            let a = gc_ids(w, d)?
+            let r = s.ours(d, cut(z), [], [])?
+            let b = gc_ids(w, d)?
+            s.check("unreadable .git/$f: $z", r.code == 128 && a == b, "exit ${r.code} ${brief(r.err)}, ${a.len()} objects and then ${b.len()}")
+        }
+    }
+    // git does not look there, so from here on it must not be there.
+    remove("$linked/refs/bisect")?
+    named
+}
+
+/// Something reachable is missing: nothing goes.
+priv fn gc_missing(mut s: Suite, base: str, id: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for z in GC_JOBS {
+        let d = gc_copy(s, base, "${s.work}/x/c")?
+        let p = gc_file(d, id)
+        if !has(p) { fail bgit.fault("setup: $id is not loose") }
+        unlink(p)
+        let a = gc_loose(d)?
+        let r = s.ours(d, cut(z), [], [])?
+        let left = true
+        for x in a { if !has(gc_file(d, x.id)) { left = false } }
+        s.check("missing object: $z", r.code == 128 && left, "exit ${r.code} ${brief(r.err)}, all left: $left")
+    }
+}
+
+/// The lock of gc, and what is left of a dead one.
+priv fn gc_locks(mut s: Suite, w: GcWorld, base: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let host = bgit.text(read(b"/proc/sys/kernel/hostname")?).trim().clone()
+    let own = "${std.sys.Process.pid()} $host"
+    for (t, days, args, code) in [(own.clone(), 0i64, "", 128i32), (own.clone(), 1, "", 0), ("999999999 $host", 0, "", 0), ("1 elsewhere", 0, "", 128), ("1 elsewhere", 0, "--force", 0), (own, 0, "--auto", 0)] {
+        for ours in [false, true] {
+            let d = gc_copy(s, base, "${s.work}/x/c")?
+            write("$d/.git/gc.pid", bytes(t))?
+            gc_age(w, "$d/.git/gc.pid", days * 100)?
+            let line = cut("-c gc.auto=1 gc $args")
+            let r = if ours { s.ours(d, line, [], [])? } else { s.theirs(d, line, [], [])? }
+            s.check("gc.pid $t, $days days $args ${if ours { "bgit" } else { "git" }}", r.code == code, "exit ${r.code} ${brief(r.err)}")
+        }
+    }
+}
+
+/// How much `gc --auto` lets pass.
+priv fn gc_thresholds(mut s: Suite, w: GcWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for k in 0..4u64 {
+        let d = "${s.work}/auto$k"
+        folder(d)?
+        for l in ["init -q", "config gc.autoDetach false", "commit -q --allow-empty -m x"] { gc_do(s, d, l)? }
+        folder("$d/.git/objects/17")?
+        // Loose objects are guessed from this one folder.
+        let m: u64 = 0
+        while names_in(bytes("$d/.git/objects/17"))?.len() < k {
+            if bgit.hex(bgit.object_id(bgit.BLOB, bytes("$m"))?).starts_with("17") { let _ = gc_blob(s, d, "$m")? }
+            m += 1
+        }
+        for v in ["0", "1", "256", "257", "512", "513"] { gc_line(mut s, w, "auto $k", d, "-c gc.auto=$v gc --auto -q")? }
+    }
+    for k in [2u64, 4] {
+        let d = "${s.work}/autop$k"
+        folder(d)?
+        for l in ["init -q", "config gc.autoDetach false"] { gc_do(s, d, l)? }
+        for j in 0..k { gc_do(s, d, "commit -q --allow-empty -m x$j")?; gc_do(s, d, "repack -q -d")? }
+        for v in ["0", "1", "3", "4"] { gc_line(mut s, w, "auto packs $k", d, "-c gc.autoPackLimit=$v gc --auto -q")? }
+    }
+}
+
+/// pack-objects by roots gives a pack of the same objects.
+priv fn gc_pack_objects(mut s: Suite, base: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for z in ["--all", "--all --reflog", "--all --indexed-objects --reflog", "--all --unpacked", "--all --honor-pack-keep", "--all --incremental", "--all --local", "--indexed-objects", "--reflog"] {
+        let codes: Vec<i32> = []
+        let lens: Vec<u64> = []
+        let ids: Vec<Vec<str>> = []
+        let told = ""
+        for ours in [false, true] {
+            let d = gc_copy(s, base, "${s.work}/x/po")?
+            let line = with(cut("pack-objects -q $z"), ["$d/out"])
+            let r = if ours { s.ours(d, line, [], [])? } else { s.theirs(d, line, [], [])? }
+            let v: Vec<str> = []
+            for f in names_in(bytes(d))? { if std.bytes.ends_with(f, b".idx") { v = gc_idx_ids(read(bgit.join(bytes(d), f))?); break } }
+            told.push(" exit ${r.code}, ${r.out.len()} bytes, ${v.len()} objects ${brief(r.err)}")
+            codes.push(r.code)
+            lens.push(r.out.len())
+            ids.push(v)
+        }
+        s.check("pack-objects $z", codes[0] == codes[1] && lens[0] == lens[1] && ids[0] == ids[1], told)
+    }
+}
+
+// Accidents.
+
+/// The ids of all objects that anything in the repository leads to, sorted.
+priv fn gc_reached(s: Suite, d: str) -> Vec<str> needs { std.sys.Process } fails { bgit.Fault } {
+    let v: Vec<str> = []
+    for l in gc_git(s, d, cut("rev-list --objects --all --reflog --indexed-objects"), [], [])?.split("\n") { if l != "" { v.push(l.split(" ")[0].clone()) } }
+    gc_set(move v)
+}
+/// git finds the repository sound, and these objects are in it.
+priv fn gc_whole(mut s: Suite, name: str, d: str, must: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = s.theirs(d, cut("fsck --no-dangling --no-progress"), [], [])?
+    s.check("$name fsck", r.code == 0, "${brief(r.out)} ${brief(r.err)}")
+    if must.len() == 0 { return }
+    let c = s.theirs(d, ["cat-file", "--batch-check=%(objecttype)"], [], bytes(std.text.join(must, "\n")))?
+    let lost: Vec<str> = []
+    let lines = parts(c.out, '\n')
+    for i in 0..must.len() { if i >= lines.len() || lines[i].len() == 0 || std.bytes.ends_with(lines[i], b"missing") { lost.push(must[i].clone()) } }
+    s.check("$name kept", lost.len() == 0, "${lost.len()} of ${must.len()} are lost: ${words(lost[0..std.num.min<u64>(lost.len(), 3)])}")
+}
+
+/// Files that a dead program left locked.
+priv fn gc_unlock(d: str) needs { std.os.Libc } fails { bgit.Fault } { for x in tree(gc_dir(d))? { if std.bytes.ends_with(x.path, b".lock") { unlink("${gc_dir(d)}/${bgit.text(x.path)}") } } }
+
+/// Starts bgit and kills it after this time.
+priv fn gc_dies(s: Suite, d: str, line: str, ns: u64) needs { std.sys.Process } fails { bgit.Fault } {
+    let cmd = std.sys.command(s.bgit)
+    cmd.args = cut(line)
+    cmd.cwd = d.clone()
+    cmd.env = .Some(s.env.clone())
+    let k = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) catch { e => fail bgit.fault("cannot run ${s.bgit}: ${e.kind}") }
+    let r = try k.wait_within(ns)
+    std.sys.IoChild.abort(move k)
+    if r is .Err(e) { fail bgit.fault("cannot wait for ${s.bgit}: ${e.kind}") }
+}
+
+/// A program that dies at any moment leaves everything that was reachable, and the next one works.
+priv fn gc_kill(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = "${s.work}/k$i"
+    gc_make(mut s, w, base, 2000 + i)?
+    for j in 0..3u64 { gc_commit(mut s, w, base, 900 + j, 0)?; gc_do(s, base, "repack -q -d")? }
+    let must = gc_reached(s, base)?
+    let none: Vec<str> = []
+    for a in ["repack -q -a -d", "repack -q -A -d", "repack -q -d", "repack -q --geometric=2 -d", "repack -q --cruft -d", "gc -q", "gc -q --prune=now", "prune", "prune-packed", "reflog expire --all --expire=30.days.ago",
+        "multi-pack-index write", "multi-pack-index repack", "multi-pack-index expire"] {
+        let d = gc_copy(s, base, "${s.work}/x/k")?
+        let start = std.sys.Clock.now()
+        let r = s.ours(d, cut(a), [], [])?
+        let took = std.sys.Clock.now() - start
+        s.check("$i $a", r.code == 0, brief(r.err))
+        for j in 0..s.few(2, 8) {
+            let _ = gc_copy(s, base, d)?
+            gc_dies(s, d, a, took / 1000 * s.below(1100))?
+            gc_unlock(d)?
+            let name = "$i $a $j"
+            // These two may well drop what only an old entry of a reflog leads to.
+            let drops = a.starts_with("reflog") || a.starts_with("gc")
+            if drops { gc_whole(mut s, name, d, none)? } else { gc_whole(mut s, name, d, must)? }
+            let next = s.ours(d, ["gc", "-q", "--prune=now"], [], [])?
+            s.check("$name next", next.code == 0, brief(next.err))
+            gc_whole(mut s, "$name after", d, none)?
+            let left = ""
+            for x in gc_state(w, d, 0)? { if x.name == "tmp" && x.data != "" || x.name == "pid" && x.data != "false" { left.push(" ${x.name} ${x.short}") } }
+            s.check("$name clean", left == "", left)
+        }
+    }
+}
+
+/// What a writer made, and what was refused.
+priv struct GcWritten { made: Vec<str> = [], refused: Vec<str> = [] }
+
+/// Commits in a new linked worktree of `main` until told to stop. The same contents come again and again.
+priv fn gc_writer(prog: str, env: Vec<str>, t: str, k: u64, seed: u64, main: str, stop: std.sync.Atomic<bool>) -> GcWritten needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = std.rand.seeded(seed)
+    let v = GcWritten {}
+    let w = spawn("git", cut("worktree add -q -b w$k $t"), main, env, [])?
+    if w.code != 0 { fail bgit.fault("setup: worktree add $t: ${brief(w.err)}") }
+    let j: u64 = 0
+    while !stop.load(.SeqCst) {
+        j += 1
+        let line = "${r.below(3)}\n"
+        write("$t/f${r.below(4)}", bytes(many(line, pick_u64(mut r, [1, 500]))))?
+        for c in [["add", "-A"].to_vec(), ["commit", "-q", "--allow-empty", "-m", "w$k $j"].to_vec()] {
+            let x = spawn(prog, c, t, env, [])?
+            if x.code != 0 { v.refused.push("${if prog == "git" { "git" } else { "bgit" }} ${c[0]}: ${brief(x.err)}") }
+        }
+        v.made.push(bgit.text(spawn("git", ["rev-parse", "HEAD"], t, env, [])?.out).trim().clone())
+        if j % 7 == 0 { let _ = spawn("git", cut("reset -q --hard HEAD~2"), t, env, [])? }
+    }
+    v
+}
+
+/// Writers of both kinds work while everything is packed and pruned; every commit that was made is there afterwards.
+priv fn gc_race(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
+    let d = "${s.work}/w$i"
+    gc_make(mut s, w, d, 3000 + i)?
+    let stop = std.sync.Atomic.new(false)
+    let env = with(s.env, s.git_env)
+    let bgit_at = s.bgit.clone()
+    let made: Vec<str> = []
+    let refused: Vec<str> = []
+    let runs: u64 = 0
+    scope {
+        let one = fork { gc_writer(bgit_at, env, "$d-w0", 0, i * 10, d, stop)? }
+        let two = fork { gc_writer("git", env, "$d-w1", 1, i * 10 + 1, d, stop)? }
+        let three = fork { gc_writer(bgit_at, env, "$d-w2", 2, i * 10 + 2, d, stop)? }
+        let end = std.sys.Clock.now() + s.few(12, 40) * 1_000_000_000
+        let fault: Option<str> = .None
+        while std.sys.Clock.now() < end && fault.is_none() {
+            let a = pick(mut s.rng, ["gc -q", "gc -q", "repack -q -d", "repack -q -A -d", "repack -q --cruft -d", "repack -q --geometric=2 -d", "prune --expire=1.hour.ago", "multi-pack-index write", "multi-pack-index repack",
+                "multi-pack-index expire"])
+            runs += 1
+            let r = try s.ours(d, cut(a), [], [])
+            match r { .Ok(x) => if x.code != 0 { refused.push("$a: ${brief(x.err)}") }, .Err(e) => { fault = .Some(e.msg.clone()) } }
+        }
+        stop.store(true, .SeqCst)
+        for r in [std.tasks.Task.join(move one), std.tasks.Task.join(move two), std.tasks.Task.join(move three)] {
+            match r { .Ok(v) => { for x in v.made { made.push(x.clone()) }; for x in v.refused { refused.push(x.clone()) } }, .Err(e) => { fault = .Some(e.msg.clone()) } }
+        }
+        if fault is .Some(m) { fail bgit.fault(m) }
+    }
+    let n = made.len()
+    gc_whole(mut s, "$i", d, gc_set(move made))?
+    say("   race $i: $n commits, $runs runs of gc and others, refused: ${refused.len()}${gc_common(refused)}")
+}
+/// The four most frequent ones.
+priv fn gc_common(v: Vec<str>) -> str {
+    let all: Vec<(u64, str)> = []
+    for x in gc_set(v.clone()) { all.push((v.filter({ y => y == x }).len(), x.clone())) }
+    all.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => b.0.cmp(a.0) }
+    let out = ""
+    for i in 0..std.num.min<u64>(all.len(), 4) { out.push("\n      ${all[i].0} times ${all[i].1}") }
+    out
+}

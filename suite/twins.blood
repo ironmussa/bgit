@@ -1,0 +1,387 @@
+/// Twins: the same commands with git and with bgit in two equal repositories. Output, exit code, files, index, refs, reflogs, HEAD and configuration must agree.
+namespace bgit.suite
+
+/// What the state of a twin holds beside the usual.
+@derive(Copy, Eq)
+pub enum Kind {
+    Plain
+    /// With submodules: what each of them is, inside and out.
+    Subs
+    /// The same, with the tags of `ls-files -t` and what is dirty.
+    Thin
+    /// With remotes: FETCH_HEAD and the like, and whether all objects are there.
+    Far
+    /// With signatures: the names of files that hold one while it is checked do not count.
+    Signed
+}
+
+pub struct Twin {
+    /// The folder around both, git's repository and bgit's.
+    base: str, g: str, b: str
+    kind: Kind = .Plain
+    /// For `Far`: the order of the configuration does not count, and these folders are repositories too.
+    loose: bool = false, subs: Vec<str> = []
+    /// What the last command did, git first, and whether all of it agreed.
+    x: Ran, y: Ran, good: bool = true
+    /// Whether bgit ever said that it does not support something.
+    unsupported: bool = false
+}
+
+/// How a command is run and what of it counts. `cwd` is below the repository; `tag` is told before the command.
+pub struct How { cwd: str = ".", inp: Vec<u8> = [], err: bool = false, out: bool = true, state: bool = true, tag: str = "" }
+
+/// Sets what twins need: names, a clock, and folders for what is temporary.
+pub fn Suite.for_twins(mut s: Suite) needs { std.os.Libc } fails { bgit.Fault } {
+    s.person("a", "a@example.com", "")
+    s.clock = 1700000000
+    for x in ["LC_ALL=C", "HOME=${s.work}", "XDG_CONFIG_HOME=${s.work}/xdg", "TMPDIR=${s.work}/tmp"] { s.set(x) }
+    folder("${s.work}/tmp")?
+}
+
+/// The last check of a suite with twins: nothing temporary is left.
+pub fn Suite.tidy(mut s: Suite) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let v = names_in(bytes("${s.work}/tmp"))?
+    s.check("temporary files left", v.len() == 0, if v.len() > 0 { bgit.text(v[0]) } else { "" })
+}
+
+/// Two new repositories without a commit.
+pub fn Twin.new(mut s: Suite, kind: Kind) -> Twin needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let k: u64 = 1
+    while has("${s.work}/$k") { k += 1 }
+    let base = "${s.work}/$k"
+    let t = Twin { g: "$base/g/r", b: "$base/b/r", base, kind, x: Ran { code: 0, out: [], err: [] }, y: Ran { code: 0, out: [], err: [] } }
+    for d in t.sides() { folder(d)?; let _ = s.git(d, ["init", "-q", "-b", "main"])? }
+    let _ = t.both(mut s, ["config", "gc.auto", "0"])?
+    t
+}
+
+/// Both repositories, git's first.
+pub fn Twin.sides(t: Twin) -> Vec<str> { [t.g.clone(), t.b.clone()] }
+
+/// Preparation with git on both sides, which has to succeed. Gives what it says.
+pub fn Twin.both(t: Twin, mut s: Suite, args: [str]) -> str needs { std.sys.Process } fails { bgit.Fault } { t.both_in(mut s, ".", args, [])? }
+pub fn Twin.both_in(t: Twin, mut s: Suite, cwd: str, args: [str], input: [u8]) -> str needs { std.sys.Process } fails { bgit.Fault } {
+    s.clock += 7
+    let _ = s.git_with("${t.g}/$cwd", args, input)?
+    s.git_with("${t.b}/$cwd", args, input)?
+}
+/// The same where git may fail, as a merge with conflicts does.
+pub fn Twin.both_try(t: Twin, mut s: Suite, args: [str]) needs { std.sys.Process } fails { bgit.Fault } {
+    s.clock += 7
+    for d in t.sides() { let _ = s.theirs(d, args, [], [])? }
+}
+
+/// Writes a file on both sides, in place of a link too.
+pub fn Twin.write(t: Twin, path: str, text: str) needs { std.os.Libc } fails { bgit.Fault } { t.write_as(path, bytes(text), 0o644)? }
+pub fn Twin.write_as(t: Twin, path: str, data: [u8], mode: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    for d in t.sides() {
+        let p = bytes("$d/$path")
+        if bgit.lstat(p) is .Some(m) && m.mode & bgit.FMT == bgit.LNK { std.os.unlink_bytes_quiet(p) }
+        write_mode(p, data, mode)?
+    }
+}
+/// Removes a file, a link or a whole folder on both sides, which may be missing.
+pub fn Twin.rm(t: Twin, path: str) needs { std.os.Libc } fails { bgit.Fault } { for d in t.sides() { remove("$d/$path")? } }
+pub fn Twin.link(t: Twin, target: str, path: str) needs { std.os.Libc } fails { bgit.Fault } { for d in t.sides() { link(target, "$d/$path")? } }
+pub fn Twin.folder(t: Twin, path: str) needs { std.os.Libc } fails { bgit.Fault } { for d in t.sides() { folder("$d/$path")? } }
+
+/// Writes files, adds everything and commits, also when nothing changed.
+pub fn Twin.commit(t: Twin, mut s: Suite, message: str, files: [(str, str)]) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for (k, v) in files { t.write(k, v)? }
+    let _ = t.both(mut s, ["add", "-A"])?
+    let _ = t.both(mut s, ["commit", "-q", "--allow-empty", "-m", message.clone()])?
+}
+
+/// Whether `d` is git's side.
+priv fn Twin.name_of(t: Twin, d: str) -> str { if d == t.g { "g" } else { "b" } }
+
+/// Output with the folders of this side, of any twin, taken for the same.
+pub fn Twin.norm(t: Twin, s: Suite, d: str, b: [u8]) -> Vec<u8> {
+    let side: u8 = if t.name_of(d) == "g" { 'g' } else { 'b' }
+    let top = bytes("${s.work}/")
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let e = std.bytes.find(b, at, b.len(), top)
+        out.push_bytes(b[at..e])
+        if e == b.len() { break }
+        let k = e + top.len()
+        while k < b.len() && b[k] >= '0' && b[k] <= '9' { k += 1 }
+        let ours = k > e + top.len() && k + 1 < b.len() && b[k] == '/' && b[k + 1] == side && (k + 2 == b.len() || !twin_word(b[k + 2]))
+        if ours { out.push_bytes(b"<BASE>"); at = k + 2 } else { out.push_bytes(top); at = e + top.len() }
+    }
+    if t.kind == .Far { swap(out, b"fatal: the remote end hung up unexpectedly\n", b"") } else if t.kind == .Signed { sign_plain(out) } else { out }
+}
+priv fn twin_word(c: u8) -> bool { c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+/// One part of what a repository is: something with one content, or files by their path.
+pub struct Part { name: str, items: Vec<Item> }
+priv fn single(name: str, move data: Vec<u8>) -> Part { Part { name: name.clone(), items: [Item { path: [], mode: 0, data }] } }
+
+/// What git says about the repository, in the words of its side.
+pub fn Twin.told(t: Twin, s: Suite, d: str, dir: str, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Fault } { t.norm(s, d, s.theirs(dir, args, [], [])?.out) }
+
+/// The files below a folder with their content; links are followed, folders do not count.
+priv fn Twin.below(t: Twin, s: Suite, d: str, dir: str) -> Vec<Item> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    if !has(dir) { return out }
+    for x in tree(dir)? { if x.mode & bgit.FMT != bgit.DIR { out.push(Item { path: x.path.clone(), mode: 0, data: t.norm(s, d, x.data) }) } }
+    out
+}
+
+/// The files of the worktree: links, folders, and files with whether they can be run.
+priv fn twin_files(dir: [u8], below: [u8], subs: bool, mut out: Vec<Item>) needs { std.os.Libc } fails { bgit.Fault } {
+    for n in names_in(dir)? {
+        let p = bgit.join(dir, n)
+        let .Some(m) = bgit.lstat(p) else { fail bgit.fault("gone: ${bgit.text(p)}") }
+        let kind = m.mode & bgit.FMT
+        // The repository is no file of the worktree, nor is the pointer to one.
+        if std.bytes.eq(n, b".git") && (subs || below.len() == 0 && kind == bgit.DIR || kind != bgit.DIR) { continue }
+        let path = bgit.join(below, n)
+        let data: Vec<u8> = if kind == bgit.REG { read(p)? } else if kind == bgit.LNK { bgit.read_link_at(p) catch { e => fail bgit.fault_io("cannot read", p, e) } } else { [] }
+        out.push(Item { path: path.clone(), mode: kind | (if kind == bgit.REG { m.mode & 0o100 } else { 0 }), data })
+        if kind == bgit.DIR { twin_files(p, path, subs, mut out)? }
+    }
+}
+
+const TWIN_HEADS: [str; 7] = ["HEAD", "ORIG_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+
+/// A file of the git directory, which may be missing.
+priv fn twin_file(gd: str, name: str) -> Part needs { std.os.Libc } fails { bgit.Fault } {
+    if has("$gd/$name") { single(name, read(bytes("$gd/$name"))?) } else { Part { name: name.clone(), items: [] } }
+}
+
+/// All that has to be the same on both sides.
+pub fn Twin.state(t: Twin, s: Suite, d: str) -> Vec<Part> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let gd = "$d/.git"
+    let subs = t.kind == .Subs || t.kind == .Thin
+    let v: Vec<Part> = []
+    v.push(single("refs", t.told(s, d, d, ["for-each-ref", "--format=%(objectname) %(refname) %(symref)"])?))
+    v.push(single("index", t.told(s, d, d, ["ls-files", "-s", "-z"])?))
+    let files: Vec<Item> = []
+    twin_files(bytes(d), [], subs, mut files)?
+    v.push(Part { name: "files", items: files })
+    if subs { v.push(single("config", twin_sorted(t.told(s, d, d, ["config", "--local", "-l"])?))) } else {
+        let c = t.norm(s, d, read(bytes("$gd/config"))?)
+        v.push(single("config", if t.loose { twin_sorted(c) } else { c }))
+    }
+    v.push(single("status", t.told(s, d, d, ["status", "--porcelain=v2", "-uall", "--ignored"])?))
+    v.push(single("undo", t.told(s, d, d, ["ls-files", "--resolve-undo"])?))
+    for n in TWIN_HEADS { v.push(twin_file(gd, n)?) }
+    v.push(Part { name: "logs", items: t.below(s, d, "$gd/logs")? })
+    let trees = t.below(s, d, "$gd/worktrees")?
+    trees.retain { x => !std.bytes.ends_with(x.path, b"/index") && !std.bytes.ends_with(x.path, b"FETCH_HEAD") }
+    v.push(Part { name: "worktrees", items: trees })
+    let locks: Vec<Item> = []
+    for x in tree(gd)? { if std.bytes.ends_with(x.path, b".lock") { locks.push(Item { path: x.path.clone(), mode: 0, data: [] }) } }
+    v.push(Part { name: "locks", items: locks })
+    if subs { v.push(Part { name: "deep", items: t.deep(s, d)? }) }
+    if t.kind == .Thin {
+        v.push(single("tags", t.told(s, d, d, ["ls-files", "-t"])?))
+        v.push(single("dirty", t.told(s, d, d, ["diff-files", "--name-status"])?))
+    }
+    if t.kind == .Far {
+        for n in ["FETCH_HEAD", "SQUASH_MSG", "AUTO_MERGE"] { let p = twin_file(gd, n)?; for x in mut p.items { x.data = t.norm(s, d, x.data) }; v.push(p) }
+        v.push(single("fsck", t.told(s, d, d, ["fsck", "--connectivity-only", "--no-dangling"])?))
+        for p in t.subs {
+            let q = "$d/$p"
+            if !has("$q/.git") { continue }
+            let b = t.told(s, d, q, ["rev-parse", "HEAD"])?
+            b.push_bytes(t.told(s, d, q, ["for-each-ref"])?)
+            b.push_bytes(t.told(s, d, q, ["status", "--porcelain"])?)
+            v.push(single("sub $p", b))
+        }
+    }
+    v
+}
+
+priv fn twin_sorted(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for l in sorted_lines(b) { out.push_bytes(l); out.push('\n') }
+    out
+}
+
+/// Every checked out submodule below `d`.
+priv fn twin_repos(d: str, mut out: Vec<str>) needs { std.os.Libc } fails { bgit.Fault } {
+    for n in names_in(bytes(d))? {
+        let p = "$d/${bgit.text(n)}"
+        if n.eq(b".git") || !(bgit.lstat(bytes(p)) is .Some(m) && m.mode & bgit.FMT == bgit.DIR) { continue }
+        if has("$p/.git") { out.push(p.clone()) }
+        twin_repos(p, mut out)?
+    }
+}
+/// Every git directory in modules/.
+priv fn twin_modules(d: str, mut out: Vec<str>) needs { std.os.Libc } fails { bgit.Fault } {
+    if has("$d/HEAD") && has("$d/objects") {
+        out.push(d.clone())
+        if has("$d/modules") { twin_modules("$d/modules", mut out)? }
+        return
+    }
+    for n in names_in(bytes(d))? {
+        let p = "$d/${bgit.text(n)}"
+        if bgit.lstat(bytes(p)) is .Some(m) && m.mode & bgit.FMT == bgit.DIR { twin_modules(p, mut out)? }
+    }
+}
+
+/// What each submodule is.
+priv fn Twin.deep(t: Twin, s: Suite, d: str) -> Vec<Item> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    let repos: Vec<str> = []
+    twin_repos(d, mut repos)?
+    for p in repos {
+        let g = "$p/.git"
+        let b: Vec<u8> = if bgit.lstat(bytes(g)) is .Some(m) && m.mode & bgit.FMT == bgit.REG { read(bytes(g))? } else { b"folder".to_vec() }
+        let asks: Vec<Vec<str>> = [["rev-parse", "HEAD"], ["symbolic-ref", "-q", "HEAD"], ["status", "--porcelain", "-uall"], ["ls-files", "-s"], ["for-each-ref"]]
+        for a in asks { b.push_bytes(bytes("\n-- ${a[0]}\n")); b.push_bytes(t.told(s, d, p, a)?) }
+        b.push_bytes(b"\n-- config\n")
+        b.push_bytes(twin_sorted(t.told(s, d, p, ["config", "--local", "-l"])?))
+        b.push_bytes(b"\n-- reflog\n")
+        b.push_bytes(t.told(s, d, p, ["reflog", "--format=%H %gs"])?)
+        out.push(Item { path: bytes(p[d.len()..p.len()]), mode: 0, data: b })
+    }
+    let mods: Vec<str> = []
+    if has("$d/.git/modules") { twin_modules("$d/.git/modules", mut mods)? }
+    for m in mods { out.push(Item { path: bytes(m[d.len()..m.len()]), mode: 1, data: [] }) }
+    out
+}
+
+/// One check for each part of the state. When something differs both go on from git's side, so that one fault is told once.
+pub fn Twin.same(t: Twin, mut s: Suite, name: str) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let x = t.state(s, t.g)?
+    let y = t.state(s, t.b)?
+    let good = true
+    if x.len() != y.len() { s.check("$name state", false, "${x.len()} parts and ${y.len()}"); good = false }
+    for i in 0..std.num.min<u64>(x.len(), y.len()) {
+        let why = tree_diff(x[i].items, y[i].items)
+        if why.is_some() { good = false }
+        s.check("$name ${x[i].name}", why.is_none(), why ?? "")
+    }
+    if !good && !has("${t.g}/.git/worktrees") {
+        remove(t.b)?
+        s.twin(t.g, t.b)?
+        let _ = s.theirs(t.b, ["status"], [], [])?
+    }
+    good
+}
+
+/// The command on both sides; all of it has to agree.
+pub fn Twin.run(mut t: Twin, mut s: Suite, args: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { t.with(mut s, args, How {})? }
+/// The same for commands that only read: the state is not looked at.
+pub fn Twin.ask(mut t: Twin, mut s: Suite, args: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { t.with(mut s, args, How { state: false })? }
+/// The same with input.
+pub fn Twin.feed(mut t: Twin, mut s: Suite, args: [str], input: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { t.with(mut s, args, How { state: false, inp: input.to_vec() })? }
+
+pub fn Twin.with(mut t: Twin, mut s: Suite, args: [str], how: How) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.clock += 7
+    let x = s.theirs("${t.g}/${how.cwd}", args, [], how.inp)?
+    let y = s.ours("${t.b}/${how.cwd}", args, [], how.inp)?
+    t.judge(mut s, "${how.tag}${words(args)}", move x, move y, how)?
+}
+
+/// The first word of a line and what follows it. '...' holds a word with blanks together, or an empty one; its end is a ' before a blank or at the end.
+priv fn twin_word_of(line: str) -> (str, str) {
+    let quoted = line.starts_with("'")
+    let e: u64 = if quoted { 1 } else { 0 }
+    while e < line.len() && !(if quoted { line.byte(e) == '\'' && (e + 1 == line.len() || line.byte(e + 1) == ' ') } else { line.byte(e) == ' ' }) { e += 1 }
+    let from: u64 = if quoted { 1 } else { 0 }
+    let next = std.num.min<u64>(line.len(), if quoted { e + 2 } else { e + 1 })
+    (line[from..e].clone(), line[next..line.len()].clone())
+}
+pub fn twin_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = line.clone()
+    while rest.len() > 0 {
+        if rest.byte(0) == ' ' { rest = rest[1..rest.len()].clone(); continue }
+        let (w, more) = twin_word_of(rest)
+        out.push(w)
+        rest = more
+    }
+    out
+}
+
+/// Runs steps, each a line. A letter in front says what it is:
+///     CMD            both programs, all of it compared
+///     ! CMD          the messages too
+///     ? CMD          only output and exit code, for commands that read
+///     g CMD          preparation with git on both sides, which has to succeed
+///     m CMD          the same where git may fail
+///     w PATH TEXT    a file with this content; x: one that can be run; a: the text added to its end
+///     r PATH         a file, a link or a folder removed, which has to be there
+///     d PATH         a folder
+///     l TARGET PATH  a link
+///     c MESSAGE      everything added and committed
+/// CMD and MESSAGE may begin with (FOLDER), seen from the repository. Words part at blanks, '...' holds one together.
+pub fn Twin.play(mut t: Twin, mut s: Suite, steps: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in steps {
+        let marked = x.len() > 1 && x.byte(1) == ' '
+        let mark: u8 = if marked { x.byte(0) } else { ' ' }
+        let rest = if marked { x[2..x.len()].clone() } else { x.clone() }
+        let cwd = "."
+        if rest.starts_with("(") {
+            let e = rest.find(")") catch { _ => fail bgit.fault("no folder in the step $x") }
+            cwd = rest[1..e].clone()
+            rest = rest[std.num.min<u64>(e + 2, rest.len())..rest.len()].clone()
+        }
+        match mark {
+            ' ' => t.with(mut s, twin_words(rest), How { cwd })?,
+            '!' => t.with(mut s, twin_words(rest), How { cwd, err: true })?,
+            '?' => t.with(mut s, twin_words(rest), How { cwd, state: false })?,
+            'g' => { let _ = t.both_in(mut s, cwd, twin_words(rest), [])? },
+            'm' => { s.clock += 7; for d in t.sides() { let _ = s.theirs("$d/$cwd", twin_words(rest), [], [])? } },
+            'w' | 'x' => { let (p, text) = twin_word_of(rest); t.write_as(p, bytes(text), if mark == 'x' { 0o755 } else { 0o644 })? },
+            'a' => { let (p, text) = twin_word_of(rest); for d in t.sides() { let b = read(bytes("$d/$p"))?; b.push_bytes(bytes(text)); write("$d/$p", b)? } },
+            'r' => { let (p, _) = twin_word_of(rest); for d in t.sides() { if !has("$d/$p") { fail bgit.fault("setup: no $p to remove") } }; t.rm(p)? },
+            'd' => { let (p, _) = twin_word_of(rest); t.folder(p)? },
+            'l' => { let (to, more) = twin_word_of(rest); let (p, _) = twin_word_of(more); t.link(to, p)? },
+            'c' => { let _ = t.both_in(mut s, cwd, ["add", "-A"], [])?; let _ = t.both_in(mut s, cwd, ["commit", "-q", "--allow-empty", "-m", rest], [])? },
+            _ => fail bgit.fault("unknown step: $x"),
+        }
+    }
+}
+
+/// Compares what both did, git first, and what is left behind.
+pub fn Twin.judge(mut t: Twin, mut s: Suite, name: str, move x: Ran, move y: Ran, how: How) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if std.bytes.find(y.err, 0, y.err.len(), b"unsupported:") < y.err.len() {
+        t.unsupported = true
+        if how.tag.len() == 0 { say("   unsupported: $name ${brief(y.err)}") }
+    }
+    let good = x.code == y.code
+    s.check("$name exit", good, "${x.code} and ours ${y.code}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}")
+    if how.out {
+        let p = t.norm(s, t.g, x.out)
+        let q = t.norm(s, t.b, y.out)
+        let ok = std.bytes.eq(p, q)
+        if !ok { good = false }
+        s.check("$name output", ok, if ok { "" } else { "${parted(p, q)} ${brief(y.err)}" })
+    }
+    if how.err {
+        let p = t.norm(s, t.g, x.err)
+        let q = t.norm(s, t.b, y.err)
+        let ok = std.bytes.eq(p, q)
+        if !ok { good = false }
+        s.check("$name messages", ok, if ok { "" } else { parted(p, q) })
+    }
+    if how.state && !t.same(mut s, name)? { good = false }
+    t.x = move x
+    t.y = move y
+    t.good = good
+}
+
+/// Twins with some history: two branches that part, two tags, a link and a script.
+pub fn standard(mut s: Suite) -> Twin needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.commit(mut s, "one", [("a", "1\n2\n3\n"), ("b", "b\n"), ("d/x", "x\n"), ("d/y", "y\n"), ("e/f/g", "deep\n")])?
+    t.link("a", "link")?
+    t.write_as("run.sh", b"#!/bin/sh\n", 0o755)?
+    t.commit(mut s, "two", [])?
+    let _ = t.both(mut s, ["tag", "v1"])?
+    let _ = t.both(mut s, ["tag", "-am", "ann", "v2"])?
+    let _ = t.both(mut s, ["branch", "side"])?
+    t.commit(mut s, "three", [("a", "1\n2\n3\n4\n"), ("new", "n\n")])?
+    let _ = t.both(mut s, ["checkout", "-q", "side"])?
+    t.write("d/x", "side\n")?
+    let _ = t.both(mut s, ["rm", "-q", "-r", "e"])?
+    t.commit(mut s, "four", [("e", "file now\n"), ("s/only", "s\n")])?
+    let _ = t.both(mut s, ["checkout", "-q", "main"])?
+    t
+}

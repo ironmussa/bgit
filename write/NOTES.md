@@ -1,6 +1,6 @@
 # bgit.write
 
-Objects, index, add/rm/commit. The judge is git 2.43; `test.py` compares the index byte for byte, stat data included.
+Objects, index, add/rm/commit. The judge is git 2.43; `bin/suite write` compares the index byte for byte, stat data included.
 
 ## Files
 `object` (signatures, commits, tags, trees, message cleanup), `store` (loose objects), `index` (whole index), `untracked` (UNTR),

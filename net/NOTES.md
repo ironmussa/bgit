@@ -42,10 +42,12 @@ After a deepening all local refs and all new ones are walked again up to the new
 bundle talks like a server of version 0 (`open_bundle` in wire.blood). Bundles are read by mapping the file, and version 3 only without a filter.
 A pack with deltas on objects that are not in it is completed by `thin`, which holds it in memory; servers are never asked for one.
 - `create` understands refs, ranges, `^`, `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--stdin`, a number of commits and `--since`.
+- An annotated tag that is left out by itself (`^tag`) or below another tag is no end of a bundle, without a word; one whose commit alone is left out still is. Only a commit that the limits
+  leave out gets the warning, by the name as it was given; with any `^end` also those that `--since` leaves out get none. As git.
 - Where a bundle has several prerequisites their lines can be in another order than git's.
 - Reading a bundle from the standard input is unsupported.
 
-`python3 -I net/depth_test.py [--quick] [shallow|bundle|damage]` compares both with git.
+`bin/suite depth [--quick] [shallow|bundle|damage]` compares both with git.
 
 ## Push
 `push` asks for the server's refs, matches refspecs, judges each ref by git's rules, sends commands and a (thin) pack from bgit.pack, reads the report
@@ -141,12 +143,12 @@ that is `v0.0.24^{commit}` in /home/claude/src/blood-0.0.24, and `diff -r` of ea
 html has no grant.
 
 ## Tests
-`python3 -I net/test.py [--quick] [--no-build]`; `blood test bgit.net` runs the property tests, `--engine native` those that need the host services.
-`push_test.py` runs git and bgit on two copies of a pair of repositories and compares exit code, output, refs, reflogs and configuration; `http_test.py`
-has logins, compression, settings and https with authorities made on the spot (`testlib/server.py`). NET_BIN=<program> runs both on another program.
-`serve_test.py [--quick] [--seed=N] [wire|push|hidden|hostile|pairs|http|proxy]` tests the server packet by packet against git's, with secrets, with hostile input, and with git and bgit on both
-sides over local processes and `git http-backend`; and proxies (`testlib/proxy.py`). BGIT names the program, SERVE_WORK the folder.
-`testlib/httpd.py` is `git http-backend` on localhost, `testlib/broken_pack.py` a `git-upload-pack` that cuts, flips or inserts bytes.
+`bin/suite net [--quick]`; `blood test bgit.net` runs the property tests, `--engine native` those that need the host services.
+`bin/suite push` runs git and bgit on two copies of a pair of repositories and compares exit code, output, refs, reflogs and configuration; `bin/suite http`
+has logins, compression, settings and https with authorities made on the spot (`suite tool net-server`). NET_BIN=<program> runs both on another program.
+`bin/suite serve [--quick] [wire|push|hidden|hostile|bitmaps|pairs|http|proxy]` tests the server packet by packet against git's, with secrets, with hostile input, and with git and bgit on both
+sides over local processes and `git http-backend`; and proxies (`suite tool net-proxy`). BGIT names the program.
+The tools are in suite/net_tools.blood: `net-httpd` is `git http-backend` on localhost, `net-broken` a `git-upload-pack` that cuts, flips or inserts bytes.
 
 ## for core
 - `Url`, `anonymous` and `wildcard` matching of URLs are here; `bgit.config` could have `http.<url>.*` lookups (`http_values`).

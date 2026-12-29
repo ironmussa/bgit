@@ -1,0 +1,282 @@
+/// Hooks: the same commands with git and with bgit, with hooks that note how they were called.
+namespace bgit.suite
+
+const HOOKS_NAMES: [str; 6] = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-checkout", "post-index-change"]
+const HOOKS_NOTE: str = r#"#!/bin/sh
+base=$(pwd | sed 's,\(/t/[0-9]*/[gb]\)/.*,\1,')
+{ echo "== $0 [$*] in $(pwd)"; for v in GIT_DIR GIT_INDEX_FILE GIT_PREFIX GIT_EDITOR GIT_WORK_TREE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE; do eval "x=\${$v-unset}"; echo "$v=$x"; done; echo "stdin: $(cat)"
+case ${0##*/} in *-msg) sed 's/^/| /' "$1";; esac; } >> "$base/log"
+echo "out of ${0##*/}"; echo "err of ${0##*/}" >&2
+"#
+const HOOKS_REFS: str = r#"#!/bin/sh
+base=$(pwd | sed 's,\(/t/[0-9]*/[gb]\)/.*,\1,')
+{ echo "== $0 [$*] in $(pwd)"; cat; } >> "$base/log"; echo told; [ "$1" != "$STOP" ]
+"#
+/// What a hook that comes with a repository would do.
+const HOOKS_EVIL: str = "#!/bin/sh\ntouch /tmp/bgit-owned\n"
+
+priv fn hooks_put(t: Twin, name: str, text: str) needs { std.os.Libc } fails { bgit.Fault } { t.write_as(".git/hooks/$name", bytes(text), 0o755)? }
+priv fn hooks_all(t: Twin, skip: str) needs { std.os.Libc } fails { bgit.Fault } { for n in HOOKS_NAMES { if n != skip { hooks_put(t, n, HOOKS_NOTE)? } } }
+
+/// What the hooks of one side noted since the last time.
+priv fn hooks_log(t: Twin, s: Suite, d: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = "$d/../log"
+    if !has(p) { return [] }
+    let b = t.norm(s, d, read(bytes(p))?)
+    unlink(p)
+    let out: Vec<u8> = []
+    let key = b"GIT_INDEX_FILE="
+    for (i, l) in hooks_numbered(parts(b, '\n')) {
+        if i > 0 { out.push('\n') }
+        let at = std.bytes.find(l, 0, l.len(), key)
+        // The index that a hook of `commit` sees is a copy with a name of its own.
+        let name = if at < l.len() { bgit.text(l[at..l.len()]) } else { "" }
+        let copy = name.ends_with("index.lock") || name.contains("next-index-") && name.ends_with(".lock")
+        if copy { out.push_bytes(l[0..at]); out.push_bytes(b"GIT_INDEX_FILE=<COPY>") } else { out.push_bytes(l) }
+    }
+    out
+}
+priv fn hooks_numbered(v: Vec<Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    for i in 0..v.len() { out.push((i, v[i].clone())) }
+    out
+}
+priv fn hooks_forget(t: Twin) needs { std.os.Libc } { for d in t.sides() { unlink("$d/../log") } }
+
+/// The notes, one for each call of a hook.
+priv fn hooks_calls(b: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for l in hooks_lines(b) {
+        if std.bytes.starts_with(l, b"== ") || out.len() == 0 { out.push([]) }
+        let k = out.len() - 1
+        out[k].push_bytes(l)
+    }
+    out
+}
+/// The lines of `b` as they come, each with its end.
+priv fn hooks_lines(b: [u8]) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let e = std.num.min<u64>(std.bytes.find_byte(b, at, b.len(), '\n') + 1, b.len())
+        v.push(b[at..e].to_vec())
+        at = e
+    }
+    v
+}
+
+/// The command, its state, and what the hooks noted. `times`: post-index-change has to come as often as with git.
+priv fn hooks_go(mut t: Twin, mut s: Suite, args: [str], cwd: str, err: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { hooks_with(mut t, mut s, args, true, How { cwd: cwd.clone(), err, state: false })? }
+priv fn hooks_with(mut t: Twin, mut s: Suite, args: [str], times: bool, how: How) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    t.with(mut s, args, how)?
+    let x = hooks_log(t, s, t.g)?
+    let y = hooks_log(t, s, t.b)?
+    let _ = t.same(mut s, words(args))?
+    hooks_forget(t)
+    if !times { x = hooks_but_index(x); y = hooks_but_index(y) }
+    let ok = std.bytes.eq(x, y)
+    s.check("${words(args)} log", ok, if ok { "" } else { parted(x, y) })
+}
+priv fn hooks_but_index(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in hooks_calls(b) { if !(std.bytes.find(hooks_lines(c)[0], 0, hooks_lines(c)[0].len(), b"post-index-change ") < hooks_lines(c)[0].len()) { out.push_bytes(c) } }
+    out
+}
+
+pub fn hooks_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.for_twins()?
+    if s.section("commit") { hooks_commit(mut s)? }
+    if s.section("checkout") { hooks_checkout(mut s)? }
+    if s.section("refs") { hooks_refs(mut s)? }
+    if s.section("clone") { hooks_clone(mut s)? }
+    s.tidy()?
+}
+
+/// commit -q with these words, below the repository and with messages that count.
+priv fn hooks_q(mut t: Twin, mut s: Suite, args: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { hooks_go(mut t, mut s, with(["commit", "-q"], args), ".", true)? }
+
+priv fn hooks_commit(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    hooks_all(t, "post-index-change")?
+    t.write("a", "1\n")?
+    t.write("s/b", "1\n")?
+    let _ = t.both(mut s, ["add", "."])?
+    hooks_q(mut t, mut s, ["-m", "one"])?
+    hooks_go(mut t, mut s, ["commit", "-q", "--allow-empty", "-m", "two", "-m", "more"], "s", true)?
+    hooks_q(mut t, mut s, ["--allow-empty", "-n", "-m", "three"])?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "four", "--author", "X Y <x@y>", "--date", "@5 +0100"])?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "  # five\n\n\nx  \n"])?
+    hooks_q(mut t, mut s, ["--allow-empty", "--cleanup=verbatim", "-m", "  # six\n\n\nx  "])?
+    t.write("a", "2\n")?
+    hooks_q(mut t, mut s, ["-a", "-m", "all"])?
+    hooks_go(mut t, mut s, ["commit", "--allow-empty", "-m", "told"], ".", false)?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", ""])?
+    for n in HOOKS_NAMES[0..4] {
+        for code in [1u64, 7] {
+            hooks_put(t, n, "${HOOKS_NOTE}exit $code\n")?
+            hooks_q(mut t, mut s, ["--allow-empty", "-m", "$n $code"])?
+            hooks_q(mut t, mut s, ["--allow-empty", "-n", "-m", "$n $code -n"])?
+            t.write("a", "$n$code\n")?
+            hooks_q(mut t, mut s, ["-a", "-m", "with a"])?
+        }
+        hooks_put(t, n, HOOKS_NOTE)?
+    }
+    // Hooks that change the message or the index.
+    hooks_put(t, "commit-msg", hooks_and(r#"echo "added by $0" | sed "s,/.*/,," >> "$1"
+"#))?
+    hooks_put(t, "prepare-commit-msg", hooks_and(r#"sed "s/^/$2: /" "$1" > "$1.x"; mv "$1.x" "$1"
+"#))?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "text"])?
+    hooks_put(t, "commit-msg", r#": > "$1"
+"#)?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "text"])?
+    hooks_q(mut t, mut s, ["--allow-empty", "--allow-empty-message", "-m", "text"])?
+    hooks_put(t, "commit-msg", HOOKS_NOTE)?
+    hooks_put(t, "prepare-commit-msg", HOOKS_NOTE)?
+    hooks_put(t, "pre-commit", "#!/bin/sh\necho gen > generated; git add generated\n")?
+    t.write("a", "9\n")?
+    let _ = t.both(mut s, ["add", "a"])?
+    hooks_q(mut t, mut s, ["-m", "adds a file"])?
+    hooks_put(t, "pre-commit", "#!/bin/sh\necho gen2 > generated; git add generated\n")?
+    t.write("a", "10\n")?
+    hooks_q(mut t, mut s, ["-a", "-m", "with a"])?
+    hooks_put(t, "pre-commit", "#!/bin/sh\ngit reset -q\n")?
+    t.write("a", "11\n")?
+    let _ = t.both(mut s, ["add", "a"])?
+    hooks_with(mut t, mut s, ["commit", "-q", "-m", "nothing left"], true, How { err: true, out: false, state: false })?
+    hooks_put(t, "pre-commit", HOOKS_NOTE)?
+    // A merge.
+    for a in ["reset -q --hard", "checkout -q -b o HEAD~2", "commit -q -n --allow-empty -m side"] { let _ = t.both(mut s, cut(a))? }
+    t.both_try(mut s, ["merge", "-q", "--no-commit", "--no-ff", "main"])?
+    hooks_forget(t)
+    hooks_q(mut t, mut s, ["--no-edit"])?
+    // A linked worktree, a file that is not executable, one without `#!`, one that is no program.
+    let _ = t.both(mut s, ["worktree", "add", "-q", "../w"])?
+    hooks_forget(t)
+    hooks_go(mut t, mut s, ["commit", "-q", "--allow-empty", "-m", "linked"], "../w", true)?
+    t.write_as(".git/hooks/pre-commit", bytes(HOOKS_NOTE), 0o644)?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "ignored"])?
+    let _ = t.both(mut s, ["config", "advice.ignoredHook", "false"])?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "ignored"])?
+    hooks_put(t, "pre-commit", HOOKS_NOTE.replace("#!/bin/sh\n", ""))?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "plain"])?
+    hooks_put(t, "pre-commit", "#!/no/such/program\n")?
+    hooks_go(mut t, mut s, ["commit", "-q", "--allow-empty", "-m", "bad"], ".", false)?
+    hooks_put(t, "pre-commit", "#!/bin/sh\nkill -9 $$$$\n")?
+    hooks_q(mut t, mut s, ["--allow-empty", "-m", "killed"])?
+    hooks_put(t, "pre-commit", "#!/bin/sh\nexit 0\n")?
+    // core.hooksPath, relative to the top, and with a name that needs quotes.
+    for d in t.sides() { let _ = s.git(d, ["config", "core.hooksPath", "my 'hooks"])? }
+    t.write_as("my 'hooks/pre-commit", bytes(HOOKS_NOTE), 0o755)?
+    hooks_go(mut t, mut s, ["commit", "-q", "--allow-empty", "-m", "path"], "s", true)?
+}
+priv fn hooks_and(more: str) -> str { "$HOOKS_NOTE$more" }
+
+priv fn hooks_checkout(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for skip in ["", "post-index-change"] {
+        let t = standard(mut s)?
+        hooks_all(t, skip)?
+        let _ = t.both(mut s, ["config", "advice.detachedHead", "false"])?
+        for a in ["checkout side", "checkout main", "checkout", "checkout -f", "checkout -b n1", "checkout -b n2 v1", "checkout -B n2 main", "checkout nope", "checkout v1 -- a", "checkout -- a", "checkout -- nope", "checkout --orphan x",
+            "checkout -f main", "checkout --detach", "switch side", "switch -c n3", "switch -d v1", "restore a", "restore -S a", "restore -s main -SW .", "reset --hard", "reset --soft HEAD~1", "reset", "reset -q main", "reset -q a",
+            "reset --keep HEAD", "reset --merge side", "reset --hard main"] { hooks_go(mut t, mut s, cut(a), ".", false)? }
+        hooks_go(mut t, mut s, ["checkout", "side"], "d", false)?
+        t.write("a", "changed\n")?
+        for (a, cwd) in [("checkout main", "."), ("checkout -f main", "."), ("worktree add ../w1", "."), ("worktree add --no-checkout ../w2", "."), ("checkout -b linked", "../w1"), ("checkout side", "../w1/d")] { hooks_go(mut t, mut s, cut(a), cwd, false)? }
+        hooks_put(t, "post-checkout", "${HOOKS_NOTE}exit 5\n")?
+        for a in ["checkout n1", "checkout -- a", "worktree add ../w3"] { hooks_go(mut t, mut s, cut(a), ".", false)? }
+    }
+    let t = Twin.new(mut s, .Plain)?
+    hooks_all(t, "")?
+    hooks_go(mut t, mut s, ["checkout", "-b", "x"], ".", true)?
+    t.write("a", "1")?
+    hooks_with(mut t, mut s, ["add", "a"], false, How { state: false })?
+    hooks_go(mut t, mut s, ["reset"], ".", false)?
+}
+
+/// A line of a transaction whose old id does not count when the ref goes.
+priv fn hooks_gone(l: [u8]) -> bool { l.len() > 82 && l[40] == ' ' && l[81] == ' ' && l[0..40].all({ c => c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }) && l[41..81].all({ c => c == '0' }) }
+/// A note without its first line, which has the state of the transaction.
+priv fn hooks_body(b: [u8]) -> Vec<u8> { b[std.num.min<u64>(std.bytes.find_byte(b, 0, b.len(), '\n') + 1, b.len())..b.len()].to_vec() }
+
+/// The calls of reference-transaction. git also tells of its work on `packed-refs` (an extra `aborted`), gives no old id for deletions, and tells some twice.
+priv fn hooks_told(t: Twin, s: Suite, d: str) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    for l in hooks_lines(hooks_log(t, s, d)?) { if hooks_gone(l) { v.push_bytes(b"- "); v.push_bytes(l[41..l.len()]) } else { v.push_bytes(l) } }
+    let out: Vec<Vec<u8>> = []
+    for p in hooks_calls(v) {
+        if !std.bytes.starts_with(p, b"== ") { continue }
+        let k = out.len()
+        if holds(p, b"[aborted]") && !(k > 0 && std.bytes.eq(hooks_body(p), hooks_body(out[k - 1])) && holds(out[k - 1], b"[prepared]")) { continue }
+        out.push(p.clone())
+    }
+    while out.len() > 3 && std.bytes.eq(out[out.len() - 2], out[out.len() - 4]) && std.bytes.eq(out[out.len() - 1], out[out.len() - 3]) { out.truncate(out.len() - 2) }
+    out
+}
+priv fn hooks_tell(mut t: Twin, mut s: Suite, args: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    t.ask(mut s, args)?
+    let x = hooks_told(t, s, t.g)?
+    let y = hooks_told(t, s, t.b)?
+    let ok = same_lines(x, y)
+    s.check("${words(args)} told", ok, if ok { "" } else { "git ${only_in(x, y)}\n  bgit ${only_in(y, x)}\n  ${x.len()} calls and ${y.len()}" })
+    let _ = t.same(mut s, words(args))?
+    hooks_forget(t)
+}
+
+priv fn hooks_refs(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    hooks_put(t, "reference-transaction", HOOKS_REFS)?
+    let _ = t.both(mut s, ["config", "advice.detachedHead", "false"])?
+    for stop in ["", "prepared", "committed"] {
+        s.set("STOP=$stop")
+        for a in ["branch y", "branch -f y v1", "branch -m y z", "branch -m main m2", "branch -m m2 m2/s", "branch -c z z2", "tag q", "tag -m x q2", "tag -d q", "update-ref refs/x/y HEAD", "update-ref refs/heads/m2/s HEAD~1 HEAD",
+            "update-ref -d refs/x/y", "update-ref refs/heads/z HEAD v1", "update-ref refs/heads/z HEAD HEAD", "symbolic-ref refs/s refs/heads/z", "checkout -q -b n", "checkout -q z", "checkout -q -B n side", "checkout -q --detach",
+            "checkout -q n", "reset -q --hard z", "reset -q HEAD~1", "branch -D z", "branch -D n side", "commit -q --allow-empty -m c", "worktree add ../w1"] {
+            // Where the hook stops a rename, git leaves a file `.tmp-renamed-log` and the branch without reflog.
+            if stop != "prepared" || !a.starts_with("branch -m") { hooks_tell(mut t, mut s, cut(a))? }
+        }
+        for a in ["checkout -q -f -B main v2^{commit}", "branch -D m2/s", "branch -D y", "branch -D z", "branch -D z2", "tag -d q2", "branch -f side v1"] { t.both_try(mut s, cut(a))? }
+        hooks_forget(t)
+    }
+    s.set("STOP")
+}
+
+/// Hooks that come with a repository do not run, whatever it contains; those of the user do.
+priv fn hooks_clone(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.write("a", "1\n")?
+    for p in [".githooks/post-checkout", "hooks/post-checkout"] { t.write_as(p, bytes(HOOKS_EVIL), 0o755)? }
+    t.write(".gitconfig", "[core]\n\thooksPath = .githooks\n")?
+    t.commit(mut s, "c", [])?
+    for n in ["post-checkout", "post-index-change"] { hooks_put(t, n, HOOKS_EVIL)? }
+    unlink("/tmp/bgit-owned")
+    let first: Vec<Vec<str>> = [["clone", "-q", t.b.clone(), "../c0"], ["clone", "-q", "--bare", t.b.clone(), "../c1"]]
+    for a in first {
+        let r = s.ours(t.b, a, [], [])?
+        s.check("clone runs no hook of the other side", r.code == 0 && !has("/tmp/bgit-owned"), brief(r.err))
+    }
+    s.check("no hooks in the clone", names_in(bytes("${t.b}/../c0/.git/hooks"))?.len() == 0, "")
+    let t = Twin.new(mut s, .Plain)?
+    t.write("a", "1\n")?
+    t.commit(mut s, "c", [])?
+    let given = "${s.work}/given"
+    write(given, bytes("[core]\n\thooksPath = ${s.work}/mine\n"))?
+    for n in ["post-checkout", "post-index-change"] { write_mode(bytes("${s.work}/mine/$n"), bytes(HOOKS_NOTE), 0o755)? }
+    for a in ["", "-n", "--bare"] {
+        let args = with(with(["clone", "-q"], cut(a)), [".", "../k"])
+        let more: Vec<str> = ["GIT_CONFIG_GLOBAL=$given"]
+        let x = s.theirs(t.g, args, more, [])?
+        let y = s.ours(t.b, args, more, [])?
+        let p = hooks_raw(t, s, t.g)?
+        let q = hooks_raw(t, s, t.b)?
+        for d in t.sides() { remove("$d/../k")? }
+        s.check("clone [$a]", x.code == y.code && std.bytes.eq(p, q), "exit ${x.code} ${y.code} ${parted(p, q)}")
+    }
+}
+/// The notes as they are, but for the folder.
+priv fn hooks_raw(t: Twin, s: Suite, d: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if !has("$d/../log") { return [] }
+    let b = t.norm(s, d, read(bytes("$d/../log"))?)
+    unlink("$d/../log")
+    b
+}

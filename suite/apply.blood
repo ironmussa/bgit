@@ -1,0 +1,537 @@
+/// apply: twin worktrees and the same patch; files, index, output, exit code and messages must agree.
+namespace bgit.suite
+
+/// How the cases ended: what git did, what bgit does not support, and what is known to differ.
+priv struct ApplySeen { ok: u64 = 0, refused: u64 = 0, unsupported: u64 = 0, known: u64 = 0 }
+/// Where the patch is applied, and whether the messages count.
+priv struct ApplyHow { sub: str = ".", said: bool = true }
+
+/// Files with what they hold and whether they can be run, links, and folders without anything in them.
+pub fn apply_files(dir: [u8], below: [u8], mut out: Vec<Item>) needs { std.os.Libc } fails { bgit.Fault } {
+    let none = true
+    for n in names_in(dir)? {
+        let p = bgit.join(dir, n)
+        let .Some(m) = bgit.lstat(p) else { fail bgit.fault("gone: ${bgit.text(p)}") }
+        let kind = m.mode & bgit.FMT
+        if kind == bgit.DIR && n.eq(b".git") { continue }
+        none = false
+        let path = bgit.join(below, n)
+        if kind == bgit.DIR { apply_files(p, path, mut out)?; continue }
+        let data: Vec<u8> = if kind == bgit.LNK { bgit.read_link_at(p) catch { e => fail bgit.fault_io("cannot read", p, e) } } else { read(p)? }
+        out.push(Item { path, mode: if kind == bgit.LNK { kind } else { kind | m.mode & 0o111 }, data })
+    }
+    if none { out.push(Item { path: below.to_vec(), mode: bgit.DIR, data: [] }) }
+}
+priv fn apply_snap(s: Suite, d: str) -> Vec<Item> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    apply_files(bytes(d), [], mut out)?
+    out.push(Item { path: bytes("(index)"), mode: 0, data: bytes(s.git(d, ["ls-files", "-s"])?) })
+    out
+}
+/// The messages that count, sorted.
+priv fn apply_said(b: [u8]) -> Vec<Vec<u8>> { sorted_lines(b).filter { l => !["hint", "usage", "warning: recount"].any({ w => std.bytes.starts_with(l, bytes(w)) }) } }
+priv fn apply_holds(b: [u8], x: str) -> bool { std.bytes.find(b, 0, b.len(), bytes(x)) < b.len() }
+
+priv fn apply_case(mut s: Suite, mut seen: ApplySeen, name: str, start: str, patch: [u8], args: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    apply_with(mut s, mut seen, name, start, patch, args, ApplyHow {})?
+}
+priv fn apply_with(mut s: Suite, mut seen: ApplySeen, name: str, start: str, patch: [u8], args: [str], how: ApplyHow) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/w"
+    let runs: Vec<Ran> = []
+    let snaps: Vec<Vec<Item>> = []
+    for ours in [false, true] {
+        remove(d)?
+        s.twin(start, d)?
+        let _ = s.theirs(d, ["update-index", "-q", "--refresh"], [], [])?
+        let at = "$d/${how.sub}"
+        let all = with(["apply"], args)
+        runs.push(if ours { s.ours(at, all, [], patch)? } else { s.theirs(at, all, [], patch)? })
+        snaps.push(apply_snap(s, d)?)
+    }
+    let x = runs[0].clone()
+    let y = runs[1].clone()
+    if x.code == 0 { seen.ok += 1 } else { seen.refused += 1 }
+    let files = tree_diff(snaps[0], snaps[1])
+    let same = x.code == y.code && std.bytes.eq(x.out, y.out) && files.is_none() && y.code != 101
+    let p = apply_said(x.err)
+    let q = apply_said(y.err)
+    let title = "$name [${words(args)}] in ${how.sub}"
+    let known = false
+    if apply_holds(y.err, "unsupported: ") { seen.unsupported += 1; s.check(title, true, ""); return }
+    // git takes a line without a line feed for the beginning of a longer one, and glues lines together; bgit refuses or finds the right place.
+    // It also accepts a header line that is cut in two where git does not.
+    let cut_end = apply_holds(patch, "\n\\ ")
+    if !same && name.starts_with("white") && cut_end && y.code == 1 && (x.code == 0 || x.code == 128 && apply_holds(x.err, "whitespace errors.")) { known = true }
+    // With --ignore-whitespace bgit finds the place too, but leaves the line feed that git takes away.
+    if !same && name.starts_with("white") && cut_end && x.code == 0 && y.code == 0 && args.any({ a => a == "--ignore-whitespace" || a == "--ignore-space-change" }) && apply_only_end(s, d, snaps[0], snaps[1])? { known = true }
+    if !same && name.starts_with("text") && (cut_end && x.code == 0 && y.code <= 1 || x.code == 128 && y.code == 0 && !std.bytes.starts_with(patch, b"diff --git a/f b/f\n")) { known = true }
+    if known { seen.known += 1; s.check(title, true, ""); return }
+    let ok = same && (!how.said || same_lines(p, q))
+    s.check(title, ok, if ok { "" } else { "exit ${x.code} ${y.code} ${parted(x.out, y.out)}\n  git only:${only_in(p, q)}\n  ours only:${only_in(q, p)}\n  ${files ?? ""}\n  patch ${brief(patch)}" })
+}
+
+/// Whether nothing differs but a line feed at the end of `f`, in the worktree or in the index, which only the second has. `d` holds the second.
+priv fn apply_only_end(s: Suite, d: str, a: Vec<Item>, b: Vec<Item>) -> bool needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let v = a.clone()
+    let w = b.clone()
+    for i in 0..v.len() {
+        if i >= w.len() || !std.bytes.eq(v[i].path, w[i].path) { return false }
+        if std.bytes.eq(v[i].path, b"f") && !std.bytes.eq(v[i].data, w[i].data) { v[i].data.push('\n') }
+        if std.bytes.eq(v[i].path, b"(index)") && !std.bytes.eq(v[i].data, w[i].data) {
+            let x = s.theirs(d, ["cat-file", "blob", ":f"], [], [])?.out
+            if x.len() == 0 || x[x.len() - 1] != '\n' { return false }
+            x.truncate(x.len() - 1)
+            let ours = bytes(s.git(d, ["rev-parse", ":f"])?)
+            w[i].data = swap(w[i].data, ours, bytes(bgit.hex(bgit.object_id(bgit.BLOB, x)?)))
+        }
+    }
+    tree_diff(v, w).is_none()
+}
+
+/// The same without a repository around: below /tmp, where none is.
+priv fn apply_outside(mut s: Suite, name: str, start: str, patch: [u8], args: [str], sub: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let made = spawn("mktemp", ["-d", "/tmp/bgit-apply-XXXXXX"], s.work, s.env, [])?
+    if made.code != 0 { fail bgit.fault("setup: mktemp: ${bgit.text(made.err)}") }
+    let h = bgit.text(made.out).trim().clone()
+    let runs: Vec<Ran> = []
+    let snaps: Vec<Vec<Item>> = []
+    for prog in ["git", s.bgit.clone()] {
+        remove("$h/w")?
+        folder("$h/w")?
+        s.twin(start, "$h/w/x")?
+        runs.push(spawn(prog, with(["apply"], args), "$h/w/x/$sub", s.env, patch)?)
+        snaps.push(plain_files(h)?)
+    }
+    remove(h)?
+    let p = sorted_lines(runs[0].err)
+    let q = sorted_lines(runs[1].err)
+    let files = tree_diff(snaps[0], snaps[1])
+    // git tells of white space before it finds that a later header is bad.
+    let said = args.any({ a => a == "-p2" }) || same_lines(p, q)
+    let ok = runs[0].code == runs[1].code && std.bytes.eq(runs[0].out, runs[1].out) && files.is_none() && said
+    s.check("$name [${words(args)}] in $sub", ok, if ok { "" } else { "exit ${runs[0].code} ${runs[1].code} ${parted(runs[0].out, runs[1].out)}\n  git only:${only_in(p, q)}\n  ours only:${only_in(q, p)}\n  ${files ?? ""}" })
+}
+
+/// Random lines, each with its end.
+priv fn apply_lines(mut r: std.rand.Rng, k: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    for _ in 0..k { let x = pick(mut r, ["a", "b", "c", "x${r.below(30)}", "", "  t ", "{", "}"]); x.push("\n"); v.push(x) }
+    v
+}
+priv fn apply_edit(mut r: std.rand.Rng, l: Vec<str>) -> Vec<str> {
+    let v = l.clone()
+    for _ in 0..pick_u64(mut r, [1, 1, 2, 4]) {
+        let at = r.below(v.len() + 1)
+        let k = r.below(10)
+        if k < 4 { let n = between(mut r, 1, 3); splice(mut v, at, 0, apply_lines(mut r, n)) }
+        else if k < 7 { splice(mut v, at, between(mut r, 1, 3), []) }
+        else { splice(mut v, at, 1, apply_lines(mut r, 1)) }
+    }
+    v
+}
+/// The lines as a file; without `eof` the last has no end.
+priv fn apply_text(l: Vec<str>, eof: bool) -> Vec<u8> {
+    let b = bytes(std.text.join(l, ""))
+    if !eof && b.len() > 0 { b.truncate(b.len() - 1) }
+    b
+}
+
+/// A folder that is made anew.
+priv fn apply_new(s: Suite, name: str) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    remove(d)?
+    d
+}
+/// Writes the files and commits all there is.
+priv fn apply_repo(s: Suite, d: str, files: [(str, Vec<u8>)]) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    for (p, x) in files { write("$d/$p", x)? }
+    let _ = s.git(d, ["add", "-A"])?
+    let _ = s.git(d, ["commit", "-qm", "x", "--allow-empty"])?
+}
+/// What git says, as it is.
+priv fn apply_git(s: Suite, d: str, args: [str]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Fault } {
+    let r = s.theirs(d, args, [], [])?
+    if r.code != 0 { fail bgit.fault("setup: git ${words(args)}: ${bgit.text(r.err)}") }
+    r.out
+}
+
+/// The bytes from 0 to 255, `times` times.
+priv fn apply_every(times: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..times { for i in 0..256u64 { v.push(i.to_u8()) } }
+    v
+}
+
+/// A repository with all kinds of files, and a copy of it with staged changes of all kinds.
+priv fn apply_base(mut s: Suite, a: str, c: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let f = apply_lines(mut s.rng, 30)
+    write_mode(bytes("$a/run"), b"#!/bin/sh\necho\n", 0o755)?
+    link("g", "$a/link")?
+    apply_repo(s, a, [("f", apply_text(f, true)), ("g", bytes("one\ntwo\nthree\n")), ("dir/h", apply_text(apply_lines(mut s.rng, 12), true)), ("dir/sub/i", bytes(many("i\n", 5))), ("none", []),
+        ("bin", apply_every(4)), ("tail", bytes("no newline")), ("sp ace", bytes(many("s\n", 4))), ("ü", bytes(many("u\n", 4)))])?
+    s.twin(a, c)?
+    write("$c/f", apply_text(apply_edit(mut s.rng, f), true))?
+    write("$c/new/x", b"new\n")?
+    unlink("$c/g")
+    move_to("$c/dir/h", "$c/dir/moved")?
+    write_mode(bytes("$c/run"), b"#!/bin/sh\necho\n", 0o644)?
+    let bin = apply_every(3)
+    bin.push_bytes(bytes(many("zz", 50)))
+    write("$c/bin", bin)?
+    for (p, x) in [("tail", "now\nwith newline\n"), ("sp ace", "s\nS\ns\ns\n"), ("ü", "u\nv\n"), ("emptynew", "")] { write("$c/$p", bytes(x))? }
+    unlink("$c/link")
+    link("run", "$c/link")?
+    write_mode(bytes("$c/exe"), b"x\n", 0o755)?
+    let _ = s.git(c, ["add", "-A"])?
+}
+
+pub fn apply_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.person("a", "a@b", "1700000001 +0100")
+    let seen = ApplySeen {}
+    let a = "${s.work}/a"
+    let c = "${s.work}/c"
+    apply_base(mut s, a, c)?
+    if s.section("forms") { apply_forms(mut s, mut seen, a, c)? }
+    if s.section("texts") { for i in 0..s.few(150, 2500) { apply_texts(mut s, mut seen, i)? } }
+    if s.section("plain diffs") { for i in 0..s.few(60, 600) { apply_plain(mut s, mut seen, i)? } }
+    if s.section("white space") { for i in 0..s.few(140, 3000) { apply_white(mut s, mut seen, i)? } }
+    if s.section("rejects and merges") { for i in 0..s.few(120, 2500) { apply_merges(mut s, mut seen, i)? } }
+    if s.section("outside a repository") { apply_no_repository(mut s)? }
+    if s.section("hostile") { apply_hostile(mut s, mut seen, a, c)? }
+    if s.section("mending") { apply_mending(mut s, mut seen)? }
+    if s.section("places") { apply_places(mut s, mut seen)? }
+    if s.section("edges") { apply_edges(mut s, mut seen)? }
+    if s.section("headers") { apply_headers(mut s, mut seen)? }
+    if s.section("links and folders") { apply_links(mut s, mut seen)? }
+    say("git took ${seen.ok} and refused ${seen.refused}; ${seen.unsupported} not supported, ${seen.known} known to differ")
+}
+
+priv fn apply_forms(mut s: Suite, mut seen: ApplySeen, a: str, c: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for (name, k) in [("plain", ""), ("binary", "--binary"), ("full", "--full-index"), ("rename", "-M --binary"), ("copies", "-C -C --binary"), ("none", "-U0 --binary"), ("one", "-U1 --binary"),
+        ("noprefix", "--no-prefix --binary"), ("text", "-a"), ("break", "-B -M --binary")] {
+        let p = apply_git(s, c, with(["diff", "--cached"], cut(k)))?
+        let rev = apply_git(s, c, with(["diff", "--cached", "-R"], cut(k)))?
+        let base = cut(if name == "noprefix" { "-p0" } else if name == "none" { "--unidiff-zero" } else { "" })
+        let said = name != "text"
+        for x in [
+            "", "--check", "--index", "--cached", "--stat", "--numstat", "--numstat -z", "--summary", "--stat --summary --apply", "-R", "--reverse --stat",
+            "--include=f", "--exclude=*x", "--include=dir/* --exclude=*", "--directory=dir", "--directory=q --cached", "-p2", "--recount", "-C1",
+        ] { apply_with(mut s, mut seen, name, a, p, with(base, cut(x)), ApplyHow { said })? }
+        let back = with(["-R"], base)
+        apply_with(mut s, mut seen, "$name -R", c, p, back, ApplyHow { said })?
+        apply_with(mut s, mut seen, "$name -R", c, p, with(["-R", "--index"], base), ApplyHow { said })?
+        apply_case(mut s, mut seen, "$name twice", c, p, base)?
+        apply_with(mut s, mut seen, "$name sub", a, p, base, ApplyHow { sub: "dir" })?
+        apply_with(mut s, mut seen, "$name sub index", a, p, with(["--index"], base), ApplyHow { sub: "dir/sub" })?
+        apply_with(mut s, mut seen, name, c, rev, base, ApplyHow { said })?
+        p.push_bytes(b"\nnoise\ndiff --git a/zz b/zz\nnew file mode 100644\nindex 0000000..257cc56\n--- /dev/null\n+++ b/zz\n@@ -0,0 +1 @@\n+foo\n")
+        apply_case(mut s, mut seen, "$name two files", a, p, base)?
+    }
+}
+
+priv fn apply_texts(mut s: Suite, mut seen: ApplySeen, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let k = pick_u64(mut s.rng, [0, 1, 3, 8, 25, 60])
+    let l = apply_lines(mut s.rng, k)
+    let m = apply_edit(mut s.rng, l)
+    let d = apply_new(s, "t")?
+    let end = chance(mut s.rng, 80)
+    apply_repo(s, d, [("f", apply_text(l, end))])?
+    write("$d/f", apply_text(m, chance(mut s.rng, 80)))?
+    let u = pick_u64(mut s.rng, [3, 3, 1, 0, 5])
+    let p = apply_git(s, d, ["diff", "-U$u"])?
+    if p.len() == 0 { return }
+    // The target may have moved or changed a little.
+    let t = l.clone()
+    if chance(mut s.rng, 50) { t = apply_edit(mut s.rng, l) } else if chance(mut s.rng, 50) { let n = s.below(5); t = with(apply_lines(mut s.rng, n), l) }
+    write("$d/f", apply_text(t, end))?
+    let a: Vec<str> = if u == 0 && chance(mut s.rng, 80) { ["--unidiff-zero"] } else { [] }
+    a = with(a, cut(pick(mut s.rng, ["", "", "-C1", "-C0", "--check", "--allow-overlap"])))
+    if chance(mut s.rng, 15) { p.truncate(s.below(p.len())) }
+    else if chance(mut s.rng, 15) { let at = s.below(p.len()); p[at] = any_of(mut s.rng, b" +-@\\\n0195ab") }
+    apply_with(mut s, mut seen, "text $i", d, p, a, ApplyHow { said: false })?
+}
+
+priv fn apply_plain(mut s: Suite, mut seen: ApplySeen, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let k = pick_u64(mut s.rng, [0, 2, 10, 30])
+    let l = apply_lines(mut s.rng, k)
+    let m = apply_edit(mut s.rng, l)
+    let o = apply_new(s, "p")?
+    let w = apply_new(s, "t")?
+    let pairs: Vec<(str, str)> = [("x", "x"), ("d/x", "d/x"), ("x", "x.new"), ("x.orig", "x"), ("a b", "a b")]
+    let (old, new) = any_of(mut s.rng, pairs)
+    apply_repo(s, w, [(old.clone(), apply_text(l, true)), ("d/y", bytes("y\n"))])?
+    write("$o/a/$old", apply_text(l, true))?
+    if chance(mut s.rng, 90) { write("$o/b/$new", apply_text(m, true))? }
+    let p = spawn("diff", [pick(mut s.rng, ["-u", "-uN", "-U1", "-uNr"]), "a/$old", "b/$new"], o, s.env, [])?
+    let a = cut(pick(mut s.rng, ["", "-p1", "-p0", "-R"]))
+    let sub = pick(mut s.rng, [".", ".", "d"])
+    apply_with(mut s, mut seen, "plain $i", w, p.out, a, ApplyHow { sub, said: false })?
+}
+
+/// One file, one patch of it, and what core.whitespace is.
+priv fn apply_small(mut s: Suite, mut seen: ApplySeen, name: str, text: str, patch: str, rule: str, args: str, said: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = apply_new(s, "t")?
+    apply_repo(s, d, [("f", bytes(text))])?
+    if rule.len() > 0 { let _ = s.git(d, ["config", "core.whitespace", rule.clone()])? }
+    apply_with(mut s, mut seen, name, d, bytes(patch), cut(args), ApplyHow { said })?
+}
+const APPLY_CUT: str = "\\ No newline at end of file\n"
+
+/// White space that is mended in what the patch adds, in the context, and at the end of the file.
+priv fn apply_mending(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let cases: Vec<(str, str, str)> = [
+        // Context stays only if all of it is the same as it is.
+        ("a \nb\nc \nd \n", "@@ -1,3 +1,4 @@\n a\n b\n+n\n c\n", ""), ("a\nb\nc\nd \n", "@@ -1,3 +1,4 @@\n a \n b\n+n\n c\n", ""),
+        ("a \nb\nc \nd \n", "@@ -1,3 +1,4 @@\n a \n b\n+n\n c \n", ""), ("a \nb\nc \nd \n", "@@ -1,3 +1,4 @@\n a  \n b\n+n\n c \n", ""),
+        ("a\nb\n", "@@ -1,2 +1,3 @@\n a \n b\n+c\n", ""), ("\ta \nb\n", "@@ -1,2 +1,3 @@\n         a\n b\n+c\n", "indent-with-non-tab"),
+        ("        a\nb \n", "@@ -1,2 +1,3 @@\n \ta\n b\n+c\n", "indent-with-non-tab"), ("a\r\nb\n", "@@ -1,2 +1,3 @@\n a\n b\n+c\n", ""),
+        ("a  x\nb \nc\n", "@@ -1,3 +1,4 @@\n a x\n b\n+n\n c\n", ""),
+        // Blank lines that the file no longer has at its end.
+        ("a\nb\n", "@@ -1,3 +1,3 @@\n a\n b\n-\n+x\n", ""), ("a\nb\n", "@@ -1,4 +1,2 @@\n a\n b\n-\n-\n", ""), ("a\nb\n", "@@ -1,4 +1,3 @@\n a\n b\n \n-\n", ""),
+        ("a\nb\n", "@@ -1,4 +1,3 @@\n a\n b\n-\n \n", ""), ("a \nb\n", "@@ -1,3 +1,3 @@\n a\n b\n-\n+x\n", ""), ("a\nb\n", "@@ -1,3 +1,4 @@\n a\n b\n-\n+\n+\n", ""),
+        ("a\nb\n", "@@ -1,4 +1,5 @@\n a\n b\n+c\n  \n \t\n", ""), ("a\nb\n", "@@ -1,4 +1,5 @@\n a\n b\n \n+\n \n", ""),
+        // New blank lines at the end.
+        ("a\n", "@@ -1 +1,3 @@\n a\n+ \n+ \n", ""), ("a\n", "@@ -1 +1,3 @@\n a\n+ \n+ \n$APPLY_CUT", ""), ("a\n", "@@ -1 +1,3 @@\n a\n+\n+ \n$APPLY_CUT", ""),
+        ("a\n", "@@ -1 +1,3 @@\n a\n+b\n+\t\n$APPLY_CUT", ""), ("a\n ", "@@ -1,2 +1,4 @@\n a\n+\n+\n  \n$APPLY_CUT", ""),
+        // New blank lines before one that goes.
+        ("a\nb\n", "@@ -1,2 +1,2 @@\n a\n+\n-b\n", ""), ("a\n\nb\n\n", "@@ -1,4 +1,4 @@\n a\n+\n \n-b\n \n", ""), ("a\n\n", "@@ -1,2 +1,2 @@\n a\n+\n-\n", ""), ("a\nb\n\n", "@@ -1,3 +1,4 @@\n a\n+\n-b\n+\n \n", ""),
+        // Files with nothing but blank lines.
+        ("\n", "@@ -1,2 +1 @@\n \n-\n", ""), (" \n", "@@ -1,2 +1 @@\n  \n-\n", ""), ("a\nb\nc\nd\n\n", "@@ -5,3 +5 @@\n \n-\n-\n", ""), ("\n", "@@ -1,2 +1,3 @@\n+x\n \n \n", ""), ("a\n\n", "@@ -1,3 +1 @@\n a\n-\n-\n", ""),
+    ]
+    for i in 0..cases.len() {
+        let (text, p, rule) = cases[i].clone()
+        for a in ["--whitespace=fix", "--whitespace=warn", "--whitespace=error", "--whitespace=fix --ignore-whitespace", "--ignore-whitespace"] { apply_small(mut s, mut seen, "context $i", text, "--- a/f\n+++ b/f\n$p", rule, a, true)? }
+    }
+    // Carriage returns, also where no line feed follows.
+    for l in ["c\r", "        b\r", "b \r", "\r", " \r", "c\r\r", "c "] { for rule in ["", "cr-at-eol", "-blank-at-eol", "-blank-at-eol,cr-at-eol"] { for (more, n) in [("", 2u64), ("+q \n", 3), ("-a\r\n+x\n", 2)] { for end in ["", APPLY_CUT.clone()] {
+        let first = if more.starts_with("-") { "" } else { " a\n" }
+        let text = if first == "" { "a\r\n" } else { "a\n" }
+        apply_small(mut s, mut seen, "return ${l.replace("\r", "^M")} after $n", text, "--- a/f\n+++ b/f\n@@ -1 +1,$n @@\n$first$more+$l\n$end", rule, "--whitespace=fix", true)?
+    } } } }
+}
+
+/// Where a hunk goes when hardly any context is left.
+priv fn apply_places(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for at in 1..5u64 { for (lines, body) in [("3", " p\n-x\n q\n"), ("4", " p\n r\n-x\n q\n"), ("4", " p\n-x\n q\n r\n"), ("3", " a\n-x\n q\n"), ("2", " p\n+N\n q\n")] { for a in ["-C0", "-C0 -v", "-C1", "-C0 -v --reject"] {
+        let n = if body.contains("+") { 3u64 } else if lines == "3" { 2 } else { 3 }
+        apply_small(mut s, mut seen, "place $at", "a\nx\nb\nx\nc\nx\nd\n", "--- a/f\n+++ b/f\n@@ -$at,$lines +$at,$n @@\n$body", "", a, true)?
+    } } }
+}
+
+/// Hunks of line 0, words after a last line without a line feed, and a hunk that is cut off.
+priv fn apply_edges(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for a in ["", "--unidiff-zero", "--unidiff-zero --allow-overlap", "--allow-overlap", "--unidiff-zero -C0"] { for text in ["a\nb\nb\n", "b\nb\n"] { for p in ["@@ -0 +2 @@\n-b\n+c\n", "@@ -0,0 +2 @@\n+c\n", "@@ -1 +2 @@\n-b\n+c\n", "@@ -0,1 +0,2 @@\n b\n+c\n"] {
+        apply_small(mut s, mut seen, "zero", text, "--- a/f\n+++ b/f\n$p", "", a, true)?
+    } } }
+    for w in ["No newline at end of file\n", "No newline\n", "No newline", "No newlin", "xxxxxxxx\n", "xxxxxxxxx\n", "xxxxxxxxxx\n", "xxxxxxxxxxx", "\n", ""] {
+        apply_small(mut s, mut seen, "words '$w'", "a\nb", "--- a/f\n+++ b/f\n@@ -1,2 +1 @@\n a\n-b\n\\ $w", "", "", true)?
+        if w.ends_with("\n") { apply_small(mut s, mut seen, "words '$w' inside", "a\nb", "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n\\ $w+c\n", "", "", true)? }
+    }
+    for x in ["@@", "@@ -", "@@ -\n", "@@ -1", "@@ -1 +1 @@\n", "@"] { apply_small(mut s, mut seen, "cut '$x'", "a\nb\n", "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+A\n b\n$x", "", "", true)? }
+}
+
+/// Modes that are odd numbers, and `diff --git` lines without a name.
+priv fn apply_headers(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let rest = "--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n b\n+c\n"
+    for m in ["+00644", "+100644", "-100644", " 100644", "\t100644", "0100644", "100644x", "0x81a4", "00000100644", "+ 100644", "--1", "9", "", "777777777777", "77777777777777777777777777", "100644 "] {
+        // Of a mode that is none git repeats the whole rest of the patch.
+        apply_small(mut s, mut seen, "mode '$m'", "b\n", "diff --git a/f b/f\nindex 6178079..9c94471 $m\n$rest", "", "", !["100644x", "0x81a4", "+ 100644", "--1", "9", ""].any({ x => x == m }))?
+    }
+    for m in ["+100755", "-1", " 100755"] { apply_small(mut s, mut seen, "new mode '$m'", "b\n", "diff --git a/f b/f\nold mode 100644\nnew mode $m\n$rest", "", "", true)? }
+    for l in ["a/f ", "a/f", "a/f b/f", "a/f b/g", "x", "", " "] { for r in ["/f\n", "\n", "foo\nindex 6178079..9c94471 100644\n", "", "@@ x\n"] { apply_small(mut s, mut seen, "line '$l'", "b\n", "diff --git $l\n$r$rest", "", "", true)? } }
+    for l in ["x", "a/f b/f", "x\nindex 6178079..9c94471 100644", "a/f b/f\nindex 6178079..9c94471 100644"] { apply_small(mut s, mut seen, "end '$l'", "b\n", "$rest\ndiff --git $l\n", "", "", true)? }
+}
+
+/// A patch from steps with `;` between them: `new F`, `rm F WORD`, `edit F WORD`, `link F`, `unlink F TARGET`, `mv A B`, `sub F WORD...`.
+priv fn apply_steps(steps: str) -> str {
+    let out = ""
+    for step in steps.split(";") {
+        let w = cut(step)
+        let f = w[1]
+        let last = w[w.len() - 1]
+        let (old, new) = ("--- a/$f\n+++ /dev/null\n@@ -1 +0,0 @@\n-$last\n", "--- /dev/null\n+++ b/$f\n@@ -0,0 +1 @@\n")
+        out.push("diff --git a/$f b/${if w[0] == "mv" { last } else { f }}\n")
+        out.push(match w[0] {
+            "new" => "new file mode 100644\n$new+n\n",
+            "rm" => "deleted file mode 100644\n$old",
+            "edit" => "--- a/$f\n+++ b/$f\n@@ -1 +1 @@\n-$last\n+Z\n",
+            "link" => "new file mode 120000\n$new+T\n$APPLY_CUT",
+            "unlink" => "deleted file mode 120000\n$old$APPLY_CUT",
+            "mv" => "similarity index 100%\nrename from $f\nrename to $last\n",
+            _ => "new file mode 160000\nindex 0000000..2222222\n$new+Subproject ${std.text.join(w.slice(2, w.len()), " ")}\n",
+        })
+    }
+    out
+}
+/// Links that patches make and take away while others go through them, files where folders are and the other way round, and new submodules.
+priv fn apply_links(mut s: Suite, mut seen: ApplySeen) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in [
+        "link d;rm d/a a;rm d/b b", "rm d/a a;rm d/b b;link d", "rm d/a a;link d;rm d/b b", "link d;rm d/a a", "link d;edit d/a a", "link d;new d/c", "link d;mv d/a c;rm d/b b",
+        "edit l/a x", "rm l/a x", "mv l/a q", "mv k l/k", "unlink l e;new l/z", "new l/z;unlink l e", "unlink l e;edit l/a x", "edit l/a x;unlink l e", "link n;rm n/a x",
+        "new k/a", "new k/q/a", "new e", "new n;new n/a", "rm k k;new k/a", "rm e/a x;new e", "sub s commit 2222222222222222222222222222222222222222", "sub s none",
+    ] {
+        for how in ["", "--index", "--cached", "--check"] {
+            // Here git has made the folder before it sees that there is no commit.
+            if x == "sub s none" && how == "--index" { continue }
+            let d = apply_new(s, "t")?
+            folder(d)?
+            link("e", "$d/l")?
+            apply_repo(s, d, [("d/a", bytes("a\n")), ("d/b", bytes("b\n")), ("e/a", bytes("x\n")), ("k", bytes("k\n"))])?
+            apply_with(mut s, mut seen, x, d, bytes(apply_steps(x)), cut(how), ApplyHow { said: true })?
+        }
+    }
+}
+
+/// Random lines with white space at both ends.
+priv fn apply_messy(mut r: std.rand.Rng, k: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    for _ in 0..k {
+        let x = pick(mut r, ["", " ", "\t", " \t", "        ", "         ", "\t    \t", "  "])
+        x.push(pick(mut r, ["a", "b", "c x", "d  y", "e\tz", ""]))
+        x.push(pick(mut r, ["", "", " ", "\t", "  ", "\r"]))
+        x.push("\n")
+        v.push(x)
+    }
+    v
+}
+priv fn apply_respace(mut r: std.rand.Rng, l: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = []
+    for x in l {
+        if chance(mut r, 70) { v.push(x.clone()); continue }
+        let y = pick(mut r, ["", " ", "\t"])
+        y.push(x.trim().replace(" ", "  "))
+        y.push(pick(mut r, ["", " ", "\r"]))
+        y.push("\n")
+        v.push(y)
+    }
+    v
+}
+priv fn apply_edit_messy(mut r: std.rand.Rng, l: Vec<str>) -> Vec<str> {
+    let v = l.clone()
+    for _ in 0..pick_u64(mut r, [1, 1, 2, 3]) {
+        let at = r.below(v.len() + 1)
+        let drop = r.below(3)
+        let n = r.below(4)
+        splice(mut v, at, drop, apply_messy(mut r, n))
+    }
+    if chance(mut r, 30) { let x = pick(mut r, ["\n", " \n", "\t\n"]); for _ in 0..between(mut r, 1, 3) { v.push(x.clone()) } }
+    v
+}
+
+priv fn apply_white(mut s: Suite, mut seen: ApplySeen, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let k = pick_u64(mut s.rng, [0, 1, 3, 8, 25])
+    let l = apply_messy(mut s.rng, k)
+    let m = apply_edit_messy(mut s.rng, l)
+    let d = apply_new(s, "t")?
+    let rule = pick(mut s.rng, [
+        "", "", "", "-trailing-space", "indent-with-non-tab", "tab-in-indent", "cr-at-eol", "indent-with-non-tab,tabwidth=4", "blank-at-eof,-blank-at-eol",
+        "tab-in-indent,tabwidth=3,cr-at-eol",
+    ])
+    let at = pick(mut s.rng, ["", "", "", "* whitespace\n", "f -whitespace\n", "* whitespace=tab-in-indent\n"])
+    let files: Vec<(str, Vec<u8>)> = [("f", apply_text(l, chance(mut s.rng, 90)))]
+    if at.len() > 0 { files.push((".gitattributes", bytes(at))) }
+    apply_repo(s, d, files)?
+    write("$d/f", apply_text(m, chance(mut s.rng, 90)))?
+    let p = apply_git(s, d, ["diff", "-U${pick_u64(mut s.rng, [3, 3, 1, 5])}"])?
+    if p.len() == 0 { return }
+    let start = if chance(mut s.rng, 40) { apply_respace(mut s.rng, l) } else { l.clone() }
+    write("$d/f", apply_text(start, true))?
+    let _ = s.git(d, ["add", "f"])?
+    if rule.len() > 0 { let _ = s.git(d, ["config", "core.whitespace", rule])? }
+    if chance(mut s.rng, 10) { let _ = s.git(d, ["config", "apply.whitespace", pick(mut s.rng, ["fix", "nowarn", "error"])])? }
+    if chance(mut s.rng, 5) { let _ = s.git(d, ["config", "apply.ignoreWhitespace", "change"])? }
+    let a = cut(pick(mut s.rng, [
+        "", "--whitespace=fix", "--whitespace=fix", "--whitespace=strip", "--whitespace=error", "--whitespace=error-all", "--whitespace=warn",
+        "--whitespace=nowarn", "--whitespace=odd", "--ignore-whitespace", "--ignore-space-change", "--ignore-whitespace --whitespace=fix",
+        "--check --whitespace=error", "--stat",
+    ]))
+    if a.len() > 0 && a[0].contains("=odd") { apply_with(mut s, mut seen, "white $i", d, p, a, ApplyHow { said: false })?; return }
+    a = with(a, cut(pick(mut s.rng, ["", "", "-R", "--index", "--cached", "-C1", "--allow-overlap", "--inaccurate-eof"])))
+    apply_with(mut s, mut seen, "white $i", d, p, a, ApplyHow { said: !apply_holds(p, "\\ No newline") })?
+}
+
+priv fn apply_merges(mut s: Suite, mut seen: ApplySeen, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = apply_new(s, "t")?
+    let k = pick_u64(mut s.rng, [5, 25, 40])
+    let l = apply_lines(mut s.rng, k)
+    let g = apply_lines(mut s.rng, 12)
+    write_mode(bytes("$d/run"), b"r\n", 0o755)?
+    apply_repo(s, d, [("f", apply_text(l, true)), ("g", apply_text(g, true)), ("x y", bytes("1\n2\n3\n")), ("b", bytes("\0bin\n"))])?
+    write("$d/f", apply_text(apply_edit(mut s.rng, l), true))?
+    if chance(mut s.rng, 60) { write("$d/g", apply_text(apply_edit(mut s.rng, g), true))? }
+    if chance(mut s.rng, 30) { write("$d/new", apply_text(apply_lines(mut s.rng, 4), true))? }
+    if chance(mut s.rng, 20) { unlink("$d/x y"); write("$d/moved", b"1\n2\n3\n4\n")? }
+    if chance(mut s.rng, 20) { unlink("$d/x y") }
+    if chance(mut s.rng, 15) { write("$d/b", b"\0other\n")? }
+    if chance(mut s.rng, 15) { write_mode(bytes("$d/run"), b"r\n", 0o644)? }
+    let _ = s.git(d, ["add", "-A"])?
+    let p = apply_git(s, d, with(["diff", "--cached"], cut(pick(mut s.rng, ["--full-index --binary", "--binary", "", "-M --full-index"]))))?
+    for a in ["commit -qm theirs --allow-empty", "checkout -q HEAD~1"] { let _ = s.git(d, cut(a))? }
+    write("$d/f", apply_text(apply_edit(mut s.rng, l), true))?
+    if chance(mut s.rng, 40) { write("$d/g", apply_text(apply_edit(mut s.rng, g), true))? }
+    if chance(mut s.rng, 20) { write("$d/new", apply_text(apply_lines(mut s.rng, 3), true))? }
+    if chance(mut s.rng, 10) { write("$d/b", b"\0third\n")? }
+    if chance(mut s.rng, 10) { write("$d/.gitattributes", b"g merge=union\nf merge=binary\n")? }
+    if chance(mut s.rng, 10) { let _ = s.git(d, ["config", "merge.conflictStyle", "diff3"])? }
+    if chance(mut s.rng, 85) { for a in ["add -A", "commit -qm ours --allow-empty"] { let _ = s.git(d, cut(a))? } }
+    if chance(mut s.rng, 10) { let _ = s.git(d, ["gc", "-q", "--prune=now"])?; p = swap(p, b"index ", b"index 0") }
+    if p.len() == 0 { return }
+    let a = cut(pick(mut s.rng, [
+        "--reject", "--reject", "--3way", "--3way", "-3", "-3 --cached", "--reject --index", "--reject -3", "-3 -R", "--reject -R", "-v", "-q", "--reject -q",
+        "-v --index", "-3 --check", "-3 -q",
+    ]))
+    apply_case(mut s, mut seen, "merge $i", d, p, a)?
+}
+
+/// A patch that makes a file. `body` is what the hunk has.
+priv fn apply_make(name: str, body: str, mode: str) -> str { "diff --git a/$name b/$name\nnew file mode $mode\nindex 0000000..587be6b\n--- /dev/null\n+++ b/$name\n@@ -0,0 +1 @@\n$body" }
+
+priv fn apply_no_repository(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/o"
+    for i in 0..s.few(30, 400) {
+        remove(d)?
+        let l = apply_lines(mut s.rng, 20)
+        for f in ["f", "dir/g"] { write("$d/$f", apply_text(l, true))? }
+        let o = apply_new(s, "t")?
+        s.twin(d, o)?
+        for a in ["init -q", "add -A"] { let _ = s.git(o, cut(a))? }
+        for f in ["f", "dir/g"] { write("$o/$f", apply_text(apply_edit(mut s.rng, l), true))? }
+        write("$o/new/n", b"n\n")?
+        let _ = s.git(o, ["add", "-N", "."])?
+        let p = apply_git(s, o, ["diff"])?
+        let a = cut(pick(mut s.rng, [
+            "", "", "--check", "--stat", "--index", "--cached", "-3", "-R", "--reject", "--unsafe-paths", "--directory=dir", "-p2", "--whitespace=fix",
+        ]))
+        let sub = pick(mut s.rng, [".", ".", "dir"])
+        apply_outside(mut s, "outside $i", d, p, a, sub)?
+    }
+    let up = bytes(apply_make("../up", "+x\n", "100644"))
+    apply_outside(mut s, "up", d, up, [], ".")?
+    apply_outside(mut s, "up", d, up, ["--unsafe-paths"], ".")?
+}
+
+priv fn apply_hostile(mut s: Suite, mut seen: ApplySeen, a: str, c: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for name in ["../out", ".git/hooks/x", ".GIT/x", "a/../../x", "/abs", "link/x", "git~1/x", "dir/sub", "dir", "g/x", "."] {
+        for x in ["", "--index", "--cached"] { apply_with(mut s, mut seen, "name $name", a, bytes(apply_make(name, "+x\n", "100644")), cut(x), ApplyHow { said: false })? }
+    }
+    let two = bytes("${apply_make("ln", "+dir\n\\ No newline at end of file\n", "120000")}${apply_make("ln/file", "+x\n", "100644")}")
+    for x in ["", "--cached"] { apply_case(mut s, mut seen, "through a new link", a, two, cut(x))? }
+    let turn = b"diff --git a/g b/tail\nsimilarity index 100%\nrename from g\nrename to tail\ndiff --git a/tail b/g\nsimilarity index 100%\nrename from tail\nrename to g\n"
+    for x in ["", "--index", "--summary"] { apply_case(mut s, mut seen, "swap", a, turn, cut(x))? }
+    apply_case(mut s, mut seen, "type change", a, b"diff --git a/g b/g\ndeleted file mode 100644\nindex 4cb29ea..0000000\n--- a/g\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-one\n-two\n-three\ndiff --git a/g b/g\nnew file mode 120000\nindex 0000000..587be6b\n--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n", [])?
+    for x in [
+        "", "garbage\n", "diff --git a/f b/f\n", "@@ -1 +1 @@\n-a\n+b\n", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n",
+        "diff --git a/f b/f\nold mode 100644\nnew mode 100755\n", "diff --git a/f b/f\nold mode 1006\n",
+        "diff --git a/f b/g\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n", "diff --git a/f b/f\nnew file mode 100644\ndeleted file mode 100644\n",
+    ] {
+        for o in ["", "--stat", "--allow-empty"] { apply_with(mut s, mut seen, "odd ${brief(bytes(x))}", a, bytes(x), cut(o), ApplyHow { said: !x.contains("deleted") })? }
+    }
+    let dirty = apply_new(s, "dirty")?
+    s.twin(a, dirty)?
+    let f = read(bytes("$dirty/f"))?
+    f.push_bytes(b"more\n")
+    write("$dirty/f", f)?
+    let p = apply_git(s, c, ["diff", "--cached", "--binary"])?
+    for x in ["--index", "", "--cached"] { apply_case(mut s, mut seen, "dirty", dirty, p, cut(x))? }
+}

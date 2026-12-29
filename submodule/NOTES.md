@@ -12,7 +12,7 @@ diff-index and the list after a checkout show submodules with changes (`-dirty`)
 `.gitmodules` comes with the repository. So: names with `..` are ignored; paths and URLs that begin with `-` are ignored; URLs that git's fsck would reject are not
 used; `update = !command` there is an error, only the configuration may have one; `.gitmodules` as a link is refused. No part of a submodule's path may be a link
 (CVE-2024-32002), its git dir may not lie in that of another. Local repositories (`protocol.file.allow`) are refused for submodules unless allowed, as in git:
-the command runs with GIT_PROTOCOL_FROM_USER=0. Hooks of the other side never run. `submodule/test.py --only safety`.
+the command runs with GIT_PROTOCOL_FROM_USER=0. Hooks of the other side never run. `bin/suite submodule safety`.
 
 ## Not as git
 - Clones run one after the other (`-j` is taken and ignored), and a failed one is not tried twice.

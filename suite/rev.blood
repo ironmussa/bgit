@@ -1,0 +1,543 @@
+/// bgit.rev against git: names of revisions, walks, merge bases, describe and short ids, and what must be refused or is damaged.
+/// It tests the program of the package, bin/rev, not bgit.
+namespace bgit.suite
+
+priv struct Rev {
+    prog: str
+    /// While something is only prepared, nothing is compared.
+    quiet: bool = false
+    /// How many comparisons there were of each kind, how many of them bgit does not support, the known differences, and what `rev-parse` said.
+    kinds: Map<str, u64> = Map.new(), refused: Map<str, u64> = Map.new(), known: Map<str, u64> = Map.new(), told: Map<str, u64> = Map.new()
+}
+
+priv fn rev_more(mut m: Map<str, u64>, k: str) { m.insert(k.clone(), (m.lookup(k) ?? 0) + 1) }
+priv fn rev_counts(name: str, m: Map<str, u64>) needs { std.sys.Stdio } {
+    let out = "$name:"
+    for k in m.keys_view() { out.push(" $k ${m.lookup(k) ?? 0},") }
+    say(out)
+}
+
+pub fn rev_suite(mut s: Suite) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.apart = true
+    s.person("A", "a@example.com", "1700000000 +0000")
+    for x in ["LC_ALL=C", "TZ=UTC", "GIT_OPTIONAL_LOCKS=0"] { s.set(x) }
+    s.git_env = []
+    s.rng = std.rand.seeded(20261227)
+    let r = Rev { prog: s.program("rev")? }
+    if s.section("small") { rev_small(mut r, mut s, s.few(10, 60))? }
+    if s.section("special") { rev_special(mut r, mut s)? }
+    if s.section("damage") {
+        // It breaks copies of what the two before have made.
+        r.quiet = true
+        if !has("${s.work}/h1") { rev_small(mut r, mut s, 2)? }
+        if !has("${s.work}/special") { rev_special(mut r, mut s)? }
+        r.quiet = false
+        rev_damage(mut r, mut s)?
+    }
+    if s.section("big") { rev_big(mut r, mut s)? }
+    rev_counts("comparisons", r.kinds)
+    rev_counts("answered unsupported", r.refused)
+    rev_counts("known differences", r.known)
+    rev_counts("rev-parse outcomes", r.told)
+}
+
+priv fn rev_lines(s: Suite, prog: str, args: [str]) -> Vec<str> needs { std.sys.Process } fails { bgit.Fault } {
+    let v: Vec<str> = []
+    for l in parts(spawn(prog, args, s.work, s.env, [])?.out, '\n') { v.push(bgit.text(l)) }
+    v.truncate(v.len() - 1)
+    v
+}
+priv fn rev_first(l: str) -> str { if l.contains(" ") { l.split(" ")[0].clone() } else { l.clone() } }
+priv fn rev_set(v: [str]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for x in v { let _ = out.insert(x.clone()) }
+    out
+}
+priv fn rev_within(a: Set<str>, b: Set<str>) -> bool {
+    for x in a.items_view() { if !b.contains(x) { return false } }
+    true
+}
+
+/// The commits that can be reached from these, along first parents only with `one`, and never past one of `stop`.
+priv fn rev_reach(up: Map<str, Vec<str>>, start: [str], one: bool, stop: Set<str>) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let todo: Vec<str> = []
+    for x in start { if up.contains(x) && !stop.contains(x) { todo.push(x.clone()) } }
+    while (try todo.pop()).ok() is .Some(x) {
+        if seen.contains(x) { continue }
+        let ps: Vec<str> = up.lookup(x) ?? []
+        if one { ps.truncate(1) }
+        for p in ps { if !stop.contains(p) { todo.push(p.clone()) } }
+        let _ = seen.insert(x)
+    }
+    seen
+}
+
+/// The objects of commits: trees and what is in them.
+priv fn rev_have(s: Suite, d: str, commits: Set<str>) -> Set<str> needs { std.sys.Process } fails { bgit.Fault } {
+    let out: Set<str> = Set.new()
+    for c in commits.items_view() {
+        let _ = out.insert(rev_lines(s, "git", ["-C", d.clone(), "rev-parse", "$c^{tree}"])?[0].clone())
+        for y in rev_lines(s, "git", ["-C", d.clone(), "ls-tree", "-rt", c.clone()])? { let _ = out.insert(y.replace("\t", " ").split(" ")[2].clone()) }
+    }
+    out
+}
+
+/// Whether bgit is right where git is not, or takes another border for objects: the commits are those that the ends reach and the excluded ends do not, in
+/// git's order; the objects are all that these commits have and no excluded commit has, and nothing else but objects of these commits.
+priv fn rev_hidden(r: Rev, s: Suite, d: str, given: [str], flags: [str]) -> bool needs { std.sys.Process } fails { bgit.Fault } {
+    let args: Vec<str> = given.to_vec().filter { x => x != "--count" && x != "--parents" && !x.starts_with("-n") && !x.starts_with("--skip") }
+    let plain = args.filter { x => x != "--objects" }
+    let first = args.contains("--first-parent")
+    let git: Vec<str> = ["-C", d.clone()]
+    let ours = with(with(git, flags), ["list"])
+    let up: Map<str, Vec<str>> = Map.new()
+    for l in rev_lines(s, "git", with(git, ["rev-list", "--parents", "--all"]))? { let w = cut(l); up.insert(w[0].clone(), w.slice(1, w.len())) }
+    let named: Vec<str> = []
+    for e in plain {
+        if e == "--all" { for x in rev_lines(s, "git", with(git, ["rev-list", "--no-walk", "--all"]))? { named.push(x.clone()) } } else if !e.starts_with("-") {
+            for x in rev_lines(s, "git", with(git, ["rev-parse", e.clone()]))? { named.push(x.clone()) }
+        }
+    }
+    let away: Vec<str> = []
+    let ends: Vec<str> = []
+    for x in named {
+        let id = if x.starts_with("^") { x[1..x.len()].clone() } else { x.clone() }
+        let p = rev_lines(s, "git", with(git, ["rev-parse", "$id^{}"]))?[0].clone()
+        if x.starts_with("^") { away.push(p) } else { ends.push(p) }
+    }
+    let out = rev_reach(up, away, false, Set.new())
+    // The way along first parents ends at an excluded commit.
+    let want: Set<str> = Set.new()
+    for x in rev_reach(up, ends, first, if first { out } else { Set.new() }).items_view() { if !out.contains(x) { let _ = want.insert(x.clone()) } }
+    let o = rev_lines(s, r.prog, with(ours, plain))?
+    let g = rev_lines(s, "git", with(with(git, ["rev-list"]), plain))?
+    if o.len() != want.len() || !rev_within(rev_set(o), want) || g.filter({ x => want.contains(x) }) != o { return false }
+    if !args.contains("--objects") { return g != o }
+    let oo: Vec<str> = []
+    for x in rev_lines(s, r.prog, with(ours, args))? { if x.contains(" ") { oo.push(rev_first(x)) } }
+    let got = rev_set(oo)
+    if got.len() != oo.len() { return false }
+    let may = rev_have(s, d, want)?
+    let not = rev_have(s, d, out)?
+    for x in may.items_view() { if !not.contains(x) && !got.contains(x) { return false } }
+    for e in named {
+        if e.starts_with("^") || up.contains(e) { continue }
+        for y in rev_lines(s, "git", with(git, ["rev-list", "--objects", "--no-walk", e.clone()]))? { let _ = may.insert(rev_first(y)) }
+    }
+    rev_within(got, may)
+}
+
+/// Whether every line is an id, perhaps an excluded one.
+priv fn rev_ids(out: [u8]) -> bool {
+    if out.len() == 0 { return true }
+    for l in parts(out[0..out.len() - 1], '\n') {
+        let at: u64 = if l.len() > 0 && l[0] == '^' { 1 } else { 0 }
+        if l.len() != at + 40 { return false }
+        for c in l[at..l.len()] { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    }
+    true
+}
+
+/// Same output, and both succeed or both fail.
+priv fn Rev.compare(mut r: Rev, mut s: Suite, kind: str, d: str, flags: [str], ours: [str], theirs: [str]) -> str needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if r.quiet { return "" }
+    let g = spawn("git", with(["-C", d.clone()], theirs), s.work, s.env, [])?
+    let o = spawn(r.prog, with(with(["-C", d.clone()], flags), ours), s.work, s.env, [])?
+    rev_more(mut r.kinds, kind)
+    let name = "$kind in $d [${words(flags)} ${words(ours)}]"
+    if o.code != 0 && o.code != 1 && o.code != 128 { s.check(name, false, "crash ${o.code} ${brief(o.err)}"); return "crash" }
+    // `git rev-parse` also succeeds with the name of a file, and then prints it.
+    if kind.starts_with("rev-parse") && g.code == 0 && !rev_ids(g.out) { g.code = 1 }
+    if std.bytes.find(o.err, 0, o.err.len(), b"unsupported:") < o.err.len() { rev_more(mut r.refused, kind); s.check(name, true, ""); return "unsupported" }
+    let ok = (g.code == 0) == (o.code == 0) && (g.code != 0 || std.bytes.eq(g.out, o.out))
+    // Git ends a walk early, so with wrong dates or with --first-parent it now and then shows an excluded commit. Which objects it leaves out depends on where it ended.
+    if !ok && kind == "rev-list" && rev_hidden(r, s, d, ours[1..ours.len()], flags)? {
+        rev_more(mut r.known, if ours.to_vec().contains("--objects") { "objects of excluded commits are left out or not" } else { "git shows an excluded commit" })
+        ok = true
+    }
+    s.check(name, ok, if ok { "" } else { "git [${words(theirs)}] exit ${g.code} ${o.code} ${parted(g.out, o.out)}\n  git  ${brief(g.err)}\n  ours ${brief(o.err)}" })
+    if g.code == 0 { "yes" } else { "no" }
+}
+priv fn Rev.parse(mut r: Rev, mut s: Suite, kind: str, d: str, spec: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let x = r.compare(mut s, kind, d, [], ["parse", spec.clone()], ["rev-parse", spec.clone()])?
+    if x != "" { rev_more(mut r.told, "$kind $x") }
+}
+priv fn Rev.list(mut r: Rev, mut s: Suite, d: str, flags: [str], a: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { let _ = r.compare(mut s, "rev-list", d, flags, with(["list"], a), with(["rev-list"], a))? }
+priv fn Rev.base(mut r: Rev, mut s: Suite, d: str, flags: [str], a: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { let _ = r.compare(mut s, "merge-base", d, flags, with(["base"], a), with(["merge-base"], a))? }
+priv fn Rev.describe(mut r: Rev, mut s: Suite, d: str, flags: [str], a: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { let _ = r.compare(mut s, "describe", d, flags, with(["describe"], a), with(["describe"], a))? }
+priv fn Rev.short(mut r: Rev, mut s: Suite, d: str, n: u64, x: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if n == 0 { let _ = r.compare(mut s, "short", d, [], ["short", x.clone()], ["rev-parse", "--short", x.clone()])? } else { let _ = r.compare(mut s, "short", d, [], ["short", "$n", x.clone()], ["rev-parse", "--short=$n", x.clone()])? }
+}
+
+/// What a random expression is made of.
+priv struct RevPool { tips: Vec<str>, ids: Vec<str>, tags: Vec<str>, words: Vec<str>, paths: Vec<str> }
+
+priv fn rev_simple(mut g: std.rand.Rng, p: RevPool) -> str {
+    let k = g.below(12)
+    if k < 4 { return pick(mut g, p.tips) }
+    if k < 6 { return rev_prefix(mut g, p, [4, 5, 6, 7, 8, 10, 12, 20, 39, 40]) }
+    if k < 8 { return pick(mut g, p.tags) }
+    if k == 8 { return pick(mut g, ["HEAD", "@", "@", "HEAD"]) }
+    if k == 9 { return "${pick(mut g, p.tags)}-${g.below(99)}-g${rev_prefix(mut g, p, [7, 9, 12])}" }
+    if k == 10 { return rev_upper(rev_prefix(mut g, p, [9])) }
+    "${pick(mut g, p.tags)}${pick(mut g, ["^{}", "^{commit}", "^{tag}", "^{object}", "^0"])}"
+}
+priv fn rev_prefix(mut g: std.rand.Rng, p: RevPool, lens: [u64]) -> str { let x = pick(mut g, p.ids); x[0..pick_u64(mut g, lens)].clone() }
+priv fn rev_upper(x: str) -> str {
+    let v = bytes(x)
+    for c in mut v { if c >= 'a' && c <= 'z' { c -= 32 } }
+    bgit.text(v)
+}
+priv fn rev_steps(mut g: std.rand.Rng, p: RevPool) -> str {
+    let x = rev_simple(mut g, p)
+    for _ in 0..pick_u64(mut g, [0, 0, 1, 1, 2, 3]) {
+        let far = "~${g.below(300)}"
+        let has = "^{/${pick(mut g, p.words)}}"
+        let not = "^{/!-${pick(mut g, p.words)}}"
+        x.push(pick(mut g, ["^", "~", "^^", "^2", "^1", "^0", "~0", "~1", "~3", "~17", far, "^{}", "^{commit}", "^3", has, not]))
+    }
+    x
+}
+/// A random expression; most of them name something.
+priv fn rev_expression(mut g: std.rand.Rng, p: RevPool) -> str {
+    let k = g.below(20)
+    let a = rev_steps(mut g, p)
+    let b = rev_steps(mut g, p)
+    if k < 8 { return a }
+    if k == 8 { return "$a^{tree}" }
+    if k == 9 { return "$a:${pick(mut g, p.paths)}" }
+    if k == 10 { return "$a^{tree}:${pick(mut g, p.paths)}" }
+    if k == 11 { return ":/${pick(mut g, ["", "!-", "!!", "^", "!"])}${pick(mut g, p.words)}" }
+    if k == 12 { return "$a..$b" }
+    if k == 13 { return "$a...$b" }
+    if k == 14 { return pick(mut g, ["..", "...", "$a..", "..$a", "...$a", "$a..."]) }
+    if k == 15 { return "^$a" }
+    if k == 16 { return "$a^@" }
+    if k == 17 { return "$a^!" }
+    if k == 18 { return "$a${pick(mut g, ["^-", "^-1", "^-2", "^-3", "^-0", "^-x"])}" }
+    "$a${pick(mut g, ["^{blob}", "^{foo}", "^{", "}", "^{commit}@{1}", "^4", "~99999", "^{tree}^{commit}", ":", "@{0}", ".", "~x", "^{/zzzzq}"])}"
+}
+
+priv fn rev_near(mut g: std.rand.Rng, t: [str]) -> str { "${pick(mut g, t[t.len() - std.num.min<u64>(300, t.len())..t.len()])}^{commit}~${g.below(40)}" }
+priv fn rev_nears(mut g: std.rand.Rng, t: [str], n: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    for _ in 0..n { v.push(rev_near(mut g, t)) }
+    v
+}
+/// The output of git as lines; none when there is no output.
+priv fn rev_ask(s: Suite, d: str, args: [str]) -> Vec<str> needs { std.sys.Process } fails { bgit.Fault } {
+    let out = s.git(d, args)?
+    if out == "" { [] } else { out.split("\n") }
+}
+
+/// git.git, with and without a commit-graph.
+priv fn rev_big(mut r: Rev, mut s: Suite) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // Its own numbers, since the suite is busy while an argument is made.
+    let g = std.rand.seeded(s.rng.next())
+    let whole = "${s.repos}/git.git"
+    let graph = "${s.repos}/wt-cg/.git"
+    let revs = rev_ask(s, whole, ["rev-list", "--all"])?
+    let tags = rev_ask(s, whole, ["tag"])?
+    let every: Vec<str> = []
+    for x in rev_ask(s, whole, ["rev-list", "--objects", "-n40", "v2.40.0"])? { every.push(rev_first(x)) }
+    let ids = some_of(mut g, revs, 400)
+    ids.append_move(some_of(mut g, every, 100))
+    for t in some_of(mut g, tags, 30) { ids.push(s.git(whole, ["rev-parse", t.clone()])?) }
+    let branch = s.git(whole, ["symbolic-ref", "--short", "HEAD"])?
+    let p = RevPool {
+        tips: with(tags, ["HEAD", "HEAD", "refs/heads/$branch", branch]), ids: ids.clone(), tags,
+        words: ["Git 2\\.[0-9]+", "Merge branch", "^diff", "(fix|bug)", "typo$", "[A-Z]{12}", "a.b.c", "xyzzy|frotz", "\\bfoo\\b", "^t[0-9]{4}:", "revert", "*", "(a", "sq?u[^a]sh"],
+        paths: ["", "Makefile", "t", "t/", "t/t0000-basic.sh", "Documentation/RelNotes", "nope", "Makefile/x", "t/nope", "/t", "xdiff/xdiffi.c", "t//t0000-basic.sh", "RelNotes"],
+    }
+    for _ in 0..s.few(150, 700) { r.parse(mut s, "rev-parse", whole, rev_expression(mut g, p))? }
+    for _ in 0..s.few(20, 100) {
+        let x = pick(mut g, ids)
+        r.short(mut s, whole, 0, x)?
+        let n = pick_u64(mut g, [4, 5, 7, 12, 39, 40])
+        r.short(mut s, whole, n, x)?
+    }
+    let some: Vec<u8> = []
+    for i in 0..revs.len() { if i % 50 == 0 { some.push_bytes(bytes("${revs[i]}\n")) } }
+    let no: Vec<str> = []
+    for (d, flags) in [(graph.clone(), no.clone()), (graph.clone(), ["--no-graph"]), (whole.clone(), no.clone())] { rev_walks(mut r, mut s, d, flags, some)? }
+    if s.quick { return }
+    for o in ["", "--topo-order", "--date-order", "--count", "--parents --topo-order"] {
+        r.list(mut s, graph, [], with(cut(o), ["HEAD"]))?
+        r.list(mut s, whole, [], with(cut(o), [if o == "" { "--all" } else { "HEAD" }]))?
+    }
+    for a in ["v1.0.0", "v1.5.0 v1.4.0 ^v1.0.0", "HEAD:Documentation HEAD:Makefile v2.43.0 ^v2.42.0", "v2.43.0^{tree} ^v2.42.0^{tree}"] { r.list(mut s, whole, [], with(["--objects"], cut(a)))? }
+}
+
+priv fn rev_walks(mut r: Rev, mut s: Suite, d: str, flags: [str], some: [u8]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // Its own numbers, since the suite is busy while an argument is made.
+    let g = std.rand.seeded(s.rng.next())
+    let inside: Vec<str> = []
+    for l in s.git_with(d, ["cat-file", "--batch-check=%(objectname)"], some)?.split("\n") { if !l.contains(" ") { inside.push(l.clone()) } }
+    let t = rev_ask(s, d, ["tag"])?
+    if t.len() == 0 { t = inside.clone() }
+    for i in 0..s.few(8, 60) {
+        let a = pick(mut g, inside)
+        let b = pick(mut g, inside)
+        r.base(mut s, d, flags, ["--all", a, b])?
+        r.base(mut s, d, flags, rev_nears(mut g, t, 2))?
+        r.base(mut s, d, flags, with(["--is-ancestor"], rev_nears(mut g, t, 2)))?
+        if i % 4 == 0 {
+            r.base(mut s, d, flags, with(["--octopus"], rev_nears(mut g, t, 3)))?
+            r.base(mut s, d, flags, with(["--independent"], rev_nears(mut g, t, 5)))?
+            r.base(mut s, d, flags, with(["--all"], rev_nears(mut g, t, 3)))?
+        }
+        let o = cut(pick(mut g, ["", "", "--topo-order", "--date-order", "--first-parent", "--topo-order --first-parent", "--date-order --parents", "--parents", "--count", "--topo-order --skip=7"]))
+        // Without a graph git always sorts another way, so take a graph away from git too.
+        if flags.len() > 0 && (o.contains("--topo-order") || o.contains("--date-order")) { continue }
+        let n = pick_u64(mut g, [1, 10, 300, 5000])
+        let v = pick(mut g, [rev_near(mut g, t), pick(mut g, inside)])
+        r.list(mut s, d, flags, with(o, ["-n$n", v]))?
+        r.list(mut s, d, flags, with(o, ["${rev_near(mut g, t)}..${rev_near(mut g, t)}"]))?
+        if i % 3 == 0 { r.list(mut s, d, flags, with(o, ["${rev_near(mut g, t)}...${rev_near(mut g, t)}", "^${rev_near(mut g, t)}"]))? }
+        if i % 6 == 0 { r.list(mut s, d, flags, with(with(["--objects"], o), ["${rev_near(mut g, t)}..${rev_near(mut g, t)}"]))? }
+        if i % 6 == 1 { r.list(mut s, d, flags, with(with(["--objects"], o.filter { x => x != "--count" }), ["-n${pick_u64(mut g, [1, 9])}", rev_near(mut g, t), "^${rev_near(mut g, t)}"]))? }
+        let o = pick(mut g, ["", "--tags", "--all", "--long", "--abbrev=0", "--abbrev=12", "--exact-match", "--always", "--first-parent", "--candidates=1", "--candidates=40 --tags", "--tags --always --abbrev=4"])
+        let v = pick(mut g, [rev_near(mut g, t), pick(mut g, inside)])
+        r.describe(mut s, d, flags, with(cut(o), [v]))?
+    }
+}
+
+/// `n` commits by fast-import, each with one of a few files changed, with refs b0 to b5 and tags. `style` is how the dates go.
+priv fn rev_history(mut s: Suite, d: str, n: u64, merges: u64, style: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main", "--bare"])?
+    let out = ""
+    for i in 1..n + 1 {
+        let t: u64 = 1_000_000_000 + (match style { "same" => 0, "steps" => i / 4, "up" => i * 60, "skew" => i * 60 + s.below(1200), _ => s.below(100_000_000) })
+        if style == "skew" { t -= 600 }
+        let ps: Vec<u64> = []
+        if i > 1 && !chance(mut s.rng, 3) {
+            // How far back the first parent is falls by a third with each step.
+            let back: u64 = 1
+            while s.rng.unit() < 0.67032 { back += 1 }
+            ps.push(if back < i { i - back } else { 1 })
+            while chance(mut s.rng, merges) {
+                let from: u64 = if i > 13 { i - 12 } else { 1 }
+                let p = from + s.below(i - from)
+                if !ps.contains(p) { ps.push(p) }
+            }
+        }
+        let msg = "${pick(mut s.rng, ["one", "two fish", "Merge x", "three\n\nbody zero", "", "\n\nlead"])} $i\n"
+        if ps.len() == 0 { out.push("reset refs/heads/tmp\n") }
+        out.push("commit refs/heads/tmp\nmark :$i\nauthor A <a@example.com> $t +0000\ncommitter C <c@example.com> $t +0000\ndata ${msg.len()}\n$msg")
+        for k in 0..ps.len() { out.push("${if k == 0 { "from" } else { "merge" }} :${ps[k]}\n") }
+        out.push("M 100644 inline ${pick(mut s.rng, ["a", "b", "dir/c", "dir/sub/d", "e"])}\ndata 2\n${i % 9}\n\n")
+    }
+    let from: u64 = if n > 16 { n - 15 } else { 1 }
+    for k in 0..6u64 { out.push("reset refs/heads/b$k\nfrom :${between(mut s.rng, from, n)}\n\n") }
+    for k in 0..n / 12 + 1 {
+        let c = between(mut s.rng, 1, n)
+        let w = pick_u64(mut s.rng, [1000, 1000, 2000])
+        if chance(mut s.rng, 60) { out.push("tag a$k\nfrom :$c\ntagger T <t@example.com> $w +0000\ndata 2\nx\n") } else { out.push("reset refs/tags/l$k\nfrom :$c\n\n") }
+    }
+    out.push("reset refs/heads/main\nfrom :$n\n\n")
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--force"], bytes(out))?
+    let _ = s.git(d, ["update-ref", "-d", "refs/heads/tmp"])?
+}
+
+/// Small repositories with random histories.
+priv fn rev_small(mut r: Rev, mut s: Suite, repos: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for k in 0..repos {
+        let d = "${s.work}/h$k"
+        let n = pick_u64(mut s.rng, [5, 25, 60, 150])
+        let style = pick(mut s.rng, ["same", "steps", "skew", "up", "wild"])
+        let merges = pick_u64(mut s.rng, [0, 20, 50, 70])
+        rev_history(mut s, d, n, merges, style)?
+        let revs = rev_ask(s, d, ["rev-list", "--all"])?
+        let tags = rev_ask(s, d, ["tag"])?
+        if tags.len() == 0 { tags.push("main") }
+        let b: Vec<str> = ["b0", "b1", "b2", "b3", "b4", "b5", "main"]
+        let p = RevPool { tips: b.clone(), ids: revs.clone(), tags: tags.clone(), words: ["one", "fish 1", "^three", "zero", "(two|Merge) ?.*[3-5]", "e +1", ""], paths: ["", "a", "dir", "dir/sub/d", "x"] }
+        for mode in ["none", "v2", "v1", "split"][0..s.few(2, 4)] {
+            remove("$d/objects/info/commit-graphs")?
+            unlink("$d/objects/info/commit-graph")
+            if mode == "split" {
+                for _ in 0..2 { let c = pick(mut s.rng, revs); let _ = s.git_with(d, ["commit-graph", "write", "--stdin-commits", "--split=no-merge"], bytes("$c\n"))? }
+            } else if mode != "none" { let _ = s.git(d, ["-c", "commitGraph.generationVersion=${mode[1..2]}", "commit-graph", "write", "--reachable"])? }
+            for _ in 0..s.few(6, 12) { rev_round(mut r, mut s, d, p)? }
+        }
+    }
+}
+/// Some of `xs`, which may repeat.
+priv fn rev_any(mut g: std.rand.Rng, xs: [str], n: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    for _ in 0..n { v.push(pick(mut g, xs)) }
+    v
+}
+priv fn rev_round(mut r: Rev, mut s: Suite, d: str, p: RevPool) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // Its own numbers, since the suite is busy while an argument is made.
+    let g = std.rand.seeded(s.rng.next())
+    let c = rev_any(mut g, p.ids, 13)
+    let b = rev_any(mut g, p.tips, 6)
+    r.base(mut s, d, [], ["--all", c[0].clone(), c[1].clone()])?
+    r.base(mut s, d, [], ["--all", b[0].clone(), b[1].clone(), c[2].clone()])?
+    let n = between(mut g, 1, 4)
+    r.base(mut s, d, [], with(["--octopus", "--all"], rev_any(mut g, p.tips, n)))?
+    let n = pick_u64(mut g, [1, 3, 6])
+    r.base(mut s, d, [], with(["--independent"], rev_any(mut g, p.ids, n)))?
+    r.base(mut s, d, [], ["--is-ancestor", c[3].clone(), c[4].clone()])?
+    let o = cut(pick(mut g, ["", "--topo-order", "--date-order"]))
+    o.append_move(cut(pick(mut g, ["", "", "--first-parent"])))
+    o.append_move(cut(pick(mut g, ["", "", "--parents", "--count", "-n4", "--skip=3 -n9"])))
+    r.list(mut s, d, [], with(o, ["--all"]))?
+    r.list(mut s, d, [], with(o, [b[2].clone(), b[3].clone(), "^${c[5]}"]))?
+    r.list(mut s, d, [], with(o, ["${c[6]}...${c[7]}"]))?
+    r.list(mut s, d, [], with(o, ["${c[8]}^!", c[9].clone()]))?
+    let t = pick(mut g, p.tags)
+    r.list(mut s, d, [], with(with(["--objects"], o), [b[4].clone(), "^${c[10]}", t]))?
+    r.list(mut s, d, [], with(with(["--objects"], o), ["${c[11]}..${b[5]}", "main:dir"]))?
+    let o = cut(pick(mut g, ["", "--tags", "--all", "--tags --long", "--always", "--first-parent --tags", "--abbrev=0 --tags", "--candidates=2 --tags", "--exact-match --tags"]))
+    r.describe(mut s, d, [], with(o, [c[12].clone()]))?
+    r.parse(mut s, "rev-parse small", d, rev_expression(mut g, p))?
+}
+
+priv fn rev_dated(s: Suite, d: str, when: u64, args: [str]) needs { std.sys.Process } fails { bgit.Fault } {
+    let r = s.theirs(d, args, ["GIT_COMMITTER_DATE=$when +0000"], [])?
+    if r.code != 0 { fail bgit.fault("setup: git ${words(args)}: ${bgit.text(r.err)}") }
+}
+priv fn rev_commit(s: Suite, d: str, i: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    write("$d/f${i % 3}", bytes("$i\n"))?
+    let _ = s.git(d, ["add", "."])?
+    let t = 1_600_000_000 + i * 1000
+    let r = s.theirs(d, ["commit", "-qm", "c$i"], ["GIT_COMMITTER_DATE=$t +0000", "GIT_AUTHOR_DATE=$t +0000"], [])?
+    if r.code != 0 { fail bgit.fault("setup: git commit: ${bgit.text(r.err)}") }
+}
+
+const REV_SUFFIXES: [str; 36] = ["", "@{0}", "@{1}", "@{2}", "@{3}", "@{7}", "@{8}", "@{12}", "@{99}", "@{1600002500}", "@{1600003000}", "@{1500000000}", "@{1900000000}", "@{2020-09-13 13:00:00 +0000}", "@{2020-09-13T14:16:40+0200}",
+    "@{2020-09-13T14:30:00+02:00}", "@{2020-09-13 13:16:40Z}", "@{-1}", "@{}", "@{x", "^{}", "^{tree}", "^{blob}", "^{tag}", "^{commit}", "^{object}", "~1", "^", "@{1}~1", "@{1}^{tree}:f1", ":f0", "^{tree}^{tree}", "@{u}", "@{UPSTREAM}", "@{push}",
+    "@{yesterday}"]
+const REV_NAMES: [str; 36] = ["main", "side", "heads/main", "tags/main", "refs/heads/main", "refs/tags/main", "origin", "origin/main", "remotes/origin", "odd/name", "a/b.c", "a", "dangle", "HEAD", "@", "@@", "@foo", "config", "refs", "index", "objects",
+    "../x", "a//b.c", "/main", "main/", "main.lock", ".", "", "tree", "blob", "atree", "nested", "ann", "deadbeef", "FETCH_HEAD", "ORIG_HEAD"]
+const REV_ODD: [str; 53] = ["@{-1}", "@{-2}", "@{-3}", "@{-4}", "@{-9}", "@{-0}", "@{-1}~1", "@{-1}^{tree}", "@{-2}@{0}", "@{-1}@{1}", "@{-x}", "@{-1", "x@{-1}", "main..side", "side..", "..side", "main...side", "..", "...", "side^!", "side^@", "side^-",
+    "main..nope", "nope..main", "^side", "^^side", "main..side..x", "main....side", "tree..side", "tree^@", "blob^!", "a..b..", "^", "~", ":", "::", ":0", ":0:", ":4:f0", ":/", ":/c1", ":/c[12]$", ":/!-c", "HEAD^{/c1}", "HEAD^{/}", "side^{/^c8}",
+    "tree:f1", "atree:f1", "blob:f1", "HEAD:", "HEAD::f0", "HEAD:./f0", ":./f0"]
+
+/// Refs, reflogs, index, ambiguous ids.
+priv fn rev_special(mut r: Rev, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // Its own numbers, since the suite is busy while an argument is made.
+    let g = std.rand.seeded(s.rng.next())
+    let d = "${s.work}/special"
+    let kind = "rev-parse names"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    for i in 0..5 { rev_commit(s, d, i)? }
+    rev_dated(s, d, 1600006000, ["checkout", "-qb", "side"])?
+    for i in 7..10 { rev_commit(s, d, i)? }
+    rev_dated(s, d, 1600010500, ["checkout", "-q", "main~2"])?
+    rev_dated(s, d, 1600010600, ["checkout", "-q", "main"])?
+    rev_dated(s, d, 1600010700, ["reset", "-q", "--hard", "HEAD~1"])?
+    for c in ["tag v1", "tag -am x ann", "tag main side", "tag -am y nested ann", "update-ref refs/remotes/origin/main side", "symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main", "update-ref refs/odd/name main",
+        "update-ref refs/heads/a/b.c side", "tag tree HEAD^{tree}", "tag blob HEAD:f0", "tag -am z atree HEAD^{tree}", "update-ref refs/heads/deadbeef HEAD", "symbolic-ref refs/heads/dangle refs/heads/none"] { let _ = s.git(d, cut(c))? }
+    let head = s.git(d, ["rev-parse", "HEAD"])?
+    let side = s.git(d, ["rev-parse", "side"])?
+    let names = with(REV_NAMES, [head.clone(), rev_upper(head), many("0", 40), many("f", 40), "1234", "123", "${side}0", "master"])
+    let suffixes = REV_SUFFIXES[0..REV_SUFFIXES.len()]
+    for a in names {
+        let all = ["main", "side", "HEAD", "@", "", "origin", "nested", "atree"].any({ x => x == a })
+        for x in if all { suffixes.to_vec() } else { with(some_of(mut g, suffixes, 6), [""]) } { r.parse(mut s, kind, d, "$a$x")? }
+    }
+    for x in REV_ODD { r.parse(mut s, kind, d, x)? }
+    for x in 0..256u64 { r.parse(mut s, "rev-parse short", d, bgit.hex([x.to_u8(), g.below(256).to_u8()]))? }
+    // Many objects, so that short ids are ambiguous: loose, packed, and both.
+    let b = ""
+    for i in 0..6000u64 { let t = "$i"; b.push("blob\ndata ${t.len()}\n$t\n") }
+    let _ = s.git_with(d, ["fast-import", "--quiet"], bytes(b))?
+    for i in 0..100u64 { let _ = s.git_with(d, ["hash-object", "-w", "--stdin"], bytes("loose ${i * 4}"))? }
+    let every: Vec<str> = []
+    let commits: Vec<str> = []
+    for x in rev_ask(s, d, ["cat-file", "--batch-check=%(objectname) %(objecttype)", "--batch-all-objects"])? { every.push(rev_first(x)); if !x.contains("blob") { commits.push(rev_first(x)) } }
+    for _ in 0..s.few(60, 400) {
+        let x = pick(mut g, with(commits, some_of(mut g, every, 60)))
+        let p = x[0..pick_u64(mut g, [4, 4, 5, 6])].clone()
+        r.parse(mut s, "rev-parse short", d, pick(mut g, [p.clone(), p.clone(), "$p^{commit}", "$p^{tree}", "$p~0", "$p^{}", "$p..HEAD", "v1-3-g$p", "$p:f0"]))?
+        let n = between(mut g, 4, 7)
+        r.short(mut s, d, n, x)?
+        r.short(mut s, d, 0, x)?
+    }
+    let _ = s.git(d, ["repack", "-adq"])?
+    let _ = s.git(d, ["pack-refs", "--all"])?
+    for a in names { r.parse(mut s, kind, d, a)? }
+    for o in ["", "--all", "--tags", "--tags --long", "--long"] { for c in ["HEAD", "side", "side~2", "HEAD~2", "tree"] { r.describe(mut s, d, [], with(cut(o), [c.clone()]))? } }
+    for c in ["tag -am q renamed side", "update-ref refs/tags/other refs/tags/renamed", "tag -d renamed"] { let _ = s.git(d, cut(c))? }
+    for o in ["", "--all", "--long", "--abbrev=0"] { for c in ["side", "side~1", "HEAD"] { r.describe(mut s, d, [], with(cut(o), [c.clone()]))? } }
+    // Index versions and stages.
+    let _ = s.git(d, ["checkout", "-q", "main"])?
+    let _ = s.theirs(d, ["merge", "side"], [], [])?
+    for v in ["2", "3", "4"] {
+        let _ = s.git(d, ["update-index", "--index-version", v.clone()])?
+        if v == "3" { write("$d/new", b"x")?; let _ = s.git(d, ["add", "-N", "new"])? }
+        for p in ["f0", "f1", "f2", "new", "nope", "f", "f1/"] { for x in ["", "0:", "1:", "2:", "3:"] { r.parse(mut s, "rev-parse index", d, ":$x$p")? } }
+    }
+    let _ = s.git(d, ["reset", "-q", "--hard"])?
+    let w = "${s.work}/linked"
+    let _ = s.git(d, ["worktree", "add", "-q", w.clone(), "side~1", "-b", "lb"])?
+    let _ = s.git(w, ["bisect", "start", "side", "side~2"])?
+    for x in ["HEAD", "@{0}", "HEAD@{0}", "main", "lb", "bisect/bad", "refs/bisect/bad", ":f0", "@{-1}", ":/c"] { r.parse(mut s, kind, w, x)? }
+    r.list(mut s, w, [], ["--all"])?
+    r.list(mut s, d, [], ["--all"])?
+    let c = "${s.work}/shallow"
+    let _ = s.git(s.work, ["clone", "-q", "--depth", "2", "file://$d", c.clone()])?
+    for x in ["HEAD", "HEAD~1", "HEAD~2", "HEAD^@"] { r.parse(mut s, kind, c, x)? }
+    r.list(mut s, c, [], ["--parents", "HEAD"])?
+    r.base(mut s, c, [], ["--all", "HEAD", "HEAD~1"])?
+}
+
+/// A new copy of the repository to break.
+priv fn rev_copy(s: Suite, from: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let c = "${s.work}/copy"
+    remove(c)?
+    s.twin(from, c)?
+    c
+}
+priv fn Rev.refuse(mut r: Rev, mut s: Suite, name: str, d: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let o = spawn(r.prog, with(["-C", d.clone()], args), s.work, s.env, [])?
+    rev_more(mut r.kinds, "refused")
+    s.check("refuse $name", o.code == 128 && std.bytes.find(o.err, 0, o.err.len(), b"unsupported:") < o.err.len(), "exit ${o.code} ${brief(o.out)} ${brief(o.err)}")
+}
+
+/// What must be refused, and damage.
+priv fn rev_damage(mut r: Rev, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let special = "${s.work}/special"
+    let c = rev_copy(s, special)?
+    let _ = s.git(c, ["replace", "side", "main~1"])?
+    r.refuse(mut s, "replace", c, ["parse", "side"])?
+    let _ = rev_copy(s, special)?
+    write("$c/.git/info/grafts", [])?
+    r.refuse(mut s, "grafts", c, ["parse", "HEAD"])?
+    let _ = rev_copy(s, special)?
+    let _ = s.git(c, ["update-index", "--split-index"])?
+    r.refuse(mut s, "split index", c, ["parse", ":f0"])?
+    for i in 0..s.few(60, 400) {
+        let _ = rev_copy(s, pick(mut s.rng, ["${s.work}/h1", special.clone()]))?
+        let bare = has("$c/HEAD")
+        let g = if bare { c.clone() } else { "$c/.git" }
+        if chance(mut s.rng, 50) && !has("$g/objects/info/commit-graph") { let _ = s.theirs(c, ["commit-graph", "write", "--reachable"], [], [])? }
+        let find: Vec<str> = []
+        for x in ["objects", "packed-refs", "index", "refs", "logs", "HEAD"] { find.push("$g/$x") }
+        let files = rev_lines(s, "find", with(find, ["-type", "f"]))?
+        let big = files.filter { x => [".idx", ".pack", "commit-graph", "packed-refs", "index", "/HEAD"].any({ e => x.ends_with(e) }) }
+        let p = pick(mut s.rng, if chance(mut s.rng, 70) { big } else { files })
+        let b = read(bytes(p))?
+        let k = s.below(4)
+        if b.len() == 0 { continue }
+        if k == 0 { b.truncate(s.below(b.len())) } else if k == 1 { for _ in 0..30 { b.push(s.below(256).to_u8()) } } else {
+            let reach = if k == 2 { b.len() } else { std.num.min<u64>(b.len(), 1200) }
+            for _ in 0..pick_u64(mut s.rng, [1, 3, 40]) { b[s.below(reach)] = s.below(256).to_u8() }
+        }
+        // A packed file is read only.
+        unlink(p)
+        write(p, b)?
+        for a in ["list --topo-order --all", "list --objects --all", "parse main~2 :f0 @{1}", "base --all main ${if bare { "b1" } else { "side" }}", "describe --tags --always main", "parse :/c1 12ab", "short main"] {
+            let o = spawn(r.prog, with(["-C", c.clone()], cut(a)), s.work, s.env, [])?
+            rev_more(mut r.kinds, "damaged")
+            let ok = o.code == 0 || o.code == 1 || o.code == 128 && std.bytes.starts_with(o.err, b"rev: ")
+            s.check("damage $i, ${p[c.len() + 1..p.len()]}, way $k [$a]", ok, "exit ${o.code} ${brief(o.err)}")
+        }
+    }
+}

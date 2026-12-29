@@ -1,0 +1,663 @@
+/// checkout, switch, restore, reset, branch, worktree, diff and sparse-checkout in twins.
+namespace bgit.suite
+
+pub fn worktree_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.apart = true
+    s.for_twins()?
+    if s.section("checkout") { worktree_checkout(mut s)? }
+    if s.section("paths") { worktree_paths(mut s)? }
+    if s.section("switch") { worktree_switch(mut s)? }
+    if s.section("remotes") { worktree_remotes(mut s)? }
+    if s.section("reset") { worktree_reset(mut s)? }
+    if s.section("branch") { worktree_branch(mut s)? }
+    if s.section("worktree") { worktree_linked(mut s)? }
+    if s.section("diff") { worktree_diff(mut s)? }
+    if s.section("safer") { worktree_safer(mut s)? }
+    if s.section("content") { worktree_content(mut s)? }
+    if s.section("random") { worktree_random(mut s)? }
+    if s.section("sparse") { worktree_sparse(mut s)? }
+    if s.section("kill") { worktree_kill(mut s)? }
+    if s.section("unwritable") { worktree_unwritable(mut s)? }
+    if s.section("sparse-abort") { worktree_sparse_abort(mut s)? }
+    if s.section("undo") { worktree_undo(mut s)? }
+    if s.section("autostash") { worktree_autostash(mut s)? }
+    s.tidy()?
+}
+
+/// The files of a worktree: links, folders, and files with whether they can be run.
+pub fn worktree_files(dir: str) -> Vec<Item> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<Item> = []
+    twin_files(bytes(dir), [], false, mut out)?
+    out
+}
+/// Whether a file is there and holds just this.
+priv fn worktree_holds(p: str, text: str) -> bool needs { std.os.Libc } fails { bgit.Fault } { has(p) && std.bytes.eq(read(bytes(p))?, bytes(text)) }
+priv fn worktree_number(x: str) -> u64 fails { bgit.Fault } { std.num.parse_u64(x) catch { _ => fail bgit.fault("no number: $x") } }
+
+/// All forms of diff against each of `bases`, and those of diff-files and diff-index.
+priv fn worktree_every(mut t: Twin, mut s: Suite, tag: str, bases: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let cmds: Vec<str> = []
+    for b in bases {
+        for f in ["-p", "--raw", "--name-status", "--name-only", "--stat", "--numstat", "--shortstat"] { cmds.push("diff $f $b") }
+        for x in ["diff --exit-code --quiet $b", "diff -z --raw $b", "diff --name-status --no-renames $b", "diff $b -- d a",
+            "diff -U0 --full-index $b"] { cmds.push(x.clone()) }
+    }
+    for f in ["--raw", "-p", "--name-status", "--numstat", "-r -M --raw"] {
+        for x in ["diff-files $f", "diff-index $f HEAD", "diff-index --cached $f HEAD", "diff-index --cached $f side -- d"] { cmds.push(x.clone()) }
+    }
+    for x in cmds { t.with(mut s, cut(x), How { state: false, tag: "$tag: " })? }
+}
+
+/// Messages without what the shell or the system says of a program that is not there, and without the advice on a detached HEAD.
+priv fn worktree_talk(err: [u8]) -> str {
+    let b = err.to_vec()
+    let from = std.bytes.find(b, 0, b.len(), b"Note: ")
+    let end = std.bytes.rfind(b, b"advice.detachedHead to false\n\n")
+    if from < b.len() && (from == 0 || b[from - 1] == '\n') && end is .Some(e) && e > from { b = worktree_without(b, from, e + 30) }
+    let out = ""
+    for l in bgit.text(b).split("\n") {
+        if l.starts_with("sh: ") || l.starts_with("/bin/sh: ") { continue }
+        if l.contains("nosuchprogram") && (l.contains("not found") || l.contains("No such file")) { continue }
+        let cut_at = l.len()
+        for x in ["cannot run", "cannot fork to run"] { if (try l.find(x)) is .Ok(k) { cut_at = std.num.min<u64>(cut_at, k) } }
+        out.push(l[0..cut_at])
+        if cut_at == l.len() { out.push("\n") }
+    }
+    out
+}
+
+/// `b` without the bytes from `lo` to before `hi`.
+priv fn worktree_without(b: [u8], lo: u64, hi: u64) -> Vec<u8> { let v = b[0..lo].to_vec(); v.push_bytes(b[hi..b.len()]); v }
+
+/// Failing filters, required or not, and one that is not there.
+priv fn worktree_bad_filters(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for req in ["false", "true"] { for bad in ["exit 3", "nosuchprogram", "false", "cat; exit 1"] {
+        let t = Twin.new(mut s, .Plain)?
+        t.play(mut s, ["w .gitattributes *.f filter=bad\n", "w x.f a\n", "c a", "g rm -q x.f", "c b", "g config filter.bad.smudge '$bad'",
+            "g config filter.bad.required $req"])?
+        t.with(mut s, ["checkout", "HEAD~1"], How { state: req == "false" })?
+        let x = worktree_talk(t.x.err)
+        let y = worktree_talk(t.y.err)
+        s.check("failing filter $bad, required $req", x == y, parted(bytes(x), bytes(y)))
+        if req == "false" { t.play(mut s, ["checkout main"])? }
+    } }
+}
+
+/// The long-running kind, as git-lfs has it. It notes what it is asked.
+priv fn worktree_server(mut s: Suite, mode: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w ../log ", "w .gitattributes *.f filter=lfs\n", "w x/f 0", "c a"])?
+    for d in t.sides() { let _ = s.git(d, ["config", "filter.lfs.process", "${s.me} tool worktree-filter $mode $d/../log"])? }
+    t.play(mut s, ["g branch o", "w x.f one\n", "w d/y.f ${many("two ", 40000)}", "m add -A", "m commit -q -m b"])?
+    for x in ["checkout o", "checkout main", "reset --hard HEAD~1", "reset --hard main@{1}", "checkout main -- x.f", "checkout -f main", "checkout -- d",
+        "restore -s main x.f"] {
+        t.with(mut s, cut(x), How { err: mode != "die" && x != "checkout o" })?
+        worktree_asked(t, mut s, "$mode $x")?
+    }
+    t.rm("x.f")?
+    t.play(mut s, ["checkout -- x.f"])?
+    worktree_asked(t, mut s, "$mode again")?
+}
+/// Whether both filters were asked for the same files.
+priv fn worktree_asked(t: Twin, mut s: Suite, name: str) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    for d in t.sides() {
+        let out: Vec<u8> = []
+        for l in parts(read(bytes("$d/../log"))?, '\n') { if bgit.text(l).contains("=smudge") { out.push_bytes(l); out.push('\n') } }
+        v.push(out)
+    }
+    s.check("filter log $name", std.bytes.eq(v[0], v[1]), parted(v[0], v[1]))
+}
+
+/// The next packet from git: none at a flush, and none of anything at the end of input.
+priv enum WorktreePacket { End, Flush, Data(Vec<u8>) }
+priv fn worktree_packet(mut inp: std.bytes.Bytes, mut at: u64) -> WorktreePacket needs { std.sys.Stdio } fails { bgit.Fault } {
+    let need: u64 = 4
+    loop {
+        if inp.len() - at >= need {
+            let n = std.num.parse_u64_radix(bgit.text(inp.view_of()[at..at + 4]), 16) catch { _ => fail bgit.fault("bad packet") }
+            if n == 0 { at += 4; return .Flush }
+            if n < 4 { fail bgit.fault("bad packet") }
+            if inp.len() - at >= n { let d = inp.view_of()[at + 4..at + n].to_vec(); at += n; return .Data(d) }
+            need = n
+        }
+        let got = std.sys.Stdio.read_in(mut inp) catch { _ => fail bgit.fault("cannot read") }
+        if got == 0 { return .End }
+    }
+}
+/// The packets up to a flush; none at the end of input.
+priv fn worktree_packets(mut inp: std.bytes.Bytes, mut at: u64) -> Option<Vec<Vec<u8>>> needs { std.sys.Stdio } fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    loop { match worktree_packet(mut inp, mut at)? { .End => return .None, .Flush => return .Some(v), .Data(d) => v.push(d) } }
+}
+/// Packets and a flush.
+priv fn worktree_send(v: Vec<Vec<u8>>) needs { std.sys.Stdio } fails { bgit.Fault } {
+    let out = std.bytes.Bytes.new()
+    for x in v {
+        let n = x.len() + 4
+        for k in [12u64, 8u64, 4u64, 0u64] { out.push_byte("0123456789abcdef".byte((n >> k) & 15)) }
+        out.push_bytes(x)
+    }
+    out.push_str("0000")
+    std.sys.Stdio.write_out(out) catch { _ => fail bgit.fault("cannot write") }
+}
+
+/// `suite tool worktree-filter MODE LOG`: a filter that runs on and swaps the case of letters.
+/// In `error` and `abort` it answers a smudge with that, in `late` it reports an error after the content, in `die` it ends.
+pub fn worktree_filter(mode: str, log: str) -> u8 needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let inp = std.bytes.Bytes.new()
+    let at: u64 = 0
+    if worktree_packets(mut inp, mut at)?.is_none() { return 0 }
+    worktree_send([b"git-filter-server\n".to_vec(), b"version=2\n".to_vec()])?
+    if worktree_packets(mut inp, mut at)?.is_none() { return 0 }
+    worktree_send([b"capability=clean\n".to_vec(), b"capability=smudge\n".to_vec()])?
+    loop {
+        let .Some(said) = worktree_packets(mut inp, mut at)? else { return 0 }
+        let .Some(content) = worktree_packets(mut inp, mut at)? else { return 0 }
+        let head: Vec<str> = []
+        for x in said { head.push(bgit.text(x).trim().clone()) }
+        head.sort()
+        let d: Vec<u8> = []
+        for x in content { d.push_bytes(x) }
+        let b = read(bytes(log))?
+        b.push_bytes(bytes("${words(head)} ${d.len()}\n"))
+        write(log, b)?
+        let smudge = head.contains("command=smudge")
+        if smudge && mode == "die" { return 1 }
+        if smudge && (mode == "error" || mode == "abort") { worktree_send([bytes("status=$mode\n")])?; continue }
+        for c in mut d { if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { c = c ^ 32 } }
+        worktree_send([b"status=success\n".to_vec()])?
+        let v: Vec<Vec<u8>> = []
+        let k: u64 = 0
+        while k < d.len() { let e = std.num.min<u64>(k + 65516, d.len()); v.push(d[k..e].to_vec()); k = e }
+        worktree_send(v)?
+        worktree_send(if smudge && mode == "late" { [b"status=error\n".to_vec()] } else { [] })?
+    }
+}
+
+/// A clone has no filters of its own; those of the user run.
+priv fn worktree_clone_filters(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let up = "tr a-z A-Z"
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w .gitattributes *.f filter=up\n", "w x/f 0", "c a", "w x.f abc\n", "w .gitconfig [filter \"up\"]\n\tsmudge = echo no\n", "c b"])?
+    folder("${s.work}/xdg/git")?
+    for given in ["", "[filter \"up\"]\n\tsmudge = $up\n", "[filter \"up\"]\n\tsmudge = $up; exit 1\n", "[filter \"up\"]\n\tsmudge = exit 1\n\trequired\n"] {
+        write("${s.work}/given", bytes(given))?
+        let more: Vec<str> = ["GIT_CONFIG_GLOBAL=${s.work}/given"]
+        let x = s.theirs(t.base, ["clone", "-q", t.b.clone(), "${t.base}/c0"], more, [])?
+        let y = s.ours(t.base, ["clone", "-q", t.b.clone(), "${t.base}/c1"], more, [])?
+        let why = if x.code != 0 || y.code != 0 { Option<str>.None } else { tree_diff(worktree_files("${t.base}/c0")?, worktree_files("${t.base}/c1")?) }
+        s.check("clone with $given", x.code == y.code && why.is_none(), "exit ${x.code} ${y.code} ${why ?? ""}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}")
+        for i in ["0", "1"] { remove("${t.base}/c$i")? }
+    }
+}
+
+const WORKTREE_NAMES: [str; 10] = ["a", "b", "c", "d/a", "d/b", "d/e/f", "g", "g/h", "i j", "k"]
+
+/// Up to three changes to the files of one side. What cannot be done, because a file is where a folder should be, is left.
+/// Says how many could be done.
+priv fn worktree_edit(d: str, seed: u64) -> u64 needs { std.os.Libc } {
+    let done: u64 = 0
+    let r = std.rand.seeded(seed)
+    for _ in 0..between(mut r, 1, 3) {
+        let p = "$d/${pick(mut r, WORKTREE_NAMES)}"
+        let q = bgit.text(bgit.parent(bytes(p)))
+        let k = r.below(8)
+        let text = ""
+        for _ in 0..r.below(12) { text.push(pick(mut r, ["x", "y", "z", "\n"])) }
+        let to = pick(mut r, WORKTREE_NAMES)
+        let mode: u32 = if r.below(2) == 0 { 0o755 } else { 0o644 }
+        let kind = if bgit.lstat(bytes(p)) is .Some(m) { m.mode & bgit.FMT } else { 0 }
+        let r = try {
+            if k == 0 && kind != 0 { remove(p)? } else if k == 1 && kind == bgit.REG { write_mode(bytes(p), read(bytes(p))?, mode)? } else if k == 2 {
+                if kind == 0 { folder(q)?; link(to, p)? }
+            } else {
+                if kind == bgit.LNK { remove(p)? }
+                if kind == bgit.DIR { if k == 3 { remove(p)? } else { continue } }
+                if bgit.lstat(bytes(q)) is .Some(m) && m.mode & bgit.FMT != bgit.DIR { remove(q)? }
+                write(p, bytes(text))?
+            }
+        }
+        if r is .Ok(_) { done += 1 }
+    }
+    done
+}
+
+priv fn worktree_randomly(mut s: Suite, seed: u64, steps: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(seed)
+    let t = Twin.new(mut s, .Plain)?
+    let first = r.next()
+    for d in t.sides() { let _ = worktree_edit(d, first) }
+    t.play(mut s, ["c start"])?
+    for i in 0..steps {
+        let k = r.below(20)
+        let bs = t.both(mut s, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.lines()
+        let b = if bs.len() > 0 { pick(mut r, bs) } else { "main" }
+        let to = pick(mut r, [b.clone(), b.clone(), "HEAD", "$b~1", "HEAD~1", "-"])
+        // Where it is left out.
+        let at: Vec<str> = if to == "-" { [] } else { [to.clone()] }
+        let file = pick(mut r, with(WORKTREE_NAMES, ["d", ".", "g"]))
+        if k < 5 { let e = r.next(); for d in t.sides() { let _ = worktree_edit(d, e) }; continue }
+        if k == 5 { t.both_try(mut s, ["add", "-A"])?; continue }
+        if k == 6 { t.both_try(mut s, ["add", "--", file])?; continue }
+        if k == 7 { let _ = t.both(mut s, ["add", "-A"])?; t.both_try(mut s, ["commit", "-q", "--allow-empty", "-m", "c$i"])?; continue }
+        let a: Vec<str> = match k {
+            8 | 9 => ["checkout", to],
+            10 => with(["checkout", "-b", "n$i"], at),
+            11 => ["checkout", "-f", to],
+            12 => with(with(["checkout"], at), ["--", file]),
+            13 => with(with(["restore"], cut(pick(mut r, ["", "-S", "-S -W", "-s $b", "-s $b -S -W"]))), ["--", file]),
+            14 => with(["reset", pick(mut r, ["--soft", "--mixed", "--hard", "--keep", "--merge"])], at),
+            15 => with(with(["reset", "-q"], at), ["--", file]),
+            16 => ["switch", "-q", b],
+            17 => ["branch", pick(mut r, ["-m", "-M", "-c"]), b, "r${i % 3}"],
+            18 => ["branch", pick(mut r, ["-d", "-D"]), b],
+            _ => with(["diff"], cut(pick(mut r, ["", "--cached", "HEAD", "$b --"]))),
+        }
+        // git silently overwrites a staged file whose folder is a file in HEAD; bgit refuses (see "safer"). Not part of the comparison.
+        let old = parts(s.theirs(t.b, ["ls-tree", "-r", "-z", "--name-only", "HEAD"], [], [])?.out, 0)
+        let new = parts(s.theirs(t.b, ["ls-files", "-z"], [], [])?.out, 0)
+        // Something staged that HEAD has not, below what is a file there.
+        let clash = new.any({ x => !old.any({ y => std.bytes.eq(x, y) }) && old.any({ y => y.len() > 0 && std.bytes.starts_with(x, bytes("${bgit.text(y)}/")) }) })
+        if clash && (a[0] == "checkout" || a[0] == "switch" || a[0] == "reset") {
+            t.both_try(mut s, ["commit", "-q", "-m", "s$i"])?
+        }
+        t.with(mut s, a, How { tag: "[$seed.$i] " })?
+        if !t.good { break }
+    }
+}
+
+/// What the command leaves beside the repository.
+priv fn worktree_patterns(t: Twin, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for n in ["info/sparse-checkout", "config.worktree", "config"] {
+        let why = tree_diff(twin_file("${t.g}/.git", n)?.items, twin_file("${t.b}/.git", n)?.items)
+        s.check(n, why.is_none(), why ?? "")
+    }
+    let x = s.theirs(t.g, ["ls-files", "-t"], [], [])?.out
+    let y = s.theirs(t.b, ["ls-files", "-t"], [], [])?.out
+    s.check("skip-worktree", std.bytes.eq(x, y), parted(x, y))
+}
+/// Steps as in `Twin.play`; after each command that is compared, what it leaves beside the repository.
+priv fn worktree_go(mut t: Twin, mut s: Suite, steps: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in steps { t.play(mut s, [x.clone()])?; if x.byte(1) != ' ' || x.byte(0) == '!' { worktree_patterns(t, mut s)? } }
+}
+
+/// Folders in folders, on two branches.
+priv fn worktree_big(mut s: Suite) -> Twin needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w top 1\n", "w a/1 1\n", "w a/b/2 2\n", "w a/b/c/3 3\n", "w a/z/9 9\n", "w d/4 4\n", "w d/e/5 5\n", "c one", "w 'x y/6' 6\n",
+        "w .gitignore *.o\n", "c two", "g branch o", "g checkout -q o", "w a/b/2 other\n", "w n/new n\n", "g rm -q d/4", "w top other\n", "c three",
+        "g checkout -q main"])?
+    t
+}
+
+priv fn worktree_sparsely(mut s: Suite, seed: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let r = std.rand.seeded(seed)
+    let t = worktree_big(mut s)?
+    let names: Vec<str> = ["top", "a/1", "a/b/2", "a/b/c/3", "a/z/9", "d/4", "d/e/5", "n/new", "a/loose", "q"]
+    for i in 0..25 {
+        let k = r.below(10)
+        let b = pick(mut r, ["main", "o"])
+        let n = r.below(4)
+        let w = some_of(mut r, ["a", "a/b", "a/b/c", "d", "d/e", "x y", "n"], n)
+        if k < 2 { t.write(pick(mut r, names), "${r.below(3)}\n")?; continue }
+        if k == 2 { t.rm(pick(mut r, names))?; continue }
+        if k == 3 { t.play(mut s, ["g reset -q --hard"])?; continue }
+        let a: Vec<str> = match k {
+            4 => with(["sparse-checkout", "set", "--cone"], w),
+            5 => with(["sparse-checkout", "set", "--no-cone"], some_of(mut r, ["/*", "!/a/", "/a/b/", "*4", "!/d/*", "n", "top"], 3)),
+            6 => ["sparse-checkout", pick(mut r, ["reapply", "reapply", "disable"])],
+            7 | 8 => ["checkout", b.clone()],
+            _ => cut(pick(mut r, ["checkout -f $b", "reset --hard $b"])),
+        }
+        // git says that it leaves an untracked file alone, and overwrites it (see "safer"); bgit refuses.
+        if k > 6 {
+            let there = parts(s.theirs(t.b, ["ls-tree", "-r", "-z", "--name-only", b], [], [])?.out, 0)
+            for x in parts(s.theirs(t.b, ["status", "--porcelain", "-z", "-uall"], [], [])?.out, 0) {
+                if std.bytes.starts_with(x, b"?? ") && there.any({ y => std.bytes.eq(x[3..x.len()], y) }) { t.rm(bgit.text(x[3..x.len()]))? }
+            }
+        }
+        t.with(mut s, a, How { err: k < 7, tag: "[$seed.$i] " })?
+        if !t.good { break }
+        worktree_patterns(t, mut s)?
+    }
+}
+
+/// A merge that was in conflict and is committed. The branches: s and t part from it, same is here, ff is one ahead.
+priv fn worktree_resolved(mut s: Suite) -> Twin needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w q 1\n", "c 1", "g checkout -q -b s", "w q 2\n", "c 2", "g checkout -q -b t", "w z 4\n", "c z", "g checkout -q main", "w q 9\n", "c 9",
+        "m merge s", "w q 5\n", "g add q", "g commit -q -m m", "g branch same"])?
+    for d in t.sides() {
+        let c = s.git(d, ["commit-tree", "t^{tree}", "-p", "HEAD", "-m", "ff"])?
+        let _ = s.git(d, ["branch", "ff", c])?
+        s.check("records to begin with", s.theirs(d, ["ls-files", "--resolve-undo"], [], [])?.out.len() > 0, "")
+    }
+    t
+}
+
+priv fn worktree_checkout(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    t.play(mut s, ["! checkout side", "! checkout main", "! checkout main", "! checkout -", "! checkout @{-1}", "checkout", "checkout -q side", "checkout v1",
+        "checkout v2", "checkout HEAD~1", "checkout main", "checkout --detach", "checkout -d side", "! checkout -b n1", "! checkout -b n2 v1",
+        "! checkout -b n2", "! checkout -B n2 main", "! checkout -B n2", "checkout -B n3 side", "checkout -b bad..name", "checkout -b -x", "! checkout nope",
+        "checkout main", "checkout -b x nope"])?
+    // Local changes: carried along, or refused.
+    t.play(mut s, ["w b changed\n", "checkout side", "checkout main", "w a local\n", "! checkout side", "g add a", "! checkout side", "w new z\n",
+        "! checkout side", "! checkout -f side", "checkout -f", "checkout main", "r a", "checkout side", "checkout main", "checkout -f main", "w untracked u\n",
+        "checkout side", "w new in the way\n", "! checkout main", "w e changed\n", "! checkout main", "checkout -f main", "w e/f/extra u\n", "w s/only x\n",
+        "! checkout side", "w .gitignore extra\nonly\n", "! checkout side", "checkout main"])?
+    t.rm(".gitignore")?
+    let t = standard(mut s)?
+    t.play(mut s, ["r d", "l e d", "! checkout side", "checkout -f side", "g rm -q --cached a", "! checkout main", "checkout -f main", "w staged s\n",
+        "g add staged", "checkout side", "checkout main", "g rm -q b", "checkout side", "checkout main"])?
+    t.play(mut s, ["w run.sh #!/bin/sh\n"])?
+    t.play(mut s, ["checkout side", "checkout main", "! checkout --orphan fresh", "checkout -f main", "checkout --orphan f2 side", "checkout side"])?
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["checkout -b first", "checkout main", "checkout nope", "w a 1", "g add a", "checkout -b again", "c c", "checkout -b more"])?
+    let t = standard(mut s)?
+    t.play(mut s, ["(d) checkout side", "(d) checkout main", "(e/f) checkout side", "w sub/f 1\n", "d s2/k", "(s2) checkout main", "(s2/k) checkout side"])?
+}
+
+priv fn worktree_paths(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    t.play(mut s, ["g checkout -q main", "w a x\n", "w b x\n", "! checkout -- a", "! checkout b", "! checkout -- nope", "! checkout nope", "w d/x q\n", "r d/y",
+        "! checkout -- d", "! checkout side -- d/x", "checkout HEAD -- d/x", "checkout v1 a", "checkout HEAD .", "checkout side -- .", "checkout HEAD -- s",
+        "reset -q --hard", "checkout side -- e", "reset -q --hard", "w d/x 1\n", "(d) checkout -- x", "w a 1\n", "(d) checkout -- ../a",
+        "(d) checkout -- ../../a", "r a", "d a/q", "w a/q/u ", "checkout -- a", "restore a", "w a 2\n", "! restore a", "w a 2\n", "g add a", "restore a",
+        "restore --staged a", "restore a", "w a 3\n", "g add a", "restore -S -W a", "restore -s side d", "restore .", "restore -s side -S .", "restore -S .",
+        "restore .", "restore -s side -S -W .", "restore -SW .", "! restore nope", "restore", "restore -s nope a", "restore -s v1 --overlay .", "restore .",
+        "w brandnew 1\n", "g add brandnew", "restore --staged brandnew", "g add brandnew", "restore -SW brandnew", "g rm -q a", "restore a", "restore -S a",
+        "restore a"])?
+    let t = standard(mut s)?
+    t.play(mut s, ["g checkout -q side", "w s/only mine\n", "w d/x mine\n", "checkout main -- .", "w s/only mine\n", "restore -s main --overlay s d",
+        "checkout main -- s d", "restore -s main s d"])?
+    // A file where a folder was.
+    let t = standard(mut s)?
+    t.play(mut s, ["r d", "w d ", "reset", "checkout v1", "! checkout side", "diff", "diff-files", "checkout -f side"])?
+    // Conflicts.
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w f 0\n", "w g 0\n", "c base", "g branch o", "w f 1\n", "w h m\n", "c mine", "g checkout -q o", "w f 2\n", "w h t\n", "c their",
+        "g rm -q g", "c x", "g checkout -q main", "w g changed\n", "c y", "m merge o", "! checkout f", "! checkout --ours f", "! checkout --theirs f",
+        "! checkout --theirs g", "checkout --ours g", "checkout -f f", "! restore f", "restore --ours f", "restore --theirs h", "! checkout o", "switch o",
+        "checkout HEAD -- f", "reset --soft HEAD", "reset --keep HEAD", "reset", "reset --merge", "m merge o", "reset --hard", "m merge o", "reset --merge",
+        "m merge o", "checkout -f o", "checkout main", "m merge o", "reset f", "reset -q -- h"])?
+}
+
+priv fn worktree_switch(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    t.play(mut s, ["! switch side", "! switch -", "switch v1", "switch HEAD~1", "switch -d v1", "switch -d", "switch main", "! switch -c k", "switch -c k",
+        "! switch -C k side", "switch", "switch a b", "switch nope", "w d/x 1\n", "! switch main", "switch -f main", "! switch --orphan empty", "switch main",
+        "w a l\n", "! switch --orphan e2", "switch --discard-changes side"])?
+    let t = standard(mut s)?
+    t.play(mut s, ["w a dirty\n", "! switch -c p1", "! switch -C p1", "! switch -C p2", "! switch -d", "! switch main", "! switch -c p3 main",
+        "! switch -f -c p4", "! checkout -b p5", "! checkout -B p5", "! checkout -b p6 main", "! checkout -d", "! checkout HEAD",
+        "! checkout --ignore-other-worktrees -b p7", "! checkout -f -b p8"])?
+}
+
+priv fn worktree_remotes(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    for d in t.sides() {
+        let o = "$d/../origin"
+        folder(o)?
+        for x in ["init -q -b main", "commit -q --allow-empty -m r1", "branch dev", "branch dir/deep",
+            "commit -q --allow-empty -m r2"] { let _ = s.git(o, cut(x))? }
+        for x in ["remote add origin ../origin", "fetch -q"] { let _ = s.git(d, cut(x))? }
+    }
+    t.play(mut s, ["checkout dev", "checkout -b t1 origin/main", "checkout -b t2 --no-track origin/main", "checkout -t origin/dir/deep", "switch main",
+        "checkout -q t1", "g commit -q --allow-empty -m l", "checkout t1", "switch dev", "checkout t1", "branch -v", "branch -vv", "branch -a", "branch -r",
+        "branch -av", "branch -u origin/dev", "checkout t1", "branch -vv", "branch --unset-upstream", "branch --unset-upstream", "branch -u main t1",
+        "branch -u nope", "branch -u t2 nope", "checkout t1", "branch t5 origin/dev", "branch --no-track t6 origin/dev", "branch -t t7 dev", "branch -d t5",
+        "branch -d -r origin/dev", "branch -vv", "checkout dev", "branch -m dev dev2", "branch -c dev2 dev3", "switch -c t8 -t origin/main",
+        "switch --no-guess dir/deep2", "g remote add two ../origin", "g fetch -q two", "g branch -D dir/deep", "g fetch -q origin", "checkout dir/deep",
+        "g config checkout.defaultRemote two", "checkout dir/deep"])?
+}
+
+priv fn worktree_reset(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    t.play(mut s, ["reset --soft HEAD~1", "reset --hard ORIG_HEAD", "reset HEAD~1", "reset --hard", "reset --mixed main~0", "reset -q side",
+        "reset --hard side", "reset --hard v2", "w a l\n", "reset", "reset --keep HEAD~1", "reset --merge side", "reset --hard main", "w b l\n",
+        "reset --keep HEAD~1", "reset --merge side", "g add b", "reset --merge main", "w d/x l\n", "reset --keep side", "reset --merge side",
+        "reset --hard nope", "reset nope", "reset --hard", "w a 1\n", "w n 1\n", "g add -A", "reset a", "reset -- n", "reset side -- d", "reset .",
+        "reset --hard a", "reset --hard -- a", "r b", "reset", "reset -q", "(d) reset HEAD x", "(d) reset --hard", "checkout -d", "reset --hard HEAD~1"])?
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w a 1\n", "g add a", "reset a", "g add a", "reset", "g add a", "reset --hard"])?
+}
+
+priv fn worktree_branch(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    t.play(mut s, ["branch", "branch x", "branch x", "branch -f x side", "branch y v1", "branch z/z HEAD~1", "branch z", "branch bad..n", "branch q nope",
+        "branch -v", "branch -vv", "branch -l z*", "branch --list s* x", "branch --contains", "branch --contains=v1", "branch --no-contains=side",
+        "branch --merged", "branch --merged=side", "branch --no-merged", "branch --points-at side", "branch --show-current", "branch -f main side",
+        "branch -d x", "branch -d y nope side", "branch -D x", "branch -d main", "branch -D", "branch -m side left", "branch -m left main",
+        "branch -M left main", "branch -m trunk", "branch -m trunk trunk/sub", "branch -m trunk/sub trunk", "branch -c left copy", "branch -c left copy",
+        "branch -C trunk copy", "branch -m nope n", "branch -M left copy", "branch -a", "checkout v1", "branch", "branch -v", "checkout HEAD~0", "branch",
+        "checkout copy~1", "branch", "branch --show-current", "branch fromdetached", "branch -m w", "g commit -q --allow-empty -m off", "branch"])?
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["branch", "branch x", "branch -m other", "branch --show-current"])?
+}
+
+priv fn worktree_linked(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    t.play(mut s, ["worktree list", "worktree add ../w1", "worktree list", "worktree list --porcelain", "worktree add ../w2 side", "worktree add ../w3 side",
+        "worktree add -d ../w4 v1", "worktree add -b nb ../w5 v1", "worktree add -b nb ../w6", "worktree add -B nb2 ../w6 side", "worktree add ../w1",
+        "worktree add ../x/y/w1 v2", "worktree list", "worktree list -v", "branch", "branch -vv", "checkout side", "branch -d side", "branch -m side side2",
+        "worktree lock ../w1", "worktree lock ../w1", "worktree lock --reason 'why not' w2", "worktree list", "worktree list -v", "worktree list --porcelain",
+        "worktree list --porcelain -z", "worktree remove ../w1", "worktree move ../w1 ../m1", "worktree unlock ../w1", "worktree unlock ../w1",
+        "worktree move ../w1 ../m1", "worktree list", "worktree remove ../m1", "worktree remove ../nope", "worktree remove .",
+        "worktree add --lock --reason r ../w7 HEAD~1", "worktree add --no-checkout -d ../w8", "worktree add ../w9 nope", "worktree add -f ../w10 main",
+        "worktree list", "? (../w2) worktree list", "? (../w5) worktree list"])?
+    t.play(mut s, ["w ../w5/dirty "])?
+    t.play(mut s, ["worktree remove ../w5", "worktree remove -f ../w5"])?
+    t.play(mut s, ["r ../w4"])?
+    t.play(mut s, ["worktree list", "worktree list --porcelain", "worktree prune -n", "worktree prune -v", "worktree add -f ../w4 -d"])?
+    t.play(mut s, ["(../w2) checkout -b inw", "(../w2) reset --hard HEAD~1", "w ../w2/a zz\n", "(../w2) diff", "(../w2) restore a"])?
+    for n in ["w2", "w6", "w7", "w10"] {
+        let why = tree_diff(worktree_files("${t.g}/../$n")?, worktree_files("${t.b}/../$n")?)
+        s.check("$n files", why.is_none(), why ?? "")
+    }
+}
+
+priv fn worktree_diff(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    let long = ""
+    for i in 0..60 { long.push("line $i\n") }
+    t.commit(mut s, "long", [("long", long.clone()), ("moved", long.replace("line", "row")), ("bin", "x\0y")])?
+    let bases: Vec<str> = ["", "--cached", "HEAD", "HEAD~1", "--cached HEAD~1", "side", "--cached side"]
+    worktree_every(mut t, mut s, "clean", bases)?
+    t.play(mut s, ["w a 1\n2\nchanged\n4\n", "w long ${long.replace("line 30\n", "line thirty\nmore\n")}", "r b", "w run.sh #!/bin/sh\n", "w bin z\0y"])?
+    worktree_every(mut t, mut s, "changed", bases)?
+    t.play(mut s, ["g add a long", "w a again\n"])?
+    worktree_every(mut t, mut s, "half staged", bases)?
+    for d in t.sides() { std.os.rename("$d/moved", "$d/elsewhere") catch { e => fail bgit.fault_io("cannot move", bytes(d), e) } }
+    t.play(mut s, ["g add -A"])?
+    worktree_every(mut t, mut s, "renamed", bases)?
+    t.play(mut s, ["w elsewhere ${long.replace("line 3", "x")}"])?
+    worktree_every(mut t, mut s, "renamed and changed", bases)?
+    t.play(mut s, ["r a", "l b a", "r link", "w link now a file\n"])?
+    worktree_every(mut t, mut s, "types", bases)?
+    t.play(mut s, ["r long", "w long/f "])?
+    worktree_every(mut t, mut s, "folder", bases)?
+    t.play(mut s, ["w 'with space' 1", "w t\tab\"q 2\n", "g add -A"])?
+    worktree_every(mut t, mut s, "names", bases)?
+    t.play(mut s, ["w later l\n", "g add -N later"])?
+    worktree_every(mut t, mut s, "intent to add", ["", "HEAD", "--cached"])?
+    t.play(mut s, ["reset -q --hard"])?
+    for d in t.sides() { if spawn("touch", ["-d", "@5", "a"], d, s.env, [])?.code != 0 { fail bgit.fault("setup: touch") } }
+    worktree_every(mut t, mut s, "touched", ["", "HEAD"])?
+    t.play(mut s, ["? (d) diff a", "w d/x in d\n", "? (d) diff x", "? (d) diff", "? diff nope", "? diff -- nope", "? diff side main",
+        "? diff side..main --stat", "? diff main d"])?
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w a 1\n", "g add a", "diff --cached", "w a 2\n", "diff", "diff HEAD"])?
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w f 0\n", "c b", "g branch o", "w f 1\n", "c m", "g checkout -q o", "w f 2\n", "c t", "m merge main"])?
+    for f in ["--name-status", "--name-only", "--raw"] { for b in ["", "--cached", "HEAD"] { t.play(mut s, ["? diff $f $b"])? } }
+    for f in ["", "-p --raw", "--stat", "--numstat --summary", "-U0", "--exit-code", "--quiet"] { t.play(mut s, ["? diff $f", "? diff $f --cached",
+        "? diff $f HEAD", "? diff-files $f"])? }
+    t.play(mut s, ["checkout -b during", "checkout -b during2 HEAD~1"])?
+}
+
+priv fn worktree_safer(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w g/h yy\n", "c m", "g rm -q g/h", "g checkout -q -b f", "w g file\n", "c f", "g rm -q g", "w g/h mine\n", "g add g/h"])?
+    let r = s.ours(t.b, ["checkout", "main"], [], [])?
+    s.check("a staged file under a former file stays", r.code == 1 && bgit.text(r.err).contains("\tg/h\n") && worktree_holds("${t.b}/g/h",
+        "mine\n")?, "exit ${r.code} ${brief(r.err)}")
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["g commit -q --allow-empty -m e", "! checkout -- .", "! checkout .", "! checkout HEAD -- .", "! restore .", "! restore -S .",
+        "! restore -S -W .", "! restore -s HEAD --overlay ."])?
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w d/4 4\n", "w top 1\n", "c m", "g branch o", "g checkout -q o", "g rm -q d/4", "c o", "g sparse-checkout set --no-cone /*",
+        "w d/4 mine\n"])?
+    let r = s.ours(t.b, ["checkout", "main"], [], [])?
+    s.check("an untracked file stays in a sparse checkout", r.code == 1 && worktree_holds("${t.b}/d/4", "mine\n")?, "exit ${r.code} ${brief(r.err)}")
+}
+
+priv fn worktree_content(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w .gitattributes *.crlf text eol=crlf\n", "w x.crlf 1\n2\n", "c a", "g branch o", "w .gitattributes ", "w x.crlf 1\n2\n3\n", "c b",
+        "checkout o", "checkout main", "checkout o", "r x.crlf", "checkout -- x.crlf", "reset --hard main",
+        "w .gitattributes *.i ident\n*.u working-tree-encoding=UTF-16LE\n*.t text=auto\n", "w z.i $$Id$$\n"])?
+    t.write_as("w.u", b"h\0\xe9\0\n\0", 0o644)?
+    t.play(mut s, ["w m.t 1\n", "c ident", "checkout o", "checkout main", "diff", "w z.i $$Id: mine $$\n2\n", "diff", "checkout o", "checkout -- z.i",
+        "checkout o", "checkout -f main", "g config filter.up.smudge 'tr a-z A-Z'", "g config filter.up.clean 'tr A-Z a-z'",
+        "w .gitattributes *.f filter=up\n*.g filter=none\n", "w x.f A\n", "w x.g a\n", "c filter", "! checkout o", "! checkout main", "diff", "w x.f a\n"])?
+    let _ = spawn("sleep", ["1.1"], s.work, s.env, [])?
+    t.play(mut s, ["diff", "diff-files", "! checkout o", "reset --hard", "w x.f Q\n", "diff", "diff HEAD~1", "! checkout o", "! checkout -b n1",
+        "! restore x.f", "restore -s HEAD~1 .", "reset --hard o", "reset --hard main", "worktree add ../wf"])?
+    worktree_bad_filters(mut s)?
+    for mode in ["good", "error", "abort", "die", "late"] { worktree_server(mut s, mode)? }
+    worktree_clone_filters(mut s)?
+    // A submodule is left alone.
+    let o = Twin.new(mut s, .Plain)?
+    o.commit(mut s, "m", [("f", "1\n")])?
+    let c = o.both(mut s, ["rev-parse", "HEAD"])?
+    let t = Twin.new(mut s, .Plain)?
+    t.play(mut s, ["w f 1\n", "c a", "g branch o", "g update-index --add --cacheinfo 160000,$c,sub", "g commit -q -m s", "d sub", "checkout o", "checkout main",
+        "w sub/mine keep\n", "checkout o", "checkout -f main", "diff HEAD", "reset --hard"])?
+}
+
+priv fn worktree_random(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let seeds: Vec<u64> = []
+    // SEED names some, SEEDS says how many.
+    if s.value("SEED").len() > 0 { for x in s.value("SEED").split(",") { seeds.push(worktree_number(x)?) } } else {
+        let n = if s.value("SEEDS").len() > 0 { worktree_number(s.value("SEEDS"))? } else { s.few(12, 150) }
+        for i in 0..n { seeds.push(i) }
+    }
+    for seed in seeds { worktree_randomly(mut s, seed, 40)? }
+}
+
+priv fn worktree_sparse(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = worktree_big(mut s)?
+    for x in ["list", "reapply", "add a", "init", "list", "set a/b", "list", "add d", "list", "set a/b a/b/c a//b/ d/e nothere", "list", "set /a", "set !a",
+        "set a*", "set top", "set --skip-checks top w*", "list", "set", "add", "list", "set --no-cone a/* !a/b/ /top", "list", "add '/x y/' *5", "list",
+        "reapply", "set --no-cone", "set --no-cone top", "set --cone a", "init --no-cone", "init --cone", "disable", "disable", "list", "init", "disable",
+        "set d"] {
+        worktree_go(mut t, mut s, ["! sparse-checkout $x"])?
+    }
+    for (x, inp) in [("set --stdin", "a/b\n\"x y\"\n"), ("add --stdin", "d\n"), ("check-rules", "a/1\na/z/9\nd/x\nq\n")] {
+        t.with(mut s, with(["sparse-checkout"], cut(x)), How { err: true, inp: bytes(inp) })?
+        worktree_patterns(t, mut s)?
+    }
+    worktree_go(mut t, mut s, ["! (d) sparse-checkout set e", "! (d) sparse-checkout add ../a/b", "! (d) sparse-checkout set --no-cone e"])?
+    // Moving about, with files that are in the way or changed.
+    for style in ["set a/b", "set d", "set --no-cone /top /n/ d/*", "init"] {
+        let t = worktree_big(mut s)?
+        worktree_go(mut t, mut s, ["! sparse-checkout $style", "checkout o", "checkout main", "checkout -f o", "reset --hard main", "reset o", "reset --hard",
+            "reset --hard main", "checkout o -- a", "reset --hard", "checkout -- a", "restore .", "restore -s o -SW .", "reset --hard", "switch -c k o",
+            "switch main", "branch -D k", "diff", "diff o --name-status", "reset --soft o", "reset --hard main", "reset --keep o", "reset --merge main",
+            "w d/4 mine\n", "w a/b/c/3 mine\n", "diff --name-only", "! sparse-checkout reapply", "! checkout o", "checkout -b l1", "g reset -q --hard",
+            "! sparse-checkout reapply", "checkout main", "w n/new in the way\n", "checkout o", "checkout -f o"])?
+        if !style.contains("--no-cone") { worktree_go(mut t, mut s, ["! sparse-checkout add n"])? }
+        worktree_go(mut t, mut s, ["! sparse-checkout disable", "checkout -f main", "w a/loose u\n", "w a/x.o o\n", "w d/e/y.o o\n",
+            "! sparse-checkout set --cone 'x y'", "! sparse-checkout set --cone a", "! sparse-checkout disable"])?
+    }
+    // Conflicts, linked worktrees, settings that move.
+    let t = worktree_big(mut s)?
+    worktree_go(mut t, mut s, ["g config core.bare false", "g checkout -q -b c1", "w a/1 x\n", "c c1", "g checkout -q -b c2 main", "w a/1 y\n", "c c2",
+        "m merge c1", "! sparse-checkout set d", "g reset -q --hard", "! sparse-checkout reapply", "g worktree add -q ../w1", "(../w1) sparse-checkout set a",
+        "! (../w1) sparse-checkout list", "! sparse-checkout list"])?
+    let why = tree_diff(worktree_files("${t.g}/../w1")?, worktree_files("${t.b}/../w1")?)
+    s.check("linked", why.is_none(), why ?? "")
+    for seed in 0..s.few(8, 80) { worktree_sparsely(mut s, seed)? }
+}
+
+/// Stopped at any moment: nothing that git knew or that the user had not committed is lost, and the command can be repeated.
+priv fn worktree_kill(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    for i in 0..400 { t.write("f$i", many("$i\n", 50))? }
+    t.play(mut s, ["c a", "g branch o"])?
+    for i in 0..400 { t.write("f$i", many("$i new\n", 50))? }
+    t.play(mut s, ["c b", "w keep/me untracked\n", "w o1 x"])?
+    let d = t.b.clone()
+    let n = s.few(15, 120)
+    let hit: u64 = 0
+    for _ in 0..n {
+        let to = if s.git(d, ["symbolic-ref", "HEAD"])?.ends_with("main") { "o" } else { "main" }
+        let before = s.theirs(d, ["for-each-ref"], [], [])?.out
+        // After up to 60 ms.
+        let us = "${1_000_000 + 1 + s.below(60_000)}"
+        if spawn("timeout", ["--foreground", "-s", "KILL", "0.${us[1..us.len()]}", s.bgit.clone(), "checkout", "-q", to.clone()],
+            d, s.env, [])?.code != 0 { hit += 1 }
+        for l in ["index.lock", "HEAD.lock"] { unlink("$d/.git/$l") }
+        let ok = std.bytes.eq(s.theirs(d, ["for-each-ref"], [], [])?.out, before) && worktree_holds("$d/keep/me", "untracked\n")? && s.theirs(d, ["fsck"], [],
+            [])?.code == 0
+        s.check("after a kill", ok, "")
+        let r = bgit.text(s.theirs(d, ["symbolic-ref", "HEAD"], [], [])?.out)
+        s.check("HEAD", r == "refs/heads/main\n" || r == "refs/heads/o\n", r)
+        let r = s.ours(d, ["checkout", "-f", to], [], [])?
+        let left = s.theirs(d, ["status", "--porcelain"], [], [])?.out
+        s.check("repeated", r.code == 0 && left.eq(b"?? keep/\n?? o1\n"), "exit ${r.code} ${brief(r.err)} ${brief(left)}")
+    }
+    say("   killed while running: $hit of $n")
+}
+
+/// A link without a target cannot be made; everything else goes on.
+priv fn worktree_unwritable(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = standard(mut s)?
+    for d in t.sides() {
+        let ids: Vec<str> = []
+        for x in ["", "z", "a"] { ids.push(s.git_with(d, ["hash-object", "-w", "--stdin"], bytes(x))?) }
+        let tree = s.git_with(d, ["mktree"], bytes("120000 blob ${ids[0]}\tl\n100644 blob ${ids[1]}\tz\n100644 blob ${ids[2]}\ta\n"))?
+        let c = s.git(d, ["commit-tree", "-p", "HEAD", "-m", "b", tree])?
+        let _ = s.git(d, ["branch", "odd", c])?
+    }
+    t.play(mut s, ["! checkout odd", "! checkout main", "! reset --hard odd", "g reset -q --hard", "! checkout odd -- .", "g reset -q --hard",
+        "! restore -s odd l z", "g reset -q --hard", "! switch --detach odd", "! switch side", "! checkout -f odd", "! reset --hard"])?
+}
+
+/// A conflict outside the patterns.
+priv fn worktree_sparse_abort(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in ["merge --abort", "reset --merge", "reset --hard", "reset", "checkout -f"] {
+        let t = standard(mut s)?
+        t.play(mut s, ["w d/x mine\n", "c m", "g sparse-checkout set e", "m merge side", "! $x", "? status --short"])?
+    }
+}
+
+/// What the index remembers of a resolved conflict goes when HEAD moves to another tree, and stays when that is refused or nothing moves.
+priv fn worktree_undo(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in ["checkout -q t", "checkout -q same", "checkout -b new", "checkout -q --detach", "checkout -q -f t", "merge -q --no-edit t",
+        "merge -q --ff-only ff", "cherry-pick t", "reset -q --hard s", "reset -q --keep s", "reset -q --merge s"] {
+        let t = worktree_resolved(mut s)?
+        t.play(mut s, [x.clone()])?
+        s.check("$x goes through", t.x.code == 0, brief(t.x.err))
+    }
+    let t = worktree_resolved(mut s)?
+    t.play(mut s, ["w q local\n", "! checkout s"])?
+}
+
+priv fn worktree_autostash(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in ["", "-f"] {
+        let t = standard(mut s)?
+        t.play(mut s, ["g merge --no-commit side", "! checkout $x"])?
+        let t = standard(mut s)?
+        t.play(mut s, ["w d/x mine\n", "c m", "m merge side", "! checkout $x"])?
+    }
+    for x in ["reset --hard", "reset", "checkout -f side", "reset --merge", "switch -f side"] {
+        let t = standard(mut s)?
+        t.play(mut s, ["w d/x mine\n", "c m", "w b local\n", "m merge --autostash side", "! $x"])?
+        let g = s.git(t.g, ["stash", "list"])?
+        let b = s.git(t.b, ["stash", "list"])?
+        s.check("stash after $x", g == b, parted(bytes(g), bytes(b)))
+    }
+}

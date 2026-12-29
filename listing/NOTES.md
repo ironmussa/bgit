@@ -26,4 +26,4 @@ Lists of refs for `for-each-ref`, `branch`, `tag`, and `verify-tag --format`: wh
 - `Commits.load` takes the text of a commit out of the cache and does not put it back when `parse` fails: who goes on after that Fault runs into a trap in `load_at` when the object is
   the base of another (`core/commits.blood`). Here such a Fault now ends the command.
 
-Tests: `cli/refs_test.py` (all fields, blocks, quotes, versions, random repositories), `listing_tests.blood`.
+Tests: `bin/suite lists` (all fields, blocks, quotes, versions, random repositories), `listing_tests.blood`.

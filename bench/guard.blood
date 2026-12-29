@@ -1,0 +1,374 @@
+/// The benchmark that guards the reason for this library: being faster than gix. usage: bin/bench guard [--runs N] [--save] [--check] [NAME...]
+/// Each case first checks that the output, or the repository it leaves, equals the reference, and then times all programs in turn. What changes a repository works on
+/// copies in a temporary folder, which are brought back after each run. `--check` stops after the first part.
+/// BIN is the folder of our programs (bin/), GIX the program of gitoxide (`gix`), REPOS what `bench/repos.sh` made and STATUS_WT a worktree for `status` (REPOS/wt).
+/// Exit 1 if an output is wrong, bgit is slower than gix (or than git where gix has no such command), or bgit got more than 15 % slower relative to it than in
+/// bench/baseline.json. Without gix its cases are measured against git, and the baseline has no say in them. Use a quiet machine.
+namespace bgit.bench
+
+const BASELINE: str = "bench/baseline.json"
+
+/// What the scripts below have in common. D is the folder of a case, T the temporary one and SRC the repository of git.
+const COMMON: str = r#"
+NEW=v2.43.0; OLD=v2.0.0
+# the history of git without a copy of its objects
+clone() { git clone -q --shared --no-checkout "$SRC" "$D"; cd "$D"; git config gc.auto 0; git config advice.detachedHead false; [ -z "$1" ] || git checkout -q --detach "$1"; }
+# gives the program its copy
+start() { cp -a "${D%/*}/start" "$D"; }
+# forgets the loose objects
+loose() { for x in .git/objects/[0-9a-f][0-9a-f]; do rm -rf "$x"; done; }
+state() { git rev-parse 'HEAD^{tree}'; git status --porcelain; git ls-files -s; }
+index() { git ls-files -s; git status --porcelain; }
+# so that all loose objects are of the run
+remember() { git repack -q -d -l; git prune-packed; }
+# every Nth of the names on the input that is a plain file
+every() { awk "NR % $1 == 1" | while IFS= read -r p; do if [ -f "$p" ] && [ ! -L "$p" ]; then printf '%s\n' "$p"; fi; done; }
+names() { git -c core.quotePath=false ls-files; }
+more() { names | every 5 | while IFS= read -r p; do echo more >>"$p"; cp -p "$p" "$p.new"; done; }
+# one side moves a folder with a thousand files and changes some of them, the other changes files all over
+sides() {
+    clone $NEW; git checkout -q -b one; git mv t tests; names >"$T/names"
+    grep '^tests/' "$T/names" | every 9 | while IFS= read -r p; do { echo '# one side'; cat "$p"; } >"$T/new"; cat "$T/new" >"$p"; done
+    git commit -q -am one; git tag start; git checkout -q -b two $NEW
+    sed 's,^tests/,t/,' "$T/names" | every 7 | while IFS= read -r p; do echo '# other side' >>"$p"; done
+    git commit -q -am two; git checkout -q one; remember
+}
+# the history up to 1.7.0 in one pack, and what came until 1.7.3 as loose objects
+halves() {
+    git init -q --bare "$D"; git -C "$SRC" push -q "$D" 'v1.7.0^{commit}:refs/heads/old'; cd "$D"; git repack -adq; git config gc.auto 0; git config pack.threads 1
+    printf 'v1.7.3^{commit}\n^v1.7.0^{commit}\n' | git -C "$SRC" pack-objects -q --stdout --revs >"$T/pack"; git unpack-objects -q <"$T/pack"
+    git update-ref refs/heads/new "$(git -C "$SRC" rev-parse 'v1.7.3^{commit}')"
+}
+packed() { git count-objects -v | grep -E '^(count|in-pack|packs):'; git fsck --connectivity-only; }
+far() { git init -q --bare "$D/far.git"; git -C "$SRC" push -q "$D/far.git" 'v2.30.0^{commit}:refs/heads/old'; git -C "$D/far.git" config receive.autogc false; }
+back_far() { rm -rf far.git; cp -a far.git.start far.git; }
+judge_far() { cd far.git; git for-each-ref; git fsck --connectivity-only; }
+"#
+
+/// A command of git, of gix (empty when it has none) and of bgit, whose first word is a program in BIN. The words HERE, SRC and T in them stand for folders.
+priv struct Case {
+    name: str,
+    git: Vec<str>,
+    gix: Vec<str>,
+    bgit: Vec<str>,
+    /// Where they run, when no `make` is given.
+    dir: str = "",
+    /// Whose result ours has to equal: git, gix, or empty for none.
+    like: str = "git",
+    /// Builds the folder D that each program gets a copy of.
+    make: str = "",
+    /// Brings the folder back after a run, untimed.
+    back: str = "",
+    /// Writes what has to be equal, in the folder; P is git or bgit. Empty for the output.
+    judge: str = "",
+}
+
+priv struct Guard { bin: str, gix: Option<str>, src: str, temp: str, env: Vec<str> }
+
+/// The words of a line, between blanks.
+priv fn cut(line: str) -> Vec<str> { [w.clone() for w in line.split(" ") if w.len() > 0] }
+
+/// A case that only reads, in the folder `dir`.
+priv fn reads(name: str, dir: str, git: str, gix: str, bgit: str) -> Case { Case { name: name.clone(), dir: dir.clone(), git: cut(git), gix: cut(gix), bgit: cut(bgit) } }
+
+/// The same command line for git and bgit, on copies of what `make` builds.
+priv fn changes(name: str, line: str, make: str, back: str, judge: str) -> Case {
+    Case { name: name.clone(), git: cut("git $line"), gix: [], bgit: cut("bgit $line"), make: make.clone(), back: back.clone(), judge: judge.clone() }
+}
+
+priv fn cases(repos: str, big: str) -> Vec<Case> needs { std.os.Libc } fails { bgit.Fault } {
+    let wt = "$repos/wt"
+    let src = "$repos/git.git"
+    let pack = first_pack("$src/objects/pack")?
+    let stem = pack[0..pack.len() - 5].clone()
+    let v: Vec<Case> = []
+    // The programs of single packages.
+    let c = reads("log", wt, "", "gix log", "log .")
+    c.like = "gix"
+    v.push(c)
+    let c = reads("blame", wt, "git blame -s revision.c", "gix blame revision.c", "blame . revision.c")
+    c.like = "gix"
+    v.push(c)
+    v.push(reads("status", big, "git --no-optional-locks status --porcelain -z --no-renames", "gix status", "status ."))
+    let c = reads("pack verify", repos, "", "gix --no-verbose free pack verify $stem.idx", "verify $stem 2")
+    c.like = ""
+    v.push(c)
+    let c = reads("index-pack", repos, "git index-pack --threads=2 --no-rev-index -o T/git.idx $pack", "gix --no-verbose free pack index create -p $pack T/gix", "indexpack --idx T/bgit.idx $pack 2")
+    c.back = r#"rm -rf "$T/$P.idx" "$T/gix""#
+    c.judge = r#"cat "$T/$P.idx""#
+    v.push(c)
+    v.push(reads("merge-base", wt, "git merge-base v2.0.0 HEAD", "gix merge-base v2.0.0 HEAD", "rev base v2.0.0 HEAD"))
+    v.push(reads("rev-list", wt, "git rev-list HEAD", "gix revision list HEAD", "rev list HEAD"))
+    for (name, git, gix, ours) in [
+        ("clone --bare", "git clone -q --bare file://SRC T/clone", "gix clone --bare file://SRC T/clone", "net clone --bare SRC T/clone"),
+        ("clone", "git clone -q file://SRC T/clone", "gix clone file://SRC T/clone", "bgit clone -q file://SRC T/clone"),
+    ] {
+        let c = reads(name, repos, git, gix, ours)
+        c.like = ""
+        c.back = r#"rm -rf "$T/clone""#
+        v.push(c)
+    }
+    v.push(reads("patch", wt, "git --attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904 diff-tree -r -M -p v2.40.0 v2.43.0", "", "diff tree -M -p v2.40.0 v2.43.0"))
+    // The whole program, as a user calls it. gix log prints one line for each commit.
+    v.push(reads("bgit status", big, "git --no-optional-locks status --porcelain -z --no-renames", "gix status", "bgit status --porcelain -z --no-renames"))
+    v.push(reads("bgit blame", wt, "git blame revision.c", "gix blame revision.c", "bgit blame revision.c"))
+    v.push(reads("bgit log -1line", wt, "git log --oneline", "gix log", "bgit log --oneline"))
+    v.push(reads("bgit log", wt, "git log", "", "bgit log"))
+    v.push(reads("bgit fsck", src, "git fsck --no-dangling", "", "bgit fsck --no-dangling"))
+    // What changes a repository, or needs one of its own.
+    v.push(changes("merge", "merge -q --no-edit two", "sides", "git reset -q --hard start; loose", "state"))
+    let c = changes("merge-tree", "merge-tree --write-tree one two", "sides", "loose", "")
+    c.gix = cut("gix --no-verbose merge commit one two")
+    v.push(c)
+    v.push(changes("switch", "checkout -q --detach v2.0.0", "clone $$NEW", "git checkout -q --detach $$NEW", "state"))
+    v.push(changes("add", "add -A", "clone $$NEW; rm -rf .git; git init -q", "rm .git/index; loose", "index"))
+    v.push(changes("add changes", "add -A", "clone $$NEW; more", "git read-tree $$NEW; loose", "index"))
+    // Only the blobs are packed of what is loose.
+    let c = changes("commit", "commit -q -m", r#"clone $NEW; more; git checkout -q -b work; git add -A; git ls-files -s >"$T/list"; rm .git/index; git update-index --index-info <"$T/list"
+        git update-index -q --refresh; cp .git/index .git/index.start; grep -v '^160000' "$T/list" | cut -d' ' -f2 | git pack-objects -q --local .git/objects/pack/pack; loose"#,
+        r#"git update-ref refs/heads/work "$NEW^{commit}"; cp .git/index.start .git/index; loose"#, "git rev-parse HEAD; state")
+    c.git.push("all of it")
+    c.bgit.push("all of it")
+    v.push(c)
+    v.push(changes("repack", "repack -a -d -q", "halves", r#"cd /; rm -rf "$D"; start"#, "packed"))
+    v.push(changes("gc", "gc -q --prune=now", "halves", r#"cd /; rm -rf "$D"; start"#, "packed; git for-each-ref"))
+    v.push(reads("archive", src, "git archive --format=tar v2.43.0", "", "bgit archive --format=tar v2.43.0"))
+    let c = changes("archive file", "archive --format=tar -o HERE/out.tar v2.43.0", "clone", "rm out.tar", "cat out.tar")
+    c.gix = cut("gix --no-verbose archive --format tar HERE/out.tar v2.43.0")
+    v.push(c)
+    v.push(changes("push", "push -q HERE/far.git v2.40.0^{commit}:refs/heads/new", "clone; far; cp -a far.git far.git.start", "back_far", "judge_far"))
+    v.push(changes("fetch", "-C far.git fetch -q --no-tags origin refs/tags/v2.40.0:refs/tags/new", r#"mkdir "$D"; far; cd "$D"; git -C far.git config remote.origin.url "file://$SRC"; cp -a far.git far.git.start"#, "back_far", "judge_far"))
+    v.push(reads("describe", src, "git describe HEAD", "gix commit describe -t HEAD", "bgit describe HEAD"))
+    v.push(reads("describe far", src, "git describe --candidates=100 --tags v2.43.0~700^2", "", "bgit describe --candidates=100 --tags v2.43.0~700^2"))
+    v.push(reads("for-each-ref", src, "git for-each-ref", "", "bgit for-each-ref"))
+    let c = reads("for-each-ref dates", src, "git for-each-ref --sort=-committerdate", "", "bgit for-each-ref --sort=-committerdate")
+    c.git.push("--format=%(refname) %(objectname)")
+    c.bgit.push("--format=%(refname) %(objectname)")
+    v.push(c)
+    v.push(reads("ls-files", big, "git ls-files -s", "gix index entries --no-attributes", "bgit ls-files -s"))
+    v.push(reads("ls-files others", big, "git ls-files -o --exclude-standard", "", "bgit ls-files -o --exclude-standard"))
+    v.push(reads("grep", wt, "git grep -n strbuf_add", "", "bgit grep -n strbuf_add"))
+    v.push(changes("diff files", "diff", "clone $$NEW; more; find . -name '*.new' -delete", "", ""))
+    v.push(changes("diff --stat", "diff --stat", "clone $$NEW; more; find . -name '*.new' -delete", "", ""))
+    v.push(reads("rev-parse", src, "git rev-parse HEAD", "gix revision resolve HEAD", "bgit rev-parse HEAD"))
+    v.push(changes("mv", "mv t tests", "clone $$NEW", "git mv tests t", "index"))
+    v.push(changes("mv file", "mv README.md READ.md", "clone $$NEW", "git mv READ.md README.md", "index"))
+    v
+}
+
+priv fn first_pack(dir: str) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let names = [bgit.text(e) for e in bgit.list_names(std.bytes.of_str(dir)) catch { _ => fail bgit.fault("no packs in $dir: make them with bench/repos.sh and set REPOS") }]
+    names.retain { n => n.ends_with(".pack") }
+    names.sort()
+    if names.len() == 0 { fail bgit.fault("no packs in $dir") }
+    "$dir/${names[0]}"
+}
+
+/// Runs a program, which has to succeed, and gives the time and what it wrote if it is kept.
+priv fn Guard.go(g: Guard, args: [str], cwd: str, more: [str], keep: bool) -> (u64, Vec<u8>) needs { std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let env = g.env.clone()
+    for x in more { env.push(x.clone()) }
+    let cmd = make_cmd(args[0], args[1..args.len()], cwd, env)
+    let o = std.sys.SpawnOptions { stdin: .Null, stdout: if keep { .Capture } else { .Null }, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let t = std.time.Timer.start()
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run ${args[0]}: ${e.kind}") }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let whole = true
+    if keep { while (k.read_stdout_some(mut out) catch { _ => { whole = false; 0u64 } }) > 0 {} }
+    while (k.read_stderr_some(mut err) catch { _ => { whole = false; 0u64 } }) > 0 {}
+    let end = std.sys.IoChild.close_exit(move k) catch { e => fail bgit.fault("cannot wait for ${args[0]}: ${e.kind}") }
+    if !whole { fail bgit.fault("cannot read what ${args[0]} writes") }
+    let ns = t.elapsed_ns()
+    let ok = match end { .Code(0) => true, _ => false }
+    if !ok {
+        let line = ""
+        // Of a script only what is its own.
+        if args[0] == "sh" { line = args[2][COMMON.len()..args[2].len()].trim().clone() } else { for a in args { line.push(a); line.push(" ") } }
+        let e = err.view_of()
+        fail bgit.fault("failed: $line: ${bgit.text(e[if e.len() > 500 { e.len() - 500 } else { 0 }..e.len()])}")
+    }
+    (ns, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Takes the temporary folder away.
+priv fn Guard.sweep(g: Guard) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try { let _ = g.go(["rm", "-rf", g.temp.clone()], "/", [], false)? } catch { e => std.sys.Stdio.eprintln("bench guard: ${e.msg}") }
+}
+
+/// One of the scripts of a case, in `cwd`, for the folder `d` of the program `p`.
+priv fn Guard.script(g: Guard, text: str, cwd: str, d: str, p: str) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let (_, out) = g.go(["sh", "-ec", "$COMMON\n$text"], cwd, ["D=$d", "T=${g.temp}", "SRC=${g.src}", "P=$p"], true)?
+    out
+}
+
+/// The command of a case with its folders and programs in place.
+priv fn Guard.line(g: Guard, args: [str], d: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        if out.len() == 0 {
+            out.push(if a == "git" { a.clone() } else if a == "gix" { g.gix.clone() ?? "gix" } else { "${g.bin}/$a" })
+            continue
+        }
+        let x = a.replace("HERE", d).replace("file://SRC", "file://${g.src}")
+        out.push(if x == "SRC" { g.src.clone() } else if x.starts_with("T/") { "${g.temp}${x[1..x.len()]}" } else { x })
+    }
+    out
+}
+
+/// The time against `1000`: how many thousandths of ours the other one needs.
+priv fn ratio(other: u64, ours: u64) -> u64 { (other * 1000 + ours / 2) / std.num.max<u64>(ours, 1) }
+priv fn thousandths(x: u64) -> str {
+    let f = "${x % 1000}"
+    while f.len() < 3 { f = "0$f" }
+    "${x / 1000}.$f"
+}
+priv fn tenths(ns: u64) -> str { let x = (ns + 50000) / 100000; "${x / 10}.${x % 10}ms" }
+
+/// The measures of the last `--save`, in thousandths.
+priv fn baseline() -> std.Map<str, u64> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: std.Map<str, u64> = std.Map.new()
+    if !bgit.exists(std.bytes.of_str(BASELINE)) { return out }
+    let b = bgit.read_file(std.bytes.of_str(BASELINE)) catch { e => fail bgit.fault_io("cannot read", std.bytes.of_str(BASELINE), e) }
+    let m = std.json.decode<std.Map<str, f64>>(bgit.text(b)) catch { e => fail bgit.fault("$BASELINE: ${e.format()}") }
+    for k in m.keys() { let _ = out.insert(k.clone(), ((m.lookup_str(k) ?? 0.0) * 1000.0 + 0.5).to_u64()) }
+    out
+}
+
+priv fn save(m: std.Map<str, u64>) needs { std.os.Libc } fails { bgit.Fault } {
+    let s = "{"
+    for k in m.keys() {
+        s.push(if s.len() > 1 { ",\n" } else { "\n" })
+        s.push(" ${std.json.encode(k)}: ${thousandths(m.lookup_str(k) ?? 0)}")
+    }
+    s.push("\n}\n")
+    bgit.write_final(std.bytes.of_str(BASELINE), std.bytes.of_str(s))?
+}
+
+priv struct Wanted { runs: u64 = 0, save: bool = false, check: bool = false, names: Vec<str> = [] }
+
+priv fn wanted(args: [str]) -> Wanted fails { bgit.Fault } {
+    let w = Wanted {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--save" { w.save = true }
+        else if a == "--check" { w.check = true }
+        else if a == "--runs" && i + 1 < args.len() {
+            i += 1
+            let at: u64 = 0
+            w.runs = std.bytes.parse_u64(std.bytes.of_str(args[i]), 10, mut at) catch { _ => fail bgit.fault("not a number: ${args[i]}") }
+            if at != args[i].len() || w.runs == 0 { fail bgit.fault("not a number: ${args[i]}") }
+        }
+        else if a.starts_with("-") { fail bgit.fault("usage: bench guard [--runs N] [--save] [--check] [NAME...]") }
+        else { w.names.push(a.clone()) }
+        i += 1
+    }
+    w
+}
+
+priv fn at(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Checks and measures one case. Gives the ratio and whether the other one was gix, or nothing when it is only checked.
+priv fn Guard.one(g: Guard, c: Case, w: Wanted, was: Option<u64>, mut bad: Vec<str>) -> Option<u64> needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let progs: Vec<str> = []
+    let lines: Vec<Vec<str>> = []
+    let dirs: Vec<str> = []
+    let root = "${g.temp}/${c.name.replace(" ", "-")}"
+    if c.make.len() > 0 {
+        let _ = g.go(["mkdir", root.clone()], "/", [], false)?
+        let _ = g.script(c.make, "/", "$root/start", "")?
+    }
+    for (p, args) in [("git", c.git.clone()), ("gix", c.gix.clone()), ("bgit", c.bgit.clone())] {
+        if args.len() == 0 || p == "gix" && g.gix.is_none() { continue }
+        let d = if c.make.len() > 0 { "$root/$p" } else { c.dir.clone() }
+        if c.make.len() > 0 { let _ = g.script(r#"start; cd "$D"; if [ -f .git/index ]; then git update-index -q --refresh; fi"#, "/", d, p)? }
+        progs.push(p.clone())
+        lines.push(g.line(args, d))
+        dirs.push(d)
+    }
+    // Each one once, for the result.
+    let seen: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    for i in 0..progs.len() {
+        let (ns, out) = g.go(lines[i], dirs[i], [], true)?
+        total += ns
+        let counts = progs[i] == "bgit" || progs[i] == c.like
+        seen.push(if !counts || c.judge.len() == 0 { out } else { g.script(c.judge, dirs[i], dirs[i], progs[i])? })
+        if c.back.len() > 0 { let _ = g.script(c.back, dirs[i], dirs[i], progs[i])? }
+    }
+    let verdict = if c.like.len() == 0 { "right" } else { match at(progs, c.like) {
+        .None => "not compared, no ${c.like}",
+        .Some(i) => if std.bytes.eq(seen[i], seen[progs.len() - 1]) { "right" } else { "WRONG" },
+    } }
+    if verdict == "WRONG" { bad.push("${c.name}: wrong output") }
+    let result: Option<u64> = .None
+    if w.check { out_line("${pad_right(c.name, 19)}$verdict") } else {
+        let n = if w.runs > 0 { w.runs } else { std.num.max<u64>(3, std.num.min<u64>(60, 6_000_000_000 / std.num.max<u64>(total, 1))) }
+        let times: Vec<Vec<u64>> = [[] for _ in 0..progs.len()]
+        for _ in 0..n { for i in 0..progs.len() {
+            let (ns, _) = g.go(lines[i], dirs[i], [], false)?
+            times[i].push(ns)
+            if c.back.len() > 0 { let _ = g.script(c.back, dirs[i], dirs[i], progs[i])? }
+        } }
+        let text = pad_right(c.name, 19)
+        let mid: Vec<u64> = []
+        for i in 0..times.len() { mid.push(median(mut times[i])) }
+        for p in ["git", "gix", "bgit"] { text.push(pad_left(match at(progs, p) { .Some(i) => tenths(mid[i]), .None => "-" }, 12)) }
+        if progs.len() > 1 {
+            // gix is the one to beat, and it stands before bgit when it is there.
+            let other = progs[progs.len() - 2].clone()
+            let x = ratio(mid[mid.len() - 2], mid[mid.len() - 1])
+            text.push(pad_left("${fmt_ratio(x, 1000)}", 10))
+            if verdict != "right" { text.push(if verdict == "WRONG" { "  WRONG OUTPUT" } else { "  $verdict" }) }
+            if x < 1000 { bad.push("${c.name}: slower than $other"); text.push("  SLOWER") }
+            // A measure against git says nothing about one against gix.
+            if other == "gix" || c.gix.len() == 0 {
+                result = .Some(x)
+                match was { .Some(b) => if x * 100 < b * 85 && !w.save { bad.push("${c.name}: ${thousandths(b)}x before"); text.push("  was ${thousandths(b)}x") }, .None => {} }
+            }
+        }
+        out_line(text)
+    }
+    let _ = g.go(["rm", "-rf", root], "/", [], false)?
+    result
+}
+
+/// Where the program of this name is, if it is on the PATH.
+priv fn found(name: str) -> Option<str> needs { std.os.Libc, std.sys.Env } {
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") { if d.len() > 0 && bgit.exec_ok(std.bytes.of_str("$d/$name")) { return .Some("$d/$name") } }
+    .None
+}
+
+pub fn guard(args: [str]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let w = wanted(args)?
+    let here = std.sys.Env.var("PWD") ?? "."
+    if !bgit.exists(b"workspace.blood") { fail bgit.fault("run it from the top folder of bgit") }
+    let repos = std.sys.Env.var("REPOS") ?? "/tmp/bgit-repos"
+    let gix = match std.sys.Env.var("GIX") { .Some(p) => { if !bgit.exec_ok(std.bytes.of_str(p)) { fail bgit.fault("no program $p") }; Option.Some(p) }, .None => found("gix") }
+    let env = clean_env()
+    for r in ["AUTHOR", "COMMITTER"] { env.push("GIT_${r}_DATE=1700000000 +0000") }
+    let temp = "/tmp/bgit-guard-${std.os.current_pid()}"
+    let g = Guard { bin: std.sys.Env.var("BIN") ?? "$here/bin", gix, src: "$repos/git.git", temp: temp.clone(), env }
+    let all = cases(repos, std.sys.Env.var("STATUS_WT") ?? "$repos/wt")?
+    for n in w.names { if !all.any({ c => c.name == n }) { fail bgit.fault("no case $n") } }
+    let base = baseline()?
+    let bad: Vec<str> = []
+    let _ = g.go(["mkdir", temp.clone()], "/", [], false)?
+    defer g.sweep()
+    if g.gix.is_none() { out_line("no gix: its cases are measured against git") }
+    if !w.check { out_line("${pad_right("", 19)}${pad_left("git", 12)}${pad_left("gix", 12)}${pad_left("bgit", 12)}${pad_left("ratio", 10)}") }
+    for c in all {
+        if w.names.len() > 0 && !w.names.contains(c.name) { continue }
+        if !bgit.exec_ok(std.bytes.of_str("${g.bin}/${c.bgit[0]}")) { out_line("${pad_right(c.name, 19)}not built"); bad.push("${c.name}: not built"); continue }
+        match g.one(c, w, base.lookup_str(c.name), mut bad)? { .Some(x) => { let _ = base.insert(c.name.clone(), x) }, .None => {} }
+    }
+    if w.save && !w.check && !bad.any({ b => b.contains("wrong") }) { save(base)?; out_line("saved") }
+    if bad.len() == 0 { return 0 }
+    out_line("PROBLEMS:")
+    for b in bad { out_line("  $b") }
+    1
+}

@@ -1,0 +1,260 @@
+/// Merges as `git am -3` makes them (`TreeOptions.older`). git has another way for these than for `git merge`: one pass over the paths from the last to the
+/// first, other messages, and other index entries where renames conflict. Every rule here was found by running `git am -3`; suite/three.blood has a case for each.
+namespace bgit.merge
+
+/// The record a file of `side` was renamed from.
+priv fn Merger.source(m: Merger, i: u64, side: u64) -> Option<u64> { if m.recs[i].origin[side] == NO_REC { .None } else { .Some(m.recs[i].origin[side].to_u64()) } }
+priv fn Merger.target(m: Merger, i: u64, side: u64) -> Option<u64> { if m.recs[i].to[side] == NO_REC { .None } else { .Some(m.recs[i].to[side].to_u64()) } }
+/// Whether the source of a rename by `side` was renamed to another path by the other side.
+priv fn Merger.parted(m: Merger, i: u64, side: u64) -> bool {
+    let .Some(k) = m.source(i, side) else { return false }
+    match m.target(k, 3 - side) { .Some(j) => j != i, .None => false }
+}
+
+/// Decides all paths.
+fn Merger.settle_older(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    m.take_held()
+    let list: Vec<(Vec<u8>, u64)> = []
+    for i in 0..m.recs.len() {
+        let r = m.recs[i]
+        if r.held || (!is_file(r.was[0]) && !is_file(r.was[1]) && !is_file(r.was[2])) { continue }
+        let (a, b) = (m.target(i, 1), m.target(i, 2))
+        if a.is_some() || b.is_some() {
+            m.give(r.path, NOTHING)
+            if a is .Some(x) { if b is .Some(y) { if x != y { list.push((m.full(m.recs[x].path), i)) } } }
+            continue
+        }
+        let apart = [m.parted(i, 1), m.parted(i, 2)]
+        if (apart[0] && m.source(i, 2).is_some()) || (apart[1] && m.source(i, 1).is_some()) { fail tangled(m.text(r.path)) }
+        if !apart[0] && !apart[1] { list.push((m.full(r.path), i)) }
+    }
+    list.sort_by({ a, b => std.bytes.cmp(b.0, a.0) })
+    for x in list { if m.target(x.1, 1).is_some() { m.went_apart(mut s, f, mut w, x.1)? } else { m.decide_older(mut s, f, mut w, x.1)? } }
+}
+
+/// Whether a folder keeps the name `r.path`: one of the result, or one in the worktree that does not go away with our files.
+priv fn Merger.in_way(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, r: Rec) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    if flag(m.lively, r.path) && (is_dir(r.was[0]) || is_dir(r.was[1]) || is_dir(r.was[2])) { return true }
+    if is_file(r.was[1]) { return false }
+    let .Some(top) = m.workdir.clone() else { return false }
+    let p = bgit.join(top, m.full(r.path))
+    match bgit.lstat(p) { .Some(x) => x.mode & bgit.FMT == bgit.DIR && m.stays(mut s, f, p, r.path)?, .None => false }
+}
+/// Whether something is left of the folder `p` of the worktree without our files: an empty folder, or a file that we do not have.
+priv fn Merger.stays(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, p: [u8], path: u32) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let names = bgit.list_names(p) catch { e => fail bgit.fault_io("cannot read", p, e) }
+    for n in names {
+        let q = bgit.join(p, n)
+        let k = m.names.child(path, n)
+        let folder = match bgit.lstat(q) { .Some(x) => x.mode & bgit.FMT == bgit.DIR, .None => false }
+        if if folder { m.stays(mut s, f, q, k)? } else { !is_file(m.at(mut s, f, k, 1)?) } { return true }
+    }
+    names.len() == 0
+}
+/// Writes `v` beside the path that a folder has. The index does not know it by that name.
+priv fn Merger.give_aside(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, path: u32, v: Ver, side: u64) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let to = m.aside(mut s, f, path, side)?
+    m.give(path, NOTHING)
+    m.give(to, v)
+    let name = m.full(to)
+    m.loose.push(name.clone())
+    name
+}
+priv fn Merger.stage(mut m: Merger, path: u32, side: u64, v: Ver) { let e: [Ver; 3] = [NOTHING; 3]; e[side] = v; m.unmerged(path, e) }
+priv fn Merger.auto(mut m: Merger, path: u32) { m.tell(.AutoMerging, path, [], say("Auto-merging ").b(m.full(path))) }
+priv fn Merger.clash_in(mut m: Merger, path: u32, why: str) { m.tell(.Contents, path, [], say("CONFLICT ($why): Merge conflict in ").b(m.full(path))) }
+
+/// Whether git tells of a file that one side alone added: only where files and folders meet, and not if all of that is ours.
+priv fn Merger.is_told(m: Merger, r: Rec, side: u64) -> bool {
+    if is_dir(r.was[0]) || is_dir(r.was[1]) || is_dir(r.was[2]) { return side == 2 || r.was[2] != r.was[0] }
+    let p = r.path
+    while p != TOP {
+        p = m.names.folder(p)
+        let .Some(i) = m.find(p) else { continue }
+        let x = m.recs[i].was
+        if is_file(x[0]) || is_file(x[1]) || is_file(x[2]) { return side == 2 || x[2] != x[0] }
+    }
+    false
+}
+
+priv fn Merger.decide_older(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, i: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = m.recs[i]
+    let path = r.path
+    let v = [leaf(r.was[0]), leaf(r.was[1]), leaf(r.was[2])]
+    let (a, b) = (m.source(i, 1), m.source(i, 2))
+    if (a.is_some() || b.is_some()) && v[1] == v[2] { m.give(path, v[1]); return }
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if x == y {
+                // The label of their side has the old name.
+                m.meet(mut s, f, mut w, r, [m.recs[x].was[0], v[1], v[2]], [m.recs[x].path, path, m.recs[x].path], .None)?
+                return
+            }
+            let (from, other) = (m.full(m.recs[x].path), m.full(m.recs[y].path))
+            m.tell(.RenameRename, path, [m.recs[x].path, m.recs[y].path], say("CONFLICT (rename/rename): Rename ").b(from).t("->").b(m.full(path)).t(" in ").b(m.branch[1]).t(". Rename ").b(other).t("->").b(m.full(path)).t(" in ").b(m.branch[2]))
+            let ours = m.version(mut s, f, mut w, path, x, 1, false)?
+            let theirs = m.version(mut s, f, mut w, path, y, 2, false)?
+            m.two(mut s, f, mut w, path, ours, theirs)?
+            return
+        }
+    }
+    if a is .Some(x) { return m.moved_by(mut s, f, mut w, r, x, 1)? }
+    if b is .Some(x) { return m.moved_by(mut s, f, mut w, r, x, 2)? }
+    if agreed(v[0], v[1], v[2]) is .Some(x) {
+        let side: u64 = if v[1] == v[0] { 2 } else { 1 }
+        m.alone(mut s, f, r, v, x, if v[1] == v[2] { 0 } else { side })?
+        return
+    }
+    if v[1].mode != 0 && v[2].mode != 0 { m.meet(mut s, f, mut w, r, v, [path; 3], .None)?; return }
+    let side: u64 = if v[1].mode != 0 { 1 } else { 2 }
+    if m.only_normal(mut s, f, m.full(path), v[0], v[side])? { m.give(path, NOTHING); return }
+    m.unmerged(path, v)
+    let what = say("CONFLICT (modify/delete): ").b(m.full(path)).t(" deleted in ").b(m.branch[3 - side]).t(" and modified in ").b(m.branch[side])
+    m.left_in_tree(mut s, f, r, v[side], side, .ModifyDelete, [], what)?
+}
+
+/// Keeps the version `v` of `side`, which the other side deleted.
+priv fn Merger.left_in_tree(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, r: Rec, v: Ver, side: u64, kind: Kind, others: Vec<u32>, move what: Say) needs { std.os.Libc } fails { bgit.Fault } {
+    what = what.t(". Version ").b(m.branch[side]).t(" of ").b(m.full(r.path)).t(" left in tree")
+    if m.in_way(mut s, f, r)? { what = what.t(" at ").b(m.give_aside(mut s, f, r.path, v, side)?) } else { m.give(r.path, v) }
+    m.tell(kind, r.path, others, what.t("."))
+}
+
+/// `x` is the result at a path that needs no merge; `side` alone changed it, with 0 both did.
+priv fn Merger.alone(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, r: Rec, v: [Ver; 3], x: Ver, side: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    let name = m.full(r.path)
+    if x.mode == 0 {
+        m.give(r.path, NOTHING)
+        if side == 2 { m.tell(.FileDirectory, r.path, [], say("Removing ").b(name)) }
+        return
+    }
+    if m.in_way(mut s, f, r)? {
+        let k: u64 = if side == 0 { 1 } else { side }
+        m.stage(r.path, k, x)
+        let to = m.give_aside(mut s, f, r.path, x, k)?
+        m.tell(.FileDirectory, r.path, [], say(if k == 1 { "CONFLICT (file/directory)" } else { "CONFLICT (directory/file)" }).t(": There is a directory with name ").b(name).t(" in ").b(m.branch[3 - k]).t(". Adding ").b(name).t(" as ").b(to))
+        return
+    }
+    m.give(r.path, x)
+    if side != 0 && v[0].mode == 0 && m.is_told(r, side) { m.tell(.FileDirectory, r.path, [], say("Adding ").b(name)) }
+}
+
+/// Merges the versions of a file. `mover` is the side that renamed it, if the other one changed it at its old path.
+priv fn Merger.meet(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, r: Rec, v: [Ver; 3], names: [u32; 3], mover: Option<u64>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let path = r.path
+    let why = if v[0].mode == 0 { "add/add" } else if kind(v[1].mode) == bgit.rev.GITLINK && kind(v[2].mode) == bgit.rev.GITLINK { "submodule" } else { "content" }
+    let x = Blend { v: v[1], clean: false, side_taken: true }
+    if kind(v[1].mode) != kind(v[2].mode) {
+        // The regular file stays in the worktree.
+        if !regular(v[1].mode) { x.v = v[2] }
+        if !regular(x.v.mode) { fail unlike(m.text(path)) }
+        m.clash_in(path, why)
+    } else {
+        x = m.blend(mut s, f, mut w, path, v[0], v[1], v[2], names, 0)?
+        let needed = agreed(v[0].id, v[1].id, v[2].id).is_none()
+        if v[0].mode == 0 { if !x.clean { m.clash_in(path, why) }; m.auto(path) } else { if needed { m.auto(path) }; if !x.clean { m.clash_in(path, why) } }
+    }
+    if !m.in_way(mut s, f, r)? {
+        m.give(path, x.v)
+        if !x.clean { m.unmerged(path, v) }
+        return
+    }
+    let side = mover ?? 1
+    if x.clean { m.stage(path, side, x.v) } else { m.unmerged(path, v) }
+    if side == 1 { m.tell(.FileDirectory, path, [], say("Refusing to lose dirty file at ").b(m.full(path))) }
+    m.adding_as(path, m.give_aside(mut s, f, path, x.v, side)?)
+}
+priv fn unlike(path: str) -> bgit.Fault { bgit.fault("unsupported: 'am -3' where '$path' is a link on one side and a submodule on the other") }
+priv fn Merger.adding_as(mut m: Merger, path: u32, to: Vec<u8>) { m.tell(.FileDirectory, path, [], say("Adding as ").b(to).t(" instead")) }
+
+/// What `side` has at `path`, renamed from record `k`, with what the other side did to that file. In conflict its markers are longer.
+/// `first`: the renamed file counts as ours whoever renamed it; so git has it where the other side added a file at `path`.
+priv fn Merger.version(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, path: u32, k: u64, side: u64, first: bool) -> Ver needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let mine = m.at(mut s, f, path, side)?
+    let src = m.recs[k].path
+    let base = m.recs[k].was[0]
+    let left = leaf(m.recs[k].was[3 - side])
+    if left.mode == 0 || left == base || kind(left.mode) != kind(mine.mode) { return mine }
+    let ours = first || side == 1
+    let x = if ours { m.blend(mut s, f, mut w, path, base, mine, left, [src, path, src], 1)? } else { m.blend(mut s, f, mut w, path, base, left, mine, [src, src, path], 1)? }
+    if agreed(base.id, mine.id, left.id).is_none() { m.tell(.AutoMerging, path, [src], say("Auto-merging version of ").b(m.full(path)).t(" from ").b(m.full(src))) }
+    x.v
+}
+/// Two files without a common base at one path, at least one of them renamed.
+priv fn Merger.two(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, path: u32, a: Ver, b: Ver) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = if m.find(path) is .Some(i) { m.recs[i] } else { fail tangled(m.text(path)) }
+    if m.in_way(mut s, f, r)? { fail tangled(m.text(path)) }
+    let x = Blend { v: if regular(a.mode) { a } else { b }, clean: false, side_taken: true }
+    if kind(a.mode) == kind(b.mode) { x = m.blend(mut s, f, mut w, path, NOTHING, a, b, [path; 3], 0)?; m.auto(path) } else if !regular(x.v.mode) { fail unlike(m.text(path)) }
+    m.give(path, x.v)
+    if !x.clean { m.unmerged(path, [NOTHING, a, b]) }
+}
+
+/// Only `side` renamed file `k` to the path of `r`.
+priv fn Merger.moved_by(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, r: Rec, k: u64, side: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let path = r.path
+    let src = m.recs[k].path
+    let other = 3 - side
+    let base = m.recs[k].was[0]
+    let left = leaf(m.recs[k].was[other])
+    let mine = r.was[side]
+    let there = leaf(r.was[other])
+    if left.mode == 0 {
+        m.stage(path, side, mine)
+        let what = say("CONFLICT (rename/delete): ").b(m.full(src)).t(" deleted in ").b(m.branch[other]).t(" and renamed to ").b(m.full(path)).t(" in ").b(m.branch[side])
+        return m.left_in_tree(mut s, f, r, mine, side, .RenameDelete, [src], what)?
+    }
+    if there.mode != 0 {
+        m.tell(.RenameCollides, path, [src], say("CONFLICT (rename/add): Rename ").b(m.full(src)).t("->").b(m.full(path)).t(" in ").b(m.branch[side]).t(".  Added ").b(m.full(path)).t(" in ").b(m.branch[other]))
+        let v = m.version(mut s, f, mut w, path, k, side, true)?
+        return m.two(mut s, f, mut w, path, if side == 1 { v } else { there }, if side == 1 { there } else { v })?
+    }
+    if left == base {
+        // For our side this is as good as a new file.
+        if side == 1 { return m.alone(mut s, f, r, [NOTHING, mine, NOTHING], mine, 1)? }
+        if m.in_way(mut s, f, r)? { m.stage(path, 2, mine); m.adding_as(path, m.give_aside(mut s, f, path, mine, 2)?) } else { m.give(path, mine) }
+        return
+    }
+    let v: [Ver; 3] = [base; 3]
+    v[side] = mine
+    v[other] = left
+    let names: [u32; 3] = [src; 3]
+    names[side] = path
+    m.meet(mut s, f, mut w, r, v, names, .Some(side))?
+}
+
+/// Both sides renamed file `i`, each to another path.
+priv fn Merger.went_apart(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, i: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let src = m.recs[i].path
+    let base = m.recs[i].was[0]
+    let to = [m.recs[i].to[1].to_u64(), m.recs[i].to[2].to_u64()]
+    let (x, y) = (m.recs[to[0]], m.recs[to[1]])
+    let v = [x.was[1], y.was[2]]
+    if kind(v[0].mode) != kind(v[1].mode) { fail tangled(m.text(src)) }
+    let (p, q) = (m.full(x.path), m.full(y.path))
+    m.tell(.RenameRename, x.path, [src, y.path], say("CONFLICT (rename/rename): Rename \"").b(m.full(src)).t("\"->\"").b(p).t("\" in branch \"").b(m.branch[1]).t("\" rename \"").b(m.full(src)).t("\"->\"").b(q).t("\" in \"").b(m.branch[2]).t("\""))
+    let r = m.blend(mut s, f, mut w, x.path, base, v[0], v[1], [src, x.path, y.path], 0)?
+    if v[0].id != base.id && v[1].id != base.id { m.tell(.AutoMerging, x.path, [src, y.path], say("Auto-merging ").b(p).t(" and ").b(q).t(", both renamed from ").b(m.full(src))) }
+    m.unmerged(src, [base, NOTHING, NOTHING])
+    for k in 0u64..2 {
+        let d = m.recs[to[k]]
+        let side = k + 1
+        // Where one version was taken as it is, both keep their own.
+        let z = if r.side_taken && r.v == v[0] { v[k] } else { r.v }
+        let there = leaf(d.was[3 - side])
+        if there.mode != 0 {
+            m.two(mut s, f, mut w, d.path, if k == 0 { z } else { there }, if k == 0 { there } else { z })?
+        } else if is_dir(d.was[3 - side]) || (if k == 0 { is_dir(d.was[0]) } else { m.in_way(mut s, f, d)? }) {
+            // Of the paths below this one only the other target is still to come.
+            let gone = !flag(m.lively, d.path) && !bgit.starts(q, 0, say("").b(p).t("/").v)
+            m.stage(d.path, side, v[k])
+            let name = m.give_aside(mut s, f, d.path, z, side)?
+            // Our file is not taken away, though the name is free in the end.
+            if k == 0 && gone { m.give(d.path, v[k]) }
+            m.tell(.FileDirectory, d.path, [], say("").b(m.full(d.path)).t(" is a directory in ").b(m.branch[3 - side]).t(" adding as ").b(name).t(" instead"))
+        } else {
+            m.give(d.path, z)
+            m.stage(d.path, side, v[k])
+        }
+    }
+}
