@@ -1,0 +1,92 @@
+/// `--simplify-merges` and `--simplify-by-decoration`, by the rules under "History Simplification" in git-log(1): every commit of the set
+/// gets the one that stands for it, parents before children.
+namespace bgit.history
+
+/// What stands for the commits: `at` has for each done one its place, itself or another; `up` the parents that are left to those that stay.
+priv struct Simple { at: Map<u32, u32>, up: Map<u32, Vec<u32>>, member: Set<u32> }
+
+/// Simplifies the history of `all`, which was judged with all parents, and leaves those that stay, children first.
+fn History.simplify(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, mut all: Vec<u32>) needs { std.os.Libc } fails { bgit.Fault } {
+    all = h.in_order(s, all)
+    all.retain { n => !h.known.apart.contains(n) }
+    if h.o.sparse || (h.o.paths.is_none() && h.o.choice.marked.is_none()) { return }
+    let m = Simple { at: Map.new(), up: Map.new(), member: Set.new() }
+    for n in all { m.member.insert(n) }
+    for n in all { h.stand_for_all(mut s, f, mut m, n)? }
+    // A first commit without any of the paths is nothing that one could lead to.
+    let none: Set<u32> = Set.new()
+    for n in all { if m.at.get_cloned(n) == .Some(n) && h.fact(n, EQUAL) && (m.up.get_cloned(n) ?? []).len() == 0 { none.insert(n) } }
+    all.retain { n => m.at.get_cloned(n) == .Some(n) && !none.contains(n) }
+    for n in all { h.kin.insert(n, [p for p in m.up.get_cloned(n) ?? [] if !none.contains(p)]) }
+}
+/// Finds what stands for `n` and all behind it, parents first.
+priv fn History.stand_for_all(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, mut m: Simple, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let todo: Vec<u32> = [n]
+    while todo.len() > 0 {
+        let x = todo[todo.len() - 1]
+        if m.at.contains(x) { todo.truncate(todo.len() - 1); continue }
+        let up = h.lines(s, x)
+        let wait = [p for p in up if m.member.contains(p) && !m.at.contains(p)]
+        if wait.len() > 0 { for p in wait { todo.push(p) }; continue }
+        todo.truncate(todo.len() - 1)
+        h.stand_for(mut s, f, mut m, x, up)?
+    }
+}
+/// Of the parents of commit `n`, each with what it had been, those that no other one reaches and that have some of the paths.
+priv fn History.needed(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, m: Simple, n: u32, v: Vec<(u32, u32)>) -> Vec<(u32, u32)> needs { std.os.Libc } fails { bgit.Fault } {
+    let free = s.independent(f, [x.0 for x in v])?
+    let keep: Vec<(u32, u32)> = []
+    for x in v {
+        let root = m.member.contains(x.0) && (m.up.get_cloned(x.0) ?? []).len() == 0 && h.fact(x.0, EQUAL)
+        if free.contains(x.0) && !root { keep.push(x) }
+    }
+    // Not all parents that have the same may go.
+    let equal: Vec<(u32, u32)> = []
+    for x in v { if !h.changed(mut s, f, .Some(x.1), n)? { equal.push(x) } }
+    if equal.len() > 0 && !equal.any({ x => keep.any({ y => y.0 == x.0 }) }) && !same_root(m, h, equal) { keep.push(equal[0]) }
+    [x for x in v if keep.any({ y => y.0 == x.0 })]
+}
+/// Decides about commit `n`, whose parents `up` are done.
+priv fn History.stand_for(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, mut m: Simple, n: u32, up: [u32]) needs { std.os.Libc } fails { bgit.Fault } {
+    // Each parent that is left, with the one that it had been.
+    let v: Vec<(u32, u32)> = []
+    for p in up { let q = m.at.get_cloned(p) ?? p; if !v.any({ x => x.0 == q }) { v.push((q, p)) } }
+    let same = h.fact(n, EQUAL)
+    if v.len() > 1 { v = h.needed(mut s, f, m, n, v)? }
+    if up.len() > 1 { same = true; let some = v.any({ x => h.counts(x.1) }); for x in v { if some && !h.counts(x.1) { continue }; if h.changed(mut s, f, .Some(x.1), n)? { same = false } } }
+    m.up.insert(n, [x.0 for x in v])
+    // An excluded parent is no line of its own.
+    let real = [x for x in v if h.counts(x.0)]
+    if real.len() == 0 { real = v }
+    m.at.insert(n, if real.len() == 1 && same { real[0].0 } else { n })
+    h.facts[n.to_u64()] &= 0xff ^ EQUAL
+    if same { h.note(n, EQUAL) }
+}
+priv fn same_root(m: Simple, h: History, v: [(u32, u32)]) -> bool { v.all({ x => (m.up.get_cloned(x.0) ?? []).len() == 0 && h.fact(x.0, EQUAL) }) }
+
+priv fn History.next_down(h: History, s: bgit.rev.Store, n: u32) -> Vec<u32> {
+    if !h.o.first_parent { return h.parents(s, n) }
+    // The walk has not come to such a commit, so nothing is known of what is behind it.
+    if h.known.border.contains(n) && !h.walk.has(n, bgit.rev.SEEN) && !h.hidden(n) { return [] }
+    let v = h.parents(s, n)
+    v.truncate(1)
+    v
+}
+/// `all` with children before their parents, each line in one piece, or with `Date` by date.
+fn History.in_order(h: History, s: bgit.rev.Store, all: [u32]) -> Vec<u32> {
+    let waits: Map<u32, u64> = Map.new()
+    for n in all { waits.insert(n, 0) }
+    for n in all { for p in h.next_down(s, n) { if waits.get_cloned(p) is .Some(k) { waits.insert(p, k + 1) } } }
+    let ready = [n for n in all if waits.get_cloned(n) == .Some(0)]
+    if h.o.order != .Date { ready.reverse() }
+    let out: Vec<u32> = []
+    while ready.len() > 0 {
+        let k = ready.len() - 1
+        if h.o.order == .Date { k = 0; for i in 1..ready.len() { if s.commits.all[ready[i].to_u64()].time > s.commits.all[ready[k].to_u64()].time { k = i } } }
+        let n = ready[k]
+        ready = [ready[i] for i in 0..ready.len() if i != k]
+        out.push(n)
+        for p in h.next_down(s, n) { if waits.get_cloned(p) is .Some(w) { waits.insert(p, w - 1); if w == 1 { ready.push(p) } } }
+    }
+    out
+}

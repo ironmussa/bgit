@@ -4,6 +4,7 @@
 
 - `History.start(s, f, tips, lefts, Options)`, then `next` until `None`. Without exclusions and `--topo-order` it reads no more of history than it gives out.
   `Options` has order, dates, numbers, parents, people and words (`Match`), and paths with git's simplification: a commit that leaves the paths as a parent has them is passed over, and of a merge only such a parent is followed. `full` and `sparse` change that; `join` gives shown commits shown parents (`--parents`, `--graph`).
+- `Choice` (choice.blood) is what needs all commits first: `--boundary`, `--left-only`, `--cherry-pick` and `--cherry-mark`, `--ancestry-path`, `--children`, `--source`; simplify.blood has `--simplify-merges` and `--simplify-by-decoration`.
 - `Graph`: the picture beside the commits, one line at a time.
 - `Changes`: which differences belong to a commit (`-M`, `--follow`, `--full-diff`) and in which forms. `Picks` (picks.blood) chooses among them for all commands that compare: `-R`, `-S`, `-G`, `--find-object`, `-O`, `--skip-to`, `--rotate-to`, `--relative`, `--diff-filter`. `Joint` is a merge against all parents (`-c`, `--cc`).
 - `Printer.tool` (from `bgit.sign`) answers the placeholders about signatures, and with `signed` shows them above each commit. Without it no signature is looked at.
@@ -21,8 +22,13 @@ Kept from git, though odd:
 - A `--diff-filter` with small letters only, and no differences asked for, shows nothing.
 - `-c` without rename detection shows a change of type as `M`.
 - `--text` changes nothing in a merge against all parents: what is binary there stays so. The attributes of the path in the result count for all sides.
+- `--ancestry-path=COMMIT` finds what is behind the commit in one pass by date, so it stops at a parent that is newer than its child.
+- Commits left out by a choice still hold back their parents in `--topo-order` and `--date-order`.
+- `--left-only` and `--right-only` do nothing where git has no need of the whole set: without an exclusion, an order or the like.
+- The border is in reversed order of discovery, but children before parents.
+- `--children` names the children before lines are joined, `%p` the parents after.
 
-Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L`, `--boundary`, `--cherry*`, `--left-only`, `--ancestry-path`, `--simplify-merges`, `--simplify-by-decoration`, `--children`, `--source`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs, output in other sets than UTF-8.
+Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs, output in other sets than UTF-8. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
 There is no pager.
 
 Tests: `bin/suite history [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.

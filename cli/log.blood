@@ -1,15 +1,15 @@
 /// log, show: what is asked for on the command line and in the configuration. The work is done in `bgit.history`.
 namespace bgit.cli
 
-const TIPS: str = " --all --branches? --tags? --remotes? --glob: --exclude: --not"
-const LIMITS: str = " -n|--max-count: --skip: --since|--after: --until|--before: --since-as-filter: --max-age: --min-age: --author: --committer: --grep: --all-match --invert-grep -i|--regexp-ignore-case -E|--extended-regexp -F|--fixed-strings -P|--perl-regexp --basic-regexp --topo-order --date-order --reverse --first-parent --merges --no-merges --min-parents: --max-parents: --no-min-parents --no-max-parents --full-history --dense --sparse --parents --no-walk?"
-const SHOWS: str = " --format|--pretty? --oneline --abbrev-commit --no-abbrev-commit --abbrev? --no-abbrev --date: --relative-date --decorate? --no-decorate --decorate-refs: --decorate-refs-exclude: --clear-decorations --mailmap|--use-mailmap --no-mailmap|--no-use-mailmap --notes? --show-notes? --no-notes --standard-notes --no-standard-notes --graph --no-graph --left-right --expand-tabs? --no-expand-tabs --log-size -g|--walk-reflogs --show-signature --no-show-signature -q|--quiet"
+const TIPS: str = " --all --branches? --tags? --remotes? --glob: --exclude: --not --reflog --merge"
+const LIMITS: str = " -n|--max-count: --skip: --since|--after: --until|--before: --since-as-filter: --max-age: --min-age: --author: --committer: --grep: --all-match --invert-grep -i|--regexp-ignore-case -E|--extended-regexp -F|--fixed-strings -P|--perl-regexp --basic-regexp --topo-order --date-order --reverse --first-parent --merges --no-merges --min-parents: --max-parents: --no-min-parents --no-max-parents --full-history --dense --sparse --parents --no-walk? --boundary --left-only --right-only --cherry-pick --cherry-mark --cherry --ancestry-path? --children --simplify-merges --simplify-by-decoration"
+const SHOWS: str = " --format|--pretty? --oneline --abbrev-commit --no-abbrev-commit --abbrev? --no-abbrev --date: --relative-date --decorate? --no-decorate --decorate-refs: --decorate-refs-exclude: --clear-decorations --mailmap|--use-mailmap --no-mailmap|--no-use-mailmap --notes? --show-notes? --no-notes --standard-notes --no-standard-notes --graph --no-graph --left-right --expand-tabs? --no-expand-tabs --log-size -g|--walk-reflogs --show-signature --no-show-signature -q|--quiet --source"
 const CHANGES: str = " --exit-code -p|-u|--patch --check -s|--no-patch --raw --name-only --name-status --numstat --shortstat --summary --patch-with-stat --patch-with-raw -z -r -t -M|--find-renames? -C|--find-copies? --find-copies-harder --no-renames -l: --follow -m -c --cc --dd --diff-merges: --no-diff-merges --full-diff --root"
 
 const HOW: str = "Use '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
 
 /// Where a walk starts: the tips, those on the left side of `A...B`, and the paths.
-struct Begin { tips: Vec<bgit.rev.Tip>, lefts: Vec<[u8; 20]>, paths: Vec<Vec<u8>>, words: Vec<Vec<u8>>, given: bool }
+struct Begin { tips: Vec<bgit.rev.Tip>, lefts: Vec<[u8; 20]>, paths: Vec<Vec<u8>>, words: Vec<Vec<u8>>, given: bool, names: Vec<([u8; 20], Vec<u8>)> = [], through: Vec<[u8; 20]> = [], torn: Option<Vec<Vec<u8>>> = .None }
 
 /// Whether a word that is no revision can be taken for a path: a file has the name, or it has magic or a pattern.
 fn Place.path_like(p: Place, c: Cx, w: [u8]) -> bool needs { std.os.Libc } {
@@ -69,6 +69,125 @@ fn Place.all_paths(p: Place, c: Cx, mut s: bgit.rev.Store, f: bgit.Files, words:
     }
 }
 
+/// How the end `which` of a word is called where the commits tell from which end they were reached.
+priv fn end_name(w: [u8], left: bool) -> Vec<u8> {
+    if w.len() > 0 && w[0] == '^' { return w[1..w.len()].to_vec() }
+    let dots = std.bytes.find(w, 0, w.len(), b"..")
+    if dots < w.len() {
+        let from = if dots + 2 < w.len() && w[dots + 2] == '.' { dots + 3 } else { dots + 2 }
+        let v = if left { w[0..dots].to_vec() } else { w[from..w.len()].to_vec() }
+        return if v.len() == 0 { b"HEAD".to_vec() } else { v }
+    }
+    for x in ["^@", "^!", "^-"] { let i = std.bytes.find(w, 0, w.len(), std.bytes.of_str(x)); if i < w.len() { return w[0..i].to_vec() } }
+    w.to_vec()
+}
+/// All commits that the reflogs name, for `--reflog`.
+priv fn seen_by_reflogs(p: Place, mut s: bgit.rev.Store, f: bgit.Files) -> Vec<[u8; 20]> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let v: Vec<[u8; 20]> = []
+    for (d, n) in bgit.gc.all_logs(p.repo.common) {
+        let r = bgit.refs.Refs.open(bgit.Repo { git_dir: d.clone(), common: p.repo.common.clone(), workdir: .None }, p.cfg)?
+        if r.reflog(n)? is .Some(l) {
+            let at: u64 = 0
+            while l.next(mut at) is .Some(e) { for id in [e.old, e.new] { if s.odb.find(f, id, 0).is_some() { if s.peel(f, id, bgit.COMMIT)?.is_some() { v.push(id) } } } }
+        }
+    }
+    v
+}
+/// The ends of `--merge`: both sides of the merge that stopped, and the paths with conflicts.
+priv fn unmerged_tips(p: Place, mut s: bgit.rev.Store, f: bgit.Files, mut b: Begin) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(other) = s.repo.resolve(b"MERGE_HEAD")? else { fail bgit.fault("--merge without MERGE_HEAD?") }
+    let .Some(head) = s.repo.resolve(b"HEAD")? else { fail bgit.fault("--merge without HEAD?") }
+    for x in s.expand(f, b"HEAD...MERGE_HEAD")? { b.tips.push(x.clone()) }
+    b.lefts.push(head)
+    b.names.push((head, b"HEAD".to_vec()))
+    b.names.push((other, b"MERGE_HEAD".to_vec()))
+    b.given = true
+    b.torn = .Some(bgit.worktree.unmerged_paths(bgit.write.read_index(p.repo.git_dir, 2)?))
+}
+priv fn with_front(a: str, b: [u8]) -> Vec<u8> { let v = std.bytes.of_str(a); v.push_bytes(b); v }
+/// The options that need all commits of the set.
+priv fn choose(mut h: bgit.history.Options, k: str) fails { bgit.Fault } {
+    match k {
+        "--left-only" | "--right-only" | "--cherry-pick" | "--cherry-mark" | "--cherry" => choose_sides(mut h, k)?,
+        "--ancestry-path" => h.choice.between = true,
+        "--boundary" => h.choice.border = true,
+        "--simplify-merges" | "--simplify-by-decoration" => h.choice.simple = true,
+        "--children" => { h.choice.children = true; h.join = true },
+        "--left-right" => h.choice.tell = true,
+        _ => {},
+    }
+}
+/// What cannot be asked for together, and where git's results follow from its way through the commits, which is not known here.
+priv fn fits_together(h: bgit.history.Options, joined: bool, graph: bool) fails { bgit.Fault } {
+    let c = h.choice
+    if c.children && (joined || c.simple || graph) { fail bgit.fault("options '--parents' and '--children' cannot be used together") }
+    refuse_lines(h)?
+    refuse_border(h, graph)?
+}
+priv fn refuse_lines(h: bgit.history.Options) fails { bgit.Fault } {
+    let c = h.choice
+    let only = h.first_parent
+    let filtered = h.from.is_some() || h.until.is_some()
+    for (bad, what) in [(c.simple && only, "--first-parent with --simplify-merges or --simplify-by-decoration"),
+        (c.children && only && h.order != .Default, "--first-parent with --children and an order"),
+        (c.through.len() > 0 && only, "--first-parent with --ancestry-path=COMMIT"),
+        (c.simple && filtered, "--until and --since-as-filter with --simplify-merges or --simplify-by-decoration"),
+        (c.through.len() > 0 && filtered, "--until and --since-as-filter with --ancestry-path=COMMIT")] { if bad { fail unsupported(what) } }
+}
+priv fn refuse_border(h: bgit.history.Options, graph: bool) fails { bgit.Fault } {
+    let c = h.choice
+    let only = h.first_parent
+    let some = h.max.is_some()
+    let parents = h.least_parents > 0 || h.most_parents.is_some()
+    for (bad, what) in [(c.border && only, "--first-parent with --boundary"),
+        (c.border && graph && (some || parents), "--boundary with --graph and a number of commits or parents"),
+        (c.border && some && h.paths.is_some(), "--boundary with paths and a number of commits"),
+        (c.border && c.alike == 'x' && h.paths.is_some(), "--boundary with --cherry-pick and paths")] { if bad { fail unsupported(what) } }
+}
+/// The paths that limit history: those asked for, or with `--merge` those with conflicts.
+priv fn Begin.limiting(b: Begin, p: Place) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let paths = b.paths.clone()
+    if b.torn is .Some(v) {
+        let q = p.specs(paths, true)?
+        return [with_front(":(top,literal)", x) for x in v if q.is_empty() || q.matches(x, false, .None)]
+    }
+    paths
+}
+/// The options that compare the two sides of `A...B`, as far as they go together.
+priv fn choose_sides(mut h: bgit.history.Options, k: str) fails { bgit.Fault } {
+    let (side, alike) = (h.choice.side, h.choice.alike)
+    match k {
+        "--left-only" => { if side == '>' { fail bgit.fault("--left-only is incompatible with --right-only or --cherry") }; h.choice.side = '<' },
+        "--right-only" => { if side == '<' { fail bgit.fault("options '--right-only' and '--left-only' cannot be used together") }; h.choice.side = '>' },
+        "--cherry-pick" => { if alike == '=' { fail bgit.fault("options '--cherry-pick' and '--cherry-mark' cannot be used together") }; h.choice.alike = 'x' },
+        "--cherry-mark" => { if alike == 'x' { fail bgit.fault("options '--cherry-mark' and '--cherry-pick' cannot be used together") }; h.choice.alike = '=' },
+        _ => { if side == '<' { fail bgit.fault("options '--cherry' and '--left-only' cannot be used together") }; h.choice.side = '>'; h.choice.alike = '='; h.most_parents = .Some(1) },
+    }
+}
+/// Where the refs are that an option means.
+priv fn base_of(k: str, v: [u8]) -> str { if k == "--branches" { "refs/heads/" } else if k == "--tags" { "refs/tags/" } else if k == "--remotes" { "refs/remotes/" } else if k == "--glob" && !bgit.starts(v, 0, b"refs/") { "refs/" } else if k == "--glob" { "" } else { "refs/" } }
+/// The refs of `--all`, `--branches` and the like, but for those that a pattern in `without` meets.
+priv fn named_tips(mut s: bgit.rev.Store, f: bgit.Files, k: str, v: Vec<u8>, not: bool, without: Vec<Vec<u8>>, mut b: Begin) needs { std.os.Libc } fails { bgit.Fault } {
+    let base = base_of(k, v)
+    let form = std.bytes.of_str(base)
+    form.push_bytes(v)
+    let star = v.any({ x => x == '*' || x == '?' || x == '[' })
+    if v.len() > 0 && !star { if form[form.len() - 1] != '/' { form.push('/') }; form.push('*') }
+    for r in bgit.rev.refs(s.repo, b"refs/")? {
+        if !bgit.starts(r.name, 0, std.bytes.of_str(base)) || (v.len() > 0 && !bgit.config.wildmatch(form, r.name, false)) { continue }
+        let short = r.name[(if k == "--all" || k == "--glob" { 0 } else { base.len() })..r.name.len()].to_vec()
+        if without.any({ x => bgit.config.wildmatch(x, short, false) || std.bytes.eq(x, short) }) { continue }
+        if s.odb.find(f, r.id, 0).is_none() { continue }
+        if s.peel(f, r.id, bgit.COMMIT)?.is_some() { b.tips.push(bgit.rev.Tip { id: r.id, exclude: not, path: .None }); if !not { b.names.push((r.id, short.clone())) } }
+    }
+    if k == "--all" && !without.any({ x => x.eq(b"HEAD") }) { if s.repo.resolve(b"HEAD")? is .Some(h) { b.tips.push(bgit.rev.Tip { id: h, exclude: not, path: .None }); if !not { b.names.push((h, b"HEAD".to_vec())) } } }
+}
+/// What `--reflog`, `--merge` and `--ancestry-path` say about the ends.
+priv fn other_tips(p: Place, mut s: bgit.rev.Store, f: bgit.Files, k: str, v: Vec<u8>, not: bool, mut b: Begin) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if k == "--reflog" { b.given = true; for id in seen_by_reflogs(p, mut s, f)? { b.tips.push(bgit.rev.Tip { id, exclude: not, path: .None }) } }
+    if k == "--ancestry-path" { if v.len() > 0 { let n = s.resolve_commit(f, p.spec(v)?) catch { _ => fail bgit.fault("could not get commit for ancestry-path argument ${t(v)}") }; b.through.push(s.id_of(n)) } }
+    if k == "--merge" { unmerged_tips(p, mut s, f, mut b)? }
+}
 /// Sorts the words into revisions and paths.
 fn tips_and_paths(c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, o: Opts) -> Begin needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let b = Begin { tips: [], lefts: [], paths: [], words: [], given: false }
@@ -81,23 +200,11 @@ fn tips_and_paths(c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, o: Opts
         if g.0 == "--exclude" { without.push(g.1.clone()); continue }
         if g.0 == "--all" || g.0 == "--branches" || g.0 == "--tags" || g.0 == "--remotes" || g.0 == "--glob" {
             b.given = true
-            let base = if g.0 == "--branches" { "refs/heads/" } else if g.0 == "--tags" { "refs/tags/" } else if g.0 == "--remotes" { "refs/remotes/" } else if g.0 == "--glob" && !bgit.starts(g.1, 0, b"refs/") { "refs/" } else if g.0 == "--glob" { "" } else { "refs/" }
-            let form = std.bytes.of_str(base)
-            form.push_bytes(g.1)
-            let star = g.1.any({ x => x == '*' || x == '?' || x == '[' })
-            if g.1.len() > 0 && !star { if form[form.len() - 1] != '/' { form.push('/') }; form.push('*') }
-            for r in bgit.rev.refs(s.repo, b"refs/")? {
-                if !bgit.starts(r.name, 0, std.bytes.of_str(base)) || (g.1.len() > 0 && !bgit.config.wildmatch(form, r.name, false)) { continue }
-                let short = r.name[(if g.0 == "--all" || g.0 == "--glob" { 0 } else { base.len() })..r.name.len()].to_vec()
-                if without.any({ x => bgit.config.wildmatch(x, short, false) || std.bytes.eq(x, short) }) { continue }
-                if s.odb.find(f, r.id, 0).is_none() { continue }
-                if s.peel(f, r.id, bgit.COMMIT)?.is_some() { b.tips.push(bgit.rev.Tip { id: r.id, exclude: not, path: .None }) }
-            }
-            if g.0 == "--all" && !without.any({ x => x.eq(b"HEAD") }) { if s.repo.resolve(b"HEAD")? is .Some(h) { b.tips.push(bgit.rev.Tip { id: h, exclude: not, path: .None }) } }
+            named_tips(mut s, f, g.0, g.1, not, without, mut b)?
             without.clear()
             continue
         }
-        if g.0.len() > 0 { continue }
+        if g.0.len() > 0 { other_tips(p, mut s, f, g.0, g.1, not, mut b)?; continue }
         let w = g.1.clone()
         k += 1
         if k > end || b.paths.len() > 0 {
@@ -116,7 +223,8 @@ fn tips_and_paths(c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, o: Opts
                 let list: Vec<bgit.rev.Tip> = []
                 for i in ends..all.len() { list.push(all[i].clone()) }
                 while ends > 0 { ends -= 1; if ends < all.len() { list.push(all[ends].clone()) } }
-                for x in list { let y = x.clone(); y.exclude = y.exclude != not; b.tips.push(y) }
+                let bases: u64 = if all.len() > 2 && std.bytes.find(w, 0, w.len(), b"...") < w.len() { all.len() - 2 } else { 0 }
+                for i in 0..list.len() { let y = list[i].clone(); y.exclude = y.exclude != not; b.names.push((y.id, if i < bases { std.bytes.of_str(bgit.hex(y.id)) } else { end_name(w, all.len() > 1 && y.id != all[0].id) })); b.tips.push(y) }
                 b.words.push(w)
                 b.given = true
             },
@@ -135,6 +243,7 @@ fn tips_and_paths(c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, o: Opts
             fail bgit.fault(if bgit.starts(r.name, 0, b"refs/heads/") { "your current branch '${t(r.name[11..r.name.len()])}' does not have any commits yet" } else { "bad default revision 'HEAD'" })
         }
         b.tips.push(bgit.rev.Tip { id: h, exclude: false, path: .None })
+        b.names.push((h, b"HEAD".to_vec()))
         b.words.push(b"HEAD".to_vec())
     }
     b
@@ -183,17 +292,20 @@ fn limits(p: Place, o: Opts, b: Begin) -> bgit.history.Options needs { std.os.Li
             "--sparse" => h.sparse = true,
             "--dense" => h.sparse = false,
             "--parents" => h.join = true,
-            _ => {},
+            _ => choose(mut h, g.0)?,
         }
     }
     m.all = o.has("--all-match")
     m.invert = o.has("--invert-grep")
+    h.choice.through = b.through.clone()
     if !m.is_empty() { h.words = .Some(m) }
-    if b.paths.len() > 0 {
-        let q = p.specs(b.paths, true)?
+    let paths = b.limiting(p)?
+    if paths.len() > 0 {
+        let q = p.specs(paths, true)?
         if q.wants_attributes() { fail unsupported("attributes in pathspecs of history") }
         h.paths = .Some(q)
     }
+    fits_together(h, o.has("--parents"), o.has("--graph"))?
     h
 }
 
@@ -462,13 +574,7 @@ fn printer(p: Place, o: Opts, mut s: bgit.rev.Store, mut f: bgit.Files, color: b
     if given && st.form == .Some(.Raw) { if !chosen { decorate = 0 }; if !said { ids = false } }
     if st.form.is_none() { decorate = if !wants_names { 0 } else if decorate == 0 { 1 } else { decorate } }
     if decorate > 0 {
-        let every = o.has("--clear-decorations") || (p.cfg.string(b"log.initialdecorationset")? ?? []).eq(b"all")
-        let hidden: Vec<Vec<u8>> = []
-        for v in p.cfg.all(b"log.excludedecoration") { hidden.push(v.string()?) }
-        let only = o.all("--decorate-refs")
-        let without = o.all("--decorate-refs-exclude")
-        if every { only.clear(); without.clear(); hidden.clear() }
-        look.names = bgit.pretty.Decorations.read(mut s, f, only, without, hidden, every || without.len() > 0 || hidden.len() > 0)?
+        look.names = names_wanted(p, o, mut s, f)?
         look.names.full = decorate == 2
     }
     let r = bgit.history.Printer.new(move look)
@@ -477,7 +583,8 @@ fn printer(p: Place, o: Opts, mut s: bgit.rev.Store, mut f: bgit.Files, color: b
     r.ends = st.ends
     r.short_ids = ids
     r.parents = o.has("--parents")
-    r.sides = sides
+    r.children = o.has("--children")
+    r.source = o.has("--source")
     r.names = decorate > 0
     r.size = size
     r.stop = if o.has("-z") { 0 } else { '\n' }
@@ -503,6 +610,21 @@ fn printer(p: Place, o: Opts, mut s: bgit.rev.Store, mut f: bgit.Files, color: b
     r
 }
 priv fn paint_of(p: Place, name: [u8], usual: str) -> str fails { bgit.Fault } { match p.cfg.string(name)? { .Some(v) => bgit.pretty.color(v) ?? (fail bgit.fault("bad config variable '${t(name)}'")), .None => usual.clone() } }
+/// The names of commits that the options and settings let through.
+fn names_wanted(p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files) -> bgit.pretty.Decorations needs { std.os.Libc } fails { bgit.Fault } {
+    let every = o.has("--clear-decorations") || (p.cfg.string(b"log.initialdecorationset")? ?? []).eq(b"all")
+    let hidden: Vec<Vec<u8>> = []
+    for v in p.cfg.all(b"log.excludedecoration") { hidden.push(v.string()?) }
+    let only = o.all("--decorate-refs")
+    let without = o.all("--decorate-refs-exclude")
+    if every { only.clear(); without.clear(); hidden.clear() }
+    bgit.pretty.Decorations.read(mut s, f, only, without, hidden, every || without.len() > 0 || hidden.len() > 0)?
+}
+/// Lets the walk remember how its ends are called, if that is to be shown.
+fn Begin.name_ends(b: Begin, p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, r: bgit.history.Printer, mut h: bgit.history.Options) needs { std.os.Libc } fails { bgit.Fault } {
+    if r.source || (r.form.is_none() && std.bytes.find(r.user, 0, r.user.len(), b"%S") < r.user.len()) { h.choice.named = .Some(b.names.clone()) }
+    if o.has("--simplify-by-decoration") { h.choice.marked = .Some(names_wanted(p, o, mut s, f)?.ids()) }
+}
 /// What the checks of signatures had to tell.
 fn Cx.heard(mut c: Cx, mut r: bgit.history.Printer) { if r.tool is .Some(x) { if x.told.len() > 0 { let y = x.clone(); c.err.push_bytes(y.told); y.told = []; r.tool = .Some(y) } } }
 /// 0 for none, 1 for short names, 2 for whole ones.
@@ -531,6 +653,7 @@ fn log(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.s
     h.forget = true
     let color = colored(p.cfg, o, "color.diff")?
     let r = printer(p, o, mut s, mut f, color, mut h)?
+    b.name_ends(p, o, mut s, f, r, mut h)?
     if o.has("-g") { return walk_reflog(mut c, p, o, mut s, f, b, move h, move r)? }
     r.changes = changes(c, p, o, mut s, f, b, false, mut h)?
     if h.words is .Some(m) { let q = m.clone(); if r.look.mapped { q.map = r.look.map.clone() }; if r.notes is .Some(n) { q.notes = n.clone() }; h.words = .Some(q) }
@@ -604,6 +727,7 @@ fn show(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.
     let h = limits(p, o, b)?
     let color = colored(p.cfg, o, "color.diff")?
     let r = printer(p, o, mut s, mut f, color, mut h)?
+    b.name_ends(p, o, mut s, f, r, mut h)?
     r.changes = changes(c, p, o, mut s, f, b, true, mut h)?
     if b.tips.any({ x => x.exclude }) || o.has("-n") { return run(mut c, mut s, f, b, move h, move r, false)? }
     if r.graph.is_some() { fail bgit.fault("options '--no-walk' and '--graph' cannot be used together") }
