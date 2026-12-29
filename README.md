@@ -29,7 +29,7 @@ It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or la
     blood test                                              # unit and property tests
     blood build bgit.suite.main --release -o bin/suite      # the comparisons with git
     bin/suite NAME [--quick] [SECTION...]                   # one of them; without arguments it names them
-    QUICK=1 sh test-all.sh                                  # all of them, short
+    QUICK=1 sh test-all.sh                                  # all of them, short; JOBS is how many at once
     sh bench/repos.sh DIR                                   # test data for rev, diff, write and the benchmark: then set REPOS=DIR
     blood build bgit.bench.main --release -o bin/bench && ./bin/bench DIR "$PWD/bin/bgit"  # pure-Blood benchmark vs git
     REPOS=DIR bin/bench guard                               # speed against git and gix; fails when bgit gets slower
