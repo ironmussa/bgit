@@ -51,6 +51,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `core.untrackedCache`, `core.fsmonitor`, `core.splitIndex`: the index is written without them. `tag -d` leaves no empty `packed-refs`.
 - `add -N -v` tells all files that are tracked, git only some of them; `rm -n` of a submodule moves nothing, git moves its git dir even then. `mv -n` runs no hook. A wrong option of `submodule summary` ends with 129, in git with 1.
 - `grep -W '^$'` with `-o` or `-B1`: rarely a line of context or a `--` differs. `interpret-trailers` with `trailer.*.command` and several files: git runs the command on the value of the file before.
+- Trailers of a message whose first line is `Conflicts:`, with indented lines further on: git can end the text elsewhere. 7 of 8000 random messages.
 - `GIT_EDITOR` of `var` is `vi` without any setting; git tells what it was built with.
 - Partial clones (asker.blood): a command that may read contents starts `promised--helper` beside itself, which fetches promised objects over a socket in the temporary folder. Commands in `CONTENT` never need it; an object that is asked for one at a time costs one connection each, as in git.
 - fetch, clone and push: see net/NOTES.md. `fetch` prints git's table. Refused: --refmap, --prefetch, --negotiation-tip, --negotiate-only, --server-option, -4, -6,

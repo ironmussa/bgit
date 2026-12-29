@@ -44,9 +44,9 @@ Patience and histogram always follow git (gix's histogram is another algorithm),
 - Words in Rust: digits and letters that are no number of Rust (`0x1.80xFF`, `1f320o17`) can be cut elsewhere. `bin/suite lang` counts them apart; about 65 of 1600 lines of its random soup, none with valid numbers.
 - Where git's histogram meets 64 different lines in one slot of its hash table it gives up with an error; here it goes on.
 - Git 2.43 forgets the last line of a file without a newline when it measures similarity; so does this. `count_tail` is for git from 2.44 on.
-- `-W`: git sometimes prints two hunks that show the same lines, which no program can apply; here they are one. The lines are the same, and `bin/suite diff` takes only that. About 1 of 500 random small files.
+- `-W`: a change goes on with the hunk before if the heading of its function, or its context, begins no later than where that hunk ends. The comment above the heading is shown, but does not count for this, so two hunks
+  can show the same lines, as in git (120000 random small files, all equal). With `--inter-hunk-context` or `--ignore-blank-lines` as well, about 1 of 4000 is split in another way than git's.
 - `diff --no-index` in a repository refuses `attr.tree` and `GIT_ATTR_SOURCE`.
-- `-W --ignore-blank-lines`: around steps of blank lines that are not shown git can begin a hunk earlier or later, or split it. About 2 of 500 random small files.
 - `--stat=W,N` with N below 3 gives `...` alone; git writes bytes from in front of the name.
 - Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it. A text with NUL is refused there.
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.

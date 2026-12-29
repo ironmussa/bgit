@@ -17,6 +17,7 @@ Kept from git, though odd:
 - Limits by date and an order: with `--topo-order` or `--date-order`, commits that `--until`, `--since` or `--since-as-filter` leave out take no part in the order, so they hold back no parent.
 - An old commit (`--since`) in a walk whose set has to be known first excludes all that it reaches, by the parents that were left when it was simplified. Else the walk only ends there, and lines go on through it.
 - A merge is judged when the walk meets it, by what is known then to be excluded. If later some of its parents turn out to be excluded and others not, it is judged again.
+- `diff A B C -- PATH` compares only `B` below the paths and all others whole, so that a rename from elsewhere counts for those (`first_limits`). Merges in `log`, `show` and `diff-tree` do not.
 - With `--first-parent`, paths and `--parents` or `--graph`: only the first parent is compared, but the others count as being of interest; a merge whose first parent alone is excluded changes nothing.
   Lines go through merges along the first parent, also where the merge is shown. A parent that the walk has not met stays as it is, and if the walk comes to it after all it is shown, whatever it changes, and ends there.
 - A `--diff-filter` with small letters only, and no differences asked for, shows nothing.

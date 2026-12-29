@@ -29,6 +29,8 @@ A path gets into a command only through `%f`, quoted for the shell.
 ## Known differences from git
 - With exclusions: git takes the beginning that all other pathspecs share for a part of the exclusions too, without a look, so that `ls-files -- :/e/ ':^*.o'` in the folder `d` also leaves out `e/x.o`. For bgit an exclusion means what it says.
 - `:/./a` and `:/../a`: counted from the top, a path is taken as it is, and no file has one with such parts. git now and then lists `./a` for it; bgit never does, and never leaves the worktree.
+- An exclusion shorter than the folder that the other pathspecs share, as in `ls-files -- dir1/s/ ':!b'` or `add dir1/s/ ':!b'`: git 2.43 reads behind the end of its text, and what it leaves
+  out depends on what lies there. bgit compares the exclusion as a whole. One that is long enough is compared as git does it, only behind that folder: `ls-files -- dir1/ ':!dir2/x'` leaves out `dir1/x`.
 - Encodings: UTF-8, UTF-16 and UTF-32 with their LE, BE and BOM forms, ISO-8859-1. Others are "unsupported:". git takes what iconv knows.
 - The `delay` capability of the filter protocol is not announced, which filters have to accept.
 - A mark (BOM) at the start of an attribute file is skipped also if the file comes from the index or a tree.

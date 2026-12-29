@@ -24,6 +24,7 @@ replacement objects, `info/grafts`, reftable, split and sparse index; back refer
 
 ## Differences
 - Git ends a walk with excluded commits soon after the last included one, so with wrong dates, or with a commit-graph and `--first-parent`, it now and then shows a commit that is excluded.
+  With a commit-graph, `--topo-order --first-parent` and an exclusion it can also show a parent before its child; here children always come first.
   Here the result is the set that is really left. With `--objects` it depends on where the walk ended which objects of excluded commits are left out. The test proves both against the
   whole history (`rev_hidden` in suite/rev.blood) and counts the cases.
 - Expressions work on bytes: `.` is one byte, also in UTF-8 text. git in a UTF-8 locale takes a character.

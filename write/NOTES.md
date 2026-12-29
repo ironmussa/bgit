@@ -27,7 +27,7 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
 - `git update-index` without `--replace` on a clash fails before it writes the blob's index entry, but the blob may be written, as in git.
 
 - `walk`: beside an exclusion such as `:!*.o`, git tells ignored folders that no pathspec names, and so `clean -X -- a ':!*.o'` removes them. `Specs.near` does the same: all pathspecs count alike. A folder without
-  tracked files is entered only if `Specs.reach` is not `No`. In a few cases with `icase` in an exclusion git starts the walk further up and tells more.
+  tracked files is entered only if `Specs.opens` allows it; one that the index knows also where an exclusion of wildcards alone covers it (`Specs.enters`).
 - `clean` with a pattern that is for a folder but for nothing in it (`:(glob)*/`) leaves the folder if there is another in it, as git. The same goes for one of which only a
   part could be meant and nothing was. With `-X` and exclusions bgit now and then removes only a part of what git does; never more.
 - `walk`: `ls-files -o` below a missing folder warns also where the folder above holds an empty `.git`; `add -A -- dir/ ':!x'` finds files in a folder with an empty `.git`, git does not.
