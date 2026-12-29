@@ -32,6 +32,7 @@ The file `shallow` has the commits whose parents are left out. `Local.shallow` i
 After a deepening all local refs and all new ones are walked again up to the new border; the older history counts as complete only without `depth`.
 - From a server that is shallow itself, a fetch leaves out refs whose history comes to its border (`RejectedShallow`, which is no failure, as in git), or takes the border over
   with `update_shallow`. A clone always takes it over. Tags that only follow are left out too, where git was seen to take one.
+- With `clone --shallow-since` the server can name commits at the border that it does not send. Git notes them in `shallow` and its next `fetch --deepen` fails (`error in object: unshallow`); here they are left out.
 - `push` tells its border; the server decides (`receive.shallowUpdate`).
 - As in git, a new depth is only asked for refs that moved on the server, or for all if none did.
 - `clone --depth` of a plain path warns and copies all, as git; but through the protocol, so only tags of the cloned branch come along.
