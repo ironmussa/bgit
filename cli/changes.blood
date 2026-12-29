@@ -37,20 +37,19 @@ fn local_diff(mut c: Cx, cmd: str) -> u8 needs { std.sys.Threads, std.os.Libc, s
 priv enum PreDiff { Clean, Loaded { ix: bgit.write.Index, scanned: bool }, Skip }
 
 /// Fast path for `bgit diff` and `bgit diff --cached` with no words/revisions:
-/// overlaps index SHA-1 verification with parallel stat-scan or cache-tree check, avoiding ODB/Store startup when clean,
-/// and returning the already-parsed (and scanned) index if dirty so nothing is done twice.
+/// overlaps index SHA-1 verification with zero-parse raw stat-scan or root cache-tree check,
+/// avoiding ODB/Store startup and full index parsing when clean.
 priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64) -> PreDiff needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     if o.words.len() > 0 || (p.cfg.bool(b"core.ignorecase")? ?? false) { return .Skip }
     if bgit.worktree.Sparse.load(p.repo.git_dir, p.cfg)?.is_some() { return .Skip }
     let idx_path = bgit.join(p.repo.git_dir, "index")
     let .Some(m) = bgit.write.look(idx_path)? else { return .Skip }
     let .Some(d) = bgit.read_optional(idx_path)? else { return .Skip }
-    if d.len() == 0 { return .Skip }
+    if d.len() < 32 { return .Skip }
+    let sh = std.sync.Shared.new(move d)
     let hash_th = Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()
-    let ix = bgit.write.Index.new(2)
-    if nth >= 2 && d.len() >= 32 {
-        let sh = std.sync.Shared.new(move d)
-        let spawned = false
+    let spawned = false
+    if nth >= 2 {
         match std.sys.Thread.spawn(sh.share(), { move q =>
             let res = q.with { buf => try bgit.write.check_index_hash(buf) }
             std.sync.Shared.release(move q)
@@ -59,32 +58,14 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64) -> PreDiff needs { s
             .Ok(h) => { Vec.push_linear(mut hash_th, move h); spawned = true },
             .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
         }
-        let parsed = sh.with { buf => try bgit.write.Index.parse_nohash(buf) }
-        if !spawned {
-            let hres = sh.with { buf => try bgit.write.check_index_hash(buf) }
-            std.sync.Shared.release(move sh)
-            if hres is .Err(e) { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e }
-        } else {
-            std.sync.Shared.release(move sh)
-        }
-        match move parsed {
-            .Ok(x) => ix = x,
-            .Err(e) => { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e },
-        }
-    } else {
-        match try bgit.write.Index.parse(d) {
-            .Ok(x) => ix = x,
-            .Err(e) => { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e },
-        }
     }
-    ix.time = m.st.mtime
     let clean = false
-    let scanned = false
+    let err: Option<bgit.Fault> = .None
     if cached {
-        if ix.tree.len() > 0 && ix.tree[0].count == ix.entries.len().to_i64() {
-            let plain = true
-            for e in ix.entries { if e.stage != 0 || e.ita { plain = false; break } }
-            if plain {
+        let rtree = sh.with { buf => try bgit.write.index_root_tree(buf) }
+        match rtree {
+            .Err(e) => { err = .Some(e.clone()) },
+            .Ok(.Some(root_id)) => {
                 let hres: Result<bool, bgit.Fault> = try {
                     if p.repo.resolve(b"HEAD")? is .Some(hid) {
                         let f = bgit.Files.new()
@@ -94,28 +75,58 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64) -> PreDiff needs { s
                         let oh = odb.need(f, hid, 0)?
                         let slot = odb.load(f, mut cache, oh, bgit.COMMIT, bgit.NOPIN)?
                         let raw = cache.bytes(slot)
-                        if bgit.starts(raw, 0, b"tree ") { bgit.parse_id(raw, 5)? == ix.tree[0].id } else { false }
+                        if bgit.starts(raw, 0, b"tree ") { bgit.parse_id(raw, 5)? == root_id } else { false }
                     } else { false }
                 }
                 if hres is .Ok(true) { clean = true }
-            }
+            },
+            .Ok(.None) => {},
         }
     } else {
-        let has_special = false
-        for e in ix.entries { if e.stage != 0 || e.ita || e.mode == bgit.write.GITLINK { has_special = true; break } }
         let set_r = try p.settings()
         if set_r is .Ok(set) {
             let top = p.repo.workdir ?? p.repo.git_dir
-            let (same, check) = bgit.write.stat_scan_parallel(top, ix, set, 0, ix.entries.len(), true, nth)
-            for i in same { ix.entries[i].fresh = true }
-            scanned = true
-            if !has_special && check.len() == 0 { clean = true }
+            let sr = try bgit.write.scan_raw_clean_parallel(top, sh, m.st.mtime, set, nth)
+            match sr {
+                .Ok(.Some(true)) => { clean = true },
+                .Err(e) => { err = .Some(e.clone()) },
+                _ => {},
+            }
         }
     }
-    let hash_err: Option<bgit.Fault> = .None
-    Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hash_err = .Some(e) } } }
-    if hash_err is .Some(e) { fail e }
-    if clean { .Clean } else { .Loaded { ix, scanned } }
+    if clean && err.is_none() {
+        let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try bgit.write.check_index_hash(buf) } } else { .Ok(()) }
+        std.sync.Shared.release(move sh)
+        Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hres = .Err(e) } } }
+        hres?
+        return .Clean
+    }
+    if err is .Some(e) {
+        std.sync.Shared.release(move sh)
+        Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }
+        fail e
+    }
+    // Not clean: parse the already-read index buffer (no second disk read) and scan in parallel if needed.
+    let parsed = sh.with { buf => try bgit.write.Index.parse_nohash(buf) }
+    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try bgit.write.check_index_hash(buf) } } else { .Ok(()) }
+    std.sync.Shared.release(move sh)
+    let ix = match move parsed {
+        .Ok(x) => x,
+        .Err(e) => { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e },
+    }
+    ix.time = m.st.mtime
+    let scanned = false
+    if !cached {
+        if (try p.settings()) is .Ok(set) {
+            let top = p.repo.workdir ?? p.repo.git_dir
+            let (same, _) = bgit.write.stat_scan_parallel(top, ix, set, 0, ix.entries.len(), true, std.num.min<u64>(nth, 4))
+            for i in same { ix.entries[i].fresh = true }
+            scanned = true
+        }
+    }
+    Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hres = .Err(e) } } }
+    hres?
+    .Loaded { ix, scanned }
 }
 
 priv fn local_diff_with(mut c: Cx, p: Place, cmd: str) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {

@@ -314,6 +314,188 @@ pub fn Index.refresh_unchecked(mut ix: Index, mut w: Worktree, mut s: Store, f: 
     }
 }
 
+priv struct RawScanPlan {
+    top: Vec<u8>, offs: Vec<u32>, plen: Vec<u32>, poff: Vec<u32>,
+    ix_time: u32, set: Settings, chunk: u64, chunks: u64, turn: std.sync.Atomic<u64>, dirty: std.sync.Atomic<u64>,
+}
+
+priv fn raw_scan_worker(p: RawScanPlan, d: [u8]) needs { std.os.Libc } {
+    let root_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(std.os.DirFd.open_dir_bytes(p.top)?) } catch { e => .Err(e) }
+    let root = match move root_r { .Ok(fd) => fd, .Err(_) => { let _ = p.dirty.fetch_add(1, std.sync.Ordering.Relaxed); return } }
+    defer std.os.DirFd.close_quiet(move root)
+    let cur_dir: Vec<u8> = []
+    let cur_fd = Vec.new_linear<std.os.DirFd>()
+    let cur_bad = false
+    let n = p.offs.len()
+    let set = p.set
+    let ix_time = p.ix_time
+    loop {
+        if p.dirty.load(std.sync.Ordering.Relaxed) != 0 { break }
+        let ci = p.turn.fetch_add(1, std.sync.Ordering.Relaxed)
+        if ci >= p.chunks { break }
+        let a = ci * p.chunk
+        let b = std.num.min<u64>(a + p.chunk, n)
+        for i in a..b {
+            if p.dirty.load(std.sync.Ordering.Relaxed) != 0 { break }
+            let at = p.offs[i].to_u64()
+            let flags = (d[at + 60].to_u32() << 8) | d[at + 61].to_u32()
+            if (flags & 0x8000) != 0 { continue }
+            if (flags & 0x4000) != 0 {
+                let x = (d[at + 62].to_u32() << 8) | d[at + 63].to_u32()
+                if (x & 0x4000) != 0 { continue }
+            }
+            let mode = bgit.be32(d, at + 24).to_u32()
+            let sz = bgit.be32(d, at + 36).to_u32()
+            if sz == 0 && !std.bytes.eq(d[at + 40..at + 60], EMPTY_BLOB) { let _ = p.dirty.fetch_add(1, std.sync.Ordering.Relaxed); break }
+            let p0 = p.poff[i].to_u64()
+            let pl = p.plen[i].to_u64()
+            let path = d[p0..p0 + pl]
+            let st_r: Result<std.sys.CStat, std.os.Errno> = match std.bytes.rfind_byte(path, '/') {
+                .None => try { .Ok(root.fstatat_bytes(path, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { err => .Err(err) },
+                .Some(sl) => {
+                    let dir = path[0..sl]
+                    if !std.bytes.eq(dir, cur_dir) {
+                        Vec.drain_with(move cur_fd) { move fd => std.os.DirFd.close_quiet(move fd) }
+                        cur_dir.clear()
+                        cur_dir.push_bytes(dir)
+                        let (nfd, _) = open_real_dir(root, dir)
+                        cur_fd = move nfd
+                        cur_bad = cur_fd.len_linear() == 0
+                    }
+                    if cur_bad { let _ = p.dirty.fetch_add(1, std.sync.Ordering.Relaxed); break }
+                    try { .Ok(cur_fd.view_linear()[0].fstatat_bytes(path[sl + 1..pl], std.os.AT_SYMLINK_NOFOLLOW)?) } catch { err => .Err(err) }
+                },
+            }
+            match st_r {
+                .Err(_) => { let _ = p.dirty.fetch_add(1, std.sync.Ordering.Relaxed); break },
+                .Ok(st) => {
+                    let m = seen_of_stat(st)
+                    let kind = m.mode & bgit.FMT
+                    let kind_ok = if mode & bgit.FMT == bgit.LNK { kind == bgit.LNK || (kind == bgit.REG && !set.symlinks) } else { kind == bgit.REG && mode & bgit.FMT == bgit.REG && (!set.file_mode || (m.mode ^ mode) & 0o100 == 0) }
+                    if !kind_ok || sz != m.st.size { let _ = p.dirty.fetch_add(1, std.sync.Ordering.Relaxed); break }
+                    let mtime = bgit.be32(d, at + 8).to_u32()
+                    if mtime != m.st.mtime || (ix_time != 0 && m.st.mtime >= ix_time) { let _ = p.dirty.fetch_add(1, std.sync.Ordering.Relaxed); break }
+                    if set.check_stat {
+                        let ino = bgit.be32(d, at + 20).to_u32()
+                        let uid = bgit.be32(d, at + 28).to_u32()
+                        let gid = bgit.be32(d, at + 32).to_u32()
+                        let ctime = bgit.be32(d, at).to_u32()
+                        if ino != m.st.ino || uid != m.st.uid || gid != m.st.gid || (set.trust_ctime && ctime != m.st.ctime) {
+                            let _ = p.dirty.fetch_add(1, std.sync.Ordering.Relaxed)
+                            break
+                        }
+                    }
+                },
+            }
+        }
+    }
+    Vec.drain_with(move cur_fd) { move fd => std.os.DirFd.close_quiet(move fd) }
+}
+
+priv linear struct RawScanArg { raw: std.sync.Shared<Vec<u8>>, plan: std.sync.Shared<RawScanPlan> }
+
+/// Fast zero-parse clean-worktree check directly over a raw v2/v3 `.git/index` in `sh`.
+/// Returns `Some(true)` if every entry matches stat (worktree is definitely clean), `Some(false)` if any entry differs/is stale/young,
+/// or `None` if index is v4 or contains unmerged/intent-to-add/gitlink entries (caller falls back to full `Index.parse_nohash`).
+pub fn scan_raw_clean_parallel(top: [u8], sh: std.sync.Shared<Vec<u8>>, ix_time: u32, set: Settings, nth: u64) -> Option<bool> needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let offs: Vec<u32> = []
+    let poff: Vec<u32> = []
+    let plen: Vec<u32> = []
+    let ok_raw: Result<bool, bgit.Fault> = sh.with { d => try {
+        if d.len() < 32 || !std.bytes.starts_with(d, "DIRC") { fail oops("bad index file: no header") }
+        if d.len() > 0xfffffff0 { fail oops("unsupported: index file above 4 GiB") }
+        let version = bgit.be32(d, 4).to_u32()
+        if version < 2 || version > 4 { fail oops("unsupported: index version $version") }
+        if version == 4 { false } else {
+            let end = d.len() - 20
+            let n = bgit.be32(d, 8)
+            if n > end / 62 { fail oops("bad index file: too many entries") }
+            offs.reserve(n)
+            poff.reserve(n)
+            plen.reserve(n)
+            let at: u64 = 12
+            let plain = true
+            for _ in 0..n {
+                if at + 64 > end { fail oops("bad index file: cut entry") }
+                let from = at
+                let mode = bgit.be32(d, at + 24).to_u32()
+                if mode == bgit.DIR { fail oops("unsupported: sparse index") }
+                let flags = (d[at + 60].to_u32() << 8) | d[at + 61].to_u32()
+                at += 62
+                if (flags & 0x3000) != 0 { plain = false }
+                if (flags & 0x4000) != 0 {
+                    if version < 3 { fail oops("bad index file: version 3 flags in version 2") }
+                    let x = (d[at].to_u32() << 8) | d[at + 1].to_u32()
+                    at += 2
+                    if x & 0x9fff != 0 { fail oops("bad index file: unknown entry flags") }
+                    if (x & 0x2000) != 0 { plain = false }
+                }
+                let l = (flags & 0xfff).to_u64()
+                if l == 0xfff { l = std.bytes.find_byte(d, at, end, 0) - at }
+                if at + l >= end || d[at + l] != 0 { fail oops("bad index file: cut path") }
+                if mode == GITLINK {
+                    // An uninitialized submodule directory (real DIR without a nested `.git`) is always clean for `diff`.
+                    if plain {
+                        let gp = bgit.join(top, d[at..at + l])
+                        let is_uninit = std.bytes.find_byte(d, at, at + l, '/') == at + l && match bgit.lstat(gp) { .Some(st) => (st.mode & bgit.FMT) == bgit.DIR && bgit.git_dir_of(gp).is_none(), .None => false }
+                        if !is_uninit { plain = false }
+                    }
+                } else if plain {
+                    offs.push(from.to_u32())
+                    poff.push(at.to_u32())
+                    plen.push(l.to_u32())
+                }
+                at = from + ((at - from + l + 8) & ~7u64)
+                if at > end { fail oops("bad index file: cut entry") }
+            }
+            while at < end {
+                if end - at < 8 { fail oops("bad index file: cut extension") }
+                let len = bgit.be32(d, at + 4)
+                let sig = d[at..at + 4]
+                at += 8
+                if len > end - at { fail oops("bad index file: cut extension") }
+                at += len
+                if std.bytes.eq(sig, "link") { fail oops("unsupported: split index") }
+                else if std.bytes.eq(sig, "sdir") { fail oops("unsupported: sparse index") }
+                else if sig[0] < 'A' || sig[0] > 'Z' { fail oops("unsupported: index extension ${bgit.text(sig)}") }
+            }
+            plain
+        }
+    } }
+    if !ok_raw? { return .None }
+    if offs.len() == 0 { return .Some(true) }
+    let chunk: u64 = 256
+    let chunks = (offs.len() + chunk - 1) / chunk
+    let workers = std.num.min<u64>(std.num.min<u64>(nth, 8), chunks)
+    let plan = std.sync.Shared.new(move RawScanPlan {
+        top: top.to_vec(), offs, plen, poff, ix_time, set: set.clone(), chunk, chunks,
+        turn: std.sync.Atomic.new(0u64), dirty: std.sync.Atomic.new(0u64),
+    })
+    let hs = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 1..workers {
+        let arg = RawScanArg { raw: sh.share(), plan: plan.share() }
+        match std.sys.Thread.spawn(move arg, { move a =>
+            let RawScanArg { raw, plan: pl } = move a
+            pl.with { x => raw.with { buf => raw_scan_worker(x, buf) } }
+            std.sync.Shared.release(move raw)
+            std.sync.Shared.release(move pl)
+        }) {
+            .Ok(h) => Vec.push_linear(mut hs, move h),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: a, .. } = move e
+                let RawScanArg { raw, plan: pl } = move a
+                std.sync.Shared.release(move raw)
+                std.sync.Shared.release(move pl)
+            },
+        }
+    }
+    plan.with { x => sh.with { buf => raw_scan_worker(x, buf) } }
+    Vec.drain_with(move hs) { move h => std.sys.Thread.join(move h) }
+    let is_clean = plan.with { x => x.dirty.load(std.sync.Ordering.Relaxed) == 0 }
+    std.sync.Shared.release(move plan)
+    .Some(is_clean)
+}
+
 /// Parallel version of `Index.refresh_with` using `DirFd` + `fstatat_bytes` across `nth` threads.
 pub fn Index.refresh_parallel(mut ix: Index, mut w: Worktree, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, nth: u64) needs { std.os.Libc, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
     if ix.entries.len() < 128 || nth < 2 { return ix.refresh_with(mut w, mut s, f, mut c)? }
@@ -473,6 +655,45 @@ pub fn read_index_paths(git_dir: [u8], version: u32) -> Index needs { std.os.Lib
 pub fn Edit.open(git_dir: [u8], version: u32) -> Edit needs { std.os.Libc } fails { bgit.Fault } {
     let lock = bgit.Lock.take(bgit.join(git_dir, "index"))?
     let r = try read_index(git_dir, version)
+    match move r { .Ok(ix) => Edit { lock: move lock, ix }, .Err(e) => { bgit.Lock.rollback(move lock); fail e } }
+}
+
+priv fn read_index_parallel(git_dir: [u8], version: u32, nth: u64) -> Index needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let p = bgit.join(git_dir, "index")
+    let .Some(m) = look(p)? else { return Index.new(version) }
+    let .Some(d) = bgit.read_optional(p)? else { return Index.new(version) }
+    if d.len() == 0 { return Index.new(version) }
+    if nth < 2 || d.len() < 32 {
+        let ix = Index.parse(d)?
+        ix.time = m.st.mtime
+        return ix
+    }
+    let sh = std.sync.Shared.new(move d)
+    let hash_th = Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()
+    let spawned = false
+    match std.sys.Thread.spawn(sh.share(), { move q =>
+        let res = q.with { buf => try check_index_hash(buf) }
+        std.sync.Shared.release(move q)
+        res
+    }) {
+        .Ok(h) => { Vec.push_linear(mut hash_th, move h); spawned = true },
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
+    }
+    let parsed = sh.with { buf => try Index.parse_nohash(buf) }
+    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try check_index_hash(buf) } } else { .Ok(()) }
+    std.sync.Shared.release(move sh)
+    Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hres = .Err(e) } } }
+    hres?
+    let ix = parsed?
+    ix.time = m.st.mtime
+    ix
+}
+
+/// Like `Edit.open`, overlapping `.git/index` SHA-1 checksum verification on a background thread with `Index.parse_nohash`.
+pub fn Edit.open_parallel(git_dir: [u8], version: u32, nth: u64) -> Edit needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    if nth < 2 { return Edit.open(git_dir, version)? }
+    let lock = bgit.Lock.take(bgit.join(git_dir, "index"))?
+    let r = try read_index_parallel(git_dir, version, nth)
     match move r { .Ok(ix) => Edit { lock: move lock, ix }, .Err(e) => { bgit.Lock.rollback(move lock); fail e } }
 }
 
