@@ -31,7 +31,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - Programs for differences (`GIT_EXTERNAL_DIFF`, `diff.external`, `diff.<driver>.command`) run in `diff` (external.blood); `log --ext-diff`, `diff-tree --ext-diff`, `diff --no-index` and the menu of `add -i` refuse them. As in git, what such a program finds does not count for `--exit-code` together with `-w`. The test is `bin/suite tools programs`.
 - `fast-import`: refused are `--max-pack-size`, `--export-pack-edges`, `--rewrite-submodules-*`, `--cat-blob-fd` other than 1, a merge with a branch that has no commits (git writes a broken commit), and more than 255 notes or notes spread over folders. No statistics on standard error, as if `--quiet` were given, and no crash report; `--depth`, `--active-branches` and `--big-file-threshold` are read and change nothing. New objects are held compressed in memory until a checkpoint or the end, and the pack has no deltas: run `gc` after a large import, as with git. `R "" DIR` twice in a commit works here and breaks in git. The test is `bin/suite history fast-import`.
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
-- `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--edit-description`, `--recurse-submodules`.
+- `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--recurse-submodules`.
 - `config` (settings.blood, reading.blood): complete but for includes in a blob or in standard input, which are refused where git reads up to them; `--edit --global` leaves the name and the address in a new file empty.
 - `describe` (describe.blood): no `--debug`. `pack-refs` needs `--all`. `reflog`: show and exists.
 - `log -g` and `reflog show` (reflogs.blood) take several refs, `--all`, paths and dates. Not with `--boundary`, `--left-only`, `--right-only`, `--ancestry-path`, `--simplify-by-decoration`, `--no-walk`, `--source`; `--grep-reflog` not with `--all-match` or `--invert-grep`. No `show -g`.
@@ -59,6 +59,12 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - pull: fetch, then our own merge or rebase.
 - Tests: `bin/suite options` (describe, config, read-tree, the options before the command and others of the commands of every day), `mv` (mv, add, rm, sparse, submodules), `where` (GIT_DIR and the like, rev-parse), `small` (the small commands, grep, diff-tree), `lists` (for-each-ref, lists of branch and tag, verify-tag --format), `remote` (remote, fetch, pull, push with hook and submodules), `blame-cli` (blame, annotate).
 
+
+## Tools with a window
+`tools.blood` holds the table of the tools that git 2.43 knows, with the words each one gets; measured with a stand-in for every program (`mergetool.<name>.path`), never read from git. `difftool` runs `diff` with
+`difftool--helper` as the external program, as git does; `mergetool` goes through the paths with conflicts. Answers are read a line at a time through `/bin/sh`, so that the tool gets the rest of the input.
+- Refused: `difftool --dir-diff`, `difftool --no-index`, `mergetool` of a submodule, `mergetool.<vim>.layout`. The environment of a tool lacks what only git's own scripts set (GIT_DIR, GIT_EXEC_PATH, GIT_PAGER).
+- Where a merge does not end well, the files with the versions stay, as in git. The tests are `bin/suite tools`.
 
 ## Choosing by hand
 `patch.blood` makes the patch, prints, reads answers and applies; what an answer does is decided in bgit.choose. `Way` says what is compared and where the parts go, `Held` whether the index is that of the repository or one in memory

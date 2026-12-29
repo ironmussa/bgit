@@ -1,0 +1,111 @@
+/// difftool: `diff` with a tool of the user for each file. The tool is run by `difftool--helper`, which `diff` calls as its outside program.
+namespace bgit.cli
+
+priv const DIFFTOOL_USAGE: str = "git difftool [<options>] [<commit> [<commit>]] [--] [<path>...]"
+
+/// The own options, and in `rest` what goes to `diff`.
+priv struct Seeing { tool: Option<Vec<u8>> = .None, extern_: Option<Vec<u8>> = .None, gui: Option<bool> = .None, prompt: Option<bool> = .None, trust: Option<bool> = .None, help: bool = false, rest: Vec<Vec<u8>> = [] }
+priv fn Seeing.read(mut g: Seeing, args: Vec<Vec<u8>>) fails { bgit.Fault } {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a.eq(b"--") { g.rest.push(a); while i < args.len() { g.rest.push(args[i].clone()); i += 1 }; return }
+        let x = t(a)
+        if x == "-g" || x == "--gui" { g.gui = .Some(true); continue }
+        if x == "--no-gui" { g.gui = .Some(false); continue }
+        if x == "-y" || x == "--no-prompt" { g.prompt = .Some(false); continue }
+        if x == "--prompt" { g.prompt = .Some(true); continue }
+        if x == "--trust-exit-code" || x == "--no-trust-exit-code" { g.trust = .Some(x == "--trust-exit-code"); continue }
+        if x == "--tool-help" { g.help = true; continue }
+        if x == "--no-tool-help" || x == "--symlinks" || x == "--no-symlinks" || x == "--no-dir-diff" { continue }
+        if x == "-d" || x == "--dir-diff" { fail unsupported("difftool --dir-diff") }
+        if x == "--no-index" { fail unsupported("difftool --no-index") }
+        if x == "--no-tool" { g.tool = .None; continue }
+        if x == "--no-extcmd" { g.extern_ = .None; continue }
+        let own = false
+        for (short, long) in [("-t", "--tool"), ("-x", "--extcmd")] {
+            let value: Option<Vec<u8>> = .None
+            if x == short || x == long {
+                if i == args.len() { fail bad_usage(if x == short { "switch `${short[1..2]}' requires a value" } else { "option `${long[2..long.len()]}' requires a value" }) }
+                value = .Some(args[i].clone())
+                i += 1
+            } else if x.starts_with("$long=") { value = .Some(a[long.len() + 1..a.len()].to_vec()) } else if x.starts_with(short) { value = .Some(a[2..a.len()].to_vec()) }
+            if value.is_none() { continue }
+            own = true
+            if short == "-t" { g.tool = value } else { g.extern_ = value }
+        }
+        if !own { g.rest.push(a) }
+    }
+}
+/// difftool [-g] [-y] [-t TOOL | -x COMMAND] [--trust-exit-code] [OPTIONS OF diff]
+fn difftool(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let g = Seeing {}
+    g.read(c.args)?
+    let p = Place.open(c)?
+    if g.help { return Kit { cfg: p.cfg, merging: false, top: p.top()? }.help(mut c)? }
+    if (if g.tool.is_some() { 1u8 } else { 0 }) + (if g.extern_.is_some() { 1u8 } else { 0 }) + (if g.gui == .Some(true) { 1u8 } else { 0 }) > 1 {
+        if g.tool.is_some() && g.extern_.is_some() && g.gui != .Some(true) { fail bgit.fault("options '--tool' and '--extcmd' cannot be used together") }
+        if g.extern_.is_some() && g.tool.is_none() { fail bgit.fault("options '--gui' and '--extcmd' cannot be used together") }
+        if g.tool.is_some() && g.extern_.is_none() { fail bgit.fault("options '--gui' and '--tool' cannot be used together") }
+        fail bgit.fault("options '--gui', '--tool', and '--extcmd' cannot be used together")
+    }
+    if g.tool is .Some(v) { if v.len() == 0 { fail bgit.fault("no <tool> given for --tool=<tool>") } }
+    if g.extern_ is .Some(v) { if v.len() == 0 { fail bgit.fault("no <cmd> given for --extcmd=<cmd>") } }
+    let .Some(me) = bgit.config.link_target(b"/proc/self/exe")? else { fail bgit.fault("cannot find out where this program is") }
+    let vars: Vec<(str, Vec<u8>)> = [("GIT_DIFFTOOL_TRUST_EXIT_CODE", std.bytes.of_str(if g.trust ?? (p.cfg.bool(b"difftool.trustexitcode")? ?? false) { "true" } else { "false" }))]
+    if g.gui is .Some(b) { vars.push(("GIT_MERGETOOL_GUI", std.bytes.of_str(if b { "true" } else { "false" }))) }
+    if g.prompt is .Some(b) { vars.push((if b { "GIT_DIFFTOOL_PROMPT" } else { "GIT_DIFFTOOL_NO_PROMPT" }, b"true".to_vec())) }
+    if g.tool is .Some(v) { vars.push(("GIT_DIFF_TOOL", v.clone())) }
+    if g.extern_ is .Some(v) { vars.push(("GIT_DIFFTOOL_EXTCMD", v.clone())) }
+    // The helper gets them from the shell line that starts it.
+    let line: Vec<u8> = []
+    for (n, v) in vars { line.push_bytes(std.bytes.of_str("$n=")); line.push_bytes(bgit.net.shell_quote(v)); line.push(' ') }
+    line.push_bytes(bgit.net.shell_quote(me))
+    line.push_bytes(b" difftool--helper")
+    let patch = std.sys.EnvPatch.set_bytes(std.sys.EnvPatch.new(), b"GIT_EXTERNAL_DIFF", line) catch { _ => fail bgit.fault("cannot set the environment") }
+    c.args = g.rest.clone()
+    provide { std.sys.Env.Overlay(move patch) } { any_diff(mut c)? }
+}
+/// Whether tools for windows are asked for.
+fn wants_window(k: Kit, set: str) -> bool needs { std.sys.Env } fails { bgit.Fault } {
+    let v = env("GIT_MERGETOOL_GUI")
+    if v.eq(b"true") { return true }
+    if v.eq(b"false") { return false }
+    let x = k.cfg.string(std.bytes.of_str(set))? ?? []
+    if x.eq(b"auto") { windows() } else { k.cfg.bool(std.bytes.of_str(set))? ?? false }
+}
+/// difftool--helper PATH OLD-FILE OLD-ID OLD-MODE NEW-FILE NEW-ID NEW-MODE...: one file.
+fn difftool_helper(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    // A path with a conflict comes alone.
+    if c.args.len() < 7 { return 0 }
+    let p = Place.open(c)?
+    let k = Kit { cfg: p.cfg.clone(), merging: false, top: p.top()? }
+    let h = Handful { local: c.args[1].clone(), remote: c.args[4].clone(), base: c.args[0].clone(), merged: c.args[0].clone() }
+    let extern_ = env("GIT_DIFFTOOL_EXTCMD")
+    let name = t(env("GIT_DIFF_TOOL"))
+    if extern_.len() == 0 && name == "" { name = k.chosen(mut c, wants_window(k, "difftool.guidefault")?)?.0; c.say()? }
+    let asks = if env("GIT_DIFFTOOL_PROMPT").len() > 0 { true } else if env("GIT_DIFFTOOL_NO_PROMPT").len() > 0 { false } else { p.cfg.bool(b"difftool.prompt")? ?? (p.cfg.bool(b"mergetool.prompt")? ?? true) }
+    if asks {
+        c.out.push_str("\nViewing (${t(env("GIT_DIFF_PATH_COUNTER"))}/${t(env("GIT_DIFF_PATH_TOTAL"))}): '${t(h.merged)}'\nLaunch '${if extern_.len() > 0 { t(extern_) } else { name }}' [Y/n]? ")
+        let .Some(l) = shell_line(mut c)? else { return if env("GIT_DIFFTOOL_TRUST_EXIT_CODE").eq(b"true") { 1 } else { 0 } }
+        if l.eq(b"n") { return 0 }
+    }
+    c.say()?
+    let code: i32 = 0
+    let around = h.vars()
+    for x in k.surroundings() { around.push(x.clone()) }
+    if extern_.len() > 0 { code = bgit.hooks.shell(extern_, [h.local.clone(), h.remote.clone()], k.top, around)? } else if k.command(name)? is .Some(line) { code = bgit.hooks.shell(line, [], k.top, around)? } else {
+        let tool = tool_named(name)
+        if tool is .Some(x) { if !k.can(x) && !x.name.ends_with("1") && !x.name.ends_with("2") && !x.name.ends_with("3") { c.err.push_str("error: '$name' can only be used to resolve merges\nerror: '$name' can only be used to resolve merges\n") } }
+        let .Some(x) = tool else { c.err.push_str("Unknown merge tool $name\n"); return 1 }
+        if !k.can(x) { c.err.push_str("Unknown merge tool $name\n"); return 1 }
+        let program = k.program(x)?
+        if !found_program(program, k.top) { c.err.push_str("The diff tool $name is not available as '${t(program)}'\n"); return 1 }
+        // This one is silent only here.
+        if name == "diffmerge" { x.mute = true }
+        code = k.run(mut c, x, x.show, h)?
+    }
+    // What the shell could not run counts always.
+    if code >= 126 || env("GIT_DIFFTOOL_TRUST_EXIT_CODE").eq(b"true") { std.num.min<i32>(code, 255).to_u8() } else { 0 }
+}
