@@ -28,7 +28,7 @@ Kept from git, though odd:
 - The border is in reversed order of discovery, but children before parents.
 - `--children` names the children before lines are joined, `%p` the parents after.
 
-Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs, output in other sets than UTF-8. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
+Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
 There is no pager.
 
 Tests: `bin/suite history [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.
@@ -38,3 +38,9 @@ From looking at git 2.43 for `Picks`: `--quiet` with `-S` or `-G` only asks abou
 
 In a merge against all parents git ends a line at a NUL (in files that `diff` marks as text), and with `-U0` counts one line too few on every side in a hunk that takes
 lines away at the end, so that 0 becomes 2^64 - 1. Here the line is whole and the counts are right.
+
+## Encodings
+`log`, `show`, `whatchanged`, `diff-tree`, `rev-list` and `shortlog` write messages in the set of `--encoding`, `i18n.logOutputEncoding` or `i18n.commitEncoding`: UTF-8 and the sets of
+one byte that `pretty/charset.blood` can write. Others (UTF-16, windows-1255, windows-1258, sets it does not know) are refused, and so is any but UTF-8 in `format-patch` and `blame`.
+The test is `bin/suite history encodings`.
+An excluded tree or file (`TREE..HEAD`) takes away no commits, as in git. The empty tree is known in each repository (`Odb.know_blanks`), and `fsck` still counts it as missing.
