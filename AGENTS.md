@@ -1,0 +1,34 @@
+# bgit, for agents
+
+A Git library and program in Blood, with git 2.43 as the judge of every result.
+
+## Read first
+- `CONVENTIONS.md`: the rules of this repository. They win over everything below and over Blood's own guides.
+- `.claude/skills/blood/SKILL.md`: how to write Blood, with `references/` and `examples/`. It is the copy that comes with Blood 0.0.24, the version in `workspace.blood`.
+  Do not follow the guide of a newer version: the language breaks between versions.
+- `X/NOTES.md` before you change package `X`: its limits and the sources it follows.
+
+## Do not forget
+- Never open or copy git's source code, not even from memory (`CONVENTIONS.md`, "Licence"). Learn the behaviour from the man pages and by running `git`.
+- No `unsafe`, no C, no FFI symbols. Paths, names and messages are bytes, not UTF-8.
+- What is not supported fails with `unsupported:`, never with a wrong result. Never special-case a test.
+- Before you write a helper, look for it: `blood map --sig 'std.*<word>*'`, `blood pkg search <word>`, and `core/`.
+- Commit only when asked.
+
+## Commands
+
+    blood pkg fetch                                 # once
+    blood check bgit.X                              # one package; without a name, everything
+    blood test bgit.X                               # its test blocks
+    blood lint X/                                   # advice on what you changed
+    blood build bgit.cli.main --opt 3 --lto thin -o bin/bgit
+    python3 -I X/test.py --quick                    # comparison with git (`bash X/test.sh` for blame and status)
+    QUICK=1 sh test-all.sh                          # all of them, short
+
+Finished means: `blood check` passes, and so do the test blocks and the comparison with git of each package you touched. Say what you did not run.
+
+`blood guide <topic>` and `blood show --docs <symbol>` answer offline. Builds need Clang 16 or later and lld; `$BLOOD_CC` names another clang.
+
+## When Blood is upgraded
+Change `toolchain` in `workspace.blood`, the version in `.github/workflows/tests.yml`, `CONVENTIONS.md`, `README.md` and here, and copy the new skill from
+`~/.blood/default/share/skill/` (without the `.sig` files; keep `LICENSE`).

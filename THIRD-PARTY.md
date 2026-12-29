@@ -11,6 +11,7 @@ except where a section says otherwise.
 | sha1dc 0.1.5 | MIT (or Apache-2.0) | `core/sha.blood`, `gen/` |
 | Unicode character database | Unicode License v3 | `pretty/width_tables.blood` |
 | Rust standard library | MIT (or Apache-2.0) | `blame/blame.blood`, `log/log.blood`; see section 6 |
+| Blood 0.0.24, its skill for agents | MIT | `.claude/skills/blood/`, with its `LICENSE`; not part of the program |
 
 ## 1. gitoxide
 
