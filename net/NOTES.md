@@ -77,7 +77,7 @@ Certificate chain, dates, host name and purpose are always checked, against GIT_
 
 ## Logins for http
 A login is only sent after a 401 that offers `Basic`, only to the scheme, host and port that it was found for, and at most once per question. It comes from the URL,
-then from git's credential helpers (`credential.helper`, `.username`, `.useHttpPath`, also for URLs), then from GIT_ASKPASS, `core.askPass` or SSH_ASKPASS;
+then from git's credential helpers (`credentials` has them as text, for the command `credential` and the file of credential-store) (`credential.helper`, `.username`, `.useHttpPath`, also for URLs), then from GIT_ASKPASS, `core.askPass` or SSH_ASKPASS;
 nothing is asked on a terminal. Helpers get `store` after success and `erase` after a refusal, as from git. Over plain http this is git's rule too: the user or a
 helper that was told `protocol=http` must have given a login for it.
 - After a redirect to another server neither the login nor `http.extraHeader` goes along (git sends the header). A redirect whose address has a user name is refused.
