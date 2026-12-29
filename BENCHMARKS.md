@@ -1,6 +1,6 @@
 # Benchmarks
 
-All measurements below compare `bgit` (compiled with `blood build bgit.cli.main --release`) against `git 2.43.0` on the `git` repository itself (`v2.43.0`, ~4,411 tracked files, ~70,000 commits), with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`.
+All measurements below compare `bgit` (compiled with `blood build bgit.cli.main --opt 3 --lto thin`) against `git 2.43.0` on the `git` repository itself (`v2.43.0`, ~4,411 tracked files, ~70,000 commits), with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`.
 
 They are produced by the pure-Blood benchmark runner in [`bench/main.blood`](bench/main.blood) (no Python required), which checks byte-for-byte output and exit-code parity before timing each command.
 
@@ -15,7 +15,7 @@ They are produced by the pure-Blood benchmark runner in [`bench/main.blood`](ben
 
 ```sh
 sh bench/repos.sh /tmp/bgit-repos
-blood build bgit.cli.main --release -o bin/bgit
+blood build bgit.cli.main --opt 3 --lto thin -o bin/bgit
 blood build bgit.bench.main --release -o bin/bench
 ./bin/bench /tmp/bgit-repos "$PWD/bin/bgit"
 ```
@@ -26,32 +26,33 @@ blood build bgit.bench.main --release -o bin/bench
 
 | Command | git 2.43 | bgit | ratio | parity |
 |---|---:|---:|---:|---|
-| `status` | 6.64 ms | **3.17 ms** | **2.10x** | ok |
-| `status --porcelain=v2` | 5.88 ms | **2.78 ms** | **2.11x** | ok |
-| `for-each-ref` | 2.02 ms | **1.71 ms** | **1.18x** | ok |
-| `for-each-ref --format=%(refname)` | **1.00 ms** | 1.17 ms | 0.85x | ok |
-| `ls-files` | 1.52 ms | **1.08 ms** | **1.41x** | ok |
-| `ls-files -s` | 1.81 ms | **1.18 ms** | **1.53x** | ok |
-| `ls-files -o --exclude-standard` | 4.88 ms | **3.15 ms** | **1.55x** | ok |
-| `grep -n strbuf_add` | 18.94 ms | **6.47 ms** | **2.93x** | ok |
-| `grep -i -n strbuf_add` | 17.93 ms | **7.11 ms** | **2.52x** | ok |
-| `log -n 100 --oneline` | 2.70 ms | **2.43 ms** | **1.11x** | ok |
-| `log -n 50` | 1.92 ms | **1.83 ms** | **1.05x** | ok |
-| `log --oneline` (all, `wt-cg`) | 434.59 ms | **246.46 ms** | **1.76x** | ok |
-| `log --oneline` (all, `git.git`) | 441.54 ms | **244.30 ms** | **1.81x** | ok |
-| `diff` (clean wt) | **2.02 ms** | 2.05 ms | 0.99x | ok |
-| `diff --cached` (clean wt) | **1.23 ms** | 1.41 ms | 0.88x | ok |
-| `diff v2.42.0..v2.43.0` | 179.98 ms | **123.86 ms** | **1.45x** | ok |
-| `blame builtin/commit.c` | 352.72 ms | **153.46 ms** | **2.30x** | ok |
-| `describe --tags` | 1.14 ms | **0.93 ms** | **1.22x** | ok |
-| `rev-list --count HEAD` (`wt-cg`) | 48.98 ms | **16.70 ms** | **2.93x** | ok |
-| `diff` (20 dirty files) | 8.11 ms | **7.97 ms** | **1.02x** | ok |
-| `diff --stat` (20 dirty files) | **7.74 ms** | 8.55 ms | 0.91x | ok |
-| `add -u` (20 dirty files) | **4.74 ms** | 5.65 ms | 0.84x | ok |
-| `add .` (20 dirty files) | **7.28 ms** | 8.17 ms | 0.89x | ok |
-| `diff --cached` (20 staged files) | **7.13 ms** | 7.21 ms | 0.99x | ok |
-| `commit -q` (20 staged files) | **4.51 ms** | 4.81 ms | 0.94x | ok |
-| `mv t tests` (1,700 files) | 37.26 ms | **28.32 ms** | **1.32x** | ok |
+| `status` | 5.54 ms | **2.18 ms** | **2.54x** | ok |
+| `status --porcelain=v2` | 5.44 ms | **2.11 ms** | **2.58x** | ok |
+| `for-each-ref` | **1.82 ms** | 1.85 ms | 0.98x | ok |
+| `for-each-ref --format=%(refname)` | 1.15 ms | **0.66 ms** | **1.73x** | ok |
+| `tag -l` | 1.01 ms | **0.64 ms** | **1.58x** | ok |
+| `ls-files` | 1.19 ms | **1.06 ms** | **1.12x** | ok |
+| `ls-files -s` | 1.95 ms | **1.27 ms** | **1.53x** | ok |
+| `ls-files -o --exclude-standard` | 3.91 ms | **2.45 ms** | **1.60x** | ok |
+| `grep -n strbuf_add` | 16.69 ms | **5.80 ms** | **2.88x** | ok |
+| `grep -i -n strbuf_add` | 15.69 ms | **6.62 ms** | **2.37x** | ok |
+| `log -n 100 --oneline` | 2.58 ms | **2.14 ms** | **1.21x** | ok |
+| `log -n 50` | **1.85 ms** | 1.97 ms | 0.94x | ok |
+| `log --oneline` (all, `wt-cg`) | 387.68 ms | **224.86 ms** | **1.72x** | ok |
+| `log --oneline` (all, `git.git`) | 396.81 ms | **225.47 ms** | **1.76x** | ok |
+| `diff` (clean wt) | **1.79 ms** | 1.85 ms | 0.97x | ok |
+| `diff --cached` (clean wt) | **1.21 ms** | 1.23 ms | 0.99x | ok |
+| `diff v2.42.0..v2.43.0` | 162.63 ms | **105.85 ms** | **1.54x** | ok |
+| `blame builtin/commit.c` | 315.58 ms | **143.87 ms** | **2.19x** | ok |
+| `describe --tags` | 1.35 ms | **0.84 ms** | **1.61x** | ok |
+| `rev-list --count HEAD` (`wt-cg`) | 42.66 ms | **16.41 ms** | **2.60x** | ok |
+| `diff` (20 dirty files) | 6.99 ms | **6.05 ms** | **1.15x** | ok |
+| `diff --stat` (20 dirty files) | 6.58 ms | **6.06 ms** | **1.09x** | ok |
+| `add -u` (20 dirty files) | 4.32 ms | **4.28 ms** | **1.01x** | ok |
+| `add .` (20 dirty files) | **6.83 ms** | 7.71 ms | 0.89x | ok |
+| `diff --cached` (20 staged files) | 7.34 ms | **6.28 ms** | **1.17x** | ok |
+| `commit -q` (20 staged files) | 4.29 ms | **3.77 ms** | **1.14x** | ok |
+| `mv t tests` (1,700 files) | 36.98 ms | **28.36 ms** | **1.30x** | ok |
 
 ## Optimization progression (before vs after)
 
