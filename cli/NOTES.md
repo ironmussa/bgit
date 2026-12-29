@@ -23,7 +23,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `add`: no `--ignore-errors`. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
 - `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input.
 - `rev-parse`: no `--parseopt`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
-- `grep`: no `-P` (nor `grep.patternType=perl`), and `--recurse-submodules` only where there are no submodules. Not `-O` with `-q`. Faults of expressions have not git's words. Its display is in hits.blood. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files.
+- `grep`: no `-P` (nor `grep.patternType=perl`), and `--recurse-submodules` only where there are no submodules. Not `-O` with `-q`. Faults of expressions have not git's words. Its display is in hits.blood. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files without an `index` line.
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
 - `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--edit-description`, `--recurse-submodules`.
 - `config` (settings.blood, reading.blood): complete but for includes in a blob or in standard input, which are refused where git reads up to them; `--edit --global` leaves the name and the address in a new file empty.
