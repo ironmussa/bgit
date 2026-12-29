@@ -1,0 +1,235 @@
+/// What `grep` writes of the lines it found.
+namespace bgit.cli
+
+@derive(Copy)
+struct GrepShow {
+    numbers: bool, column: bool, names: bool, list: bool, without: bool, count: bool, only: bool, heading: bool, gap: bool, zero: bool, quiet: bool, text: bool, skip_binary: bool
+    /// `-p`: the heading above each hit. `-W`: all of what is below that heading.
+    func: bool, whole: bool
+    before: u64, after: u64, most: u64, quote: bool, shown: bool = false
+}
+/// The colours; each is empty for none. `on`: whether what fits is to be told apart at all.
+struct GrepInk {
+    on: bool = false, name: Vec<u8> = [], line: Vec<u8> = [], column: Vec<u8> = [], sign: Vec<u8> = [], func: Vec<u8> = [], context: Vec<u8> = [], selected: Vec<u8> = [], hit: Vec<u8> = [], hit_near: Vec<u8> = []
+}
+priv fn dyed(mut out: std.bytes.Bytes, slot: [u8], d: [u8]) {
+    if slot.len() == 0 { out.push_bytes(d); return }
+    out.push_bytes(slot)
+    out.push_bytes(d)
+    out.push_str("\x1b[m")
+}
+priv fn dyed_number(mut out: std.bytes.Bytes, slot: [u8], n: u64) {
+    if slot.len() > 0 { out.push_bytes(slot) }
+    out.push_u64(n)
+    if slot.len() > 0 { out.push_str("\x1b[m") }
+}
+/// Where a setting stands, in git's words for one that is wrong.
+priv fn wrong_setting(cfg: bgit.config.Config, v: bgit.config.Var) -> bgit.Fault {
+    let o = cfg.origin(v)
+    let file = if bgit.starts(o.file, 0, b"./") { o.file[2..o.file.len()].to_vec() } else { o.file.clone() }
+    bgit.fault(if file.len() == 0 { "unable to parse '${t(v.name)}' from command-line config" } else { "bad config variable '${t(v.name)}' in file '${t(file)}' at line ${v.line}" })
+}
+/// `color.grep.*`, which has to be right even where no colours are wanted.
+fn grep_ink(mut c: Cx, cfg: bgit.config.Config, on: bool) -> GrepInk fails { bgit.Fault } {
+    let k = GrepInk { on: true, name: std.bytes.of_str("\x1b[35m"), line: std.bytes.of_str("\x1b[32m"), column: std.bytes.of_str("\x1b[32m"), sign: std.bytes.of_str("\x1b[36m"), hit: std.bytes.of_str("\x1b[1;31m"), hit_near: std.bytes.of_str("\x1b[1;31m") }
+    for v in cfg.vars {
+        if !bgit.starts(v.name, 0, b"color.grep.") { continue }
+        let slot = t(v.name[11..v.name.len()])
+        if !["context", "filename", "function", "linenumber", "column", "match", "matchcontext", "matchselected", "selected", "separator"].any({ x => x == slot }) { fail wrong_setting(cfg, v) }
+        let .Some(text) = v.value else { c.err.push_str("error: missing value for 'color.grep.${if slot == "match" { "matchcontext" } else { slot }}'\n"); fail wrong_setting(cfg, v) }
+        let .Some(x) = bgit.pretty.color(text) else { c.err.push_str("error: invalid color value: ${t(text)}\n"); fail wrong_setting(cfg, v) }
+        let y = std.bytes.of_str(x)
+        match slot {
+            "context" => k.context = y, "filename" => k.name = y, "function" => k.func = y, "linenumber" => k.line = y, "column" => k.column = y,
+            "match" => { k.hit = y.clone(); k.hit_near = y }, "matchcontext" => k.hit_near = y, "matchselected" => k.hit = y, "selected" => k.selected = y, _ => k.sign = y,
+        }
+    }
+    if on { k } else { GrepInk {} }
+}
+
+/// The first place from `from` on that one of the patterns fits; the longest of those that begin there.
+priv fn Quest.first_from(q: Quest, l: [u8], from: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for n in q.needles { if n.find(l, from, q.word) is .Some(m) { if best is .Some(y) { if m.0 < y.0 || (m.0 == y.0 && m.1 > y.1) { best = .Some(m) } } else { best = .Some(m) } } }
+    if best is .Some(m) { if m.1 > m.0 { return best } }
+    .None
+}
+/// What is out of a file already: up to which offset, and whether anything is.
+priv struct GrepSpot { any: bool = false, written: u64 = 0, headed: bool = false }
+
+fn file_name(mut out: std.bytes.Bytes, k: GrepShow, ink: GrepInk, name: [u8]) {
+    if ink.name.len() > 0 { out.push_bytes(ink.name) }
+    if k.zero { out.push_bytes(name) } else { put_name(mut out, name, k.quote) }
+    if ink.name.len() > 0 { out.push_str("\x1b[m") }
+}
+priv fn named_only(mut out: std.bytes.Bytes, k: GrepShow, ink: GrepInk, name: [u8]) { file_name(mut out, k, ink, name); out.push_byte(if k.zero { 0 } else { '\n' }) }
+priv fn put_sign(mut out: std.bytes.Bytes, k: GrepShow, ink: GrepInk, sign: u8) { if k.zero { out.push_byte(0) } else { dyed(mut out, ink.sign, [sign]) } }
+/// What stands before a line.
+priv fn put_place(mut out: std.bytes.Bytes, k: GrepShow, ink: GrepInk, name: [u8], line: u64, col: u64, sign: u8) {
+    if k.names && !k.heading { file_name(mut out, k, ink, name); put_sign(mut out, k, ink, sign) }
+    if k.numbers { dyed_number(mut out, ink.line, line); put_sign(mut out, k, ink, sign) }
+    if k.column && col > 0 { dyed_number(mut out, ink.column, col); put_sign(mut out, k, ink, sign) }
+}
+/// Writes the text of a line with what fits set apart.
+priv fn put_text(mut out: std.bytes.Bytes, q: Quest, ink: GrepInk, l: [u8], sign: u8) {
+    if !ink.on { out.push_bytes(l); return }
+    let slot: [u8] = if sign == ':' { ink.selected } else if sign == '=' { ink.func } else { ink.context }
+    let hit: [u8] = if sign == ':' { ink.hit } else { ink.hit_near }
+    let from: u64 = 0
+    while q.first_from(l, from) is .Some(m) {
+        dyed(mut out, slot, l[from..m.0])
+        dyed(mut out, hit, l[m.0..m.1])
+        from = m.1
+    }
+    dyed(mut out, slot, l[from..l.len()])
+}
+/// Only what fits, each on a line. The columns after the first count as git counts them: the end of each match, from where the search for it began, is added.
+priv fn put_pieces(mut out: std.bytes.Bytes, q: Quest, k: GrepShow, ink: GrepInk, name: [u8], l: [u8], line: u64, first: u64, sign: u8) {
+    let col = first
+    let from: u64 = 0
+    while q.first_from(l, from) is .Some(m) {
+        put_place(mut out, k, ink, name, line, col, sign)
+        dyed(mut out, if sign == ':' { ink.hit } else { ink.hit_near }, l[m.0..m.1])
+        out.push_byte('\n')
+        if col > 0 { col += m.1 - from }
+        from = m.1
+    }
+}
+/// Writes the line that begins at `at`, after what separates it from the lines before.
+priv fn put_hit(mut out: std.bytes.Bytes, q: Quest, mut k: GrepShow, ink: GrepInk, mut w: GrepSpot, name: [u8], d: [u8], at: u64, line: u64, col: u64, sign: u8) {
+    let e = std.bytes.find_byte(d, at, d.len(), '\n')
+    if !w.headed && k.shown && k.gap { out.push_byte('\n') }
+    if (k.before + k.after > 0 || k.whole) && (if w.any { at > w.written } else { k.shown && !k.gap }) { dyed(mut out, ink.sign, b"--"); out.push_byte('\n') }
+    if k.only && !q.invert && q.first_from(d[at..e], 0).is_none() { k.shown = true; return }
+    if !w.headed && k.heading { file_name(mut out, k, ink, name); out.push_byte('\n') }
+    w.headed = true
+    k.shown = true
+    if k.only && !q.invert {
+        put_pieces(mut out, q, k, ink, name, d[at..e], line, col, sign)
+    } else {
+        put_place(mut out, k, ink, name, line, col, sign)
+        put_text(mut out, q, ink, d[at..e], sign)
+        out.push_byte('\n')
+    }
+    w.written = e + 1
+    w.any = true
+}
+priv fn lines_between(d: [u8], a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    let at = a
+    while at < b { let z = std.bytes.find_byte(d, at, b, '\n'); if z < b { n += 1 }; at = z + 1 }
+    n
+}
+/// The begin of the line before the one that begins at `at`.
+priv fn line_before(d: [u8], at: u64) -> u64 { let i = at - 1; while i > 0 && d[i - 1] != '\n' { i -= 1 }; i }
+priv fn is_blank(l: [u8]) -> bool { !l.any({ c => c != ' ' && (c < 9 || c > 13) }) }
+/// Where the text around the heading at `top` begins: the lines right above it belong to it, up to an empty one or `least`.
+priv fn above(d: [u8], top: u64, least: u64) -> u64 {
+    let at = top
+    while at > least {
+        let i = line_before(d, at)
+        if is_blank(d[i..at]) { break }
+        at = i
+    }
+    at
+}
+/// Up to where the text goes on that `next` ends, without the empty lines before that.
+priv fn below(d: [u8], next: Option<u64>, least: u64) -> u64 {
+    let .Some(at) = next else { return d.len() }
+    while at > least { let i = line_before(d, at); if !is_blank(d[i..at]) { break }; at = i }
+    at
+}
+/// The same for the heading at `top`, number `i` of `heads`; the one before it ends that text too.
+priv fn function_start(d: [u8], top: u64, i: u64, heads: [u64], least: u64) -> u64 {
+    let end = if i > 0 { std.bytes.find_byte(d, heads[i - 1], d.len(), '\n') + 1 } else { 0 }
+    above(d, top, std.num.max<u64>(least, end))
+}
+/// Writes the lines before the one at `at`, whose number is `line`: those of `-B`, and with `-p` and `-W` those from the heading on. `h` counts the headings before it.
+priv fn put_before(mut out: std.bytes.Bytes, q: Quest, mut k: GrepShow, ink: GrepInk, mut w: GrepSpot, name: [u8], d: [u8], at: u64, line: u64, heads: [u64], h: u64) {
+    let least = if w.any { w.written } else { 0 }
+    let start = at
+    for _ in 0..k.before { if start <= least { break }; start = line_before(d, start) }
+    let head: Option<u64> = if h > 0 && heads[h - 1] >= least { .Some(heads[h - 1]) } else { .None }
+    let own = k.whole && h < heads.len() && heads[h] == at
+    if k.whole { start = std.num.min<u64>(start, function_start(d, if own { at } else { head ?? least }, if own { h } else if h > 0 { h - 1 } else { 0 }, heads, least)) }
+    if k.func { if head is .Some(x) { if x < start { put_hit(mut out, q, mut k, ink, mut w, name, d, x, line_number(d, x, at, line, k), 0, '=') } } }
+    let n = line_number(d, start, at, line, k)
+    while start < at {
+        put_hit(mut out, q, mut k, ink, mut w, name, d, start, n, 0, if head == .Some(start) && (k.func || !own) { '=' } else { '-' })
+        start = std.bytes.find_byte(d, start, d.len(), '\n') + 1
+        n += 1
+    }
+}
+
+/// Whether every pattern of `--all-match` occurs somewhere in the file.
+priv fn has_all(q: Quest, d: [u8]) -> bool {
+    let parts = q.parts()
+    let seen = [false for _ in parts]
+    let at: u64 = 0
+    while at < d.len() { let e = std.bytes.find_byte(d, at, d.len(), '\n'); for i in 0..parts.len() { if !seen[i] { seen[i] = q.holds(q.plan[parts[i].0..parts[i].1], d[at..e]).0 } }; at = e + 1 }
+    !seen.any({ x => !x })
+}
+/// Looks through one file and writes what is to be shown of it. Says whether it counts as a hit. `heads` are the offsets of the lines that are headings, for `-p` and `-W`.
+fn search(mut out: std.bytes.Bytes, q: Quest, mut k: GrepShow, ink: GrepInk, name: [u8], d: [u8], text: bool, binary: bool, heads: [u64]) -> bool fails { bgit.Fault } {
+    let odd = !k.text && !text && (binary || bgit.diff.is_binary(d))
+    if odd && k.skip_binary { return false }
+    let simple = q.simple()
+    if q.whole && !has_all(q, d) { return false }
+    let count: u64 = 0
+    let line: u64 = 1
+    // Lines are counted from here on only when their number is asked for.
+    let counted: u64 = 0
+    let at: u64 = 0
+    let w = GrepSpot {}
+    // How many lines of context follow, and up to where the whole function goes.
+    let follow: u64 = 0
+    let till: u64 = 0
+    let h: u64 = 0
+    // git looks for simple patterns in all of the rest at once, and so also finds an empty line behind the last line end.
+    let behind = false
+    // With -W not from the line on with which the function ends.
+    let after = false
+    let ahead = !q.invert && !q.whole && !q.word && d.len() > 0 && d[d.len() - 1] == '\n' && !q.plan.any({ x => x is .And || x is .Not })
+    while at < d.len() || behind {
+        behind = false
+        let free = follow == 0 && at >= till
+        if simple is .Some((p, ci)) { if free {
+            let i = find_plain(d, at, p, ci)
+            if i >= d.len() { break }
+            while i > at && d[i - 1] != '\n' { i -= 1 }
+            at = i
+        } }
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let (hit, col) = q.fits(d[at..e])
+        let taken = hit && count < k.most
+        if taken {
+            count += 1
+            if k.quiet { return true }
+            if k.without { return false }
+            if k.list { named_only(mut out, k, ink, name); return true }
+        }
+        if (taken && !k.count) || follow > 0 || at < till {
+            if k.numbers { line += lines_between(d, counted, at); counted = at }
+            if taken {
+                if odd { k.shown = true; out.push_str("Binary file "); file_name(mut out, k, ink, name); out.push_str(" matches\n"); return true }
+                while h < heads.len() && heads[h] < at { h += 1 }
+                put_before(mut out, q, mut k, ink, mut w, name, d, at, line, heads, h)
+                follow = k.after
+                if k.whole { let n = if h < heads.len() && heads[h] == at { h + 1 } else { h }; after = n < heads.len(); till = below(d, if n < heads.len() { .Some(heads[n]) } else { .None }, e + 1) }
+            } else if follow > 0 { follow -= 1 }
+            put_hit(mut out, q, mut k, ink, mut w, name, d, at, line, if col is .Some(x) { x + 1 } else if taken { 1 } else { 0 }, if taken { ':' } else { '-' })
+        }
+        if after && at >= till { after = false } else if ahead && free && !after && !hit && e + 1 == d.len() { behind = q.fits([]).0 }
+        at = e + 1
+        if count >= k.most && follow == 0 && at >= till { break }
+    }
+    if k.without { if count == 0 { named_only(mut out, k, ink, name) }; return count == 0 }
+    if k.count && count > 0 {
+        if k.names { file_name(mut out, k, ink, name); put_sign(mut out, k, ink, ':') }
+        out.push_u64(count)
+        out.push_byte('\n')
+    }
+    count > 0
+}
+/// The number of the line at `i`, before the one at `at` with the number `line`; 0 if none is shown.
+priv fn line_number(d: [u8], i: u64, at: u64, line: u64, k: GrepShow) -> u64 { if k.numbers { line - lines_between(d, i, at) } else { 0 } }

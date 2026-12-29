@@ -23,7 +23,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `add`: no `--ignore-errors`. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete. `update-index`: no flags such as `--chmod`.
 - `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input.
 - `rev-parse`: no `--parseopt`, `--exclude-hidden`. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
-- `grep`: no `-P`, `-p`, `-W`, `-O`, `--no-index`, `--recurse-submodules`, colours. One thread. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files.
+- `grep`: no `-P` (nor `grep.patternType=perl`), and `--recurse-submodules` only where there are no submodules. Not `-O` with `-q`. Faults of expressions have not git's words. Its display is in hits.blood. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files.
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
 - `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--edit-description`, `--recurse-submodules`.
 - `config` (settings.blood, reading.blood): complete but for includes in a blob or in standard input, which are refused where git reads up to them; `--edit --global` leaves the name and the address in a new file empty.
@@ -43,7 +43,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_COMMON_DIR` and the like are refused; `init`, `clone`, `submodule` and submodules that move along also with GIT_DIR. No check of the owner (`safe.directory`). No `gc --auto`.
 - `core.untrackedCache`, `core.fsmonitor`, `core.splitIndex`: the index is written without them. `tag -d` leaves no empty `packed-refs`.
 - `add -N -v` tells all files that are tracked, git only some of them; `rm -n` of a submodule moves nothing, git moves its git dir even then. `mv -n` runs no hook. A wrong option of `submodule summary` ends with 129, in git with 1.
-- `grep '^$'`: git also finds an empty line behind the last line end. `interpret-trailers` with `trailer.*.command` and several files: git runs the command on the value of the file before.
+- `grep -W '^$'` with `-o` or `-B1`: rarely a line of context or a `--` differs. `interpret-trailers` with `trailer.*.command` and several files: git runs the command on the value of the file before.
 - `GIT_EDITOR` of `var` is `vi` without any setting; git tells what it was built with.
 - fetch, clone and push: see net/NOTES.md. `fetch` prints git's table. Refused: --refmap, --prefetch, --stdin, --negotiation-tip, --negotiate-only, --filter, --refetch, --server-option, -4, -6,
   --no-show-forced-updates, --write-commit-graph. `-j` and fetch.parallel only change the words of an error. There is no gc and no commit-graph after a fetch.
