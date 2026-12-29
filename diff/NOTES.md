@@ -32,7 +32,7 @@ How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.4
 Patience and histogram always follow git (gix's histogram is another algorithm), with either rule for the sliding.
 
 ## Not supported
-`-B`, `-I`, `--anchored`, moved lines in colours.
+`-B`, `--anchored`, moved lines in colours.
 `--cc` is in `bgit.history`.
 
 ## Differences
@@ -48,6 +48,6 @@ Patience and histogram always follow git (gix's histogram is another algorithm),
 - `diff --no-index` in a repository refuses `attr.tree` and `GIT_ATTR_SOURCE`.
 - `-W --ignore-blank-lines`: around steps of blank lines that are not shown git can begin a hunk earlier or later, or split it. About 2 of 500 random small files.
 - `--stat=W,N` with N below 3 gives `...` alone; git writes bytes from in front of the name.
-- Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it, here the word goes on. The test takes only that, and leaves out `-a` with words.
+- Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it. A text with NUL is refused there.
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.
 - Trees deeper than 2048 folders are an error, as in git with its default `core.maxTreeDepth`.
