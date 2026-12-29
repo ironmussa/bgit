@@ -27,7 +27,7 @@ These results of git look like defects but are kept, as trees and exit codes hav
 - A file that one side renamed, and that comes back to its old path with a folder which the other side renamed, is gone from the result, with `directoryRenames=true` without a conflict. So is another file
   that comes to the old path of a renamed one (both at the end of `one_moved`).
 - Files that would get below a path which was a file in one of the trees and a folder in none are not in the tree (`decide`, `is_no_folder`); as a conflict they are in the index.
-- A file of our side that took the place of a folder and then follows another folder becomes an entry without mode and id (`GHOST`). Commands refuse to go on with it before they change files.
+- A file of our side that took the place of a folder and then follows another folder becomes an entry without mode and id (`GHOST`). If something of another type is there, the index has such an entry for the base too. Commands refuse to go on with it before they change files.
 - If one side renames a file to a path that both sides have with the same content, the version of our side there is taken without looking at the other one (`settled`). The same holds when that path is one of the two targets of a rename/rename conflict: it stays in conflict, but the two versions are not merged and nothing is said about them.
 
 ## Merges of `am -3` (older)
@@ -88,6 +88,7 @@ rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fix
 - A file that goes although the other side has a folder of its name: git says "directory in the way", unless its search for renames made it begin again, and then sometimes for other files. bgit always says it
   if renames were searched for on the side with the folder. 26 of the 74350 merges of random trees; trees, index and exit code are the same. `MergeRun.alike` in suite/merge.blood accepts only that.
 - The warnings about files that do not follow a folder ("Avoiding applying ...") come sorted by path; git has them in the order of a hash map. One of the 21588 merges of git.git shows it. Trees and index are the same.
+  There is none for a file at whose path a file of the other side would have come, following a folder.
 - Which `.gitattributes` tell how to normalise (`merge.renormalize`) where the worktree has none was found by trying; the rule is at `Merger.attributes`.
 - `git merge` with staged changes stashes them, fails and brings them back, with a line in the reflog of HEAD. bgit only fails.
 - An octopus that leaves a file and a folder of the same name ends without a result; git may leave the path where its helper failed.
