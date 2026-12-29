@@ -18,6 +18,7 @@
 - `whole_pack` reads a `.bitmap` file (written from the description of the format) and tells whether ids lead to everything in its pack; `Packer.lead` then sends that pack as it is, in
   front of the rest, and checks its checksum on the way. upload-pack uses it for clients that have nothing. If only a part of the pack is wanted, or there is a bitmap of a multi-pack-index only,
   history is walked as without. `pack-objects` and `repack` do not use bitmaps.
+- `--filter` and `--missing` go through `bgit.rev.Sift`, as in `rev-list`; `--exclude-promisor-objects` is not there.
 - Not there: writing bitmaps, delta islands, splitting by size, objects above 512 MiB (core's limit).
 
 `bin/suite pack [--quick]` has git read every pack.

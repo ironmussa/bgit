@@ -36,7 +36,9 @@ After a deepening all local refs and all new ones are walked again up to the new
 - `push` tells its border; the server decides (`receive.shallowUpdate`).
 - As in git, a new depth is only asked for refs that moved on the server, or for all if none did.
 - `clone --depth` of a plain path warns and copies all, as git; but through the protocol, so only tags of the cloned branch come along.
-- Not there: `--shallow-submodules`, `fetch --depth` for several remotes at once, partial clones (`--filter`).
+- Not there: `--shallow-submodules`, `fetch --depth` for several remotes at once, `clone --also-filter-submodules`.
+- Partial clones (partial.blood): `clone` and `fetch` with `--filter`, `--no-filter`, `--refetch`; a pack from a promisor remote gets its `.promisor` file, and only what such packs refer to may be missing. `fill` gets what a checkout needs in one batch, folders before files. `gc` and `repack` refuse such a repository (gc/NOTES.md).
+- `upload-pack` takes filters with `uploadpack.allowFilter`, and the limits of `uploadpackfilter.*`. `sparse:oid=` works where the filter in rev/sift.blood does.
 
 ## Bundles
 `Bundle.read`, `Bundle.check` (what it builds on is here), `unbundle`, `create_bundle` (the head is byte for byte git's, the pack is not). For `fetch`, `clone` and `ls_remote` a file that is a
@@ -114,7 +116,7 @@ first request, only to the proxy, and never shown. Unsupported: proxies over htt
 another layer. `Yard` moves a worktree for `updateInstead`; bgit.cli has one. A fault means exit code 128; what is wrong with single refs of a push is told to the client.
 
 `upload_pack`: versions 0, 1 and 2, `multi_ack`, `multi_ack_detailed`, `no-done`, both side bands, thin packs, `include-tag`, `ref-in-want`, `wait-for-done`, and all kinds of depth. Not
-advertised: `filter`, `object-info`, `packfile-uris`, `bundle-uri`. For a client that has nothing, `bgit.pack.whole_pack` may know from a bitmap that it gets a whole pack (`pack.useBitmaps` and
+advertised: `object-info`, `packfile-uris`, `bundle-uri`. For a client that has nothing, `bgit.pack.whole_pack` may know from a bitmap that it gets a whole pack (`pack.useBitmaps` and
 `pack.allowPackReuse` turn that off). Else, without a depth, the objects come from `bgit.pack.select`; with one, `pick` walks what the client gets and
 what it has with a border for each.
 - `uploadpack.allow*SHA1InWant` count for version 2 as well. git gives any object to who names it there; so `git fetch <server> <id>` of an id that is no tip needs a setting here.
