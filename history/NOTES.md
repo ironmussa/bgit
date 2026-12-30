@@ -27,10 +27,16 @@ Kept from git, though odd:
 - Commits left out by a choice still hold back their parents in `--topo-order` and `--date-order`.
 - `--left-only` and `--right-only` do nothing where git has no need of the whole set: without an exclusion, an order or the like.
 - The border is in reversed order of discovery, but children before parents.
+- `--no-walk` (and `show`) with paths and an order shows all the named commits, whether they change the paths or not.
 - `--children` names the children before lines are joined, `%p` the parents after.
 
-Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--no-walk`, `--boundary` and the simplifications of merges, `show -L`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
+Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--no-walk`, `--boundary` and the simplifications of merges, `show -L`, `--remerge-diff` with `--reverse`, `-S`, `-G`, `--find-object`, `--diff-filter` and `--relative`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
 There is no pager.
+
+`--remerge-diff` (`Merges.Again`): cli/remerge.blood merges the two parents once more, in memory, and `Printer.made` holds the tree and what the merge had to say; the differences go
+from that tree to the merge. The messages stand in the head of the patch of the file that they are about (`Patcher.notes`). The settings `merge.renames` and `diff.renames` do not count
+in it, `merge.conflictStyle` does. With `--reverse` git has forgotten the parents by then and merges without a common commit, so that is refused. `Odb.take_back` drops the objects made for a merge.
+The test is `bin/suite history remade`.
 
 Tests: `bin/suite history [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.
 

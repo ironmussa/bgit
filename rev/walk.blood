@@ -2,9 +2,9 @@
 namespace bgit.rev
 
 /// `Default` is newest first; `Topo` and `Date` show no commit before all its children, the one along lines of history, the
-/// other newest first.
+/// other newest first; `Author` goes by the dates of the authors.
 @derive(Copy, Eq, Show)
-pub enum Order { Default, Topo, Date }
+pub enum Order { Default, Topo, Date, Author }
 
 pub struct WalkOptions {
     pub order: Order = .Default,
@@ -60,8 +60,8 @@ pub struct Walk {
 struct Pending { id: [u8; 20], kind: u8, name: Vec<u8> }
 
 /// Children before parents. `waits` is the number of children still to be given out. `ready` has those without: a stack in topological
-/// order, a queue by date in the other. `front` are commits whose edges have not been counted, highest generation first.
-struct Sorted { waits: Vec<u32>, stack: Vec<u32>, dated: Queue, by_date: bool, front: Option<Queue> }
+/// order, a queue by date in the others. `front` are commits whose edges have not been counted, highest generation first.
+struct Sorted { waits: Vec<u32>, stack: Vec<u32>, dated: Queue, by: Order, front: Option<Queue> }
 
 @inline
 pub fn Walk.has(w: Walk, n: u32, flag: u8) -> bool { n.to_u64() < w.flags.len() && w.flags[n.to_u64()] & flag != 0 }
@@ -106,10 +106,10 @@ pub fn Store.walk_specs(mut s: Store, f: bgit.Files, specs: Vec<Vec<u8>>, move o
 pub fn Store.walk(mut s: Store, f: bgit.Files, tips: Vec<Tip>, move o: WalkOptions) -> Walk needs { std.os.Libc } fails { bgit.Fault } {
     let w = s.prepare(f, tips, move o)?
     if w.o.order != .Default {
-        if s.gens.on { w.sort_as_needed(mut s, f)? } else {
+        if s.gens.on && w.o.order != .Author { w.sort_as_needed(mut s, f)? } else {
             let all: Vec<u32> = []
             while w.take(mut s, f)? is .Some(n) { all.push(n); w.follow(mut s, f, n)? }
-            w.sort(s, all)
+            w.sort(mut s, f, all)?
         }
     }
     w
@@ -118,11 +118,11 @@ pub fn Store.walk(mut s: Store, f: bgit.Files, tips: Vec<Tip>, move o: WalkOptio
 /// A walk without ends.
 pub fn Walk.none() -> Walk { Walk { o: WalkOptions {}, flags: [], left: .None, skip: 0, picks: [], queue: Queue.new(), ahead: .None, quest: .None, sorted: .None, ends: [], edge: [], mistaken: [], pending: [], shown: [], marks: [], absent: Map.new() } }
 /// Marks the ends of a walk and finds out what is excluded. `take` and `follow` then give the commits in the default order, whatever
-/// `o` asks for; `sort` goes over to that. In an order with generation numbers only the ends are marked.
+/// `o` asks for; `sort` goes over to that. In an order with generation numbers, but for that of the authors' dates, only the ends are marked.
 pub fn Store.prepare(mut s: Store, f: bgit.Files, tips: [Tip], move o: WalkOptions) -> Walk needs { std.os.Libc } fails { bgit.Fault } {
     let w = s.mark_ends(f, tips, move o)?
     if w.ends.any({ n => w.has(n, HIDDEN) }) {
-        if w.o.order == .Default || !s.gens.on {
+        if w.o.order == .Default || w.o.order == .Author || !s.gens.on {
             w.search(s, f, s.gens.on)?
             while w.found(mut s, f)? is .Some(n) { w.spread(mut s, f, n)? }
         } else if w.o.objects {
@@ -274,16 +274,16 @@ pub fn Walk.follow(mut w: Walk, mut s: Store, f: bgit.Files, n: u32) needs { std
     }
 }
 
-priv fn Sorted.new(by_date: bool) -> Sorted { Sorted { waits: [], stack: [], dated: Queue.new(), by_date, front: .None } }
+priv fn Sorted.new(by: Order) -> Sorted { Sorted { waits: [], stack: [], dated: Queue.new(), by, front: .None } }
 @inline
 priv fn Sorted.waiting(t: Sorted, n: u32) -> u32 { if n.to_u64() < t.waits.len() { t.waits[n.to_u64()] } else { 0 } }
 @inline
 priv fn Sorted.count(mut t: Sorted, n: u32) { if n.to_u64() >= t.waits.len() { widen(mut t.waits, n.to_u64() * 5 / 4 + 64) }; t.waits[n.to_u64()] += 1 }
-priv fn Sorted.ready(mut t: Sorted, s: Store, n: u32) { if t.by_date { t.dated.push(0, s.date(n), n) } else { t.stack.push(n) } }
+priv fn Sorted.ready(mut t: Sorted, s: Store, n: u32) { if t.by == .Topo { t.stack.push(n) } else { t.dated.push(0, s.order_date(t.by, n), n) } }
 /// The first ones, given newest first.
-priv fn Sorted.begin(mut t: Sorted, s: Store, move first: Vec<u32>) { if !t.by_date { first.reverse() }; for n in first { t.ready(s, n) } }
+priv fn Sorted.begin(mut t: Sorted, s: Store, move first: Vec<u32>) { if t.by == .Topo { first.reverse() }; for n in first { t.ready(s, n) } }
 priv fn Sorted.pop(mut t: Sorted) -> Option<u32> {
-    if t.by_date { return if t.dated.len() == 0 { .None } else { .Some(t.dated.pop()) } }
+    if t.by != .Topo { return if t.dated.len() == 0 { .None } else { .Some(t.dated.pop()) } }
     if t.stack.len() == 0 { return .None }
     let n = t.stack[t.stack.len() - 1]
     t.stack.truncate(t.stack.len() - 1)
@@ -291,8 +291,9 @@ priv fn Sorted.pop(mut t: Sorted) -> Option<u32> {
 }
 
 /// Goes over to the order that `o` asks for, with `all` commits that count, in the default order.
-pub fn Walk.sort(mut w: Walk, s: Store, all: Vec<u32>) {
-    let t = Sorted.new(w.o.order == .Date)
+pub fn Walk.sort(mut w: Walk, mut s: Store, f: bgit.Files, all: Vec<u32>) needs { std.os.Libc } fails { bgit.Fault } {
+    s.know_dates(f, w.o.order, all)?
+    let t = Sorted.new(w.o.order)
     for n in all { w.set(n, MEMBER) }
     for n in all { let (a, b) = w.edges(s, n); for i in a..b { let p = s.parent_at(n, i); if w.has(p, MEMBER) { t.count(p) } } }
     let first: Vec<u32> = []
@@ -303,7 +304,7 @@ pub fn Walk.sort(mut w: Walk, s: Store, all: Vec<u32>) {
 
 /// The same with generation numbers, without knowing the set.
 priv fn Walk.sort_as_needed(mut w: Walk, mut s: Store, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
-    let t = Sorted.new(w.o.order == .Date)
+    let t = Sorted.new(w.o.order)
     let q = Queue.new()
     let least = FAR
     for n in w.ends { let g = s.generation(f, n)?; if !w.has(n, HIDDEN) { least = std.num.min<u64>(least, g) }; q.push(g, s.date(n), n) }
