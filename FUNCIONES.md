@@ -30,7 +30,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] bundle, clones superficiales (depth, deepen, unshallow)
 - [x] mv (con submódulos y sparse-checkout); rm de un submódulo; add y rm con --sparse; add con -n, -v, -N, --chmod, --refresh, --renormalize y --pathspec-from-file; submodule summary y --depth
 - [x] GIT_DIR, GIT_WORK_TREE, core.worktree, GIT_CEILING_DIRECTORIES, `--git-dir`, `--work-tree`, `--bare`; rev-parse casi completo; `@{upstream}`
-- [x] grep; diff entre versiones con rutas, `A...B` y --merge-base; diff-tree de commits, whatchanged
+- [x] grep (también con --recurse-submodules); diff entre versiones con rutas, `A...B` y --merge-base; diff-tree de commits, whatchanged
 - [x] Órdenes pequeñas de scripts: var, version, stripspace, column, interpret-trailers, name-rev, patch-id, hook, checkout-index, merge-index, merge-one-file, show-index, get-tar-commit-id, for-each-repo, maintenance run
 - [x] Lado servidor: upload-pack y receive-pack; proxies http
 - [x] merge con autostash, octopus, drivers y hooks; rebase con --rebase-merges y --update-refs, y por parches (--apply, --whitespace, -C, --ignore-whitespace, rebase.backend); merge -s subtree y -X subtree
@@ -43,7 +43,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [ ] push --signed
 - [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); gc y repack de clones parciales (clonar con --filter ya funciona)
 - [ ] Órdenes de `git help -a` que faltan: replace (tampoco se leen los objetos reemplazados), fetch-pack, send-pack, pack-redundant, bugreport, diagnose, filter-branch, quiltimport, send-email, imap-send
-- [ ] Opciones: read-tree -m con tres árboles; grep -P; GIT_OBJECT_DIRECTORY y GIT_ALTERNATE_OBJECT_DIRECTORIES
+- [ ] Opciones: grep -P; GIT_OBJECT_DIRECTORY y GIT_ALTERNATE_OBJECT_DIRECTORIES
 - [ ] reftable, índice dividido
 - [ ] SHA-256 (cambia el tamaño de los identificadores en toda la librería: conviene decidirlo aparte)
 - [ ] LFS propio, fsmonitor

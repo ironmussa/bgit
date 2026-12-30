@@ -1,0 +1,113 @@
+/// `git read-tree` with three trees: the simple cases of a merge, for the index and, if asked for, the files. Written from git-read-tree(1) and
+/// from what git does with each combination of one path in the trees, the index and the files.
+namespace bgit.worktree
+
+/// `aggressive`: also deletions that only one side made, or both, are settled. `trivial`: only see to it if no file has to be merged.
+/// `force`: local changes and untracked files are no reason to stop (`--reset`).
+@derive(Copy)
+pub struct ThreeWay { pub aggressive: bool = false, pub trivial: bool = false, pub force: bool = false }
+
+/// What a path has in the trees and in the index.
+struct Sides { path: Vec<u8>, base: Option<bgit.write.Entry>, ours: Option<bgit.write.Entry>, theirs: Option<bgit.write.Entry>, old: Option<bgit.write.Entry> }
+/// `Keep` settles a path, with nothing there or an entry; `Open` leaves it to who merges files.
+enum Settled { Keep(Option<bgit.write.Entry>), Open }
+
+/// `read-tree -m O A B`: `trees` are the common state, ours and theirs. Gives why not.
+pub fn Site.merge_three(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, trees: [[u8; 20]], how: ThreeWay, m: TreeMove) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let e = bgit.write.Edit.open(t.repo.git_dir, t.w.set.index_version)?
+    let r = try t.three(mut e.ix, mut s, f, trees, how, m)
+    match r {
+        .Ok(.None) if !m.dry => { bgit.write.Edit.save(move e, .Some(t.w.clone()), t.w.set.skip_hash, mut s, f)?; t.index_changed(m.files, !m.files)?; .None },
+        .Ok(x) => { bgit.write.Edit.abort(move e); x.clone() },
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x.clone() },
+    }
+}
+priv fn Site.three(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, trees: [[u8; 20]], how: ThreeWay, m: TreeMove) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if t.sparse.is_some() || ix.entries.any({ x => x.skip }) { fail bgit.fault("unsupported: read-tree with three trees in a sparse checkout") }
+    if unmerged_paths(ix).len() > 0 { fail bgit.fault(if how.force { "unsupported: read-tree --reset with three trees and conflicts in the index" } else { "You need to resolve your current index first" }) }
+    let all: Vec<bgit.write.Index> = []
+    for x in trees { all.push(bgit.write.read_tree(mut s, f, x, ix.version)?) }
+    let v = t.filters()
+    let r = try {
+        if !m.blind && !how.force { ix.refresh_with(mut t.w, mut s, f, mut v)? }
+        all.push(ix.clone())
+        let l = Look { old: ix.clone(), refused: Refused { staged: [], local: [], folders: [], here: [], untracked: [], removed: [] }, how: if how.force || m.blind { .Force } else { .One }, gone: Set.new() }
+        let p = Plan { ix: bgit.write.Index.new(ix.version), write: [], remove: [], left: Left {}, empty: [] }
+        let open = false
+        let why: Option<str> = .None
+        for x in sides_of(all)? {
+            let c = settled(x, how.aggressive)
+            if c is .Open { open = true }
+            if !t.may_settle(mut l, mut s, f, mut v, x, c, m.files)? { why = .Some(l.refused.first()); break }
+            settle(mut p, x, c)
+        }
+        if why.is_none() && open && how.trivial { why = .Some("Merge requires file-level merging") }
+        if why.is_none() && !m.dry {
+            if m.files { t.failed = apply_with(mut p, mut t.w, mut s, f, mut v, t.opt, t.from)? }
+            p.ix.changed = true
+            ix = p.ix.clone()
+        }
+        why
+    }
+    t.close(move v)
+    r?.clone()
+}
+
+/// The paths of three trees and the index, in order. What is a file in one and a folder in another is not settled here.
+priv fn sides_of(all: [bgit.write.Index]) -> Vec<Sides> fails { bgit.Fault } {
+    let out: Vec<Sides> = []
+    let at: Vec<u64> = [0, 0, 0, 0]
+    let files: Set<Vec<u8>> = Set.new()
+    loop {
+        let path: Option<Vec<u8>> = .None
+        for i in 0..all.len() {
+            if at[i] == all[i].entries.len() { continue }
+            let q = all[i].path(all[i].entries[at[i]])
+            let less = match path { .Some(p) => std.bytes.cmp(q, p) == .Less, .None => true }
+            if less { path = .Some(q.to_vec()) }
+        }
+        let .Some(p) = path else { break }
+        let got: Vec<Option<bgit.write.Entry>> = []
+        for i in 0..all.len() {
+            let hit = at[i] < all[i].entries.len() && std.bytes.eq(all[i].path(all[i].entries[at[i]]), p)
+            got.push(if hit { .Some(all[i].entries[at[i]]) } else { .None })
+            if hit { at[i] += 1 }
+        }
+        for i in 0..p.len() { if p[i] == '/' && files.contains(p[0..i].to_vec()) { fail bgit.fault("unsupported: read-tree with '${bgit.text(p[0..i])}' as a file in one tree and a folder in another") } }
+        let _ = files.insert(p.clone())
+        out.push(Sides { path: p, base: got[0], ours: got[1], theirs: got[2], old: got[3] })
+    }
+    out
+}
+priv fn settled(x: Sides, aggressive: bool) -> Settled {
+    if x.ours.is_some() && x.theirs.is_some() {
+        if same(x.ours, x.theirs) || same(x.base, x.theirs) { return .Keep(x.ours) }
+        return if same(x.base, x.ours) { .Keep(x.theirs) } else { .Open }
+    }
+    // One side has it alone, or none.
+    if x.base.is_none() { return .Keep(if x.ours.is_some() { x.ours } else { x.theirs }) }
+    let gone = same(x.base, x.ours) || same(x.base, x.theirs) || (x.ours.is_none() && x.theirs.is_none())
+    if aggressive && gone { .Keep(.None) } else { .Open }
+}
+/// Whether the index may go to what was settled: it has that already, or our side with a file that nobody changed.
+priv fn Site.may_settle(mut t: Site, mut l: Look, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, x: Sides, c: Settled, files: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let new: Option<bgit.write.Entry> = match c { .Keep(n) => n, .Open => .None }
+    if x.old is .Some(e) {
+        if new.is_some() && same(x.old, new) { return true }
+        if !same(x.old, x.ours) { l.refused.staged.push(x.path.clone()); return false }
+        return up_to_date(mut l, mut t.w, mut s, f, mut v, e, x.path)?
+    }
+    if !files || c is .Open || (new.is_none() && x.ours.is_none()) { return true }
+    is_free(mut l, mut t.w, mut s, f, mut v, x.path, new.is_none())?
+}
+priv fn settle(mut p: Plan, x: Sides, c: Settled) {
+    match c {
+        .Open => { let n: u8 = 0; for y in [x.base, x.ours, x.theirs] { n += 1; if y is .Some(e) { let z = e; z.stage = n; p.ix.append(x.path, z) } } },
+        .Keep(.Some(e)) => {
+            if x.old is .Some(k) { if same(x.old, .Some(e)) { p.ix.append(x.path, k); return } }
+            p.ix.append(x.path, e)
+            p.write.push(x.path.clone())
+        },
+        .Keep(.None) => if x.old is .Some(k) { p.remove.push((x.path.clone(), k.mode)); may_be_empty(mut p, x.path) },
+    }
+}
