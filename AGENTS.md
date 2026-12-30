@@ -15,6 +15,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
 - Before you write a helper, look for it: `blood map --sig 'std.*<word>*'` and `core/`.
 - New comparisons with git go in `suite/`, in Blood; write no Python. What is right comes from running `git`, never from bgit's own code.
 - Commit only when asked.
+- `main` is linear: never make a merge commit on it. Read `docs/agents/landing.md` before you land, publish or open a pull request ("aterriza", "publica", "abre PR").
 
 ## Commands
 
@@ -28,7 +29,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
     bin/suite X --quick --sha256                    # the same in repositories with SHA-256; `bin/suite format` has what works there
     QUICK=1 sh test-all.sh                          # all of them, short, as many at once as there are cores (JOBS)
     ONLY="merge gc" QUICK=1 sh test-all.sh          # some; logs in work/X.log, seconds of each part in work/times.log
-    sh complexity.sh [FILE...]                      # complexity of each function against complexity.txt; `lefthook install` runs it before each commit
+    sh complexity.sh [FILE...]                      # complexity of each function against complexity.txt; `sh scripts/git-hooks/install.sh` makes it run before each commit
 
 Finished means: `blood check` passes, and so do the test blocks and the comparison with git of each package you touched. Say what you did not run.
 
