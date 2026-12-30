@@ -31,7 +31,7 @@ These results of git look like defects but are kept, as trees and exit codes hav
 - If one side renames a file to a path that both sides have with the same content, the version of our side there is taken without looking at the other one (`settled`). The same holds when that path is one of the two targets of a rename/rename conflict: it stays in conflict, but the two versions are not merged and nothing is said about them.
 
 ## Merges of `am -3` and `checkout -m` (older)
-`TreeOptions.older` takes another way from step 3 on (`settle_older`), as git 2.43 does in `am -3` and in `checkout -m` (carry.blood) only: all renames of both sides count, no file follows a folder, and one pass over the paths from the last to the first decides,
+`TreeOptions.older` takes another way from step 3 on (`settle_older`), as git 2.43 does in `am -3`, in `checkout -m` (carry.blood) and with the strategy subtree only: all renames of both sides count, no file follows a folder, and one pass over the paths from the last to the first decides,
 where a file is decided at its new path. It was found by running `git am -3`. What differs from `merge`:
 - The messages come in the order of that pass and in other words; those about binary files go to the error output (`Merged.warned`).
 - rename/delete is one conflict with only the renamed version in the index; rename/rename to two paths keeps the version of each side in the index and the merged one in the files.
@@ -83,9 +83,16 @@ What both have with the same content is worth 50 (files and submodules), 100 (li
 `-s subtree` is more than `-X subtree`: git then merges as `am -3` does (`TreeOptions.older`), with ids for labels in `cherry-pick` and `rebase`, without AUTO_MERGE and without the paths with conflicts in the message.
 These weights come from measurements with git, not from its documentation: trees that differ in one thing, and how many files it takes to make up for it.
 
+## Rebase by patches
+`rebase --apply`, `-C`, `--whitespace` and `rebase.backend=apply`: patches.blood has the steps before and after, cli/by_patches.blood chooses the way and runs `format-patch` and `am` in between,
+with the arguments that `GIT_TRACE` shows of git. `rebase-apply` has the state of `am`, the file `rebasing`, and what `rebase` needs to go on; it is complete before the first patch is applied, and `git am`
+or git itself can go on with it. Text, author and patch come from the commit (`original-commit`), not from the mail. Not there: `patch-merge-index`, an index that git leaves behind.
+Followed although they look like slips of git: `--committer-date-is-author-date` and `--reset-author-date` count only with `--apply` itself; `-q` is forgotten after a stop.
+With several merge bases `rebase -r` puts only what leaves the best one onto the new base (`prepare_rebase`).
+
 ## Not supported, with an error that starts with "unsupported:"
 Strategies other than ort, octopus, ours and subtree, several strategies; `-s subtree` with several merge bases or where files follow a renamed folder (`-X subtree` has neither limit); `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`;
-rebase: apply backend with `--ignore-whitespace`, `--whitespace`, `-C`; `fixup -C` in todo lists,
+rebase: `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
 `-e` in cherry-pick and revert with `commit.cleanup` set to whitespace, verbatim or scissors (tests of `--cleanup`: `bin/suite merge cleanup`);
 bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
@@ -106,7 +113,10 @@ bisect in a bare repository, `bisect start PATHS` with a bad commit and no good 
 - git's octopus gives up where a file it has just written looks changed ("not uptodate"), which depends on the clock; bgit goes on.
 - Conflicts of an octopus have the names of the heads in their markers; git has those of temporary files. Where one of the last head's files is new on both sides, git leaves out the markers
   if the repository has no empty blob; bgit writes them. If something is in the way, bgit says so in the words of a merge of two, after the lines about each head.
-- `git rebase` leaves the autostash in `rebase-merge` when pre-rebase refuses or a setting is wrong; bgit brings the changes back.
+- Where a folder that ours renamed goes to the top and theirs added `folder/x/a` to it, git can lose an unchanged file of a folder `x` that was there before; bgit keeps it (seed 2100 of `patched`).
+- `am` with a link to itself where a folder with `.gitattributes` could be: git says that the patch does not fit and merges, bgit applies it.
+- Where a link cannot be made while a rebase by patches goes to the new base, git leaves more files unwritten than bgit (seed 1513 of `patched`).
+- `git rebase` leaves the autostash in `rebase-merge` or `rebase-apply` when pre-rebase refuses, a setting is wrong or HEAD cannot be detached; bgit brings the changes back.
 - Where the system refuses to write a file (a link to nowhere at all), git and bgit both stop, but the words and the exit status differ in some commands.
 - `rebase -r -X OPTION` with an octopus: git cannot make it again with a strategy option and stops; bgit makes it, without the option.
 - `rebase -r` of an octopus of which only one head is left: git's octopus gives up, bgit makes an ordinary merge.

@@ -382,7 +382,9 @@ fn rebase(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, st
         if !o.has(w) { continue }
         if c.args.len() != 1 { fail bad_usage("$w takes no other arguments") }
         if w == "--show-current-patch" {
-            if !bgit.exists(bgit.join(p.repo.git_dir, "rebase-merge")) && !bgit.exists(bgit.join(p.repo.git_dir, "rebase-apply")) { fail bgit.fault("No rebase in progress?") }
+            let k = begin(p)?
+            let r: Result<i32, bgit.Fault> = try { if k.rebasing()?.is_none() { fail bgit.fault("No rebase in progress?") }; 0 }
+            let _ = finish(mut c, p, move k, false, r)?
             let x = c.with([b"REBASE_HEAD".to_vec(), b"--".to_vec()])
             let r = try show(mut x)
             c.out.push_bytes(x.out.view_of())
@@ -391,27 +393,21 @@ fn rebase(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, st
             return match r { .Ok(n) => if n == 0 { 0 } else { 1 }, .Err(e) => { c.err.push_str("fatal: ${e.msg}\n"); 1 } }
         }
         let k = begin(p)?
+        if w == "--continue" || w == "--skip" {
+            let patches = false
+            let r: Result<i32, bgit.Fault> = try { patches = k.rebasing()? == .Some("rebase-apply"); 0 }
+            if patches || r is .Err(_) { let _ = finish(mut c, p, move k, false, r)?; return patches_go_on(mut c, p, w == "--skip")? }
+        }
         let r = try { if w == "--continue" { k.rebase_continue()? } else if w == "--skip" { k.rebase_skip()? } else if w == "--edit-todo" { k.edit_todo()? } else { if w == "--abort" { k.rebase_abort()? } else { k.rebase_quit()? }; 0 } }
         let n = finish(mut c, p, move k, false, r)?
         return if n == 0 { 0 } else { 1 }
     }
     let q = p.cfg
-    for w in ["--ignore-whitespace", "--whitespace", "-C", "--apply"] { if o.has(w) { fail unsupported("rebase $w") } }
-    if q.string(b"rebase.backend")? is .Some(v) { if !v.eq(b"merge") { fail unsupported("rebase.backend=${t(v)}") } }
-    // Whether merges are made anew, and whether that includes commits that do not come from the upstream.
-    let merges = false
-    let cousins = false
-    if q.has(b"rebase.rebasemerges") {
-        let v = q.string(b"rebase.rebasemerges")? ?? b"true".to_vec()
-        if bgit.config.parse_bool(v) is .Some(b) { merges = b } else { merges = true; cousins = cousins_of(v)? }
-    }
-    for g in o.got { if g.0 == "-r" { merges = true; cousins = if g.1.len() > 0 { cousins_of(g.1)? } else { false } } else if g.0 == "--no-rebase-merges" { merges = false } }
+    let patches = by_patches(p, o)?
+    let (merges, cousins) = merges_anew(q, o)?
     let onto_word = o.get("--onto")
     let keep = o.has("--keep-base")
-    if keep && onto_word.is_some() { fail bgit.fault("options '--keep-base' and '--onto' cannot be used together") }
-    if keep && o.has("--root") { fail bgit.fault("options '--keep-base' and '--root' cannot be used together") }
     let root = o.has("--root")
-    if root && o.has("--fork-point") { fail bgit.fault("options '--root' and '--fork-point' cannot be used together") }
     if o.words.len() > (if root { 1u64 } else { 2u64 }) { fail bad_usage("too many arguments") }
     let fork = either(o, "--fork-point", "--no-fork-point")
     if keep && fork.is_none() { fork = .Some(false) }
@@ -493,25 +489,37 @@ fn rebase(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, st
         sign_off: o.has("--signoff"), strategy: o.get("-s"), xopts: o.all("-X"), reapply: either(o, "--reapply-cherry-picks", "--no-reapply-cherry-picks") ?? keep, squash_onto: squash,
         reschedule: either(o, "--reschedule-failed-exec", "--no-reschedule-failed-exec") ?? (q.bool(b"rebase.reschedulefailedexec")? ?? false),
     }
+    if o.has("--ignore-whitespace") && !patches { x.xopts.push(b"ignore-space-change".to_vec()) }
     x.same_dates = o.has("--committer-date-is-author-date")
     x.fresh_dates = o.has("--reset-author-date") || o.has("--ignore-date")
     if x.sign_off || x.same_dates || x.fresh_dates { x.force = true }
     if x.xopts.len() > 0 && x.strategy.is_none() { x.strategy = .Some(b"ort".to_vec()) }
-    if keep && x.reapply { x.upstream = .Some(onto) }
+    if keep && x.reapply && !patches { x.upstream = .Some(onto) }
     if either(o, "-k", "--no-keep-empty") == .Some(false) { x.keep_empty = false }
     x.autosquash = either(o, "--autosquash", "--no-autosquash") ?? (q.bool(b"rebase.autosquash")? ?? false)
     for e in x.exec { if std.bytes.find_byte(e, 0, e.len(), '\n') < e.len() { c.err.push_str("error: exec commands cannot contain newlines\n"); return 1 } }
     x.empty = if x.interactive { .Stop } else if x.exec.len() > 0 { .Keep } else { .Drop }
-    if o.get("--empty") is .Some(e) { x.empty = if e.eq(b"drop") { .Drop } else if e.eq(b"keep") { .Keep } else if e.eq(b"ask") { .Stop } else { fail bgit.fault("unrecognized empty type '${t(e)}'; valid values are \"drop\", \"keep\", and \"ask\".") } }
+    if o.get("--empty") is .Some(e) { check_empty(e)?; x.empty = if e.eq(b"drop") { .Drop } else if e.eq(b"keep") { .Keep } else { .Stop } }
     x.stat = q.bool(b"rebase.stat")? ?? false
     for g in o.got { if g.0 == "--stat" { x.stat = true } else if g.0 == "-n" { x.stat = false } else if g.0 == "-q" { x.stat = false; x.quiet = true; x.verbose = false } else if g.0 == "-v" { x.stat = true; x.verbose = true; x.quiet = false } }
     if fork ?? false { x.limit = fork_point(mut s, f, p, up_word, head)? }
+    // Lines that lie where they belong may have blanks to mend all the same.
+    x.anew = o.all("--whitespace").any({ w => w.eq(b"fix") || w.eq(b"strip") })
+    if patches { x.autosquash = false; return rebase_patches(mut c, p, o, x)? }
     let k = begin(p)?
     let r = try k.rebase(x)
     let n = finish(mut c, p, move k, true, r)?
     if n == 0 { 0 } else { 1 }
 }
 
+/// Whether merges are made anew, and whether that includes commits that do not come from the upstream.
+priv fn merges_anew(q: bgit.config.Config, o: Opts) -> (bool, bool) fails { bgit.Fault } {
+    let merges = false
+    let cousins = false
+    if last_or_true(q, b"rebase.rebasemerges") is .Some(v) { if bgit.config.parse_bool(v) is .Some(b) { merges = b } else { merges = true; cousins = cousins_of(v)? } }
+    for g in o.got { if g.0 == "-r" { merges = true; cousins = if g.1.len() > 0 { cousins_of(g.1)? } else { false } } else if g.0 == "--no-rebase-merges" { merges = false } }
+    (merges, cousins)
+}
 priv fn cousins_of(v: [u8]) -> bool fails { bgit.Fault } { if v.eq(b"rebase-cousins") { true } else if v.eq(b"no-rebase-cousins") { false } else { fail bgit.fault("Unknown rebase-merges mode: ${t(v)}") } }
 
 /// Where a branch left `upstream`, by the reflog of that ref: `git merge-base --fork-point`.

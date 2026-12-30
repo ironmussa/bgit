@@ -33,7 +33,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] grep; diff entre versiones con rutas, `A...B` y --merge-base; diff-tree de commits, whatchanged
 - [x] Órdenes pequeñas de scripts: var, version, stripspace, column, interpret-trailers, name-rev, patch-id, hook, checkout-index, merge-index, merge-one-file, show-index, get-tar-commit-id, for-each-repo, maintenance run
 - [x] Lado servidor: upload-pack y receive-pack; proxies http
-- [x] merge con autostash, octopus, drivers y hooks; rebase con --rebase-merges y --update-refs
+- [x] merge con autostash, octopus, drivers y hooks; rebase con --rebase-merges y --update-refs, y por parches (--apply, --whitespace, -C, --ignore-whitespace, rebase.backend); merge -s subtree y -X subtree
 
 - [x] Elegir cambios a mano: add -p, -i y -e; -p en checkout, restore, reset, stash y commit; commit --interactive (como librería: `bgit.choose`)
 - [x] for-each-ref, branch y tag: todos los campos de --format (también en verify-tag y tag -v), --sort por cualquiera de ellos y por versión, filtros por historia, --column, colores y comillas para scripts
@@ -41,9 +41,9 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 
 ## Falta
 - [ ] push --signed
-- [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); clones parciales (--filter)
-- [ ] Órdenes de `git help -a` que faltan: replace, show-branch, fast-export, fast-import, request-pull, difftool, mergetool, credential, credential-store, credential-cache, fetch-pack, send-pack, pack-redundant, bugreport, diagnose, help, filter-branch, quiltimport, send-email, imap-send
-- [ ] Opciones de esas órdenes: read-tree -m; grep -P y -p; rev-parse --parseopt; GIT_OBJECT_DIRECTORY
+- [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); gc y repack de clones parciales (clonar con --filter ya funciona)
+- [ ] Órdenes de `git help -a` que faltan: replace (tampoco se leen los objetos reemplazados), fetch-pack, send-pack, pack-redundant, bugreport, diagnose, filter-branch, quiltimport, send-email, imap-send
+- [ ] Opciones: read-tree -m con tres árboles; grep -P; GIT_OBJECT_DIRECTORY y GIT_ALTERNATE_OBJECT_DIRECTORIES; init --separate-git-dir; show -L; ls-files --recurse-submodules; hash-object --literally; log --in-commit-order
 - [ ] reftable, índice dividido
 - [ ] SHA-256 (cambia el tamaño de los identificadores en toda la librería: conviene decidirlo aparte)
 - [ ] LFS propio, fsmonitor

@@ -9,9 +9,23 @@ struct Mails {
     three_way: bool, quiet: bool, sign: bool, utf8: bool, keep: u8, id: bool, scissors: u8, cr: Vec<u8>, words: Vec<Vec<u8>>
     // Only of this run.
     no_verify: bool, resolve: Option<Vec<u8>>, author_dates: bool, no_dates: bool, empty: u8, auto: Option<bool>, key: Option<Vec<u8>>
+    /// Whether this is part of a rebase, the commit that a mail stands for then, and what the reflog calls it all.
+    rebasing: bool, from: Option<[u8; 20]>, action: Vec<u8>
 }
+/// The state of a new `am`, or of the one in progress.
+fn Mails.of(p: Place, key: Option<Vec<u8>>) -> Mails needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let m = Mails {
+        dir: bgit.join(p.repo.git_dir, "rebase-apply"), cur: 0, last: 0, name: [], mail: [], date: [], message: .None, three_way: p.cfg.bool(b"am.threeway")? ?? false, quiet: false, sign: false, utf8: true, keep: 'f',
+        id: p.cfg.bool(b"am.messageid")? ?? false, scissors: 0, cr: [], words: [], no_verify: false, resolve: .None, author_dates: false, no_dates: false, empty: 's', auto: .None, key: key.clone(), rebasing: false, from: .None, action: env("GIT_REFLOG_ACTION"),
+    }
+    if m.action.len() == 0 { m.action = b"am".to_vec() }
+    if bgit.starts(m.dir, 0, b"./") { m.dir = m.dir[2..m.dir.len()].to_vec() }
+    if m.running() { m.load()? }
+    m
+}
+fn Mails.running(m: Mails) -> bool needs { std.os.Libc } { bgit.exists(m.at("last")) && bgit.exists(m.at("next")) }
 priv fn Mails.at(m: Mails, name: str) -> Vec<u8> { bgit.join(m.dir, name) }
-priv fn Mails.read(m: Mails, name: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } { bgit.read_optional(m.at(name))? ?? [] }
+fn Mails.read(m: Mails, name: str) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } { bgit.read_optional(m.at(name))? ?? [] }
 priv fn Mails.write(m: Mails, name: str, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } { let v = d.to_vec(); if v.len() > 0 && v[v.len() - 1] != '\n' { v.push('\n') }; over_file(m.at(name), v)? }
 priv fn Mails.flag(m: Mails, name: str, on: bool) needs { std.os.Libc } fails { bgit.Fault } { m.write(name, if on { b"t" } else { b"f" })? }
 priv fn Mails.number(m: Mails) -> str { mail_number(m.cur, 4) }
@@ -56,6 +70,9 @@ priv fn Mails.load(mut m: Mails) needs { std.os.Libc } fails { bgit.Fault } {
     m.auto = if a.len() == 0 { .None } else { .Some(a.eq(b"t")) }
     let .Some(w) = bgit.merge.shell_words(trimmed_word(m.read("apply-opt")?)) else { fail bgit.fault("could not parse ${t(m.at("apply-opt"))}") }
     m.words = w.clone()
+    m.rebasing = bgit.exists(m.at("rebasing"))
+    m.from = .None
+    if bgit.read_optional(m.at("original-commit"))? is .Some(d) { m.from = .Some(bgit.parse_id(trimmed_word(d), 0)?) }
 }
 /// The next line without its end, be it `\n` or `\r\n`.
 priv fn bare_line(d: [u8], mut at: u64) -> Vec<u8> { let l = line_from(d, mut at); if l.len() > 0 && l[l.len() - 1] == '\r' { l.truncate(l.len() - 1) }; l }
@@ -108,8 +125,28 @@ priv fn Mails.start(mut m: Mails, mut c: Cx, p: Place, o: Opts) needs { std.os.L
     let code: u8 = mailsplit(mut s) catch { e => { s.err.push_str("fatal: ${e.msg}\n"); 128 } }
     c.err.push_bytes(s.err.view_of())
     if code != 0 { m.destroy()?; fail bgit.fault("Failed to split patches.") }
+    m.first_state(p, natural(trimmed_word(s.out.view_of()))?)?
+    m.write("applying", b"")?
+    let r = p.refs()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let q = p.store(mut f)?
+    if r.id(b"HEAD")? is .Some(h) { c.change(p, mut r, [bgit.refs.Edit { name: b"ORIG_HEAD".to_vec(), change: .Set { id: h }, expect: .Any, deref: false }], bgit.refs.Note { who: bgit.refs.committer(p.cfg)? }, mut q.odb, f, mut q.cache)? } else { std.os.unlink_bytes_quiet(bgit.join(p.repo.git_dir, "ORIG_HEAD")) }
+}
+/// The same for a rebase, which has the mails `d` at hand.
+fn Mails.start_rebase(mut m: Mails, mut c: Cx, p: Place, d: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    m.rebasing = true
+    m.three_way = true
+    bgit.make_dirs(m.dir)?
+    let n: u64 = 0
+    for x in bgit.mail.split(d, bgit.mail.SplitOptions { bare: true, quoted: true, keep_cr: p.cfg.bool(b"am.keepcr")? ?? false })? { n += 1; new_file(m.at(mail_number(n, 4)), x)? }
+    m.first_state(p, n)?
+    m.write("rebasing", b"")?
+    m.no_rebase_head(mut c, p)?
+}
+priv fn Mails.first_state(mut m: Mails, p: Place, count: u64) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     m.cur = 1
-    m.last = natural(trimmed_word(s.out.view_of()))?
+    m.last = count
     m.flag("threeway", m.three_way)?
     m.flag("quiet", m.quiet)?
     m.flag("sign", m.sign)?
@@ -120,13 +157,7 @@ priv fn Mails.start(mut m: Mails, mut c: Cx, p: Place, o: Opts) needs { std.os.L
     m.write("scissors", std.bytes.of_str(if m.scissors == 0 { "" } else if m.scissors == 't' { "t" } else { "f" }))?
     m.write("quoted-cr", m.cr)?
     m.write("apply-opt", bgit.merge.shell_quoted(m.words))?
-    m.write("applying", b"")?
     m.note_head(p)?
-    let r = p.refs()?
-    let f = bgit.Files.new()
-    defer bgit.Files.close(move f)
-    let q = p.store(mut f)?
-    if r.id(b"HEAD")? is .Some(h) { c.change(p, mut r, [bgit.refs.Edit { name: b"ORIG_HEAD".to_vec(), change: .Set { id: h }, expect: .Any, deref: false }], bgit.refs.Note { who: bgit.refs.committer(p.cfg)? }, mut q.odb, f, mut q.cache)? } else { std.os.unlink_bytes_quiet(bgit.join(p.repo.git_dir, "ORIG_HEAD")) }
     m.write("next", std.bytes.of_str("${m.cur}"))?
     m.write("last", std.bytes.of_str("${m.last}"))?
 }
@@ -135,7 +166,28 @@ priv fn Mails.destroy(m: Mails) needs { std.os.Libc } fails { bgit.Fault } {
     std.os.rmdir_bytes(m.dir) catch { _ => {} }
 }
 priv fn Mails.note_head(m: Mails, p: Place) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { m.write("abort-safety", std.bytes.of_str(match p.repo.resolve(b"HEAD")? { .Some(h) => bgit.hex(h), .None => "" }))? }
-priv fn Mails.go_on(mut m: Mails, p: Place) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+/// REBASE_HEAD names the commit that a rebase is at; between two there is none.
+priv fn Mails.set_rebase_head(m: Mails, mut c: Cx, p: Place, id: Option<[u8; 20]>) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let r = p.refs()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let q = p.store(mut f)?
+    let what: bgit.refs.Change = match id { .Some(x) => .Set { id: x }, .None => .Delete }
+    c.change(p, mut r, [bgit.refs.Edit { name: b"REBASE_HEAD".to_vec(), change: what, expect: .Any, deref: false }], bgit.refs.Note { who: bgit.refs.committer(p.cfg)? }, mut q.odb, f, mut q.cache)?
+}
+priv fn Mails.no_rebase_head(m: Mails, mut c: Cx, p: Place) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } { m.set_rebase_head(mut c, p, .None)? }
+/// Notes which commit a commit became; one that is left out became what is there without it.
+priv fn Mails.note_rewritten(m: Mails, p: Place) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if !m.rebasing { return }
+    let .Some(old) = m.from else { return }
+    let .Some(new) = p.repo.resolve(b"HEAD")? else { return }
+    let d = m.read("rewritten")?
+    d.push_bytes(std.bytes.of_str("${bgit.hex(old)} ${bgit.hex(new)}\n"))
+    over_file(m.at("rewritten"), d)?
+}
+priv fn Mails.go_on(mut m: Mails, mut c: Cx, p: Place) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    m.from = .None
+    if m.rebasing { m.no_rebase_head(mut c, p)? }
     m.name = []
     m.mail = []
     m.date = []
@@ -174,6 +226,28 @@ priv fn Mails.stop(m: Mails, mut c: Cx, p: Place, mut s: bgit.write.Store, f: bg
     128
 }
 
+/// In a rebase the mail only names the commit; text, author and patch come from there.
+priv fn Mails.take_commit(mut m: Mails, mut c: Cx, p: Place, d: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if !bgit.starts(d, 0, b"From ") || d.len() < 46 { fail bgit.fault("could not parse patch") }
+    let id = bgit.parse_id(d[5..45], 0) catch { _ => fail bgit.fault("could not parse patch") }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = p.store(mut f)?
+    let x = bgit.write.Commit.parse(s.read(f, id, bgit.COMMIT)?)?
+    if x.rec.get(b"encoding") is .Some(e) { let l = bgit.config.lower(e); if !l.eq(b"utf-8") && !l.eq(b"utf8") { fail unsupported("commit ${bgit.hex(id)} in the encoding ${t(e)}") } }
+    let .Some(line) = x.rec.get(b"author") else { fail bgit.fault("missing author line in commit ${bgit.hex(id)}") }
+    let .Some(a) = bgit.write.Signature.parse(line) else { fail bgit.fault("invalid ident line: ${t(line)}") }
+    m.name = a.name.clone()
+    m.mail = a.mail.clone()
+    m.date = []
+    bgit.pretty.show_date(mut m.date, a.time ?? 0, a.zone.to_i64(), bgit.pretty.DateMode.parse(b"default", false)?, 0)?
+    m.message = .Some(x.message())
+    let v = told_by(mut c, "diff-tree", [b"--no-commit-id".to_vec(), b"--root".to_vec(), b"-p".to_vec(), b"--binary".to_vec(), b"--full-index".to_vec(), b"--no-renames".to_vec(), std.bytes.of_str(bgit.hex(id))])?
+    over_file(m.at("patch"), v)?
+    m.from = .Some(id)
+    m.write("original-commit", std.bytes.of_str(bgit.hex(id)))?
+    m.set_rebase_head(mut c, p, .Some(id))?
+}
 /// Reads the mail that is next. `false` if it is none.
 priv fn Mails.parse(mut m: Mails, mut c: Cx, p: Place, d: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
     let how = mail_options(p.cfg)?
@@ -229,6 +303,11 @@ priv fn Mails.apply(m: Mails, mut c: Cx, p: Place, own: Option<bgit.write.Index>
     if !silent { c.err.push_bytes(q.err.view_of()); c.out.push_bytes(q.out.view_of()) }
     r
 }
+/// Applies it to the files. With a second way at hand only wrong options are worth telling, which have the code 129.
+priv fn Mails.apply_files(m: Mails, mut c: Cx, p: Place) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let code = m.apply(mut c, p, .None, m.three_way)?.code
+    if code == 129 && m.three_way { m.apply(mut c, p, .None, false)?.code } else { code }
+}
 /// Tells which files of `base` are not as in `old`.
 priv fn told_base(mut c: Cx, p: Place, base: bgit.write.Index, old: bgit.write.Index) fails { bgit.Fault } {
     for e in base.entries {
@@ -282,13 +361,12 @@ priv fn Mails.merge(m: Mails, mut c: Cx, p: Place) -> bool needs { std.sys.Threa
         k.m.o.dir_renames = .Off
         k.m.o.older = true
         let g = k.m.merge_trees(mut k.g, k.f, mut k.w, from, ours, theirs, [b"HEAD".to_vec(), b"constructed merge base".to_vec(), std.bytes.of_str(m.title())])?
-        let landed = k.land(g, ours, !m.quiet)?
+        let landed = k.land_apart(g, ours, !m.quiet)?
         clean = landed && g.clean
         if !clean { k.rerere(m.auto)? }
         0
     }
     let _ = finish(mut c, p, move k, false, x)?
-    std.os.unlink_bytes_quiet(bgit.join(p.repo.git_dir, "AUTO_MERGE"))
     if !clean { c.err.push_str("error: Failed to merge in the changes.\n") }
     clean
 }
@@ -318,20 +396,20 @@ priv fn Mails.commit(m: Mails, mut c: Cx, p: Place) -> bool needs { std.os.Libc,
     let raw = bgit.write.NewCommit { tree, parents: match head { .Some(x) => [x], .None => [] }, author, committer: who, encoding: [], message: text.clone() }.write()?
     let .Some(d) = c.sign_commit(p, raw, m.key)? else { fail bgit.fault("failed to write commit object") }
     let id = s.write(f, bgit.COMMIT, d)?
-    let word = env("GIT_REFLOG_ACTION")
-    if word.len() == 0 { word = b"am".to_vec() }
+    let word = m.action.clone()
     word.push_bytes(b": ")
     word.push_bytes(text[0..std.bytes.find_byte(text, 0, text.len(), '\n')])
     c.change(p, mut r, [bgit.refs.Edit.set(b"HEAD", id, match head { .Some(x) => bgit.refs.Expect.Is { id: x }, .None => .Missing })], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: .Some(word) }, mut s.odb, f, mut s.cache)?
+    m.note_rewritten(p)?
     let _ = c.hook(mut h, "post-applypatch", [], [])?
     true
 }
 
-/// What became of a mail. `Refused` by a hook, which has said why.
-priv enum Fate { Done, Skipped { say: str }, Stuck { say: str }, Refused }
+/// What became of a mail. `Refused` by a hook, which has said why; `Unusable` are the options for `apply`.
+priv enum Fate { Done, Skipped { say: str }, Stuck { say: str }, Refused, Unusable }
 
 /// Takes the mails that are left, one after the other. With `again` the first one is not read from its file but as the last run left it.
-priv fn Mails.run(mut m: Mails, mut c: Cx, p: Place, again: bool) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+fn Mails.run(mut m: Mails, mut c: Cx, p: Place, again: bool) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
     let dirty = m.staged(p)?
     if dirty.len() > 0 {
         m.flag("dirtyindex", true)?
@@ -351,11 +429,15 @@ priv fn Mails.run(mut m: Mails, mut c: Cx, p: Place, again: bool) -> u8 needs { 
                 return m.stop(mut c, p, mut s, f)?
             },
             .Refused => return 1,
+            .Unusable => return 129,
         }
         from_state = false
-        m.go_on(p)?
+        m.go_on(mut c, p)?
     }
-    m.destroy()?
+    if !m.rebasing { m.destroy()?; return 0 }
+    // The rest is up to `rebase`, which also removes the folder.
+    let d = m.read("rewritten")?
+    if d.len() > 0 { let h = p.hooked()?; c.say()?; let _ = h.run("post-rewrite", [b"rebase".to_vec()], d, [])?; c.tell(mut h.notes) }
     0
 }
 priv fn Mails.staged(m: Mails, p: Place) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
@@ -365,9 +447,9 @@ priv fn Mails.staged(m: Mails, p: Place) -> Vec<Vec<u8>> needs { std.os.Libc, st
     staged_paths(p, mut s, f)?
 }
 /// Gets the text of the mail and who wrote it, and keeps both for the hooks and for `--continue`. False if there is no such mail.
-priv fn Mails.next(mut m: Mails, mut c: Cx, p: Place) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+priv fn Mails.next(mut m: Mails, mut c: Cx, p: Place) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
     let .Some(d) = bgit.read_optional(m.at(m.number()))? else { return false }
-    if !m.parse(mut c, p, d)? { return false }
+    if m.rebasing { m.take_commit(mut c, p, d)? } else if !m.parse(mut c, p, d)? { return false }
     if m.sign { m.sign_off(p)? }
     let who = quoted_line("GIT_AUTHOR_NAME", m.name)
     who.push_bytes(quoted_line("GIT_AUTHOR_EMAIL", m.mail))
@@ -395,7 +477,9 @@ priv fn Mails.one(mut m: Mails, mut c: Cx, p: Place, from_state: bool) -> Fate n
     }
     if !nothing {
         if !m.quiet { c.line("Applying: ${m.title()}") }
-        let fits = m.apply(mut c, p, .None, m.three_way)?.code == 0
+        let code = m.apply_files(mut c, p)?
+        if code == 129 { return .Unusable }
+        let fits = code == 0
         if !fits && m.three_way {
             fits = m.merge(mut c, p)?
             if fits && m.staged(p)?.len() == 0 { return Fate.Skipped { say: "No changes -- Patch already applied." } }
@@ -433,10 +517,8 @@ fn am(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sy
     let p = Place.open(c)?
     for x in ["-i", "--rebasing"] { if o.has(x) { fail unsupported("am $x") } }
     p.writable()?
-    let m = Mails { dir: bgit.join(p.repo.git_dir, "rebase-apply"), cur: 0, last: 0, name: [], mail: [], date: [], message: .None, three_way: p.cfg.bool(b"am.threeway")? ?? false, quiet: false, sign: false, utf8: true, keep: 'f', id: p.cfg.bool(b"am.messageid")? ?? false, scissors: 0, cr: [], words: [], no_verify: false, resolve: .None, author_dates: false, no_dates: false, empty: 's', auto: .None, key: signing(p, o)? }
-    if bgit.starts(m.dir, 0, b"./") { m.dir = m.dir[2..m.dir.len()].to_vec() }
-    let running = bgit.exists(m.at("last")) && bgit.exists(m.at("next"))
-    if running { if bgit.exists(m.at("rebasing")) { fail unsupported("am in the middle of a rebase") }; m.load()? }
+    let m = Mails.of(p, signing(p, o)?)?
+    let running = m.running()
     let mode = ""
     let signed = false
     for x in o.got {
@@ -475,14 +557,13 @@ fn am(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sy
     if signed { m.sign_off(p)? }
     let head = p.repo.resolve(b"HEAD")?
     if mode == "" { return m.run(mut c, p, true)? }
+    if mode == "--show-current-patch" && m.from is .Some(id) { c.out.push_bytes(told_by(mut c, "show", [std.bytes.of_str(bgit.hex(id)), b"--".to_vec()])?); return 0 }
     if mode == "--show-current-patch" { let n = if (o.get(mode) ?? []).eq(b"diff") { "patch" } else { m.number() }; let .Some(d) = bgit.read_optional(m.at(n))? else { fail bgit.fault("failed to read '${t(m.at(n))}': No such file or directory") }; c.out.push_bytes(d); return 0 }
     if mode == "--quit" { let k = begin(p)?; let r: Result<i32, bgit.Fault> = try { k.rerere_clear()?; 0 }; let _ = finish(mut c, p, move k, false, r)?; m.destroy()?; return 0 }
     if mode == "--skip" {
         let .Some(h) = head else { fail unsupported("am --skip before the first commit") }
         put_back_to(mut c, p, h)?
-        m.go_on(p)?
-        m.load()?
-        return m.run(mut c, p, false)?
+        return m.skip(mut c, p)?
     }
     if mode == "--abort" {
         let was = trimmed_word(m.read("abort-safety")?)
@@ -502,7 +583,17 @@ fn am(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sy
         m.destroy()?
         return 0
     }
-    // The user has done what the patch should do.
+    m.resolved(mut c, p, mode)?
+}
+/// Leaves the mail out that is next, and goes on.
+fn Mails.skip(mut m: Mails, mut c: Cx, p: Place) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    m.note_rewritten(p)?
+    m.go_on(mut c, p)?
+    m.load()?
+    m.run(mut c, p, false)?
+}
+/// Goes on after the user has done what the patch should do.
+fn Mails.resolved(mut m: Mails, mut c: Cx, p: Place, mode: str) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
     m.can_resume()?
     if !m.quiet { c.line("Applying: ${m.title()}") }
     let f = bgit.Files.new()
@@ -520,7 +611,7 @@ fn am(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sy
     }
     rerere_after(mut c, p)?
     if !m.commit(mut c, p)? { return 1 }
-    m.go_on(p)?
+    m.go_on(mut c, p)?
     m.load()?
     m.run(mut c, p, false)?
 }
