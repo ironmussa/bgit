@@ -91,9 +91,9 @@ Followed although they look like slips of git: `--committer-date-is-author-date`
 With several merge bases `rebase -r` puts only what leaves the best one onto the new base (`prepare_rebase`).
 
 ## Not supported, with an error that starts with "unsupported:"
-Strategies other than ort, octopus, ours and subtree, several strategies; `-s subtree` with several merge bases or where files follow a renamed folder (`-X subtree` has neither limit); `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`;
+Strategies other than ort, octopus, ours and subtree, several strategies; `-s subtree` with several merge bases or where files follow a renamed folder (`-X subtree` has neither limit); `merge -v`; `merge-tree --trivial-merge`;
 rebase: `fixup -C` in todo lists,
-`amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
+`amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in encodings that `log` does not know; core.commentChar;
 `-e` in cherry-pick and revert with `commit.cleanup` set to whitespace, verbatim or scissors (tests of `--cleanup`: `bin/suite merge cleanup`);
 bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
 
