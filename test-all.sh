@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs every suite, many at a time; QUICK=1 for the short forms. Exit 0 only if all pass. ONLY="a b" runs just those. JOBS is how many run at once: as many as there are cores.
+# Runs every suite, many at a time; QUICK=1 for the short forms. SHA256=1 makes the repositories of the cases in that format. Exit 0 only if all pass. ONLY="a b" runs just those. JOBS is how many run at once: as many as there are cores.
 # blame and status also compare with gix (GIX), and status with large worktrees (BIG): without those they fail.
 # Programs are built once, unless NO_BUILD is set; BGIT names another bgit. Every part of a suite runs in a folder of its own below TMPDIR, because a disk that many write to
 # at once is slow. The log of suite X is work/X.log, and
@@ -29,7 +29,7 @@ remote pull|pushsubs,subs
 write young_entries
 END
 }
-ALL="apply tools report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph"
+ALL="apply tools report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format"
 
 # One part, called by xargs: test-all.sh --part TMP ID SUITE ARGUMENTS, these with commas between them.
 if [ "$1" = --part ]; then
@@ -37,7 +37,7 @@ if [ "$1" = --part ]; then
   if [ "$x" = verify ]; then blood test bgit.verify >"$log" 2>&1; echo $? >"$log.exit"; exit 0; fi
   mkdir -p "$d" && cp workspace.blood "$d" && ln -s "$tmp/bin" "$d/bin" && cd "$d" || exit 0
   args=$5; IFS=,; set -f; set -- $args; unset IFS; t=$(date +%s)
-  bin/suite "$x" ${QUICK:+--quick} "$@" >"$log" 2>&1; r=$?
+  bin/suite "$x" ${QUICK:+--quick} ${SHA256:+--sha256} "$@" >"$log" 2>&1; r=$?
   cd "$top" || exit 0
   [ $r = 0 ] || { mkdir -p "work/$x" && mv "$d/work/$x/t" "work/$x/failed.$id"; } 2>/dev/null
   rm -rf "$d"
@@ -85,7 +85,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM HUP
 mkdir "$tmp/bin" "$tmp/log" "$tmp/run" && cp bin/* "$tmp/bin" || exit 1
 case $BGIT in "") BGIT=$tmp/bin/bgit;; /*) ;; *) BGIT=$PWD/$BGIT;; esac
-export BGIT QUICK NO_BUILD=1
+export BGIT QUICK SHA256 NO_BUILD=1
 
 # The parts: first those that `split` names, in its order, then the rest of each suite.
 id=0

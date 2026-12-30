@@ -26,6 +26,7 @@ One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder 
 The comparisons with git are in Blood, in the package `suite/`: `suite/X.blood` has the cases of X, `suite/suite.blood` what all use (running git and bgit, sections, seeded choices, counts), and two kinds of
 twin repositories stand in `suite/twins.blood` (two worktrees that get the same commands) and `suite/pairs.blood` (one worktree with two git dirs). `bin/suite X [--quick] [SECTION...]` builds what it needs,
 makes repositories below work/X, compares with git (and gix where noted) byte for byte, prints counts, and gives exit 0 only if all pass. `BGIT` names another bgit, `NO_BUILD=1` builds nothing.
+`--sha256` makes the repositories of the cases in that format (not where a suite has an environment of its own); `format` tells which commands work there, and that all others say "unsupported:".
 `--but SECTION...` runs all other sections, `--share K/N` one share of the cases of those sections that ask `Suite.mine`.
 `test-all.sh` runs the suites at the same time (`JOBS`), each in a folder of its own in `/tmp`, and the long ones in parts by its table `split`; what the table does not name runs in one more part. `work/times.log` has
 the seconds of each part: split a suite that takes much longer than the others. If its sections use `s.rng`, set `s.apart`, so that they choose the same cases alone as together.
