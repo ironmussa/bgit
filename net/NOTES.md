@@ -59,7 +59,8 @@ A pack with deltas on objects that are not in it is completed by `thin`, which h
 lines, hints and exit codes. Over ssh and pipes the pack is streamed; over http it is one request that is held in memory.
 - Before anything is sent, `push` asks the service `Gate` (gate.blood) with all refs. bgit.cli's gate runs the `pre-push` hook and looks after submodules
   (`PushOptions.recurse`); `Gate.Plain`, that of `bin/net`, refuses both. `check_protocol` has the rules of `protocol.*.allow` and GIT_ALLOW_PROTOCOL.
-- Unsupported, with a message: `--signed`, `--force-if-includes`, `--repo` with refspecs behind it.
+- `push --signed` sends a GPG-signed push certificate. `--signed=if-asked` signs only when the server advertises `push-cert`. `push.gpgSign` enables it from configuration. The certificate has the pusher identity, the server's nonce, and the ref commands.
+- Unsupported, with a message: `--force-if-includes`, `--repo` with refspecs behind it.
 - As in git, a negative refspec is compared with the full name on the server, not on this side: `main:b ^refs/heads/b` pushes nothing, and `refs/heads/*:refs/x/*` with
   `^refs/heads/a` leaves nothing out. This was found by trying it out (2.43); git-push(1) does not say it.
 - `match`: refspecs become pairs (what, where) first, those for one ref before patterns; then the pairs are attached to the server's refs. The first pattern that fits a ref counts, `:` only if
@@ -144,7 +145,8 @@ ref the `update` hook and a transaction of its own, or one for all with `atomic`
 - With `atomic`, a missing object or a hidden ref refuses all; git still makes the other refs. If the ref cannot move, `updateInstead` takes its files back; git leaves them.
 - The ids of hidden refs and of alternates are not sent as `.have`. Failures do not name hidden refs.
 - Output of hooks comes when they have ended, not line by line.
-- Refused: signed pushes (not advertised), `receive.procReceiveRefs`, core.sharedRepository. `receive.autogc` starts nothing: run `gc --auto` in `post-receive`.
+- Push certificates are accepted: the server parses the certificate and extracts the ref commands. Nonce generation and signature verification are not done yet; the hooks receive the raw certificate.
+- Refused: `receive.procReceiveRefs`, core.sharedRepository. `receive.autogc` starts nothing: run `gc --auto` in `post-receive`.
 - Memory: a pack that is completed is held in memory, and objects that are being hashed are, eight at a time.
 
 `--upload-pack` and `--receive-pack` may be lines for the shell, so `--upload-pack "bgit upload-pack"` works for local folders.
