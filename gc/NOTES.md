@@ -30,7 +30,9 @@ All stores here are without replacements (`Repo.unreplaced()`), as packs hold th
 ## Differences from git 2.43
 - Deltas are chosen anew by bgit.pack, so packs have the same objects as git's and other bytes. Files that have only one right form (multi-pack-index, commit-graph, packed-refs,
   info/refs, reflogs, `.rev`, `.mtimes`) are the same.
-- No bitmaps: a bare repository gets none (git writes one with `-a`), `-b` is unsupported. Also unsupported, with a message: partial clones, `--filter`, `--max-pack-size`,
+- Bitmaps (`-b`, `repack.writeBitmaps`, and by themselves in a bare repository) are over other commits than git's, without hashes of names, and never in a shallow repository.
+- `--filter` puts what it leaves out into a second pack, which is no promisor pack; only with `-a`. A filter that hides something from a pack that is to have bitmaps fails, as in git, and nothing goes. git writes a second pack even when it is empty; bgit doesn't, and it refuses `--filter-to` into a folder that is not there before it does anything. Loose objects that the filter leaves out stay loose in both.
+- Unsupported, with a message: `gc`, `repack` and `prune` in partial clones, `--max-pack-size`,
   `--max-cruft-size`, `--window-memory`, `--write-midx`, `--stale-fix`, `gc.recentObjectsHook`, `--strict` for unpack-objects, the pre-auto-gc hook.
 - `gc --auto` works in the foreground. No other command of bgit starts it by itself.
 - Old entries of the reflog are matched to `gc.<pattern>.*` as in git: the first section that fits decides alone.

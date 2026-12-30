@@ -23,16 +23,40 @@ pub struct RepackOptions {
     pub local: bool = false,
     /// Names of packs (`pack-....pack`) to leave alone, like those with a `.keep` file.
     pub keep: Vec<Vec<u8>> = [],
-    /// Put the objects of those packs into the new one, too.
-    pub pack_kept: bool = false,
+    /// Put the objects of those packs into the new one, too; without a word, only if bitmaps are asked for.
+    pub pack_kept: Option<bool> = .None,
     /// Join only as many of the smallest packs as needed for each to have so many times the objects of the one before it.
     pub geometric: Option<u64> = .None,
     pub server_info: bool = true,
     pub rev: bool = true,
+    /// Write bitmaps beside the pack with everything; without a word, what the configuration says, and else only in a bare repository.
+    pub bitmap: Option<bool> = .None,
+    /// Leave out what this filter does not take, and put that, with everything else from the old packs, into a second pack.
+    pub filter: Vec<Vec<u8>> = [],
+    /// Where the second pack goes, up to the `-<id>.pack` of its name; else beside the first one.
+    pub filter_to: Option<Vec<u8>> = .None,
     pub pack: bgit.pack.Options = bgit.pack.Options {},
 }
 /// The new packs, without the ending of their paths, and how many old ones were removed.
 pub struct Repacked { pub packs: Vec<Vec<u8>>, pub removed: u64, pub loosened: u64 }
+
+/// Whether the new pack gets bitmaps. They have to be over a pack with everything, so what only adds to the old ones can't have them.
+priv fn with_bitmap(repo: bgit.Repo, cfg: bgit.config.Config, o: RepackOptions, q: Packs) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let shallow = (bgit.read_optional(bgit.join(repo.common, "shallow"))? ?? []).len() > 0
+    let said: Option<bool> = match o.bitmap { .Some(b) => .Some(b), .None => cfg.bool(b"repack.writebitmaps")? }
+    if said is .Some(b) {
+        if b && (!o.all || o.geometric.is_some()) { fail bgit.fault("Incremental repacks are incompatible with bitmap indexes.  Use\n--no-write-bitmap-index or disable the pack.writeBitmaps configuration.") }
+        if b && shallow { fail bgit.fault("unsupported: bitmaps in a shallow repository") }
+        return b
+    }
+    o.all && repo.workdir.is_none() && !shallow && (o.pack_kept ?? false || !q.list.any({ p => p.keep }))
+}
+/// The second pack of a filter: what is in the old packs and not in the first one.
+priv fn left_out(q: Packs, old: [bool], mut safe: bgit.pack.Ids) -> Vec<bgit.pack.Item> {
+    let v: Vec<bgit.pack.Item> = []
+    for k in 0..q.list.len() { if old[k] { for j in 0..q.list[k].n { let id = q.id(k, j); if safe.insert(id, 0) { v.push(bgit.pack.Item { id, path: [] }) } } } }
+    v
+}
 
 /// Which packs stay as they are.
 priv fn kept(q: Packs, names: [Vec<u8>], honor: bool) -> Vec<bool> {
@@ -118,6 +142,11 @@ fn split_at(sizes: [u64], factor: u64) -> u64 {
 /// Repacks. Old packs go only after the new one is on the disk and after another look at the roots shows that nothing they lead to
 /// would be lost; else the call fails and all old packs stay.
 pub fn repack(repo: bgit.Repo, cfg: bgit.config.Config, o: RepackOptions) -> Repacked needs { std.os.Libc, std.sys.Threads, std.sys.Env } fails { bgit.Fault } {
+    if o.filter.len() > 0 && (!o.all || !(o.rest is .Drop) || o.geometric.is_some()) { fail bgit.fault("unsupported: a filter without -a, or with -A, --cruft or -k") }
+    if o.filter_to is .Some(to) {
+        let dir = bgit.parent(to)
+        if dir.len() > 0 && !bgit.exists(dir) { fail bgit.fault("cannot write packs to '${bgit.text(dir)}': No such file or directory") }
+    }
     let objects = repo.objects.clone()
     let del = o.delete
     if del && precious(cfg)? { fail bgit.fault("cannot delete packs in a precious-objects repo") }
@@ -147,7 +176,9 @@ priv fn work(repo: bgit.Repo, cfg: bgit.config.Config, objects: [u8], o: RepackO
     bgit.make_dirs(bgit.parent(base))?
     let stay = kept(q, o.keep, true)
     // What the new pack leaves out.
-    let not: Vec<bool> = if o.pack_kept { kept(q, o.keep, false) } else { stay.clone() }
+    let bitmap = with_bitmap(repo, cfg, o, q)?
+    let asked = bitmap && (o.bitmap is .Some(_) || cfg.has(b"repack.writebitmaps"))
+    let not: Vec<bool> = if o.pack_kept ?? asked { kept(q, o.keep, false) } else { stay.clone() }
     let old: Vec<bool> = [!x for x in stay]
     let items: Vec<bgit.pack.Item> = []
     if o.geometric is .Some(factor) {
@@ -164,7 +195,7 @@ priv fn work(repo: bgit.Repo, cfg: bgit.config.Config, objects: [u8], o: RepackO
         for x in loose_objects(repo.hash, objects).0 { if seen.insert(x.id, 0) { items.push(bgit.pack.Item { id: x.id, path: [] }) } }
     } else {
         let tips = tips_of(roots(repo, cfg)?, true, true, true, mut s, f)
-        items = bgit.pack.select_tips(mut s, f, tips, false)?.items
+        items = bgit.pack.walked(mut s, f, tips, false, bgit.pack.sift_of(o.filter, .Fail, mut s, f)?)?.items
         if !o.all { not = [true for _ in q.list] }
     }
     let main: bgit.pack.Ids = bgit.pack.Ids.new()
@@ -178,10 +209,19 @@ priv fn work(repo: bgit.Repo, cfg: bgit.config.Config, objects: [u8], o: RepackO
     if items.len() > 0 {
         let p = bgit.pack.Packer.new(items, [], o.pack, mut s.odb, f, mut s.cache)?
         p.rev = o.rev
+        p.bitmap = bitmap
         out.packs.push(p.save(base, mut s.odb, f, mut s.cache)?)
     }
     // Everything that is safe without the old packs.
     let safe = main
+    if o.filter.len() > 0 {
+        let rest = left_out(q, old, mut safe)
+        if rest.len() > 0 {
+            let p = bgit.pack.Packer.new(rest, [], o.pack, mut s.odb, f, mut s.cache)?
+            p.rev = o.rev
+            out.packs.push(p.save(o.filter_to ?? base, mut s.odb, f, mut s.cache)?)
+        }
+    }
     if whole {
         if o.rest is .Cruft { limit } {
             let times = cruft(repo, limit, objects, q, stay, safe, mut s.odb, f, mut s.cache)?

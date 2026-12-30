@@ -1,0 +1,149 @@
+/// Writes the bitmaps of a pack (gitformat-bitmap): for chosen commits, all objects that they lead to. `bitmap.blood` reads them.
+namespace bgit.pack
+
+/// A pack whose bitmaps are being made. Objects go by their bit, which is their place in the pack.
+priv struct Drawing {
+    ids: Vec<bgit.Id>, bit: Map<bgit.Id, u32>, kinds: Vec<u8>
+    /// The commits with parents before children. For each bit of a commit: its tree, and where its parents are in `pool`.
+    commits: Vec<u32>, trees: Vec<u32>, parents: Vec<(u32, u32)>, pool: Vec<u32>
+    /// Made bitmaps, and which one a commit has.
+    made: Vec<Vec<u64>>, which: Map<u32, u32>
+}
+/// So many commits get a bitmap, spread over the history; the ends of history come on top.
+priv const SPREAD: u64 = 200
+/// So many bytes may the bitmaps take in memory.
+priv const MAP_ROOM: u64 = 268435456
+
+priv fn Drawing.place(d: Drawing, id: bgit.Id) -> u32 fails { bgit.Fault } {
+    d.bit.get_cloned(id) ?? fail bgit.fault("failed to write bitmap index: the pack does not have all that its commits lead to (object ${id.hex()} is missing)")
+}
+priv fn on(b: [u64], k: u32) -> bool { b[(k >> 6).to_u64()] >> (k & 63).to_u64() & 1 != 0 }
+priv fn turn_on(mut b: Vec<u64>, k: u32) { b[(k >> 6).to_u64()] |= 1u64 << (k & 63).to_u64() }
+
+/// Reads kinds and commits of the pack.
+priv fn Drawing.of(entries: [Entry], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Drawing needs { std.os.Libc } fails { bgit.Fault } {
+    let n = entries.len()
+    let order: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(n)
+    for i in 0..n { order.push((entries[i].off, i.to_u32())) }
+    order.sort_by { x, y => x.0.cmp(y.0) }
+    let d = Drawing { ids: [entries[x.1.to_u64()].id for x in order], bit: Map.new(), kinds: Vec.filled<u8>(n, 0), commits: [], trees: Vec.filled<u32>(n, 0), parents: Vec.filled<(u32, u32)>(n, (0, 0)), pool: [], made: [], which: Map.new() }
+    for k in 0..n { d.bit.insert(d.ids[k], k.to_u32()) }
+    let w = o.hash.digits()
+    for k in 0..n {
+        let h = o.need(f, d.ids[k].raw(), 0)?
+        d.kinds[k] = o.kind(f, mut c, h)?
+        if d.kinds[k] != bgit.COMMIT { continue }
+        let slot = o.load_raw(f, mut c, h, bgit.NOPIN)?
+        let text = c.bytes(slot)
+        if !bgit.starts(text, 0, b"tree ") { fail bgit.fault("bad commit ${d.ids[k].hex()}") }
+        d.trees[k] = d.place(o.hash.parse_id(text, 5)?)?
+        let (from, at) = (d.pool.len(), w + 6)
+        while bgit.starts(text, at, b"parent ") { d.pool.push(d.place(o.hash.parse_id(text, at + 7)?)?); at += w + 8 }
+        d.parents[k] = (from.to_u32(), d.pool.len().to_u32())
+    }
+    d.sort_commits()
+    d
+}
+priv fn Drawing.sort_commits(mut d: Drawing) {
+    let seen: Vec<bool> = Vec.filled<bool>(d.ids.len(), false)
+    for k in 0..d.ids.len() {
+        if d.kinds[k] != bgit.COMMIT || seen[k] { continue }
+        seen[k] = true
+        // A commit and how many of its parents were looked at.
+        let way: Vec<(u32, u32)> = [(k.to_u32(), 0)]
+        while way.len() > 0 {
+            let top = way.len() - 1
+            let (x, i) = way[top]
+            let (from, to) = d.parents[x.to_u64()]
+            if from + i == to { d.commits.push(x); way.truncate(top); continue }
+            way[top] = (x, i + 1)
+            let p = d.pool[(from + i).to_u64()]
+            if !seen[p.to_u64()] { seen[p.to_u64()] = true; way.push((p, 0)) }
+        }
+    }
+}
+/// The commits that get a bitmap, parents before children. Any choice is right; a commit without one is walked to the next that has one.
+priv fn Drawing.chosen(d: Drawing) -> Vec<u32> {
+    let inner: Vec<bool> = Vec.filled<bool>(d.ids.len(), false)
+    for p in d.pool { inner[p.to_u64()] = true }
+    let most = std.num.max<u64>(MAP_ROOM / ((d.ids.len() / 64 + 1) * 8), 1)
+    let step = std.num.max<u64>(d.commits.len() / std.num.min<u64>(SPREAD, most), 1)
+    let v: Vec<u32> = []
+    // From the end, so that the newest ones are there if there is no room for all.
+    for i in 0..d.commits.len() { let x = d.commits[d.commits.len() - 1 - i]; if v.len() < most && (i % step == 0 || !inner[x.to_u64()]) { v.push(x) } }
+    v.reverse()
+    v
+}
+/// All that commit `x` leads to.
+priv fn Drawing.draw(mut d: Drawing, x: u32, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    let b: Vec<u64> = Vec.filled<u64>((d.ids.len() + 63) / 64, 0)
+    let todo: Vec<u32> = [x]
+    let trees: Vec<u32> = []
+    while (try todo.pop()).ok() is .Some(k) {
+        if on(b, k) { continue }
+        if d.which.get_cloned(k) is .Some(e) { for i in 0..b.len() { b[i] |= d.made[e.to_u64()][i] }; continue }
+        turn_on(mut b, k)
+        trees.push(d.trees[k.to_u64()])
+        let (from, to) = d.parents[k.to_u64()]
+        for i in from..to { todo.push(d.pool[i.to_u64()]) }
+    }
+    while (try trees.pop()).ok() is .Some(k) {
+        if on(b, k) { continue }
+        turn_on(mut b, k)
+        let h = o.need(f, d.ids[k.to_u64()].raw(), 0)?
+        let slot = o.load_raw(f, mut c, h, bgit.NOPIN)?
+        let text = c.bytes(slot)
+        let at: u64 = 0
+        while at < text.len() {
+            let e = bgit.rev.entry(o.hash, text, at)?
+            at = e.next
+            if e.mode == bgit.rev.GITLINK { continue }
+            let y = d.place(o.hash.to_id(text, e.end + 1))?
+            if d.kinds[y.to_u64()] == bgit.TREE { if !on(b, y) { trees.push(y) } } else { turn_on(mut b, y) }
+        }
+    }
+    d.which.insert(x, d.made.len().to_u32())
+    d.made.push(b)
+}
+
+/// Appends `count` bits in the form that `mix` reads: words that are all zeros or all ones are counted, the others stand as they are.
+priv fn put_bits(mut v: Vec<u8>, bits: [u64], count: u64) {
+    let words: Vec<u64> = [0]
+    let mark: u64 = 0
+    for x in bits {
+        if x != 0 && x != std.u64.MAX { words.push(x); words[mark] += 1u64 << 33; continue }
+        let m = words[mark]
+        // Plain words, or a run of the other kind, end what a marker can say.
+        if m >> 33 != 0 || (m >> 1 != 0 && m & 1 != x & 1) { mark = words.len(); words.push(0) }
+        words[mark] = (words[mark] + 2) | (x & 1)
+    }
+    v.push_u32_be(count.to_u32())
+    v.push_u32_be(words.len().to_u32())
+    for w in words { v.push_u64_be(w) }
+    v.push_u32_be(mark.to_u32())
+}
+
+/// The `.bitmap` file of the pack `pack` with these entries. Fails if the pack lacks something that one of its commits leads to. `o` has to be without replacements.
+fn bitmap_of(entries: [Entry], pack: bgit.Id, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = Drawing.of(entries, mut o, f, mut c)?
+    let n = d.ids.len()
+    // The place of each object in the index.
+    let rank: Vec<u32> = Vec.filled<u32>(n, 0)
+    let sorted: Vec<u32> = [k.to_u32() for k in 0..n]
+    sorted.sort_unstable_by({ (a: u32, b: u32) -> Ordering => std.bytes.cmp(d.ids[a.to_u64()].raw(), d.ids[b.to_u64()].raw()) })
+    for i in 0..n { rank[sorted[i].to_u64()] = i.to_u32() }
+    let list = d.chosen()
+    for x in list { d.draw(x, mut o, f, mut c)? }
+    let v: Vec<u8> = b"BITM\0\x01\0\x01".to_vec()
+    v.push_u32_be(list.len().to_u32())
+    v.push_bytes(pack.raw())
+    for kind in [bgit.COMMIT, bgit.TREE, bgit.BLOB, bgit.TAG] {
+        let b: Vec<u64> = Vec.filled<u64>((n + 63) / 64, 0)
+        for k in 0..n { if d.kinds[k] == kind { turn_on(mut b, k.to_u32()) } }
+        put_bits(mut v, b, n)
+    }
+    // No entry is stored as the difference to another one, and none has flags.
+    for i in 0..list.len() { v.push_u32_be(rank[list[i].to_u64()]); v.push(0); v.push(0); put_bits(mut v, d.made[i], n) }
+    v.push_bytes(pack.hash().sum(v)?.raw())
+    v
+}

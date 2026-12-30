@@ -39,13 +39,14 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] for-each-ref, branch y tag: todos los campos de --format (también en verify-tag y tag -v), --sort por cualquiera de ellos y por versión, filtros por historia, --column, colores y comillas para scripts
 - [x] Firmas OpenPGP, SSH y X.509: commit -S, tag -s, verify-commit, verify-tag, log --show-signature, merge --verify-signatures, y -S en merge, cherry-pick, revert, rebase, am y pull
 
+- [x] Bitmaps de paquetes (repack -b, repack.writeBitmaps, gc de un repositorio bare), repack --filter y --filter-to, index-pack --promisor; fetch-pack, send-pack, push --signed
 - [x] Objetos sustituidos: replace (salvo --edit y --convert-graft-file), refs/replace en todas las órdenes; GIT_OBJECT_DIRECTORY y GIT_ALTERNATE_OBJECT_DIRECTORIES
 - [x] Repositorios SHA-256 (`init --object-format=sha256`): trabajo local, paquetes, clone, fetch, push, servidor, `git bundle` y submódulos
 
 ## Falta
-- [ ] push --signed
-- [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); gc y repack de clones parciales (clonar con --filter ya funciona)
-- [ ] Órdenes de `git help -a` que faltan: fetch-pack, send-pack, pack-redundant, bugreport, diagnose, filter-branch, quiltimport, send-email, imap-send
+- [ ] Recibir push --signed (enviarlo ya funciona)
+- [ ] gc y repack de clones parciales (clonar con --filter ya funciona); repack --max-pack-size
+- [ ] Órdenes de `git help -a` que faltan: pack-redundant, bugreport, diagnose, filter-branch, quiltimport, send-email, imap-send
 - [ ] reftable
 
 - [ ] LFS propio, fsmonitor

@@ -19,7 +19,8 @@
   front of the rest, and checks its checksum on the way. upload-pack uses it for clients that have nothing. If only a part of the pack is wanted, or there is a bitmap of a multi-pack-index only,
   history is walked as without. `pack-objects` and `repack` do not use bitmaps.
 - `--filter` and `--missing` go through `bgit.rev.Sift`, as in `rev-list`; `--exclude-promisor-objects` is not there.
-- Not there: writing bitmaps, delta islands, splitting by size, objects above 512 MiB (core's limit).
+- `Packer.bitmap` lets `save` write a `.bitmap` file (bitmaps.blood). A pack that lacks something that one of its commits leads to fails: the bitmaps would promise what is not there.
+- Not there: delta islands, splitting by size, objects above 512 MiB (core's limit).
 
 `bin/suite pack [--quick]` has git read every pack.
 
