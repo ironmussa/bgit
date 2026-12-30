@@ -1,0 +1,219 @@
+/// Commands that are not ours: programs named `git-X` on PATH, and aliases (`alias.X`).
+namespace bgit.cli
+
+/// All commands that `dispatch` and `grouped` know, but for helpers.
+const OUR_COMMANDS: [str; 113] = ["add", "am", "annotate", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "check-attr", "check-ignore", "check-mailmap", "check-ref-format", "checkout", "checkout-index",
+    "cherry", "cherry-pick", "clean", "clone", "column", "commit", "commit-graph", "commit-tree", "config", "count-objects", "credential", "credential-cache", "credential-store", "describe", "diff", "diff-files", "diff-index",
+    "diff-tree", "difftool", "fast-export", "fast-import", "fetch", "fmt-merge-msg", "for-each-ref", "for-each-repo", "format-patch", "fsck", "gc", "get-tar-commit-id", "grep", "hash-object", "help", "hook", "index-pack", "init",
+    "init-db", "interpret-trailers", "log", "ls-files", "ls-remote", "ls-tree", "mailinfo", "mailsplit", "maintenance", "merge", "merge-base", "merge-file", "merge-index", "merge-one-file", "merge-tree", "mergetool", "mktag",
+    "mktree", "multi-pack-index", "mv", "name-rev", "notes", "pack-objects", "pack-refs", "patch-id", "prune", "prune-packed", "pull", "push", "range-diff", "read-tree", "rebase", "receive-pack", "reflog", "remote", "repack",
+    "request-pull", "rerere", "reset", "restore", "rev-list", "rev-parse", "revert", "rm", "shortlog", "show", "show-branch", "show-index", "show-ref", "sparse-checkout", "stage", "stash", "status", "stripspace", "submodule", "switch",
+    "symbolic-ref", "tag", "unpack-file", "unpack-objects", "update-index", "update-ref"]
+const MORE_COMMANDS: [str; 10] = ["update-server-info", "upload-pack", "var", "verify-commit", "verify-pack", "verify-tag", "version", "whatchanged", "worktree", "write-tree"]
+const HELPERS: [str; 3] = ["credential-cache--daemon", "difftool--helper", "promised--helper"]
+fn is_command(n: str) -> bool { OUR_COMMANDS.any({ x => x == n }) || MORE_COMMANDS.any({ x => x == n }) || HELPERS.any({ x => x == n }) }
+
+/// The program `n` as PATH finds it.
+fn on_path(n: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } {
+    for d in lines_of(env("PATH"), ':') {
+        let q = bgit.join(if d.len() == 0 { b".".to_vec() } else { d.clone() }, n)
+        if bgit.exec_ok(q) { if bgit.stat(q) is .Some(m) { if m.mode & bgit.FMT == bgit.REG { return .Some(if q[0] == '/' { q } else { bgit.config.absolute(q) catch { _ => q.clone() } }) } } }
+    }
+    .None
+}
+fn external(cmd: str) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } { if cmd.len() == 0 || std.bytes.find_byte(std.bytes.of_str(cmd), 0, cmd.len(), '/') < cmd.len() { .None } else { on_path(std.bytes.of_str("git-$cmd")) } }
+
+/// The alias `name`; upper and lower case are the same.
+fn alias_of(cfg: bgit.config.Config, name: str) -> Option<Vec<u8>> fails { bgit.Fault } {
+    if name.len() == 0 { return .None }
+    let k = b"alias.".to_vec()
+    k.push_bytes(bgit.config.lower(std.bytes.of_str(name)))
+    for v in cfg.vars { if bgit.starts(v.name, 0, b"alias.") && bgit.config.lower(v.name).eq(k) { let _ = v.string()? } }
+    let r: Option<Vec<u8>> = .None
+    for v in cfg.vars { if bgit.starts(v.name, 0, b"alias.") && bgit.config.lower(v.name).eq(k) { r = .Some(v.string()?) } }
+    r
+}
+/// Cuts a line into words as git does: blanks at its start or end leave an empty word.
+fn alias_words(name: str, d: [u8]) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    let w: Vec<u8> = []
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if quote == 0 && bgit.write.is_space(c) {
+            while i < d.len() && bgit.write.is_space(d[i]) { i += 1 }
+            v.push(w)
+            w = []
+        } else if quote == 0 && (c == '\'' || c == '"') { quote = c } else if c == quote && quote != 0 { quote = 0 } else if c == '\\' && quote != '\'' {
+            if i == d.len() { fail bgit.fault("bad alias.$name string: cmdline ends with \\") }
+            w.push(d[i])
+            i += 1
+        } else { w.push(c) }
+    }
+    if quote != 0 { fail bgit.fault("bad alias.$name string: unclosed quote") }
+    v.push(w)
+    v
+}
+
+/// Options before the command that git does not take in an alias, since they change the environment.
+priv const TOO_LATE: [str; 13] = ["-C", "-P", "--no-pager", "--no-optional-locks", "--no-replace-objects", "--namespace", "--git-dir", "--work-tree", "--bare", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"]
+/// Takes the options at the start of an alias; what they set goes to `set`.
+priv fn alias_options(name: str, mut words: Vec<Vec<u8>>, mut set: Vec<u8>) needs { std.sys.Env } fails { bgit.Fault } {
+    let i: u64 = 0
+    while i < words.len() && words[i].len() > 0 && words[i][0] == '-' {
+        let x = words[i].clone()
+        let e = std.bytes.find_byte(x, 0, x.len(), '=')
+        let n = t(x[0..e])
+        if ["-h", "--help", "-v", "--version"].any({ y => y == n }) { break }
+        i += 1
+        if x.eq(b"-p") || x.eq(b"--paginate") || (n == "--exec-path" && e < x.len()) { continue }
+        if ["--exec-path", "--html-path", "--man-path", "--info-path", "--super-prefix", "--attr-source", "--list-cmds"].any({ y => y == n }) { fail unsupported("an alias with $n") }
+        if x.eq(b"-c") {
+            if i == words.len() { fail bad_usage("-c expects a configuration string") }
+            parameter(mut set, words[i])?
+            i += 1
+        } else if n == "--config-env" {
+            if e < x.len() { parameter(mut set, from_variable(x[e + 1..x.len()])?)?; continue }
+            if i == words.len() { fail bad_usage("no config key given for --config-env") }
+            parameter(mut set, from_variable(words[i])?)?
+            i += 1
+        } else if TOO_LATE.any({ y => y == n }) { fail bgit.fault("alias '$name' changes environment variables.\nYou can use '!git' in the alias to do this") } else { fail bad_usage("unknown option: ${t(x)}") }
+    }
+    words = words[i..words.len()].to_vec()
+    if words.len() == 0 { fail bgit.fault("empty alias for $name") }
+}
+
+/// Where an alias for the shell runs, and what it finds in the environment: the top of the worktree, the way from there, and the repository unless it is found from there anyway.
+priv fn shell_place(c: Cx) -> (Vec<u8>, Vec<(str, Vec<u8>)>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let given: Vec<(str, Vec<u8>)> = told(c)?
+    if (try c.repo()) is .Err(_) { return (c.dir.clone(), given) }
+    let p = Place.open(c)?
+    let dir = c.dir.clone()
+    let prefix = p.prefix.clone()
+    if prefix.len() > 0 { dir = p.top()?; prefix.push('/') }
+    let env: Vec<(str, Vec<u8>)> = [("GIT_PREFIX", prefix.clone())]
+    let whole = bgit.config.real_path(p.repo.git_dir)?
+    if c.work_tree is .Some(w) { env.push(("GIT_WORK_TREE", w.clone())) }
+    let at: Option<Vec<u8>> = if c.git_dir is .Some(g) { .Some(if c.bare && g.eq(b".") || prefix.len() > 0 { whole } else { g.clone() }) } else if p.repo.workdir is .Some(top) {
+        let own = bgit.join(top, ".git")
+        let plain = c.work_tree.is_none() && bgit.lstat(own).is_some() && bgit.is_git_dir(own) && bgit.config.real_path(own)?.eq(whole)
+        if plain { .None } else { .Some(whole) }
+    } else { .Some(if bgit.config.real_path(c.dir)?.eq(whole) { b".".to_vec() } else { whole }) }
+    if at is .Some(g) { env.push(("GIT_DIR", g)) }
+    (dir, env)
+}
+/// GIT_DIR and GIT_WORK_TREE as they were given; `main` has taken them out of the environment.
+priv fn told(c: Cx) -> Vec<(str, Vec<u8>)> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let v: Vec<(str, Vec<u8>)> = []
+    if c.git_dir is .Some(g) { v.push(("GIT_DIR", if c.bare && g.eq(b".") { bgit.config.real_path(c.dir)? } else { g.clone() })) }
+    if c.work_tree is .Some(w) { v.push(("GIT_WORK_TREE", w.clone())) }
+    v
+}
+/// Runs the line of an alias. A word alone is a program, which has to be there.
+priv fn alias_shell(mut c: Cx, name: str, line: [u8]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    c.say()?
+    let run = line.to_vec()
+    let signs = b"|&;<>()$`\\\"' \t\n*?[#~=%".to_vec()
+    if !line.any({ x => signs.contains(x) }) {
+        let (dir, _) = shell_place(c)?
+        let there = if std.bytes.find_byte(line, 0, line.len(), '/') < line.len() { bgit.exec_ok(if line[0] == '/' { line.to_vec() } else { bgit.join(dir, line) }) } else { line.len() > 0 && on_path(line).is_some() }
+        if !there { c.err.push_str("error: cannot run ${t(line)}: No such file or directory\n"); fail bgit.fault("while expanding alias '$name': '${t(line)}': No such file or directory") }
+        run = b"exec ".to_vec()
+        run.push_bytes(line)
+        if c.args.len() == 0 { run = line.to_vec() }
+    }
+    let (dir, more) = shell_place(c)?
+    code_of(bgit.hooks.shell(run, c.args, dir, more)?)
+}
+
+/// What a command turns out to be. `Page`: the manual is asked for.
+priv enum Finding { Ours, Page, Program { path: Vec<u8> }, Shell { line: Vec<u8> }, None }
+
+/// Follows aliases from `cmd` on until something else is there, with the arguments that they add in `c`. What their `-c` says goes to `set`.
+priv fn find_command(mut c: Cx, mut cmd: str, mut set: Vec<u8>) -> Finding needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let had = set.clone()
+    let seen: Vec<str> = []
+    loop {
+        let asks = seen.len() == 0 && c.args.len() > 0 && c.args[0].eq(b"--help")
+        if is_command(cmd) { if asks { c.args[0] = std.bytes.of_str(cmd); cmd = "help" }; return .Ours }
+        if external(cmd) is .Some(q) { return if asks { .Page } else { .Program { path: q } } }
+        let cfg = if set == had { configured(c)? } else {
+            let patch = std.sys.EnvPatch.set_bytes(std.sys.EnvPatch.new(), b"GIT_CONFIG_PARAMETERS", set) catch { _ => fail bgit.fault("bad -c argument") }
+            provide { std.sys.Env.Overlay(move patch) } { configured(c)? }
+        }
+        let .Some(d) = alias_of(cfg, cmd)? else {
+            c.err.push_str(if seen.len() > 0 { "expansion of alias '${seen[0]}' failed; '$cmd' is not a git command\n" } else { "bgit: '$cmd' is not a git command that bgit has.\n" })
+            return .None
+        }
+        if asks { return .Page }
+        for i in 0..seen.len() { if seen[i] == cmd { fail endless(seen, i) } }
+        if c.args.len() > 0 && c.args[0].eq(b"-h") { c.err.push_str("'$cmd' is aliased to '${t(d)}'\n") }
+        if d.len() > 0 && d[0] == '!' { return .Shell { line: d[1..d.len()].to_vec() } }
+        let words = alias_words(cmd, d)?
+        alias_options(cmd, mut words, mut set)?
+        let next = t(words[0])
+        if next == cmd { fail bgit.fault("recursive alias: $cmd") }
+        let args = words[1..words.len()].to_vec()
+        for x in c.args { args.push(x.clone()) }
+        c.args = args
+        seen.push(cmd.clone())
+        cmd = next
+    }
+}
+/// The aliases `seen` lead back to that at `i`.
+priv fn endless(seen: [str], i: u64) -> bgit.Fault {
+    let s = "alias loop detected: expansion of '${seen[0]}' does not terminate:"
+    for k in 0..seen.len() { s.push("\n  ${seen[k]}${if k == i { " <==" } else if k + 1 == seen.len() { " ==>" } else { "" }}") }
+    bgit.fault(s)
+}
+priv fn run_found(mut c: Cx, cmd: str, x: Finding) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Random, http.HostLookup } fails { bgit.Fault } {
+    match x {
+        .Ours => start(mut c, cmd)?,
+        .Page => help_for(mut c, cmd, true)?,
+        .Program { path } => {
+            c.say()?
+            // The place of the repository is only told if the user gave it.
+            let patch = if c.git_dir.is_some() { std.sys.EnvPatch.new() } else { std.sys.EnvPatch.unset(std.sys.EnvPatch.new(), bgit.config.TOLD_DIR) }
+            provide { std.sys.Env.Overlay(move patch) } { code_of(bgit.hooks.shell(bgit.net.shell_quote(path), c.args, c.dir, told(c)?)?) }
+        },
+        .Shell { line } => alias_shell(mut c, cmd, line)?,
+        .None => 1,
+    }
+}
+/// What the options before the command say about the place, for the programs that are started: they work at the top of the worktree.
+priv fn told_place(c: Cx) -> std.sys.EnvPatch needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let patch = std.sys.EnvPatch.new()
+    let away = c.bare
+    if c.work_tree is .Some(w) { if w.len() > 0 && bgit.exists(c.path(w)) { away = !bgit.config.real_path(c.path(w))?.eq(bgit.config.real_path(c.dir)?) } }
+    let dir = c.git_dir.clone()
+    if dir.is_none() && c.work_tree.is_some() { if (try c.repo()) is .Ok(r) { dir = .Some(if bgit.starts(r.git_dir, 0, b"./") { r.git_dir[2..r.git_dir.len()].to_vec() } else { bgit.config.absolute(r.git_dir)? }) } }
+    for (name, v) in [(bgit.config.TOLD_DIR, dir), (bgit.config.TOLD_TREE, c.work_tree.clone())] {
+        let .Some(x) = v else { continue }
+        if x.len() == 0 { continue }
+        patch = std.sys.EnvPatch.set_bytes(patch.clone(), std.bytes.of_str(name), if away && x[0] != '/' { bgit.config.absolute(c.path(x))? } else { x }) catch { _ => fail bgit.fault("cannot set the environment") }
+    }
+    patch
+}
+/// Runs `cmd` on the index that GIT_INDEX_FILE names, if any. Outside of a repository it means nothing.
+fn run_indexed(mut c: Cx, cmd: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Random, http.HostLookup } fails { bgit.Fault } {
+    let none = told_place(c)?
+    let .Some(v) = std.sys.Env.var_bytes("GIT_INDEX_FILE") else {
+        if none.is_empty() { return run_command(mut c, cmd)? }
+        return provide { std.sys.Env.Overlay(move none) } { run_command(mut c, cmd)? }
+    }
+    if v.view_of().len() == 0 { fail unsupported("an empty GIT_INDEX_FILE") }
+    let patch = match (try Place.open(c)) { .Ok(p) => bgit.config.own_index(none, p.repo, v.view_of())?, .Err(_) => if cmd == "clone" { none } else { std.sys.EnvPatch.unset(none, "GIT_INDEX_FILE") } }
+    provide { std.sys.Env.Overlay(move patch) } { run_command(mut c, cmd)? }
+}
+/// Runs `first`, which may be ours, a program `git-X`, or an alias for one of them or for another alias.
+fn run_command(mut c: Cx, first: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Random, http.HostLookup } fails { bgit.Fault } {
+    let cmd = first.clone()
+    let set = env("GIT_CONFIG_PARAMETERS")
+    let had = set.clone()
+    let x = find_command(mut c, mut cmd, mut set)?
+    if set == had { return run_found(mut c, cmd, x)? }
+    let patch = std.sys.EnvPatch.set_bytes(std.sys.EnvPatch.new(), b"GIT_CONFIG_PARAMETERS", set) catch { _ => fail bgit.fault("bad -c argument") }
+    provide { std.sys.Env.Overlay(move patch) } { run_found(mut c, cmd, x)? }
+}

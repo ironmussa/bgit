@@ -47,7 +47,11 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `core.quotePath=false` counts in `status`, `diff` and the commands of `files`, not in `log`, which refuses such paths, nor in `--summary`.
 - No identity is guessed from the host name.
 - `core.hooksPath` stops `commit` even if no hook is there. `commit.template` stops it only without a message, as git ignores it otherwise.
-- `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_COMMON_DIR` and the like are refused; `init`, `clone`, `submodule` and submodules that move along also with GIT_DIR. No check of the owner (`safe.directory`). No `gc --auto`.
+- Aliases go as in git, and so do programs `git-X` on the PATH, which come before aliases. Unknown commands get no suggestions, `help.autocorrect` is not followed, and a program that a signal ended gets no message, only its exit code.
+- `help X` and `X --help` start `man` or what `man.viewer` names, without git's own folder in MANPATH; `help` and `help -a` have words of their own. `-g`, `-c`, `-i`, `-w` and the lists of interfaces are refused.
+- Programs that are started (hooks, filters, editors, tools, aliases) find the options before the command in their environment: `bgit.config.command` starts them, never `std.sys.command`, as std hands them the environment of the process and not the layer over it.
+- `GIT_INDEX_FILE` counts for the repository of the command, not for its submodules (`bgit.config.index_path`); an empty one is refused, and so are `clone` and `submodule` with it. The folder of a new index is made, where git fails.
+- `GIT_OBJECT_DIRECTORY`, `GIT_COMMON_DIR` and the like are refused; `init`, `clone`, `submodule` and submodules that move along also with GIT_DIR. No check of the owner (`safe.directory`). No `gc --auto`.
 - `core.untrackedCache`, `core.fsmonitor`, `core.splitIndex`: the index is written without them. `tag -d` leaves no empty `packed-refs`.
 - `add -N -v` tells all files that are tracked, git only some of them; `rm -n` of a submodule moves nothing, git moves its git dir even then. `mv -n` runs no hook. A wrong option of `submodule summary` ends with 129, in git with 1.
 - `grep -W '^$'` with `-o` or `-B1`: rarely a line of context or a `--` differs. `interpret-trailers` with `trailer.*.command` and several files: git runs the command on the value of the file before.

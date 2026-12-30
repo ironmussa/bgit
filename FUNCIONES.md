@@ -43,7 +43,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [ ] push --signed
 - [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); clones parciales (--filter)
 - [ ] Órdenes de `git help -a` que faltan: replace, show-branch, fast-export, fast-import, request-pull, difftool, mergetool, credential, credential-store, credential-cache, fetch-pack, send-pack, pack-redundant, bugreport, diagnose, help, filter-branch, quiltimport, send-email, imap-send
-- [ ] Opciones de esas órdenes: read-tree -m; grep -P y -p; rev-parse --parseopt; GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY
+- [ ] Opciones de esas órdenes: read-tree -m; grep -P y -p; rev-parse --parseopt; GIT_OBJECT_DIRECTORY
 - [ ] reftable, índice dividido
 - [ ] SHA-256 (cambia el tamaño de los identificadores en toda la librería: conviene decidirlo aparte)
 - [ ] LFS propio, fsmonitor
