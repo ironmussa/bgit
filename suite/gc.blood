@@ -735,10 +735,11 @@ priv fn gc_kill(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.C
 priv struct GcWritten { made: Vec<str> = [], refused: Vec<str> = [] }
 
 /// Commits in a new linked worktree of `main` until told to stop. The same contents come again and again.
-priv fn gc_writer(prog: str, env: Vec<str>, t: str, k: u64, seed: u64, main: str, stop: std.sync.Atomic<bool>) -> GcWritten needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+priv fn gc_writer(prog: str, env: Vec<str>, t: str, k: u64, seed: u64, main: str, stop: std.sync.Atomic<bool>, turn: view std.sync.Mutex<u64>) -> GcWritten needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let r = std.rand.seeded(seed)
     let v = GcWritten {}
-    let w = spawn("git", cut("worktree add -q -b w$k $t"), main, env, [])?
+    // One at a time: git itself fails now and then when two are added at once ("failed to read .../commondir").
+    let w = turn.with { mut n => n += 1; spawn("git", cut("worktree add -q -b w$k $t"), main, env, [])? }
     if w.code != 0 { fail bgit.fault("setup: worktree add $t: ${brief(w.err)}") }
     let j: u64 = 0
     while !stop.load(.SeqCst) {
@@ -760,17 +761,18 @@ priv fn gc_race(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.C
     let d = "${s.work}/w$i"
     gc_make(mut s, w, d, 3000 + i)?
     let stop = std.sync.Atomic.new(false)
+    let turn = std.sync.Mutex.new(0u64)
     let env = with(s.env, s.git_env)
     let bgit_at = s.bgit.clone()
     let made: Vec<str> = []
     let refused: Vec<str> = []
     let runs: u64 = 0
+    let fault: Option<str> = .None
     scope {
-        let one = fork { gc_writer(bgit_at, env, "$d-w0", 0, i * 10, d, stop)? }
-        let two = fork { gc_writer("git", env, "$d-w1", 1, i * 10 + 1, d, stop)? }
-        let three = fork { gc_writer(bgit_at, env, "$d-w2", 2, i * 10 + 2, d, stop)? }
+        let one = fork { gc_writer(bgit_at, env, "$d-w0", 0, i * 10, d, stop, turn)? }
+        let two = fork { gc_writer("git", env, "$d-w1", 1, i * 10 + 1, d, stop, turn)? }
+        let three = fork { gc_writer(bgit_at, env, "$d-w2", 2, i * 10 + 2, d, stop, turn)? }
         let end = std.sys.Clock.now() + s.few(12, 40) * 1_000_000_000
-        let fault: Option<str> = .None
         while std.sys.Clock.now() < end && fault.is_none() {
             let a = pick(mut s.rng, ["gc -q", "gc -q", "repack -q -d", "repack -q -A -d", "repack -q --cruft -d", "repack -q --geometric=2 -d", "prune --expire=1.hour.ago", "multi-pack-index write", "multi-pack-index repack",
                 "multi-pack-index expire"])
@@ -782,8 +784,9 @@ priv fn gc_race(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.C
         for r in [std.tasks.Task.join(move one), std.tasks.Task.join(move two), std.tasks.Task.join(move three)] {
             match r { .Ok(v) => { for x in v.made { made.push(x.clone()) }; for x in v.refused { refused.push(x.clone()) } }, .Err(e) => { fault = .Some(e.msg.clone()) } }
         }
-        if fault is .Some(m) { fail bgit.fault(m) }
     }
+    let _ = std.sync.Mutex.into_inner(move turn)
+    if fault is .Some(m) { fail bgit.fault(m) }
     let n = made.len()
     gc_whole(mut s, "$i", d, gc_set(move made))?
     say("   race $i: $n commits, $runs runs of gc and others, refused: ${refused.len()}${gc_common(refused)}")
