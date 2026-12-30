@@ -76,8 +76,15 @@ as in git; stashes never are.
 Hooks (hooks.blood): give `Site.hooks` with `said: .Some([])`, as `begin` in cli/merge.blood does; what hooks print is then a `Line` at its place. Run are pre-merge-commit, commit-msg, prepare-commit-msg,
 post-merge, pre-commit, post-commit, post-rewrite, pre-rebase, post-checkout and reference-transaction. Without `Site.hooks` commands refuse where a hook would run.
 
+## Subtree merges
+shift.blood brings the base and theirs to the shape of ours, each for itself. A folder that is named and that only one side has is taken as it is. Else the best counts, and the first of
+two that are as good: nothing at all, then the folders of ours, then those of the other tree, each before what is in it, three levels deep. Two folders are compared name by name.
+What both have with the same content is worth 50 (files and submodules), 100 (links) or 200 (folders), with other content -1, a link against a file -10; what only one has costs 10, 100 or 200.
+`-s subtree` is more than `-X subtree`: git then merges as `am -3` does (`TreeOptions.older`), with ids for labels in `cherry-pick` and `rebase`, without AUTO_MERGE and without the paths with conflicts in the message.
+These weights come from measurements with git, not from its documentation: trees that differ in one thing, and how many files it takes to make up for it.
+
 ## Not supported, with an error that starts with "unsupported:"
-Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`;
+Strategies other than ort, octopus, ours and subtree, several strategies; `-s subtree` with several merge bases or where files follow a renamed folder (`-X subtree` has neither limit); `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`;
 rebase: apply backend with `--ignore-whitespace`, `--whitespace`, `-C`; `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
 `-e` in cherry-pick and revert with `commit.cleanup` set to whitespace, verbatim or scissors (tests of `--cleanup`: `bin/suite merge cleanup`);

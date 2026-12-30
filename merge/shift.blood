@@ -1,0 +1,110 @@
+/// `-X subtree` and `-s subtree`: one side has as a folder what is the whole of the other. Before the merge the base and theirs are brought
+/// to the shape of ours: put into the folder of ours, in place of what is there, or cut out of a folder of their own.
+/// Which folder git takes was found by letting it choose between two that differ in one thing: NOTES.md has the weights.
+namespace bgit.merge
+
+/// Which folder it is about: of ours, of the other tree, or none.
+priv enum Shift { None, Into { path: Vec<u8> }, From { path: Vec<u8> } }
+priv struct Folder { path: Vec<u8>, entries: Vec<bgit.write.TreeEntry> }
+priv struct Best { way: Shift, score: i64 }
+
+/// How deep folders are looked for when none is named.
+priv const DEEPEST: u64 = 3
+
+priv fn holds_more(e: bgit.write.TreeEntry) -> bool { e.mode & bgit.FMT == bgit.DIR }
+priv fn entries(mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> Vec<bgit.write.TreeEntry> needs { std.os.Libc } fails { bgit.Fault } {
+    if id == bgit.write.EMPTY_TREE { return [] }
+    bgit.write.parse_tree(load_tree(mut s, f, Ver { mode: bgit.DIR, id })?)?
+}
+/// The tree at `path` below `tree`, if there is one.
+priv fn below(mut s: bgit.rev.Store, f: bgit.Files, tree: [u8; 20], path: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let id = tree
+    for w in words_of(path) {
+        let found: Option<[u8; 20]> = .None
+        for e in entries(mut s, f, id)? { if holds_more(e) && e.name.eq(w) { found = .Some(e.id) } }
+        id = match found { .Some(x) => x, .None => return .None }
+    }
+    .Some(id)
+}
+priv fn words_of(path: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < path.len() {
+        let e = std.bytes.find_byte(path, at, path.len(), '/')
+        out.push(path[at..e].to_vec())
+        at = e + 1
+    }
+    out
+}
+/// `tree` with `what` at `path`, whose folders are there.
+priv fn put_below(mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, tree: [u8; 20], path: [Vec<u8>], what: [u8; 20]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    if path.len() == 0 { return what }
+    let es = entries(mut s, f, tree)?
+    for i in 0..es.len() { if holds_more(es[i]) && es[i].name.eq(path[0]) { let id = es[i].id; es[i].id = put_below(mut s, f, mut w, id, path[1..path.len()], what)? } }
+    w.put(mut s, bgit.TREE, bgit.write.new_tree(move es)?)?
+}
+
+/// What an entry costs that the other folder has not.
+priv fn cost(e: bgit.write.TreeEntry) -> i64 { match e.mode & bgit.FMT { bgit.DIR => 200, bgit.LNK => 100, _ => 10 } }
+/// What it is worth that both have a name. The executable bit does not count.
+priv fn worth(a: bgit.write.TreeEntry, b: bgit.write.TreeEntry) -> i64 {
+    if (a.mode & bgit.FMT == bgit.LNK) != (b.mode & bgit.FMT == bgit.LNK) { return -10 }
+    if a.id != b.id { return -1 }
+    match a.mode & bgit.FMT { bgit.DIR => 200, bgit.LNK => 100, _ => 50 }
+}
+/// How alike two folders are. A file and a folder of the same name have nothing to do with each other.
+priv fn score(a: [bgit.write.TreeEntry], b: [bgit.write.TreeEntry]) -> i64 {
+    let n: i64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let c = if i == a.len() { Ordering.Greater } else if j == b.len() { Ordering.Less } else { bgit.write.tree_order(a[i], b[j]) }
+        if c == .Equal { n += worth(a[i], b[j]) } else if c == .Less { n -= cost(a[i]) } else { n -= cost(b[j]) }
+        if c != .Greater { i += 1 }
+        if c != .Less { j += 1 }
+    }
+    n
+}
+/// Takes the better one; of two that are as good, the first.
+priv fn Best.hear(mut b: Best, way: Shift, score: i64) { if score > b.score { b.way = way.clone(); b.score = score } }
+
+/// The folders below `tree` with what is in them, each before those inside of it.
+priv fn folders(mut s: bgit.rev.Store, f: bgit.Files, tree: [u8; 20], dir: [u8], depth: u64, mut out: Vec<Folder>) needs { std.os.Libc } fails { bgit.Fault } {
+    if depth == DEEPEST { return }
+    for e in entries(mut s, f, tree)? {
+        if !holds_more(e) { continue }
+        let path = if dir.len() == 0 { e.name.clone() } else { bgit.join(dir, e.name) }
+        out.push(Folder { path: path.clone(), entries: entries(mut s, f, e.id)? })
+        folders(mut s, f, e.id, path, depth + 1, mut out)?
+    }
+}
+/// Finds the folder that fits best: all of them if `path` is empty, else that one where it is on either side.
+priv fn guess(mut s: bgit.rev.Store, f: bgit.Files, path: [u8], ours: [u8; 20], tree: [u8; 20]) -> Shift needs { std.os.Libc } fails { bgit.Fault } {
+    let (a, b) = (entries(mut s, f, ours)?, entries(mut s, f, tree)?)
+    let (mine, yours): (Vec<Folder>, Vec<Folder>) = ([], [])
+    if path.len() == 0 {
+        folders(mut s, f, ours, b"", 0, mut mine)?
+        folders(mut s, f, tree, b"", 0, mut yours)?
+    } else {
+        if below(mut s, f, ours, path)? is .Some(x) { mine.push(Folder { path: path.to_vec(), entries: entries(mut s, f, x)? }) }
+        if below(mut s, f, tree, path)? is .Some(x) { yours.push(Folder { path: path.to_vec(), entries: entries(mut s, f, x)? }) }
+        // Where only one side has it there is no choice.
+        if mine.len() == 0 && yours.len() == 0 { return .None }
+        if yours.len() == 0 { return .Into { path: path.to_vec() } }
+        if mine.len() == 0 { return .From { path: path.to_vec() } }
+    }
+    let best = Best { way: .None, score: score(a, b) }
+    for x in mine { best.hear(.Into { path: x.path.clone() }, score(x.entries, b)) }
+    for x in yours { best.hear(.From { path: x.path.clone() }, score(a, x.entries)) }
+    best.way.clone()
+}
+
+/// `tree` in the shape of `ours`. `path` is the folder that the user named; empty lets it be found.
+fn shifted(mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, path: [u8], ours: [u8; 20], tree: [u8; 20]) -> [u8; 20] needs { std.os.Libc } fails { bgit.Fault } {
+    if ours == tree { return tree }
+    match guess(mut s, f, path, ours, tree)? {
+        .None => tree,
+        .Into { path } => put_below(mut s, f, mut w, ours, words_of(path), tree)?,
+        .From { path } => below(mut s, f, tree, path)? ?? tree,
+    }
+}
