@@ -15,7 +15,7 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
 ## Known differences from git
 - `Index.refresh`, `check_conversion` and `Edit.save` run no filters: a file that needs one counts as changed (`Edit.save` then writes size 0 for an entry
   that is too young to trust, and the next status looks at the content). `Index.refresh_with` and `converted` run them.
-- Split and sparse index, objects above 512 MiB, links whose name is not UTF-8, `rm` of a submodule with its worktree: "unsupported:".
+- An index in two parts is read as one (`bgit.config.index_bytes`) and written whole, unless `Index.split` is set. Sparse index, objects above 512 MiB, links whose name is not UTF-8, `rm` of a submodule with its worktree: "unsupported:".
 - An index with a wrong checksum or entries out of order is refused; git notices the first only in `fsck`.
 - The FSMN extension is dropped when the index is written, as git does without core.fsmonitor; with it, git keeps it. EOIE and IEOT are dropped
   (git writes them only with index.threads or index.record*).
