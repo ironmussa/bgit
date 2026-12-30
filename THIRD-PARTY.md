@@ -9,7 +9,7 @@ except where a section says otherwise.
 | gix-imara-diff, from imara-diff | Apache-2.0 only | `diff/lines.blood` |
 | histogram diff of JGit, and of git after it | Eclipse Distribution License 1.0 (BSD, three clauses) | `diff/unique.blood`, function `rarest` |
 | sha1dc 0.1.5 | MIT (or Apache-2.0) | `core/sha.blood`, `gen/` |
-| Unicode character database | Unicode License v3 | `pretty/width_tables.blood` |
+| Unicode character database | Unicode License v3 | `pretty/width_tables.blood`, `perl/tables.blood` |
 | Rust standard library | MIT (or Apache-2.0) | `log/log.blood`; see section 6 |
 | Blood 0.0.24, its skill for agents | MIT | `.claude/skills/blood/`, with its `LICENSE`; not part of the program |
 
@@ -298,7 +298,7 @@ https://crates.io/crates/sha1dc, version 0.1.5, used under MIT. `core/sha.blood`
 
 ## 4. Unicode data
 
-The tables in `pretty/width_tables.blood` were made from the Unicode character database, version 15.1.
+The tables in `pretty/width_tables.blood` and `perl/tables.blood` were made from the Unicode character database, version 15.1.
 
     UNICODE LICENSE V3
 
