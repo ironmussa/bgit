@@ -1,0 +1,277 @@
+/// update-index: puts files, names and marks into the index.
+namespace bgit.cli
+
+/// What the options have said so far; they count from where they stand.
+struct Renew {
+    p: Place, verbose: bool = false, zero: bool = false
+    add: bool = false, remove: bool = false, replace: bool = false, drop: bool = false, keep_skipped: bool = false
+    /// The mark that the paths get in place of their content. `assume` goes before `skip`.
+    assume: Option<bool> = .None, skip: Option<bool> = .None, chmod: Option<bool> = .None
+    quiet: bool = false, unmerged: bool = false, missing: bool = false, no_links: bool = false
+    /// The version to write; below 0 it is to be told.
+    version: i64 = 0
+    split: Option<bool> = .None, cache: Option<bool> = .None, force: bool = false
+    /// Whether a refresh found files that differ.
+    stale: bool = false
+}
+/// What the index is brought up to date with.
+struct Tools { w: bgit.write.Worktree, s: bgit.write.Store }
+
+const RENEW_OPTIONS: str = "--add --no-add --remove --no-remove --replace --no-replace -q --unmerged --no-unmerged --ignore-missing --no-ignore-missing --ignore-submodules --no-ignore-submodules --refresh --really-refresh --cacheinfo: --chmod: --assume-unchanged --no-assume-unchanged --skip-worktree --no-skip-worktree --ignore-skip-worktree-entries --no-ignore-skip-worktree-entries --info-only --no-info-only --force-remove --no-force-remove --stdin -z --index-info --verbose --no-verbose --clear-resolve-undo --index-version: --show-index-version --split-index --no-split-index --untracked-cache --no-untracked-cache --test-untracked-cache --force-untracked-cache --force-write-index --no-force-write-index --fsmonitor --no-fsmonitor --fsmonitor-valid --no-fsmonitor-valid"
+
+/// `--cacheinfo MODE ID PATH` in the old form is one word less for the parser.
+priv fn joined_info(a: [Vec<u8>]) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let args: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].eq(b"--cacheinfo") && (i + 1 >= a.len() || std.bytes.find_byte(a[i + 1], 0, a[i + 1].len(), ',') == a[i + 1].len()) {
+            if i + 3 >= a.len() { fail bad_info() }
+            let v = b"--cacheinfo=".to_vec()
+            for k in 1..4 { if k > 1 { v.push(',') }; v.push_bytes(a[i + k]) }
+            args.push(v)
+            i += 4
+            continue
+        }
+        args.push(a[i].clone())
+        i += 1
+    }
+    args
+}
+priv fn bad_info() -> bgit.Fault { bad_usage("option 'cacheinfo' expects <mode>,<sha1>,<path>") }
+/// Where `--again` or `--unresolve` stands: all that follows it is paths.
+priv fn taker(a: [Vec<u8>]) -> u64 {
+    for i in 0..a.len() {
+        if a[i].eq(b"--") { break }
+        if a[i].eq(b"--again") || a[i].eq(b"-g") || a[i].eq(b"--unresolve") { return i }
+    }
+    a.len()
+}
+
+/// update-index [options] [--] [PATH...]
+fn update_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let args = joined_info(c.args)?
+    let cut = taker(args)
+    let o = Opts.parse(args[0..cut], RENEW_OPTIONS)?
+    for x in ["--stdin", "--index-info"] { if o.has(x) && !std.bytes.eq(args[args.len() - 1], x) { fail bad_usage("option '${x[2..x.len()]}' must be the last argument") } }
+    for x in ["--test-untracked-cache", "--fsmonitor-valid", "--no-fsmonitor-valid"] { if o.has(x) { fail unsupported("update-index $x") } }
+    let k = Renew { p: Place.open(c)? }
+    k.p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let repo = k.p.repo.clone()
+    // Entries can also be put into the index of a bare repository.
+    let kit = Tools { w: if repo.workdir.is_none() { bgit.write.Worktree.new(repo.git_dir, repo, k.p.settings()?) } else { k.p.files()? }, s: k.p.store(mut f)? }
+    let there = bgit.exists(bgit.config.index_path(repo.git_dir))
+    let e = bgit.write.Edit.open(repo.git_dir, repo.hash, kit.w.set.index_version)?
+    let v = bgit.attr.Converter.new(kit.w.set.convert.clone())
+    let r = try {
+        k.steps(mut c, mut kit, o, mut e.ix, f, mut v)?
+        if cut < args.len() { k.rest(mut c, mut kit, args[cut..args.len()], mut e.ix, f, mut v)? }
+        k.shape(mut c, mut e.ix, there)?
+    }
+    bgit.attr.Converter.close(move v)
+    c.tell(mut kit.w.notes)
+    match r {
+        .Ok(_) => c.save_index(k.p, move e, .Some(kit.w.clone()), kit.w.set.skip_hash, mut kit.s, f)?,
+        .Err(x) => { bgit.write.Edit.abort(move e); fail x },
+    }
+    if k.stale { 1 } else { 0 }
+}
+
+/// Takes one option that only changes what the following ones do; false if it is another one.
+priv fn Renew.told(mut k: Renew, name: str, value: [u8]) -> bool fails { bgit.Fault } {
+    let on = !name.starts_with("--no-")
+    let word = if on { name.clone() } else { "--${name[5..name.len()]}" }
+    if word == "--add" { k.add = on }
+    else if word == "--remove" { k.remove = on }
+    else if word == "--replace" { k.replace = on }
+    else if word == "--force-remove" { k.drop = on }
+    else if word == "--verbose" { k.verbose = on }
+    else if word == "-z" { k.zero = true }
+    else if word == "--assume-unchanged" { k.assume = .Some(on) }
+    else if word == "--skip-worktree" { k.skip = .Some(on) }
+    else if word == "--ignore-skip-worktree-entries" { k.keep_skipped = on }
+    else if word == "--chmod" {
+        if !value.eq(b"+x") && !value.eq(b"-x") { fail bad_usage("option 'chmod' expects \"+x\" or \"-x\"") }
+        k.chmod = .Some(value[0] == '+')
+    }
+    else { return k.told_more(word, on, value)? }
+    true
+}
+priv fn Renew.told_more(mut k: Renew, word: str, on: bool, value: [u8]) -> bool fails { bgit.Fault } {
+    if word == "-q" { k.quiet = true }
+    else if word == "--unmerged" { k.unmerged = on }
+    else if word == "--ignore-missing" { k.missing = on }
+    else if word == "--ignore-submodules" { k.no_links = on }
+    else if word == "--index-version" { k.version = version_of(value)? }
+    else if word == "--show-index-version" { k.version = -1 }
+    else if word == "--split-index" { k.split = .Some(on) }
+    else if word == "--untracked-cache" { k.cache = .Some(on) }
+    else if word == "--force-untracked-cache" { k.cache = .Some(true) }
+    else if word == "--force-write-index" { k.force = on }
+    else { return false }
+    true
+}
+priv fn version_of(d: [u8]) -> i64 fails { bgit.Fault } {
+    let minus = d.len() > 0 && d[0] == '-'
+    let .Some(n) = bgit.write.decimal(if minus { d[1..d.len()] } else { d[0..d.len()] }) else { fail bad_usage("option `index-version' expects a numerical value") }
+    let m = std.num.min<u64>(n, 1 << 30).to_i64()
+    if minus { -m } else { m }
+}
+
+priv fn Renew.steps(mut k: Renew, mut c: Cx, mut kit: Tools, o: Opts, mut ix: bgit.write.Index, f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    for (name, value) in o.order {
+        if name == "" { k.path(mut c, mut kit, value, mut ix, f, mut v)? }
+        else if k.told(name, value)? {}
+        else if name == "--info-only" || name == "--no-info-only" { kit.w.no_store = name == "--info-only" }
+        else if name == "--refresh" || name == "--really-refresh" { k.refresh(mut c, mut kit, name != "--refresh", mut ix, f, mut v)? }
+        else if name == "--cacheinfo" { k.entry(mut c, value, mut ix)? }
+        else if name == "--clear-resolve-undo" { if ix.undo.len() > 0 { ix.undo = []; ix.changed = true } }
+        else if name == "--fsmonitor" || name == "--no-fsmonitor" { k.monitor(mut c, name == "--fsmonitor")? }
+    }
+    if o.has("--index-info") { k.entries(mut c, mut ix)? }
+    if !o.has("--stdin") { return }
+    for l in lines_of(stdin()?, if k.zero { 0 } else { '\n' }) { k.path(mut c, mut kit, if k.zero { l } else { unquoted(l)? }, mut ix, f, mut v)? }
+}
+priv fn Renew.monitor(k: Renew, mut c: Cx, on: bool) fails { bgit.Fault } {
+    let how = k.p.cfg.bool(b"core.fsmonitor") catch { _ => .Some(true) }
+    let set = how ?? false
+    if on && set { fail unsupported("update-index --fsmonitor") }
+    if on { c.err.push_str("warning: core.fsmonitor is unset; set it if you really want to enable fsmonitor\n") }
+    else if set { c.err.push_str("warning: core.fsmonitor is set; remove it if you really want to disable fsmonitor\n") }
+}
+priv fn Renew.say(k: Renew, mut c: Cx, what: str, path: [u8]) { if k.verbose { c.out.push_str("$what '"); c.out.push_bytes(path); c.out.push_str("'\n") } }
+
+/// Tells why a path is not taken, as git does before it dies.
+priv fn index_error(e: bgit.Fault, path: [u8], mut err: std.bytes.Bytes) fails { bgit.Fault } {
+    if e.msg.starts_with("unsupported:") { fail e.clone() }
+    err.push_str("error: ${e.msg}\n")
+    if e.msg.ends_with("appears as both a file and as a directory") { err.push_str("error: ${t(path)}: cannot add to the index - missing --add option?\n") }
+}
+/// Whether the index can have an entry of this name; says so if not. `slash`: what was given ends with one.
+priv fn index_takes(path: [u8], slash: bool, mut err: std.bytes.Bytes) -> bool {
+    if !slash && bgit.write.path_ok(path, 0) { return true }
+    err.push_str("Ignoring path ${t(path)}${if slash && path.len() > 0 { "/" } else { "" }}\n")
+    false
+}
+/// A path as the user gave it.
+priv fn Renew.path(k: Renew, mut c: Cx, mut kit: Tools, given: [u8], mut ix: bgit.write.Index, f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let _ = k.p.top()?
+    let path = k.p.lexical(given)?
+    if index_takes(path, given.len() > 0 && given[given.len() - 1] == '/', mut c.err) { k.renew(mut c, mut kit, path, mut ix, f, mut v)? }
+    let .Some(on) = k.chmod else { return }
+    let sign = if on { "+x" } else { "-x" }
+    if !bgit.write.set_executable(mut ix, path, on) { fail bgit.fault("git update-index: cannot chmod $sign '${t(path)}'") }
+    k.say(mut c, "chmod $sign", path)
+}
+/// Marks, removes or updates the entry at `path`, whatever is asked for.
+priv fn Renew.renew(k: Renew, mut c: Cx, mut kit: Tools, path: [u8], mut ix: bgit.write.Index, f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    if (if k.assume.is_some() { k.assume } else { k.skip }) is .Some(on) {
+        if !bgit.write.mark_path(mut ix, path, k.assume.is_none(), on) { fail bgit.fault("Unable to mark file ${t(path)}") }
+        return
+    }
+    if k.drop { let _ = ix.remove(path); k.say(mut c, "remove", path); return }
+    bgit.write.update_named(mut kit.w, mut ix, mut kit.s, f, mut v, path, k.add, k.remove, k.replace, k.keep_skipped) catch { e => { index_error(e, path, mut c.err)?; fail bgit.fault("Unable to process path ${t(path)}") } }
+    k.say(mut c, "add", path)
+}
+
+/// `--cacheinfo`.
+priv fn Renew.entry(k: Renew, mut c: Cx, q: [u8], mut ix: bgit.write.Index) fails { bgit.Fault } {
+    let n = ix.hash.digits()
+    let at = std.bytes.find_byte(q, 0, q.len(), ',') + 1
+    if at + n + 1 > q.len() || q[at + n] != ',' { fail bad_info() }
+    let .Some(mode) = bgit.write.octal(q[0..at - 1]) else { fail bad_info() }
+    let id = ix.hash.parse_id(q, at) catch { _ => fail bad_info() }
+    let path = q[at + n + 1..q.len()]
+    bgit.write.update_entry(mut ix, path, mode, id, 0, k.add, k.replace) catch { e => { index_error(e, path, mut c.err)?; fail bgit.fault("git update-index: --cacheinfo cannot add ${t(path)}") } }
+    k.say(mut c, "add", path)
+}
+/// `--index-info`: `MODE ID TAB PATH`, `MODE TYPE ID TAB PATH` or `MODE ID STAGE TAB PATH`. Mode 0 takes the path away.
+priv fn Renew.entries(k: Renew, mut c: Cx, mut ix: bgit.write.Index) needs { std.sys.Stdio } fails { bgit.Fault } {
+    let n = ix.hash.digits()
+    for l in lines_of(stdin()?, if k.zero { 0 } else { '\n' }) {
+        let bad = bgit.fault("malformed index info ${t(l)}")
+        let first = std.bytes.find_byte(l, 0, l.len(), ' ')
+        let tab = std.bytes.find_byte(l, 0, l.len(), '\t')
+        if tab == l.len() || first >= tab { fail bad }
+        let .Some(mode) = bgit.write.octal(l[0..first]) else { fail bad }
+        let end = tab
+        let stage: u8 = 0
+        if l[tab - 2] == ' ' && l[tab - 1] >= '0' && l[tab - 1] <= '3' { stage = l[tab - 1] - '0'; end -= 2 }
+        if end < first + 1 + n || l[end - n - 1] != ' ' { fail bad }
+        let id = ix.hash.parse_id(l, end - n) catch { _ => fail bad }
+        let path = l[tab + 1..l.len()].to_vec()
+        if !k.zero { path = unquoted(path) catch { _ => fail bgit.fault("git update-index: bad quoting of path name") } }
+        if !index_takes(path, false, mut c.err) { continue }
+        if mode == 0 { let _ = ix.remove(path); continue }
+        bgit.write.update_entry(mut ix, path, mode, id, stage, true, true) catch { e => { index_error(e, path, mut c.err)?; fail bgit.fault("git update-index: unable to update ${t(path)}") } }
+        k.say(mut c, "add", path)
+    }
+}
+
+/// Brings the stat data up to date and says which files differ, in git's words.
+priv fn Renew.refresh(mut k: Renew, mut c: Cx, mut kit: Tools, really: bool, mut ix: bgit.write.Index, f: bgit.Files, mut v: bgit.attr.Converter) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let _ = k.p.top()?
+    let valid: Vec<u64> = []
+    if really { for i in 0..ix.entries.len() { if ix.entries[i].valid { ix.entries[i].valid = false; valid.push(i) } } }
+    ix.refresh_with(mut kit.w, mut kit.s, f, mut v)?
+    for i in 0..ix.entries.len() {
+        let e = ix.entries[i]
+        let path = ix.path(e)
+        if e.stage != 0 {
+            if k.unmerged || (i > 0 && ix.at_path(i - 1, path)) { continue }
+            c.out.push_bytes(path)
+            c.out.push_str(": needs merge\n")
+        } else {
+            if k.quiet || !ix.is_stale(e) || (k.no_links && e.mode == bgit.write.GITLINK) || (k.missing && kit.w.gone(path)) { continue }
+            c.out.push_bytes(path)
+            c.out.push_str(": needs update\n")
+        }
+        k.stale = true
+    }
+    // A file that changed loses its mark, one that is not there keeps it.
+    for i in valid { if ix.is_stale(ix.entries[i]) && !kit.w.gone(ix.path(ix.entries[i])) { ix.changed = true } else { ix.entries[i].valid = true } }
+}
+
+/// `--again [PATHSPEC...]` and `--unresolve [PATH...]`. A `--` is a path here.
+priv fn Renew.rest(mut k: Renew, mut c: Cx, mut kit: Tools, a: [Vec<u8>], mut ix: bgit.write.Index, f: bgit.Files, mut v: bgit.attr.Converter) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let words = a[1..a.len()].to_vec()
+    if a[0].eq(b"--unresolve") { for w in words { bgit.write.unresolve(mut ix, k.p.lexical(w)?) }; return }
+    let _ = k.p.top()?
+    if words.len() == 0 && k.p.prefix.len() > 0 { words.push(b".".to_vec()) }
+    let specs = k.p.specs(words, true)?
+    let tree: Option<bgit.Id> = match k.p.repo.resolve(b"HEAD")? { .Some(h) => .Some(bgit.worktree.tree_of(mut kit.s, f, h)?), .None => .None }
+    let wanted: Vec<Vec<u8>> = []
+    for e in ix.entries {
+        let path = ix.path(e)
+        if e.stage != 0 || !specs.matches(path, e.mode == bgit.write.GITLINK, .None) { continue }
+        if tree is .Some(id) { if bgit.write.tree_lookup(mut kit.s, f, id, path)? is .Some(x) { if x.0 == e.mode && x.1 == e.id { continue } } }
+        wanted.push(path.to_vec())
+    }
+    for x in wanted { k.renew(mut c, mut kit, x, mut ix, f, mut v)? }
+}
+
+/// What the file of the index is like: its version, whether it is split, and the cache of what is untracked.
+priv fn Renew.shape(k: Renew, mut c: Cx, mut ix: bgit.write.Index, there: bool) needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    if k.version == 1 || k.version > 4 { fail bgit.fault("index-version ${k.version} not in range: 2..4") }
+    if k.version < 0 { c.line(if there { "${ix.version}" } else { "0" }) }
+    if k.version > 0 {
+        if k.verbose { c.line("index-version: was ${ix.version}, set to ${k.version}") }
+        if ix.version != k.version.to_u32() { ix.version = k.version.to_u32(); ix.changed = true }
+    }
+    if k.force { ix.changed = true }
+    if k.split is .Some(on) {
+        if k.p.cfg.bool(b"core.splitindex")? is .Some(x) { if x != on { c.err.push_str("warning: core.splitIndex is set to $x; remove or change it, if you really want to ${if on { "enable" } else { "disable" }} split index\n") } }
+        ix.split = on
+        if on || bgit.config.shared_index_of(bgit.config.index_path(k.p.repo.git_dir), ix.hash)?.is_some() { ix.changed = true }
+    }
+    if k.cache is .Some(on) { k.untracked(mut c, mut ix, on)? }
+}
+priv fn Renew.untracked(k: Renew, mut c: Cx, mut ix: bgit.write.Index, on: bool) needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let word = k.p.cfg.string(b"core.untrackedcache")? ?? []
+    let says = if word.len() == 0 || word.eq(b"keep") { Option<bool>.None } else { k.p.cfg.bool(b"core.untrackedcache")? }
+    if says is .Some(x) { if x != on { c.err.push_str("warning: core.untrackedCache is set to $x; remove or change it, if you really want to ${if on { "enable" } else { "disable" }} the untracked cache\n"); return } }
+    if on == ix.untracked.is_some() { return }
+    ix.untracked = if on { .Some(bgit.write.Untracked.new(ix.hash, bgit.config.real_path(k.p.top()?)?)) } else { .None }
+    ix.changed = true
+}

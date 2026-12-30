@@ -7,7 +7,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] Paquetes: leer, crear el índice (index-pack), verificar
 - [x] Configuración: leer con includes, escribir
 - [x] Referencias: leer, cambiar con transacciones, reflog, pack-refs
-- [x] Índice: leer y escribir, add, rm, write-tree, read-tree, update-index
+- [x] Índice: leer y escribir, add, rm, write-tree, read-tree, update-index (todas las opciones salvo las del monitor de archivos); índice partido en dos
 - [x] commit, commit-tree, tag
 - [x] Historia: log, rev-list, rev-parse, merge-base, describe
 - [x] diff entre dos versiones, con renombres, parches y estadísticas
