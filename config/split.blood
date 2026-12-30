@@ -1,0 +1,232 @@
+/// A split index: most of its entries are in a file `sharedindex.ID` beside it, and the index has what changed since. All readers get the whole index as one file,
+/// put together here; what bgit writes is whole. Written from gitformat-index(5).
+namespace bgit.config
+
+/// The bytes of the index of this repository, as if it was in one file; nothing when there is none.
+pub fn index_bytes(git_dir: [u8], hash: bgit.Hash) -> Option<Vec<u8>> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } { index_bytes_at(index_path(git_dir), git_dir, hash)? }
+/// The same for the index at `p`.
+pub fn index_bytes_at(p: [u8], git_dir: [u8], hash: bgit.Hash) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = bgit.read_optional(p)? else { return .None }
+    .Some(whole_index(git_dir, hash, move d)?)
+}
+
+/// `d` itself, or the whole index if it is only a part of one. What is damaged stays as it is: that is for those who read it.
+pub fn whole_index(git_dir: [u8], hash: bgit.Hash, move d: Vec<u8>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    if !may_be_split(hash, d) { return d }
+    let own = Part.read(hash, d)?
+    let .Some(link) = own.link(d)? else { return d }
+    checked(hash, d)?
+    let base = hash.to_id(d, link.0)
+    let shared: Vec<u8> = if base.is_null() { [] } else { shared_index(git_dir, hash, base)? }
+    let old = if base.is_null() { Part { hash, version: 2, items: [], end: 0 } } else { Part.read(hash, shared)? }
+    join_parts(d, own, shared, old, link)?
+}
+/// The id of the shared index that the index at `p` needs.
+pub fn shared_index_of(p: [u8], hash: bgit.Hash) -> Option<bgit.Id> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(d) = bgit.read_optional(p)? else { return .None }
+    if !may_be_split(hash, d) { return .None }
+    let .Some(link) = Part.read(hash, d)?.link(d)? else { return .None }
+    let id = hash.to_id(d, link.0)
+    if id.is_null() { .None } else { .Some(id) }
+}
+
+/// An index with all entries of `d` in a shared one: the shared file, its id, and the file that takes the place of the index.
+pub fn split_index(hash: bgit.Hash, d: [u8]) -> (Vec<u8>, bgit.Id, Vec<u8>) fails { bgit.Fault } {
+    let own = Part.read(hash, d)?
+    let shared = d[0..own.end].to_vec()
+    let id = hash.sum(shared)?
+    shared.push_bytes(id.raw())
+    let v = d[0..8].to_vec()
+    v.push_u32_be(0)
+    v.push_bytes(b"link")
+    // Two bitmaps without a bit: each has one word, the marker of nothing.
+    v.push_u32_be((hash.len() + 40).to_u32())
+    v.push_bytes(id.raw())
+    for _ in 0..2 { for x in [0u32, 1, 0, 0, 0] { v.push_u32_be(x) } }
+    v.push_bytes(d[own.end..d.len() - hash.len()])
+    let sum = hash.sum(v)?
+    v.push_bytes(sum.raw())
+    (shared, id, v)
+}
+
+priv fn broken(what: str) -> bgit.Fault { bgit.fault("bad index file: $what") }
+/// Most indexes are whole, so this only looks for the word, and whether its length can be right.
+priv fn may_be_split(hash: bgit.Hash, d: [u8]) -> bool {
+    if d.len() < 12 + hash.len() || !bgit.starts(d, 0, b"DIRC") { return false }
+    let end = d.len() - hash.len()
+    let at: u64 = 12
+    loop {
+        at = std.bytes.find(d, at, end, b"link")
+        if at + 8 > end { return false }
+        if bgit.be32(d, at + 4) <= end - at - 8 { return true }
+        at += 1
+    }
+}
+priv fn checked(hash: bgit.Hash, d: [u8]) fails { bgit.Fault } {
+    let sum = hash.to_id(d, d.len() - hash.len())
+    if !sum.is_null() && hash.sum(d[0..d.len() - hash.len()])? != sum { fail broken("wrong checksum") }
+}
+priv fn shared_index(git_dir: [u8], hash: bgit.Hash, id: bgit.Id) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(git_dir, "sharedindex.${id.hex()}")
+    // git tells it from the top of the worktree.
+    let name = if std.bytes.ends_with(git_dir, b"/.git") { ".git/sharedindex.${id.hex()}" } else { bgit.text(p) }
+    let .Some(d) = bgit.read_optional(p)? else { fail bgit.fault("$name: index file open failed: No such file or directory") }
+    if d.len() < 12 + hash.len() { fail bgit.fault("$name: index file smaller than expected") }
+    let sum = hash.to_id(d, d.len() - hash.len())
+    if sum != id { fail bgit.fault("broken index, expect ${id.hex()} in $name, got ${sum.hex()}") }
+    checked(hash, d)?
+    d
+}
+
+/// An entry of one of the files: where it begins, its flags as they stand there, the further flags of version 3, and its path.
+struct Item { own: bool, from: u64, flags: u32, more: u32, name: Vec<u8> }
+/// The entries of a file; at `end` the extensions begin.
+struct Part { hash: bgit.Hash, version: u64, items: Vec<Item>, end: u64 }
+
+priv fn word(d: [u8], at: u64) -> u32 { (d[at].to_u32() << 8) | d[at + 1].to_u32() }
+priv fn Part.read(hash: bgit.Hash, d: [u8]) -> Part fails { bgit.Fault } {
+    if d.len() < 12 + hash.len() || !bgit.starts(d, 0, b"DIRC") { fail broken("no header") }
+    let p = Part { hash, version: bgit.be32(d, 4), items: [], end: 12 }
+    if p.version < 2 || p.version > 4 { fail bgit.fault("unsupported: index version ${p.version}") }
+    let n = bgit.be32(d, 8)
+    let end = d.len() - hash.len()
+    if n > end / (42 + hash.len()) { fail broken("too many entries") }
+    for _ in 0..n { p.item(d, end)? }
+    p
+}
+priv fn Part.item(mut p: Part, d: [u8], end: u64) fails { bgit.Fault } {
+    let from = p.end
+    let at = from + 42 + p.hash.len()
+    if at + 2 > end { fail broken("cut entry") }
+    let flags = word(d, at - 2)
+    let more: u32 = 0
+    if flags & 0x4000 != 0 { more = word(d, at); at += 2 }
+    let name: Vec<u8> = []
+    if p.version == 4 {
+        let cut: u64 = 0
+        loop {
+            if at >= end || cut >> 32 != 0 { fail broken("bad number") }
+            let c = d[at].to_u64()
+            at += 1
+            cut = (cut << 7) | (c & 0x7f)
+            if c & 0x80 == 0 { break }
+            cut += 1
+        }
+        if p.items.len() > 0 { name = p.items[p.items.len() - 1].name.clone() }
+        if cut > name.len() { fail broken("bad path prefix") }
+        name.truncate(name.len() - cut)
+    }
+    let z = std.bytes.find_byte(d, at, end, 0)
+    if z == end { fail broken("cut path") }
+    name.push_bytes(d[at..z])
+    p.end = if p.version == 4 { z + 1 } else { from + ((z - from + 8) & ~7u64) }
+    if p.end > end { fail broken("cut entry") }
+    p.items.push(Item { own: true, from, flags, more, name })
+}
+/// Where the content of the extension `link` begins and ends.
+priv fn Part.link(p: Part, d: [u8]) -> Option<(u64, u64)> fails { bgit.Fault } {
+    for x in p.extensions(d)? { if bgit.starts(d, x.0, b"link") { return .Some((x.0 + 8, x.1)) } }
+    .None
+}
+priv fn Part.extensions(p: Part, d: [u8]) -> Vec<(u64, u64)> fails { bgit.Fault } {
+    let v: Vec<(u64, u64)> = []
+    let end = d.len() - p.hash.len()
+    let at = p.end
+    while at < end {
+        if end - at < 8 || bgit.be32(d, at + 4) > end - at - 8 { fail broken("cut extension") }
+        let to = at + 8 + bgit.be32(d, at + 4)
+        v.push((at, to))
+        at = to
+    }
+    v
+}
+
+/// Reads a bitmap (EWAH) of `n` bits: how many bits it has, how many words, the words, and the place of the last marker. A marker has a bit, for how many
+/// words that bit goes on, and how many plain words follow.
+pub fn ewah_bits(d: [u8], mut at: u64, end: u64, n: u64) -> Vec<bool> fails { bgit.Fault } {
+    let out = Vec.filled<bool>(n, false)
+    if end < at + 12 { fail bgit.fault("cut bitmap") }
+    let words = bgit.be32(d, at + 4)
+    let from = at + 8
+    if words * 8 + 4 > end - from { fail bgit.fault("cut bitmap") }
+    at = from + words * 8 + 4
+    let i: u64 = 0
+    let bit: u64 = 0
+    while i < words {
+        let w = bgit.be64(d, from + i * 8)
+        i += 1
+        let run = ((w >> 1) & 0xffffffff) * 64
+        if w & 1 != 0 { for b in bit..std.num.min<u64>(bit + run, n) { out[b] = true } }
+        bit += run
+        for _ in 0..w >> 33 {
+            if i >= words { fail bgit.fault("cut bitmap") }
+            let x = bgit.be64(d, from + i * 8)
+            i += 1
+            for b in 0..64 { if (x >> b) & 1 != 0 && bit + b < n { out[bit + b] = true } }
+            bit += 64
+        }
+    }
+    out
+}
+
+priv fn join_parts(d: [u8], own: Part, shared: [u8], old: Part, link: (u64, u64)) -> Vec<u8> fails { bgit.Fault } {
+    let at = link.0 + own.hash.len()
+    let n = old.items.len()
+    // An index without a shared one may leave the bitmaps out.
+    let whole = at < link.1
+    let gone = if whole { ewah_bits(d, mut at, link.1, n)? } else { Vec.filled<bool>(n, false) }
+    let changed = if whole { ewah_bits(d, mut at, link.1, n)? } else { Vec.filled<bool>(n, false) }
+    let items: Vec<Item> = []
+    let used: u64 = 0
+    for i in 0..n {
+        let x = old.items[i].clone()
+        x.own = false
+        if changed[i] {
+            if used >= own.items.len() { fail broken("not as many entries as the shared index needs") }
+            let y = own.items[used].clone()
+            used += 1
+            if y.name.len() == 0 { y.name = move x.name }
+            x = y
+        }
+        if !gone[i] { items.push(x) }
+    }
+    for i in used..own.items.len() { if own.items[i].name.len() == 0 { fail broken("an entry without a name") }; items.push(own.items[i].clone()) }
+    items.sort_by { (a: Item, b: Item) -> Ordering => let c = std.bytes.cmp(a.name, b.name); if c != .Equal { c } else { ((a.flags >> 12) & 3).cmp((b.flags >> 12) & 3) } }
+    let out = b"DIRC".to_vec()
+    let more = items.any({ x => x.more != 0 })
+    let version: u32 = if own.version == 4 { 4 } else if more { 3 } else { 2 }
+    out.push_u32_be(version)
+    out.push_u32_be(items.len().to_u32())
+    let last: Vec<u8> = []
+    for x in items {
+        put_item(mut out, if x.own { d } else { shared }, own.hash.len(), version, x, last)
+        last = x.name.clone()
+    }
+    // Two extensions tell where the others and the entries are, which is not so any more.
+    for (from, to) in own.extensions(d)? { if !bgit.starts(d, from, b"link") && !bgit.starts(d, from, b"EOIE") && !bgit.starts(d, from, b"IEOT") { out.push_bytes(d[from..to]) } }
+    // Its parts have been checked: zeros stand for no checksum.
+    out.push_bytes(own.hash.null().raw())
+    out
+}
+priv fn put_item(mut out: Vec<u8>, d: [u8], w: u64, version: u32, x: Item, last: [u8]) {
+    let from = out.len()
+    out.push_bytes(d[x.from..x.from + 40 + w])
+    let flags = (x.flags & 0xb000) | std.num.min<u64>(x.name.len(), 0xfff).to_u32() | (if x.more != 0 { 0x4000 } else { 0 })
+    let two: Vec<u32> = [flags]
+    if x.more != 0 { two.push(x.more) }
+    for f in two { out.push((f >> 8).to_u8()); out.push((f & 255).to_u8()) }
+    if version < 4 {
+        out.push_bytes(x.name)
+        for _ in 0..8 - (out.len() - from) % 8 { out.push(0) }
+        return
+    }
+    let same = std.bytes.common_prefix_len(last, x.name)
+    let cut = last.len() - same
+    let digits: Vec<u8> = [(cut & 127).to_u8()]
+    let left = cut >> 7
+    while left > 0 { left -= 1; digits.push((left & 127).to_u8() | 128); left >>= 7 }
+    digits.reverse()
+    out.push_bytes(digits)
+    out.push_bytes(x.name[same..x.name.len()])
+    out.push(0)
+}

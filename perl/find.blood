@@ -1,0 +1,231 @@
+/// The search: one way after the other, going back where a way ends.
+namespace bgit.perl
+
+const NONE: u64 = 0xffffffffffffffff
+/// After so many steps a search is given up.
+const MOST: u64 = 60000000
+
+/// The character at `i`, and how many bytes it has.
+@overflow(wrap)
+fn decode(d: [u8], i: u64, wide: bool) -> (u32, u64) {
+    let a = d[i].to_u32()
+    if a < 128 || !wide { return (a, 1) }
+    let n: u64 = if a >= 0xc2 && a < 0xe0 { 2 } else if a >= 0xe0 && a < 0xf0 { 3 } else if a >= 0xf0 && a < 0xf5 { 4 } else { return (BROKEN, 1) }
+    if i + n > d.len() { return (BROKEN, 1) }
+    let c = a & (0x7f >> n.to_u32())
+    for k in 1..n { let b = d[i + k].to_u32(); if b & 0xc0 != 0x80 { return (BROKEN, 1) }; c = (c << 6) | (b & 63) }
+    if (n == 3 && (c < 0x800 || (c >= 0xd800 && c < 0xe000))) || (n == 4 && (c < 0x10000 || c > 0x10ffff)) { return (BROKEN, 1) }
+    (c, n)
+}
+/// Where the character before `i` begins.
+fn before(d: [u8], i: u64, wide: bool) -> u64 {
+    if !wide || d[i - 1] < 128 { return i - 1 }
+    for k in 2..std.num.min<u64>(i, 4) + 1 { if d[i - k] >= 0xc0 { return if decode(d, i - k, true).1 == k { i - k } else { i - 1 } } }
+    i - 1
+}
+
+/// What to do when a way ends. `Shrink`: a run gives one back, down to `more`. `Grow`: it takes one more, `more` times at most. `Further`: a look begins one more back.
+/// `Enter`: a lazy loop goes round once more, for which `more` is how often it did.
+@derive(Copy, Eq)
+enum Turn { Plain, Shrink, Grow, Further, Enter }
+@derive(Copy)
+struct Way { turn: Turn, pc: u32, at: u64, more: u64, log: u64, frames: u64, top: u32 }
+/// What is open around a step: a loop, something that is held, a look or a call. `up` is the one around it.
+@derive(Copy)
+struct Frame { up: u32, at: u64, ways: u64, count: u32, call: u32, back: u32, kept: u64 }
+const TOP: u32 = 0xffffffff
+
+struct Run { ways: Vec<Way>, frames: Vec<Frame>, top: u32, caps: Vec<u64>, log: Vec<(u32, u64)>, kept: Vec<Vec<u64>>, steps: u64, later: bool }
+
+priv fn Run.set(mut r: Run, i: u32, v: u64) { r.log.push((i, r.caps[i.to_u64()])); r.caps[i.to_u64()] = v }
+priv fn Run.leave(mut r: Run, turn: Turn, pc: u32, at: u64, more: u64) { r.ways.push(Way { turn, pc, at, more, log: r.log.len(), frames: r.frames.len(), top: r.top }) }
+priv fn Run.enter(mut r: Run, f: Frame) { r.frames.push(f); r.top = (r.frames.len() - 1).to_u32() }
+priv fn Run.frame(r: Run) -> Frame { r.frames[r.top.to_u64()] }
+
+priv fn too_long() -> bgit.Fault { bgit.fault("unsupported: a search with Perl's expressions that takes too long") }
+
+/// The first match in `d`: where it starts and ends. `later`: `d` is what is left of a line, so that `^` does not hold at its start.
+pub fn Perl.find(p: Perl, d: [u8], later: bool) -> Option<(u64, u64)> fails { bgit.Fault } {
+    let r = Run { ways: [], frames: [], top: TOP, caps: Vec.filled<u64>(p.groups * 3, NONE), log: [], kept: [], steps: 0, later }
+    let from: u64 = 0
+    loop {
+        if p.first is .Some(on) { while from < d.len() && !on[d[from].to_u64()] { from += 1 }; if from == d.len() { return .None } }
+        r.ways.clear()
+        r.frames.clear()
+        r.kept.clear()
+        r.log.clear()
+        r.top = TOP
+        for i in 0..r.caps.len() { r.caps[i] = NONE }
+        r.caps[0] = from
+        let at = from
+        if p.fits(mut r, d, mut at)? is .Some(end) { return .Some((r.caps[0], end)) }
+        if from >= d.len() { return .None }
+        from += decode(d, from, p.ways.wide).1
+    }
+}
+
+/// Goes back to the last way that is left; gives the step to go on with.
+priv fn Perl.back(p: Perl, mut r: Run, d: [u8], mut i: u64) -> Option<u32> {
+    if r.ways.len() == 0 { return .None }
+    let w = r.ways[r.ways.len() - 1]
+    r.ways.truncate(r.ways.len() - 1)
+    while r.log.len() > w.log { let x = r.log[r.log.len() - 1]; r.log.truncate(r.log.len() - 1); r.caps[x.0.to_u64()] = x.1 }
+    r.frames.truncate(w.frames)
+    r.top = w.top
+    i = w.at
+    let pc = w.pc
+    match w.turn {
+        .Plain => {},
+        .Shrink => { i = before(d, i, p.ways.wide); if i > w.more { r.leave(.Shrink, pc, i, w.more) } },
+        .Grow => if p.code[(pc - 1).to_u64()] is .Run { a, .. } {
+            if i == d.len() { return .Some(p.dead()) }
+            let (c, n) = decode(d, i, p.ways.wide)
+            if !p.takes(p.atoms[a.to_u64()], c) { return .Some(p.dead()) }
+            i += n
+            if w.more > 1 { r.leave(.Grow, pc, i, w.more - 1) }
+        },
+        .Further => { if i == 0 { return .Some(p.dead()) }; i = before(d, i, p.ways.wide); if w.more > 1 { r.leave(.Further, pc, i, w.more - 1) } },
+        .Enter => { r.enter(Frame { up: r.top, at: i, ways: 0, count: w.more.to_u32() + 1, call: ANY, back: 0, kept: 0 }); return .Some(pc + 1) },
+    }
+    .Some(pc)
+}
+/// A step that fails: there is always one at the end.
+priv fn Perl.dead(p: Perl) -> u32 { p.code.len().to_u32() }
+
+/// Whether a match begins at `i`, and where it ends.
+priv fn Perl.fits(p: Perl, mut r: Run, d: [u8], mut i: u64) -> Option<u64> fails { bgit.Fault } {
+    let wide = p.ways.wide
+    let pc: u32 = 0
+    loop {
+        r.steps += 1
+        if r.steps > MOST || r.ways.len() > 4000000 || r.frames.len() > 4000000 { fail too_long() }
+        let good = true
+        let s: Step = if pc.to_u64() < p.code.len() { p.code[pc.to_u64()] } else { .Fail }
+        pc += 1
+        match s {
+            .One { a } => if i < d.len() { let (c, n) = decode(d, i, wide); if p.takes(p.atoms[a.to_u64()], c) { i += n } else { good = false } } else { good = false },
+            .Run { a, min, max, how } => good = p.run_of(mut r, d, mut i, pc, p.atoms[a.to_u64()], min, max, how),
+            .Edge { e } => good = p.holds(r, e, d, i),
+            .Fork { to } => r.leave(.Plain, to, i, 0),
+            .Go { to } => pc = to,
+            .Open { n } => r.set(n * 3 + 2, i),
+            .Close { n } => { if n > 0 { let from = r.caps[n.to_u64() * 3 + 2]; r.set(n * 3, from); r.set(n * 3 + 1, i) }; if r.top != TOP { if r.frame().call == n { pc = r.give_back() } } },
+            .Keep => r.set(0, i),
+            .Same { n, fold } => good = p.same(r, d, mut i, n, fold),
+            .Loop { min, max, lazy, end } => pc = r.round(pc - 1, i, 0, r.top, min, max, lazy, end),
+            .Again { to } => pc = p.again(mut r, to, i),
+            .Hold => r.enter(Frame { up: r.top, at: i, ways: r.ways.len(), count: 0, call: ANY, back: 0, kept: 0 }),
+            .Free => { let f = r.frame(); r.ways.truncate(f.ways); r.top = f.up },
+            .Look { or, .. } => { let n = r.ways.len(); r.leave(.Plain, or, i, 0); r.enter(Frame { up: r.top, at: i, ways: n, count: 0, call: ANY, back: 0, kept: 0 }) },
+            .Seen { to } => { let f = r.frame(); r.ways.truncate(f.ways); r.top = f.up; i = f.at; pc = to },
+            .Back { min, max } => good = p.go_back(mut r, d, mut i, pc, min, max),
+            .There => good = i == r.frame().at,
+            .Call { n } => { r.call(n, i, pc)?; pc = p.starts[n.to_u64()] },
+            .Which { ask, no } => if !r.holds(ask) { pc = no },
+            .Newline => good = newline(d, mut i, wide),
+            .Cluster => { if i == d.len() || decode(d, i, wide).0 == BROKEN { good = false } else { i = if wide { std.text.next_grapheme_bytes(d, i) } else { i + 1 } } },
+            .Fail => good = false,
+            .Done => return .Some(i),
+        }
+        if !good { let .Some(x) = p.back(mut r, d, mut i) else { return .None }; pc = x }
+    }
+}
+priv fn Perl.run_of(p: Perl, mut r: Run, d: [u8], mut i: u64, pc: u32, a: Atom, min: u32, max: u32, how: How) -> bool {
+    let n: u32 = 0
+    let most = if how == .Lazy { min } else { max }
+    let least = i
+    while n < most && i < d.len() {
+        let (c, k) = decode(d, i, p.ways.wide)
+        if !p.takes(a, c) { break }
+        i += k
+        n += 1
+        if n == min { least = i }
+    }
+    if n < min { return false }
+    if how == .Greedy && i > least { r.leave(.Shrink, pc, i, least) }
+    if how == .Lazy && max > min { r.leave(.Grow, pc, i, (max - min).to_u64()) }
+    true
+}
+priv fn Perl.go_back(p: Perl, mut r: Run, d: [u8], mut i: u64, pc: u32, min: u32, max: u32) -> bool {
+    for _ in 0..min { if i == 0 { return false }; i = before(d, i, p.ways.wide) }
+    if max > min { r.leave(.Further, pc, i, (max - min).to_u64()) }
+    true
+}
+priv fn newline(d: [u8], mut i: u64, wide: bool) -> bool {
+    if i == d.len() { return false }
+    if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { i += 2; return true }
+    let (c, n) = decode(d, i, wide)
+    if !is_down(c) { return false }
+    i += n
+    true
+}
+priv fn Perl.same(p: Perl, r: Run, d: [u8], mut i: u64, n: u32, fold: bool) -> bool {
+    let (from, to) = (r.caps[n.to_u64() * 3], r.caps[n.to_u64() * 3 + 1])
+    if from == NONE || to == NONE { return false }
+    while from < to {
+        if i == d.len() { return false }
+        let (a, k) = decode(d, from, p.ways.wide)
+        let (b, m) = decode(d, i, p.ways.wide)
+        if a == BROKEN || (a != b && !(fold && plain(a, p.ways.wide) == plain(b, p.ways.wide))) { return false }
+        from += k
+        i += m
+    }
+    true
+}
+priv fn Perl.is_word(p: Perl, c: u32) -> bool { c != BROKEN && is_kind('w', c, p.ways.wide) }
+priv fn Perl.holds(p: Perl, r: Run, e: Edge, d: [u8], i: u64) -> bool {
+    match e {
+        .Start => i == 0, .From => i == 0,
+        .LineStart => if i == 0 { !r.later } else { d[i - 1] == '\n' && i < d.len() },
+        .End => i == d.len(),
+        .LastEnd => i == d.len() || (i + 1 == d.len() && d[i] == '\n'),
+        .LineEnd => i == d.len() || d[i] == '\n',
+        .Word | .NotWord => {
+            let left = i > 0 && p.is_word(decode(d, before(d, i, p.ways.wide), p.ways.wide).0)
+            let right = i < d.len() && p.is_word(decode(d, i, p.ways.wide).0)
+            (left != right) == (e == .Word)
+        },
+    }
+}
+
+/// A loop that has gone round `count` times: once more, or on behind it. `up` is what is open around the loop.
+priv fn Run.round(mut r: Run, at: u32, i: u64, count: u32, up: u32, min: u32, max: u32, lazy: bool, end: u32) -> u32 {
+    r.top = up
+    if count >= min {
+        if max != ENDLESS && count >= max { return end }
+        if lazy { r.leave(.Enter, at, i, count.to_u64()); return end }
+        r.leave(.Plain, end, i, 0)
+    }
+    r.enter(Frame { up, at: i, ways: 0, count: count + 1, call: ANY, back: 0, kept: 0 })
+    at + 1
+}
+priv fn Perl.again(p: Perl, mut r: Run, to: u32, i: u64) -> u32 {
+    let f = r.frame()
+    if p.code[to.to_u64()] is .Loop { min, max, lazy, end } {
+        // Once round without a character would go on for ever.
+        if i == f.at && f.count >= min { r.top = f.up; return end }
+        return r.round(to, i, f.count, f.up, min, max, lazy, end)
+    }
+    p.dead()
+}
+priv fn Run.call(mut r: Run, n: u32, i: u64, back: u32) fails { bgit.Fault } {
+    let up = r.top
+    while up != TOP { let f = r.frames[up.to_u64()]; if f.call == n && f.at == i { fail bgit.fault("unsupported: an expression that calls itself for ever") }; up = f.up }
+    r.kept.push(r.caps.clone())
+    if r.kept.len() > 200000 { fail too_long() }
+    r.enter(Frame { up: r.top, at: i, ways: 0, count: 0, call: n, back, kept: r.kept.len() - 1 })
+}
+/// The end of a call: what groups held is as before it.
+priv fn Run.give_back(mut r: Run) -> u32 {
+    let f = r.frame()
+    for k in 1..r.caps.len() { let v = r.kept[f.kept][k]; if r.caps[k] != v { r.set(k.to_u32(), v) } }
+    r.top = f.up
+    f.back
+}
+priv fn Run.holds(r: Run, ask: Ask) -> bool {
+    match ask {
+        .Group { n } => r.caps[n.to_u64() * 3 + 1] != NONE,
+        .Called { n } => { let up = r.top; while up != TOP { let f = r.frames[up.to_u64()]; if f.call != ANY { return n == ANY || f.call == n }; up = f.up }; false },
+        .Never | .Look => false,
+    }
+}

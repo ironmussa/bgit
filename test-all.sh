@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs every suite, many at a time; QUICK=1 for the short forms. SHA256=1 makes the repositories of the cases in that format. Exit 0 only if all pass. ONLY="a b" runs just those. JOBS is how many run at once: as many as there are cores.
-# blame and status also compare with gix (GIX), and status with large worktrees (BIG): without those they fail.
+# status also compares large worktrees (BIG): without them it fails.
 # Programs are built once, unless NO_BUILD is set; BGIT names another bgit. Every part of a suite runs in a folder of its own below TMPDIR, because a disk that many write to
 # at once is slow. The log of suite X is work/X.log, and
 # work/times.log has the seconds of each part; the folder of a part that failed stays in work/X/.
@@ -66,7 +66,7 @@ if [ -z "$NO_BUILD" ]; then
     case $x in
       net|push|http|depth|serve|remote|submodule) p=net;;
       pack) p="pack indexpack";;
-      blame|config|diff|indexpack|merge|pretty|refs|rev|sign|status|write) p=$x;;
+      config|diff|indexpack|merge|pretty|refs|rev|sign|status|write) p=$x;;
       *) p=;;
     esac
     for y in $p; do case " $progs " in *" $y "*) ;; *) progs="$progs $y";; esac; done

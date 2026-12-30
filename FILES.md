@@ -29,6 +29,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `net/negotiate` | after gitoxide, gix-negotiate |
 | `pretty/charset` | character sets, generated with iconv |
 | `pretty/parse` | table `ZONES` from gitoxide, gix-date |
+| `perl/tables` | data of Unicode 15.1.0 (Unicode License v3), made by `gen/unicode` |
 | `pretty/width_tables` | data of Unicode 15.1.0 (Unicode License v3) |
 | `refs/edit` | order of the steps of a transaction after gitoxide, gix-ref; the rest own |
 | `rev/bases` | function `meet` after gitoxide, gix-revision |

@@ -35,7 +35,7 @@ Kept from git, though odd:
 - `show -g` without a number shows no commits.
 - `--children` names the children before lines are joined, `%p` the parents after.
 
-Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--boundary` and the simplifications of merges, `--exit-code` with `-L`, `--follow` and where some differences do not count (`-w`, `-I`), `--remerge-diff` with `--reverse`, `-S`, `-G`, `--find-object`, `--diff-filter` and `--relative`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
+Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--boundary` and the simplifications of merges, `--exit-code` with `-L`, `--follow` and where some differences do not count (`-w`, `-I`), `--remerge-diff` with `--reverse`, `-S`, `-G`, `--find-object`, `--diff-filter` and `--relative`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
 There is no pager.
 
 `--remerge-diff` (`Merges.Again`): cli/remerge.blood merges the two parents once more, in memory, and `Printer.made` holds the tree and what the merge had to say; the differences go
