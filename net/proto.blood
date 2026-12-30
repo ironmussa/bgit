@@ -8,13 +8,22 @@ pub struct RemoteRef { pub name: Vec<u8>, pub id: bgit.Id, pub peeled: Option<bg
 
 /// What the server said first. Version 1 is read like 0.
 /// `have` are objects that a server which receives tells about without a name; `shallow` is the border of a shallow one.
-pub struct Advert { pub version: u64, pub caps: Vec<Vec<u8>>, pub refs: Vec<RemoteRef>, pub shallow: Vec<bgit.Id>, pub have: Vec<bgit.Id>, priv step: Step }
+/// `hash` is its object format: SHA-1 if it says nothing.
+pub struct Advert { pub version: u64, pub hash: bgit.Hash, pub caps: Vec<Vec<u8>>, pub refs: Vec<RemoteRef>, pub shallow: Vec<bgit.Id>, pub have: Vec<bgit.Id>, priv step: Step }
 @derive(Copy, Eq)
 priv enum Step { First, AfterService, Service, Caps, Refs, Done }
 
 /// `http`: the advertisement may start with a line that names the service.
-pub fn Advert.new(is_http: bool) -> Advert { Advert { version: 0, caps: [], refs: [], shallow: [], have: [], step: if is_http { .Service } else { .First } } }
+pub fn Advert.new(is_http: bool) -> Advert { Advert { version: 0, hash: .Sha1, caps: [], refs: [], shallow: [], have: [], step: if is_http { .Service } else { .First } } }
 
+priv fn Advert.can(mut a: Advert, cap: [u8]) fails { bgit.Fault } {
+    // The first one counts.
+    if bgit.starts(cap, 0, b"object-format=") && a.cap("object-format").is_none() {
+        let .Some(h) = bgit.Hash.of_name(cap[14..cap.len()]) else { fail bgit.fault("unsupported: object format '${quoted(cap[14..cap.len()])}'") }
+        a.hash = h
+    }
+    a.caps.push(cap.to_vec())
+}
 /// Takes one packet; true when the advertisement is complete.
 pub fn Advert.take(mut a: Advert, kind: Kind, line: [u8]) -> bool fails { bgit.Fault } {
     if a.step is .Done { return true }
@@ -33,23 +42,24 @@ pub fn Advert.take(mut a: Advert, kind: Kind, line: [u8]) -> bool fails { bgit.F
         if line.eq(b"version 2") { a.version = 2; a.step = .Caps; return false }
         if line.eq(b"version 1") { a.version = 1; return false }
     }
-    if a.step is .Caps { a.caps.push(line.to_vec()); return false }
-    if bgit.starts(line, 0, b"shallow ") { a.shallow.push(bgit.Hash.Sha1.parse_id(line, 8)?); return false }
+    if a.step is .Caps { a.can(line)?; return false }
+    if bgit.starts(line, 0, b"shallow ") { a.shallow.push(a.hash.parse_id(line, 8)?); return false }
     let nul = index_of(line, 0, 0)
     if nul < line.len() {
         if a.refs.len() > 0 || a.caps.len() > 0 { fail bgit.fault("protocol error: capabilities in the wrong place") }
         let from = nul + 1
         while from < line.len() {
             let e = index_of(line, from, ' ')
-            if e > from { a.caps.push(line[from..e].to_vec()) }
+            if e > from { a.can(line[from..e])? }
             if e == line.len() { break }
             from = e + 1
         }
     }
     let d: [u8] = line[0..nul]
-    if d.len() < 42 || d[40] != ' ' { fail bgit.fault("protocol error: bad ref line: ${quoted(d)}") }
-    let id = bgit.Hash.Sha1.parse_id(d, 0) catch { _ => fail bgit.fault("protocol error: bad ref line: ${quoted(d)}") }
-    let name: [u8] = d[41..d.len()]
+    let digits = a.hash.digits()
+    if d.len() < digits + 2 || d[digits] != ' ' { fail bgit.fault("protocol error: bad ref line: ${quoted(d)}") }
+    let id = a.hash.parse_id(d, 0) catch { _ => fail bgit.fault("protocol error: bad ref line: ${quoted(d)}") }
+    let name: [u8] = d[digits + 1..d.len()]
     if name.eq(b"capabilities^{}") { return false }
     if name.eq(b".have") { a.have.push(id); return false }
     if std.bytes.ends_with(name, "^{}") {
@@ -97,12 +107,16 @@ pub fn Advert.feature(a: Advert, name: str, word: str) -> bool {
 }
 /// Refuses servers that this package cannot talk to.
 pub fn Advert.check(a: Advert) fails { bgit.Fault } {
-    if a.cap("object-format") is .Some(f) { if !std.bytes.eq(f, b"sha1") { fail bgit.fault("unsupported: object format '${quoted(f)}'") } }
     if a.version == 2 && (a.cap("ls-refs").is_none() || a.cap("fetch").is_none()) { fail bgit.fault("unsupported: a version 2 server without ls-refs and fetch") }
+}
+/// Fails unless objects of the server can go into a repository with the format `own`.
+fn Advert.suits(a: Advert, own: bgit.Hash) fails { bgit.Fault } {
+    if a.hash == own { return }
+    fail bgit.fault(if a.version == 2 { "mismatched algorithms: client ${own.name()}; server ${a.hash.name()}" } else { "Server does not support this repository's object format" })
 }
 
 /// The refs of a server. `head` is the ref its HEAD names, also when that ref does not exist yet (`unborn`).
-pub struct Listing { pub version: u64, pub refs: Vec<RemoteRef>, pub head: Option<Vec<u8>>, pub unborn: bool }
+pub struct Listing { pub version: u64, pub hash: bgit.Hash, pub refs: Vec<RemoteRef>, pub head: Option<Vec<u8>>, pub unborn: bool }
 
 pub fn Listing.find(l: Listing, name: [u8]) -> Option<u64> {
     for i in 0..l.refs.len() { if std.bytes.eq(l.refs[i].name, name) { return .Some(i) } }
@@ -112,7 +126,7 @@ pub fn Listing.find(l: Listing, name: [u8]) -> Option<u64> {
 priv fn command(mut out: Vec<u8>, a: Advert, name: str) fails { bgit.Fault } {
     put_str(mut out, "command=$name\n")?
     if a.cap("agent").is_some() { put_str(mut out, "agent=$AGENT\n")? }
-    if a.cap("object-format").is_some() { put_str(mut out, "object-format=sha1\n")? }
+    if a.cap("object-format").is_some() { put_str(mut out, "object-format=${a.hash.name()}\n")? }
     put_delim(mut out)
 }
 /// The `ls-refs` request.
@@ -136,13 +150,13 @@ pub fn Listing.take(mut l: Listing, line: [u8]) fails { bgit.Fault } {
     let sp = index_of(line, 0, ' ')
     if sp == line.len() { fail bgit.fault("protocol error: bad ref line: ${quoted(line)}") }
     let e = index_of(line, sp + 1, ' ')
-    let r = RemoteRef { name: sane_name(line[sp + 1..e])?, id: bgit.Hash.Sha1.null(), peeled: .None, symref: .None }
+    let r = RemoteRef { name: sane_name(line[sp + 1..e])?, id: l.hash.null(), peeled: .None, symref: .None }
     let at = e + 1
     while at < line.len() {
         let w = index_of(line, at, ' ')
         let word: [u8] = line[at..w]
         if bgit.starts(word, 0, b"symref-target:") { r.symref = .Some(sane_name(word[14..word.len()])?) } else if bgit.starts(word, 0, b"peeled:") {
-            r.peeled = .Some(if word.len() == 47 { bgit.Hash.Sha1.parse_id(word, 7)? } else { fail bgit.fault("protocol error: bad ref line: ${quoted(line)}") })
+            r.peeled = .Some(if word.len() == 7 + l.hash.digits() { l.hash.parse_id(word, 7)? } else { fail bgit.fault("protocol error: bad ref line: ${quoted(line)}") })
         }
         at = w + 1
     }
@@ -150,8 +164,8 @@ pub fn Listing.take(mut l: Listing, line: [u8]) fails { bgit.Fault } {
         if std.bytes.eq(r.name, b"HEAD") { l.head = r.symref; l.unborn = true }
         return
     }
-    if sp != 40 { fail bgit.fault("protocol error: bad ref line: ${quoted(line)}") }
-    r.id = bgit.Hash.Sha1.parse_id(line, 0)?
+    if sp != l.hash.digits() { fail bgit.fault("protocol error: bad ref line: ${quoted(line)}") }
+    r.id = l.hash.parse_id(line, 0)?
     if std.bytes.eq(r.name, b"HEAD") { l.head = r.symref.clone() }
     l.refs.push(r)
 }
@@ -193,6 +207,18 @@ priv fn next_pkt(mut c: Conn, mut r: Reader, mut tmp: std.bytes.Bytes) -> Pkt ne
 }
 pub fn Talk.next(mut t: Talk) -> Pkt needs { Wire } fails { bgit.Fault } { next_pkt(mut t.conn, mut t.r, mut t.tmp)? }
 
+/// Reads what is behind the last packet of an answer that has an end of its own: only there it shows that some of it is missing.
+priv fn to_the_end(mut c: Conn, mut tmp: std.bytes.Bytes) needs { Wire } fails { bgit.Fault } {
+    if !c.stateless { return }
+    let all: u64 = 0
+    loop {
+        tmp.clear()
+        let n = Wire.read(mut c, mut tmp)?
+        if n == 0 { return }
+        all += n
+        if all > 1048576 { fail bgit.fault("protocol error: the answer does not end") }
+    }
+}
 /// Connects and reads the advertisement.
 pub fn Talk.open(u: Url, how: Connect) -> Talk from {} needs { Wire } fails { bgit.Fault } {
     let conn = Wire.open(u, how)?
@@ -205,6 +231,7 @@ pub fn Talk.open(u: Url, how: Connect) -> Talk from {} needs { Wire } fails { bg
         if a.take(p.kind, r.line(p))? { break }
     }
     a.check()?
+    to_the_end(mut conn, mut tmp)?
     Talk { conn, r, tmp, url: u.clone(), messages: [], border: Border { shallow: a.shallow.clone(), whole: [] }, advert: a }
 }
 
@@ -226,7 +253,7 @@ pub fn Talk.send(mut t: Talk, body: [u8]) needs { Wire } fails { bgit.Fault } {
 
 /// The refs of the server that start with one of `prefix`, or all of them. Servers may send more than was asked for.
 pub fn Talk.list(mut t: Talk, prefix: [Vec<u8>]) -> Listing needs { Wire } fails { bgit.Fault } {
-    let l = Listing { version: t.advert.version, refs: [], head: .None, unborn: false }
+    let l = Listing { version: t.advert.version, hash: t.advert.hash, refs: [], head: .None, unborn: false }
     if t.advert.version == 2 {
         let q = ls_refs_request(t.advert, prefix)?
         t.send(q)?
@@ -236,6 +263,7 @@ pub fn Talk.list(mut t: Talk, prefix: [Vec<u8>]) -> Listing needs { Wire } fails
             if !(p.kind is .Data) { fail bgit.fault("protocol error: unexpected packet in the ref list") }
             l.take(t.r.line(p))?
         }
+        to_the_end(mut t.conn, mut t.tmp)?
     } else {
         for r in t.advert.refs {
             if std.bytes.eq(r.name, b"HEAD") { l.head = r.symref.clone() }
@@ -340,7 +368,7 @@ pub fn Talk.fetch_pack(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: 
                 let d = t.r.line(p)
                 if d.eq(b"NAK") { continue }
                 if d.eq(b"ready") { ready = true; continue }
-                if !bgit.starts(d, 0, b"ACK ") || d.len() != 44 { fail bgit.fault("protocol error: bad acknowledgment '${quoted(d)}'") }
+                if !bgit.starts(d, 0, b"ACK ") || d.len() != 4 + o.hash.digits() { fail bgit.fault("protocol error: bad acknowledgment '${quoted(d)}'") }
                 let id = o.hash.parse_id(d, 4)?
                 if !n.ack(mut o, f, id)? { fail bgit.fault("protocol error: the server acknowledged ${id.hex()}, which was not offered") }
                 if !common.contains(id) { common.push(id) }
@@ -356,7 +384,7 @@ pub fn Talk.fetch_pack(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: 
                 let p = t.next()?
                 if p.kind is .Delim { break }
                 if !(p.kind is .Data) { fail bgit.fault("protocol error: unexpected packet in the shallow list") }
-                t.border.take(t.r.line(p))?
+                t.border.take(t.r.line(p), t.advert.hash)?
             }
             s = section(mut t)?
         }
@@ -367,6 +395,18 @@ pub fn Talk.fetch_pack(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: 
 
 priv fn filter_line(d: [u8]) -> Vec<u8> { let l = b"filter ".to_vec(); l.push_bytes(d); l.push('\n'); l }
 
+/// The capabilities asked for in version 0, out of those the server has.
+priv fn Advert.wanted(a: Advert, opt: PackOptions) -> str {
+    let caps = " side-band-64k"
+    if a.cap("ofs-delta").is_some() { caps.push(" ofs-delta") }
+    if a.cap("no-progress").is_some() { caps.push(" no-progress") }
+    if opt.include_tag && a.cap("include-tag").is_some() { caps.push(" include-tag") }
+    if a.cap("object-format").is_some() { caps.push(" object-format=${a.hash.name()}") }
+    if a.cap("agent").is_some() { caps.push(" agent=$AGENT") }
+    for x in [(opt.depth.more.is_some(), " deepen-relative"), (opt.depth.since.is_some(), " deepen-since"), (opt.depth.exclude.len() > 0, " deepen-not")] { if x.0 { caps.push(x.1) } }
+    caps
+}
+
 /// Versions 0 and 1 without `multi_ack`: one request with up to 256 ids. The pack can be larger than with version 2, never wrong.
 priv fn Talk.fetch_pack_v0(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, fd: std.os.Fd, opt: PackOptions, mut a: Arrival) -> u64 needs { Wire, std.os.Libc } fails { bgit.Fault } {
     if (opt.shallow.len() > 0 || opt.depth.any()) && t.advert.cap("shallow").is_none() { fail bgit.fault("Server does not support shallow clients") }
@@ -374,12 +414,7 @@ priv fn Talk.fetch_pack_v0(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut
     if opt.depth.since.is_some() && t.advert.cap("deepen-since").is_none() { fail bgit.fault("Server does not support --shallow-since") }
     if opt.depth.exclude.len() > 0 && t.advert.cap("deepen-not").is_none() { fail bgit.fault("Server does not support --shallow-exclude") }
     if t.advert.cap("side-band-64k").is_none() { fail bgit.fault("unsupported: a server without side-band-64k") }
-    let caps = " side-band-64k"
-    if t.advert.cap("ofs-delta").is_some() { caps.push(" ofs-delta") }
-    if t.advert.cap("no-progress").is_some() { caps.push(" no-progress") }
-    if opt.include_tag && t.advert.cap("include-tag").is_some() { caps.push(" include-tag") }
-    if t.advert.cap("agent").is_some() { caps.push(" agent=$AGENT") }
-    for x in [(opt.depth.more.is_some(), " deepen-relative"), (opt.depth.since.is_some(), " deepen-since"), (opt.depth.exclude.len() > 0, " deepen-not")] { if x.0 { caps.push(x.1) } }
+    let caps = t.advert.wanted(opt)
     let sieve = opt.filter.len() > 0 && t.advert.cap("filter").is_some()
     if sieve { caps.push(" filter") } else if opt.filter.len() > 0 { t.unfiltered = true }
     let q: Vec<u8> = []
@@ -400,7 +435,7 @@ priv fn Talk.fetch_pack_v0(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut
             let p = t.next()?
             if p.kind is .Flush { break }
             if !(p.kind is .Data) { fail bgit.fault("protocol error: unexpected packet in the shallow list") }
-            t.border.take(t.r.line(p))?
+            t.border.take(t.r.line(p), t.advert.hash)?
         }
     }
     // One NAK, or an ACK for each id that told the server something new; then the pack.
@@ -413,7 +448,7 @@ priv fn Talk.fetch_pack_v0(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut
             if acks == 0 { fail bgit.fault("protocol error: bad acknowledgment '${quoted(d)}'") }
             return copy_pack(mut t, .Some(p), fd, opt.limit, mut a)?
         }
-        if d.len() != 44 { fail bgit.fault("protocol error: bad acknowledgment '${quoted(d)}'") }
+        if d.len() != 4 + o.hash.digits() { fail bgit.fault("protocol error: bad acknowledgment '${quoted(d)}'") }
         let id = o.hash.parse_id(d, 4)?
         if !n.ack(mut o, f, id)? { fail bgit.fault("protocol error: the server acknowledged ${id.hex()}, which was not offered") }
         acks += 1

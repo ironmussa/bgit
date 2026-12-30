@@ -155,7 +155,7 @@ priv fn current_branches(r: bgit.Repo, bare: bool) -> Vec<(Vec<u8>, Vec<u8>)> ne
 
 /// All that a transfer needs to know about this side.
 /// `shallow` is the border of the history: before the transfer that of the repository, then the new one.
-priv struct Local { common: Vec<u8>, objects: Vec<u8>, held: Vec<bgit.Id>, shallow: Vec<bgit.Id> }
+priv struct Local { common: Vec<u8>, hash: bgit.Hash, objects: Vec<u8>, held: Vec<bgit.Id>, shallow: Vec<bgit.Id> }
 
 /// The ids of all refs and of a detached HEAD, if the objects are there.
 priv fn local_ids(r: bgit.Repo, have: [bgit.refs.Ref], mut o: bgit.Odb, f: bgit.Files) -> Vec<bgit.Id> needs { std.os.Libc } {
@@ -173,7 +173,7 @@ priv fn transfer(q: Quarantine, mut t: Talk, l: Listing, me: Local, wants: [bgit
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     // The quarantine has the objects of an earlier round.
-    let o = bgit.Odb.open(q.dir, bgit.Hash.Sha1, mut f)?
+    let o = bgit.Odb.open(q.dir, me.hash, mut f)?
     o.alone()
     let c = bgit.Cache.new(8, 16777216)
     let tips: Vec<bgit.Id> = []
@@ -213,7 +213,7 @@ priv fn decide(ws: [Want], have: [bgit.refs.Ref], gone: [u64], url: [u8], force:
     let c = bgit.Cache.new(8, 16777216)
     for i in gone {
         d.prune.push(bgit.refs.Edit { name: have[i].name.clone(), change: .Delete, expect: .Is { id: have[i].id }, deref: false })
-        d.updates.push(Update { dst: have[i].name.clone(), src: [], old: have[i].id, new: bgit.Hash.Sha1.null(), outcome: .Pruned })
+        d.updates.push(Update { dst: have[i].name.clone(), src: [], old: have[i].id, new: me.hash.null(), outcome: .Pruned })
     }
     for pass in [Merge.Yes, Merge.No] {
         for w in ws {
@@ -228,7 +228,7 @@ priv fn decide(ws: [Want], have: [bgit.refs.Ref], gone: [u64], url: [u8], force:
         if there {
             for g in gone { if g == k { there = false } }
         }
-        let old = if there { have[k].id } else { bgit.Hash.Sha1.null() }
+        let old = if there { have[k].id } else { me.hash.null() }
         let what: Outcome = .New
         if there {
             if old == w.id { what = .UpToDate } else if bgit.starts(w.dst, 0, b"refs/tags/") {
@@ -257,17 +257,23 @@ priv fn decide(ws: [Want], have: [bgit.refs.Ref], gone: [u64], url: [u8], force:
     d
 }
 
+/// Refuses what comes in another format than that of the repository.
+priv fn Talk.same_format(t: Talk, own: bgit.Hash) needs { std.os.Libc } fails { bgit.Fault } {
+    let near = t.url.scheme is .Local | .File
+    if t.advert.hash != own && near && is_bundle(t.url.path) { fail other_format(t.advert.hash, own) }
+    t.advert.suits(own)?
+}
+
 /// Fetches from `rem` into `r`, whose configuration is `cfg`. `who` signs the reflogs, as `bgit.refs.committer` gives it. Either everything is stored, or nothing and it fails;
 /// refs that git would refuse to move are reported and left alone, as git does.
 pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], opt: FetchOptions) -> FetchReport needs { Wire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
-    r.hash.only_sha1("fetch")?
     let store = bgit.refs.Refs.open(r, cfg)?
     let bare = cfg.bool(b"core.bare")? ?? r.workdir.is_none()
     let given: Vec<Spec> = []
-    for s in opt.refspecs { given.push(Spec.parse(s)?) }
+    for s in opt.refspecs { given.push(Spec.parse(s, r.hash)?) }
     let rem = remote.clone()
     if given.len() == 0 && (opt.prune_tags ?? rem.prune_tags) {
-        let all = Spec.parse(b"refs/tags/*:refs/tags/*")?
+        let all = nameless(b"refs/tags/*:refs/tags/*")?
         if rem.name.len() > 0 { rem.specs.push(all) } else { given.push(all) }
     }
     let tags = opt.tags ?? rem.tags
@@ -275,23 +281,23 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     let prune_specs = asked.clone()
     if given.len() == 0 {
         if rem.merge_here { for m in rem.merge { asked.push(Spec { force: false, negative: false, glob: false, exact: false, src: m.clone(), dst: .None }) } }
-        if asked.len() == 0 { asked.push(Spec.parse(b"HEAD")?) }
+        if asked.len() == 0 { asked.push(nameless(b"HEAD")?) }
     }
     let prefix = prefixes(asked, !(tags is .None))
-    let exact = true
-    for s in asked { if !s.exact && !s.negative { exact = false } }
-    if exact { prefix = [b"HEAD".to_vec()] }
+    if !asked.any({ s => !s.exact && !s.negative }) { prefix = [b"HEAD".to_vec()] }
+
     let t = Talk.open(Url.parse(if opt.place.len() > 0 { opt.place.clone() } else { rem.url.clone() })?, opt.connect)?
     defer Talk.close(move t)
     let l = t.list(prefix)?
     let (ws, follow) = plan(l.refs, rem, given, tags)?
+    if ws.len() > 0 { t.same_format(r.hash)? }
     if !opt.update_head_ok {
         let busy = current_branches(r, bare)?
         for w in ws { for b in busy { if std.bytes.eq(w.dst, b.0) { fail bgit.fault("refusing to fetch into branch '${quoted(b.0)}' checked out at '${quoted(b.1)}'") } } }
     }
     let have = good_refs(mut store)?
     let gone: Vec<u64> = if opt.prune ?? rem.prune { stale(have, prune_specs, ws) } else { [] }
-    let me = Local { common: r.common.clone(), objects: bgit.join(r.common, "objects"), held: [], shallow: read_shallow(r.common)? }
+    let me = Local { common: r.common.clone(), hash: r.hash, objects: bgit.join(r.common, "objects"), held: [], shallow: read_shallow(r.common, r.hash)? }
     let old_border = me.shallow.clone()
     let d = Decision { updates: [], prune: [], changes: [], fetch_head: [] }
     let complete = false
@@ -334,7 +340,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         let o = bgit.Odb.open(me.objects, r.hash, mut f)?
         o.alone()
         let c = bgit.Cache.new(8, 16777216)
-        write_shallow(r.common, old_border, me.shallow)?
+        write_shallow(r.common, r.hash, old_border, me.shallow)?
         if !same_ids(old_border, me.shallow) { began = true }
         // One transaction for each text in the reflogs, those that make new names first: they are the ones that can fail.
         if d.prune.len() > 0 { store.apply(d.prune, bgit.refs.Note { who: who.to_vec() }, mut o, f, mut c)?; began = true }
@@ -418,7 +424,7 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
         {
             let f = bgit.Files.new()
             defer bgit.Files.close(move f)
-            let o = bgit.Odb.open(q.dir, bgit.Hash.Sha1, mut f)?
+            let o = bgit.Odb.open(q.dir, me.hash, mut f)?
             o.alone()
             if round > 0 && follow { if report.late == 0 { report.late = ws.len() }; for w in follow_tags(l, have, ws, mut o, f) { ws.push(w.clone()) } }
             wants = absent(ws, mut o, f)
@@ -434,7 +440,7 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
                 let no = settle(mut me, border, came, depth.any(), ws, opt.update_shallow, opt.promisor, mut o, mut f)?
                 let good: Vec<Want> = [w.clone() for w in ws if !no.has(w.id)]
                 let d = decide(good, have, gone, url, opt.force, me, mut o, mut f)?
-                for w in ws { if no.has(w.id) && w.dst.len() > 0 { let (k, there) = find_ref(have, w.dst); d.updates.push(Update { dst: w.dst.clone(), src: w.src.clone(), old: if there { have[k].id } else { bgit.Hash.Sha1.null() }, new: w.id, outcome: .RejectedShallow }) } }
+                for w in ws { if no.has(w.id) && w.dst.len() > 0 { let (k, there) = find_ref(have, w.dst); d.updates.push(Update { dst: w.dst.clone(), src: w.src.clone(), old: if there { have[k].id } else { me.hash.null() }, new: w.id, outcome: .RejectedShallow }) } }
                 return d
             }
         }
@@ -449,13 +455,13 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
             border = t.border.clone()
             let f = bgit.Files.new()
             defer bgit.Files.close(move f)
-            let o = bgit.Odb.open(me.objects, bgit.Hash.Sha1, mut f)?
+            let o = bgit.Odb.open(me.objects, me.hash, mut f)?
             came = Ids.of([x for x in border.shallow if o.find(f, x.raw(), 0).is_none()])
         }
         if round == 0 {
             let f = bgit.Files.new()
             defer bgit.Files.close(move f)
-            let o = bgit.Odb.open(q.dir, bgit.Hash.Sha1, mut f)?
+            let o = bgit.Odb.open(q.dir, me.hash, mut f)?
             for id in wants { if o.find(f, id.raw(), 0).is_none() { fail bgit.fault("the server did not send ${id.hex()}") }; also.push(id) }
             if depth.any() { me.shallow = border.after(me.shallow) }
         }
@@ -470,7 +476,7 @@ pub fn Remote.load(cfg: bgit.config.Config, name: [u8], branch: Option<Vec<u8>>)
         // The first URL is the one to fetch from.
         r.name = name.to_vec()
         r.url = cfg.all(bgit.config.name_of(b"remote", name, b"url"))[0].string()?
-        for v in cfg.all(bgit.config.name_of(b"remote", name, b"fetch")) { r.specs.push(Spec.parse(v.string()?)?) }
+        for v in cfg.all(bgit.config.name_of(b"remote", name, b"fetch")) { r.specs.push(Spec.parse(v.string()?, cfg.hash)?) }
         if cfg.string(bgit.config.name_of(b"remote", name, b"tagopt"))? is .Some(t) {
             if std.bytes.eq(t, b"--no-tags") { r.tags = .None } else if std.bytes.eq(t, b"--tags") { r.tags = .All }
         }

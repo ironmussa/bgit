@@ -39,13 +39,15 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] for-each-ref, branch y tag: todos los campos de --format (también en verify-tag y tag -v), --sort por cualquiera de ellos y por versión, filtros por historia, --column, colores y comillas para scripts
 - [x] Firmas OpenPGP, SSH y X.509: commit -S, tag -s, verify-commit, verify-tag, log --show-signature, merge --verify-signatures, y -S en merge, cherry-pick, revert, rebase, am y pull
 
+- [x] Repositorios SHA-256 (`init --object-format=sha256`): trabajo local, paquetes, clone, fetch, push, servidor, `git bundle` y submódulos
+
 ## Falta
 - [ ] push --signed
 - [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); clones parciales (--filter)
 - [ ] Órdenes de `git help -a` que faltan: replace, show-branch, fast-export, fast-import, request-pull, difftool, mergetool, credential, credential-store, credential-cache, fetch-pack, send-pack, pack-redundant, bugreport, diagnose, help, filter-branch, quiltimport, send-email, imap-send
 - [ ] Opciones de esas órdenes: read-tree -m; grep -P y -p; rev-parse --parseopt; GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY
 - [ ] reftable, índice dividido
-- [ ] SHA-256: falta la red (clone, fetch, push, servir) y los paquetes de `git bundle`; el trabajo local ya va
+
 - [ ] LFS propio, fsmonitor
 
 ## Rendimiento

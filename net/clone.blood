@@ -25,6 +25,8 @@ pub struct CloneOptions {
     pub branch: Option<Vec<u8>> = .None
     /// `init.defaultBranch`, for a server that does not tell.
     pub default_branch: Vec<u8> = name_master()
+    /// GIT_DEFAULT_HASH. The server decides the format, but git writes it down earlier if it is the usual one.
+    pub usual_hash: bgit.Hash = .Sha1
     pub connect: Connect = Connect {}
     pub index: IndexOptions = IndexOptions {}
     pub max_pack: u64 = 0
@@ -37,6 +39,13 @@ pub struct CloneOptions {
 /// `head` is the branch HEAD names (`refs/heads/...`), empty when it is detached; `commit` is what it leads to, if it exists.
 /// `notes` are warnings and errors of the checkout.
 pub struct CloneReport { pub git_dir: Vec<u8>, pub head: Vec<u8>, pub commit: Option<bgit.Id>, pub refs: u64, pub messages: Vec<u8>, pub empty: bool, pub notes: Vec<str> }
+
+/// The format of new repositories by GIT_DEFAULT_HASH.
+pub fn usual_hash() -> bgit.Hash needs { std.sys.Env } fails { bgit.Fault } {
+    let .Some(v) = std.sys.Env.var_bytes("GIT_DEFAULT_HASH") else { return .Sha1 }
+    if v.view_of().len() == 0 { return .Sha1 }
+    bgit.Hash.of_name(v.view_of()) ?? fail bgit.fault("unknown hash algorithm '${quoted(v.view_of())}'")
+}
 
 /// The topmost folder on the way to `p` that does not exist, or `None` if `p` does.
 priv fn first_missing(p: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
@@ -87,6 +96,27 @@ priv fn with_value(d: [u8], section: str, sub: [u8], key: str, value: [u8]) -> V
     v
 }
 
+/// The configuration of a new clone, without the branch. `spec` is what `git fetch` will bring, if anything.
+priv fn clone_config(url: [u8], hash: bgit.Hash, spec: Option<Vec<u8>>, opt: CloneOptions) -> Vec<u8> fails { bgit.Fault } {
+    let bare = opt.bare || opt.mirror
+    let cfg = std.bytes.of_str("[core]\n\trepositoryformatversion = ${if opt.filter.len() > 0 || hash != .Sha1 { "1" } else { "0" }}\n\tfilemode = true\n\tbare = $bare\n${if bare { "" } else { "\tlogallrefupdates = true\n" }}")
+    // Git writes it at once where it is the usual format, and otherwise when the server has told it.
+    if opt.usual_hash == hash { cfg = with_format(cfg, hash)? }
+    cfg = with_value(cfg, "remote", opt.origin, "url", url)?
+    if opt.no_tags { cfg = with_value(cfg, "remote", opt.origin, "tagOpt", b"--no-tags")? }
+    if spec is .Some(x) { cfg = with_value(cfg, "remote", opt.origin, "fetch", x)? }
+    if opt.mirror { cfg = with_value(cfg, "remote", opt.origin, "mirror", b"true")? }
+    if opt.filter.len() > 0 {
+        cfg = with_value(cfg, "remote", opt.origin, "promisor", b"true")?
+        cfg = with_value(cfg, "remote", opt.origin, "partialclonefilter", opt.filter)?
+    }
+    with_format(cfg, hash)?
+}
+/// The configuration with the format of the objects, where it is not SHA-1.
+priv fn with_format(cfg: Vec<u8>, hash: bgit.Hash) -> Vec<u8> fails { bgit.Fault } {
+    if hash == .Sha1 { return cfg.clone() }
+    bgit.config.edited(cfg, b"extensions.objectformat", .Some(std.bytes.of_str(hash.name())), .Any, false)? ?? cfg.clone()
+}
 priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneReport needs { Wire, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
     let bare = opt.bare || opt.mirror
     let specs: Vec<Spec> = []
@@ -96,13 +126,14 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
         v.push_bytes(b"/*")
         v
     }
-    specs.push(Spec.parse(text)?)
-    if !opt.mirror && !opt.no_tags { specs.push(Spec.parse(b"refs/tags/*:refs/tags/*")?) }
+    specs.push(nameless(text)?)
+    if !opt.mirror && !opt.no_tags { specs.push(nameless(b"refs/tags/*:refs/tags/*")?) }
     let t = Talk.open(Url.parse(url)?, opt.connect)?
     defer Talk.close(move t)
     let asked = specs.clone()
-    asked.push(Spec.parse(b"HEAD")?)
-    if opt.branch is .Some(b) { asked.push(Spec.parse(bgit.join(b"refs/tags", b))?) }
+    let hash = t.advert.hash
+    asked.push(nameless(b"HEAD")?)
+    if opt.branch is .Some(b) { asked.push(nameless(bgit.join(b"refs/tags", b))?) }
     let l = t.list(prefixes(asked, false))?
     let ws: Vec<Want> = []
     let head = guess_head(l, opt)
@@ -131,7 +162,7 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
             text.push(':')
             text.push_bytes(if bare { h.clone() } else { bgit.join(bgit.join(b"refs/remotes", opt.origin), h[11..h.len()]) })
         } } else if opt.branch is .Some(b) { let n = bgit.join(b"refs/tags", b); text = b"+".to_vec(); text.push_bytes(n); text.push(':'); text.push_bytes(n) }
-        if text.len() > 0 { specs.push(Spec.parse(text)?); has_spec = !bare || opt.mirror }
+        if text.len() > 0 { specs.push(nameless(text)?); has_spec = !bare || opt.mirror }
         if opt.mirror { text = config }
     }
     for s in specs { add_spec(l.refs, s, true, .Ignore, mut ws)? }
@@ -139,15 +170,7 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
     let gd = opt.git_dir.clone() ?? (if bare { dir.to_vec() } else { bgit.join(dir, ".git") })
     if opt.git_dir.is_some() { bgit.make_dirs(dir)? }
     for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] { bgit.make_dirs(bgit.join(gd, std.bytes.of_str(d)))? }
-    let cfg = std.bytes.of_str("[core]\n\trepositoryformatversion = ${if opt.filter.len() > 0 { "1" } else { "0" }}\n\tfilemode = true\n\tbare = $bare\n${if bare { "" } else { "\tlogallrefupdates = true\n" }}")
-    cfg = with_value(cfg, "remote", opt.origin, "url", url)?
-    if opt.no_tags { cfg = with_value(cfg, "remote", opt.origin, "tagOpt", b"--no-tags")? }
-    if has_spec { cfg = with_value(cfg, "remote", opt.origin, "fetch", text)? }
-    if opt.mirror { cfg = with_value(cfg, "remote", opt.origin, "mirror", b"true")? }
-    if opt.filter.len() > 0 {
-        cfg = with_value(cfg, "remote", opt.origin, "promisor", b"true")?
-        cfg = with_value(cfg, "remote", opt.origin, "partialclonefilter", opt.filter)?
-    }
+    let cfg = clone_config(url, hash, if has_spec { .Some(text) } else { .None }, opt)?
     let promised: Vec<u8> = []
     if opt.filter.len() > 0 && !opt.whole {
         let names: Vec<(Vec<u8>, bgit.Id)> = []
@@ -161,7 +184,7 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
     let ids = Ids.of(move wants).v
     let objects = bgit.join(gd, "objects")
     if ids.len() > 0 {
-        let me = Local { common: gd.clone(), objects: objects.clone(), held: [], shallow: [] }
+        let me = Local { common: gd.clone(), hash, objects: objects.clone(), held: [], shallow: [] }
         let q = Quarantine.open(objects)?
         let r = try receive_all(q, mut t, l, me, ids, opt, promised)
         Quarantine.discard(move q)
@@ -171,7 +194,7 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
 
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
-    let o = bgit.Odb.open(objects, bgit.Hash.Sha1, mut f)?
+    let o = bgit.Odb.open(objects, hash, mut f)?
     let c = bgit.Cache.new(8, 16777216)
     let packed: Vec<RemoteRef> = []
     // Tags that came along or point to what did.
@@ -233,9 +256,12 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
             let h = o.need(f, x.raw(), 0)?
             let s = o.load(f, mut c, h, bgit.COMMIT, bgit.NOPIN)?
             if !bgit.starts(c.bytes(s), 0, b"tree ") { fail bgit.fault("bad commit") }
-            let tree = bgit.Hash.Sha1.parse_id(c.bytes(s), 5)?
+            let tree = hash.parse_id(c.bytes(s), 5)?
             let from = bgit.attr.Origin { ref_: report.head.clone(), treeish: .Some(x), blob: .None }
-            for n in bgit.worktree.checkout(gd, dir, tree, mut o, f, opt.checkout, from)? { report.notes.push(n.clone()) }
+            // `$Id$` has ids of this repository, whatever was read before it was there.
+            let how = opt.checkout.clone()
+            how.convert.hash = hash
+            for n in bgit.worktree.checkout(gd, dir, tree, mut o, f, how, from)? { report.notes.push(n.clone()) }
         }
     }
     report
@@ -256,14 +282,14 @@ priv fn receive_all(q: Quarantine, mut t: Talk, l: Listing, me: Local, ids: [bgi
     {
         let f = bgit.Files.new()
         defer bgit.Files.close(move f)
-        let o = bgit.Odb.open(q.dir, bgit.Hash.Sha1, mut f)?
+        let o = bgit.Odb.open(q.dir, me.hash, mut f)?
         for id in ids { if o.find(f, id.raw(), 0).is_none() { fail bgit.fault("the server did not send ${id.hex()}") } }
         for x in Ids.of([y for y in t.border.shallow]).v { if asked || o.find(f, x.raw(), 0).is_some() { border.push(x) } }
         // The indexer saw every object: if none refers to something outside, nothing can be missing.
         let closed = if name is .Some(n) { n.closed } else { false }
         if !closed && promised.len() == 0 { check_connected(mut o, mut f, me.common, border, ids, [])? }
     }
-    write_shallow(me.common, [], border)?
+    write_shallow(me.common, me.hash, [], border)?
     let done: Vec<Installed> = []
     if name is .Some(n) { if promised.len() > 0 { q.promise(n.name, promised)? } }
     if name is .Some(n) { q.install_all([n.name.clone()], mut done)? }

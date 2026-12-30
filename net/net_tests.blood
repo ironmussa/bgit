@@ -61,16 +61,16 @@ test "packet limits" {
 test "random lines in every parser" (seed: u64, mut random: std.Tape) {
     let words = ["1111111111111111111111111111111111111111", " ", "refs/heads/a", "^{}", "HEAD", "symref-target:", "peeled:", "unborn", "version 2", "version 1", "shallow ", ":", "*", "+", "^", "/", "symref=HEAD:x", "ls-refs", "\0", "ssh://", "[", "]", "@", "%4", "file://", "-", "~", "http://", "."]
     let a = Advert.new(random.pick(2) == 0)
-    let l = Listing { version: 2, refs: [], head: .None, unborn: false }
+    let l = Listing { version: 2, hash: .Sha1, refs: [], head: .None, unborn: false }
     for _ in 0..8 {
         let v: Vec<u8> = []
         for _ in 0..random.pick(7) { v.push_bytes(std.bytes.of_str(words[random.pick(words.len())])) }
         try { let _ = a.take(if random.pick(6) == 0 { .Flush } else { .Data }, v)? } catch { bgit.Fault { .. } => {} }
         try { l.take(v)? } catch { bgit.Fault { .. } => {} }
         try { let u = Url.parse(v)?; assert u.port < 65536 } catch { bgit.Fault { .. } => {} }
-        try { let s = Spec.parse(v)?; assert valid_ref(s.src, s.glob) || s.src.len() == 0 } catch { bgit.Fault { .. } => {} }
+        try { let s = Spec.parse(v, .Sha1)?; assert valid_ref(s.src, s.glob) || s.src.len() == 0 } catch { bgit.Fault { .. } => {} }
         try { let _ = clone_dir(v, false)? } catch { bgit.Fault { .. } => {} }
-        try { let _ = tag_target(v)? } catch { bgit.Fault { .. } => {} }
+        try { let _ = tag_target(v, .Sha1)? } catch { bgit.Fault { .. } => {} }
     }
 }
 
@@ -96,6 +96,54 @@ test "a version 2 server, read in small pieces" {
     }
 }
 
+const LONG_ONE: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const LONG_TWO: str = "2222222222222222222222222222222222222222222222222222222222222222"
+
+test "servers with SHA-256" {
+    let second = ["version 2\n", "agent=x\n", "ls-refs\n", "fetch=shallow\n", "object-format=sha256\n", "0000", "$LONG_ONE refs/heads/a\n", "$LONG_TWO refs/tags/t peeled:$LONG_ONE\n", "0000"]
+    let first = ["$LONG_ONE refs/heads/a\0side-band-64k object-format=sha256\n", "$LONG_TWO refs/tags/t\n", "$LONG_ONE refs/tags/t^{}\n", "shallow $LONG_ONE\n", "0000"]
+    let lists: [Vec<str>; 2] = [first.to_vec(), second.to_vec()]
+    for lines in lists {
+        provide { std.sys.Host, http.TlsNone, Wire.Scripted(wire_of(lines)?, 50) } {
+            let t = Talk.open(Url.parse(b"/x")?, Connect {})?
+            defer Talk.close(move t)
+            assert t.advert.hash == .Sha256 && (try t.advert.suits(.Sha256)).is_ok() && (try t.advert.suits(.Sha1)).is_err()
+            let l = t.list([])?
+            assert l.refs.len() == 2 && l.refs[0].id.hex() == LONG_ONE && l.refs[1].id.hex() == LONG_TWO && (l.refs[1].peeled ?? bgit.NO_ID).hex() == LONG_ONE
+            assert t.advert.shallow.len() == (if t.advert.version == 0 { 1u64 } else { 0 })
+        }
+    }
+    // The ids have to be of the format that the server names, or of SHA-1 if it names none.
+    let wrong: Vec<Vec<str>> = [
+        ["$LONG_ONE refs/heads/a\0side-band-64k\n", "0000"], ["$ONE refs/heads/a\0object-format=sha256\n", "0000"], ["$ONE refs/heads/a\0object-format=sha512\n", "0000"],
+        ["version 2\n", "ls-refs\n", "fetch\n", "object-format=sha256\n", "0000", "$ONE refs/heads/a\n", "0000"], ["version 2\n", "ls-refs\n", "fetch\n", "0000", "$LONG_ONE refs/heads/a\n", "0000"],
+    ]
+    for lines in wrong { provide { std.sys.Host, http.TlsNone, Wire.Scripted(wire_of(lines)?, 50) } { assert (try ls_remote(b"/x", Connect {})).is_err() } }
+}
+
+priv fn bundle_of(head: str, usual: bgit.Hash) -> Result<Bundle, bgit.Fault> { try Bundle.parse(std.bytes.of_str(head), b"b", usual) }
+test "bundles name their format" {
+    let new = "# v3 git bundle\n@object-format=sha256\n-$LONG_ONE a title\n$LONG_TWO refs/heads/a\n\nPACK"
+    for usual in [bgit.Hash.Sha1, bgit.Hash.Sha256] {
+        let .Ok(b) = bundle_of(new, usual) else { assert false; return }
+        assert b.hash == .Sha256 && b.needs.len() == 1 && b.needs[0].0.hex() == LONG_ONE && b.refs[0].0.hex() == LONG_TWO && b.at == new.len() - 4
+    }
+    let old = "# v2 git bundle\n$ONE refs/heads/a\n\nPACK"
+    assert bundle_of(old, .Sha1).is_ok() && bundle_of(old, .Sha256).is_err()
+    assert bundle_of(new.replace("sha256", "sha512"), .Sha256).is_err() && bundle_of(new.replace("sha256", "sha1"), .Sha256).is_err()
+}
+
+test "ids in refspecs are those of the repository" {
+    assert Spec.parse(std.bytes.of_str(ONE), .Sha1)?.exact && !Spec.parse(std.bytes.of_str(ONE), .Sha256)?.exact
+    let s = Spec.parse(std.bytes.of_str(LONG_ONE), .Sha256)?
+    assert s.exact && s.id()?.hex() == LONG_ONE && !Spec.parse(std.bytes.of_str(LONG_ONE), .Sha1)?.exact
+    assert (try Spec.parse(std.bytes.of_str("^$LONG_ONE"), .Sha256)).is_err() && Spec.parse(std.bytes.of_str("^$LONG_ONE"), .Sha1)?.negative
+    let b = Border { shallow: [], whole: [] }
+    b.take(std.bytes.of_str("shallow $LONG_ONE"), .Sha256)?
+    b.take(std.bytes.of_str("unshallow $LONG_TWO"), .Sha256)?
+    assert b.shallow[0].hex() == LONG_ONE && b.whole[0].hex() == LONG_TWO && (try b.take(std.bytes.of_str("shallow $ONE"), .Sha256)).is_err()
+}
+
 test "errors of a server" {
     let cases: Vec<Vec<str>> = [["ERR go away\n"], ["version 2\n"], ["$ONE refs/heads/a\0symref=x", "$ONE refs/heads/a\n", "0000"], ["version 2\n", "ls-refs\n", "fetch\n", "object-format=sha256\n", "0000"], ["version 2\n", "0000"], ["$ONE\n"], ["$ONE a\0\n", "$TWO b^{}\n"]]
     for bad in cases {
@@ -111,7 +159,7 @@ priv fn remote_refs(names: [str]) -> Vec<RemoteRef> { [RemoteRef { name: std.byt
 priv fn shown(ws: [Want]) -> str { std.text.join(["${bgit.text(w.src)}>${bgit.text(w.dst)}${if w.force { "!" } else { "" }}" for w in ws], " ") }
 priv fn specs_of(v: [str]) -> Vec<Spec> fails { bgit.Fault } {
     let out: Vec<Spec> = []
-    for s in v { out.push(Spec.parse(std.bytes.of_str(s))?) }
+    for s in v { out.push(Spec.parse(std.bytes.of_str(s), .Sha1)?) }
     out
 }
 
@@ -171,8 +219,8 @@ test "a login goes to its own server only" {
 }
 
 test "refspecs for pushing" {
-    for good in [":", "+:", "a", "+a:b", ":b", "a~1:refs/x", "refs/*", "refs/*:refs/x/*", "^refs/a", "@", "@:b"] { let _ = PushSpec.parse(std.bytes.of_str(good))? }
-    for bad in ["", "+", "a:b..c", "refs/*:refs/x", "a:refs/*", "a~1", "^a:b", "^", "a b"] { assert (try PushSpec.parse(std.bytes.of_str(bad))).is_err() }
+    for good in [":", "+:", "a", "+a:b", ":b", "a~1:refs/x", "refs/*", "refs/*:refs/x/*", "^refs/a", "@", "@:b"] { let _ = PushSpec.parse(std.bytes.of_str(good), .Sha1)? }
+    for bad in ["", "+", "a:b..c", "refs/*:refs/x", "a:refs/*", "a~1", "^a:b", "^", "a b"] { assert (try PushSpec.parse(std.bytes.of_str(bad), .Sha1)).is_err() }
 }
 
 test "what is matched is unique, whatever the refspecs" (seed: u64, mut random: std.Tape) {
@@ -183,9 +231,9 @@ test "what is matched is unique, whatever the refspecs" (seed: u64, mut random: 
         let refs: Vec<PushRef> = [PushRef { name: std.bytes.of_str(n), old: bgit.Hash.Sha1.to_id([2; 20], 0), new: bgit.Hash.Sha1.null() } for n in names if random.pick(3) > 0]
         let there = refs.len()
         let specs: Vec<PushSpec> = []
-        for _ in 0..random.pick(4) + 1 { specs.push(PushSpec.parse(std.bytes.of_str(texts[random.pick(12)]))?) }
+        for _ in 0..random.pick(4) + 1 { specs.push(PushSpec.parse(std.bytes.of_str(texts[random.pick(12)]), .Sha1)?) }
         let named: Vec<Option<Source>> = [Option.None for _ in specs]
-        let r = try match_push(mut refs, mine, specs, named, Matching { mirror: random.pick(6) == 0, prune: random.pick(4) == 0 })
+        let r = try match_push(mut refs, mine, specs, named, Matching { hash: .Sha1, mirror: random.pick(6) == 0, prune: random.pick(4) == 0 })
         let seen: Set<Vec<u8>> = Set.new()
         for i in 0..refs.len() {
             assert seen.insert(refs[i].name.clone())
@@ -201,19 +249,23 @@ test "which places a push means" {
     for x in [("b:q", "refs/heads/q<refs/heads/b"), ("o/b", "refs/remotes/o/b<refs/remotes/o/b"), ("tags/a:q", "refs/tags/q<refs/tags/a"), (":", "refs/heads/b<refs/heads/b"), ("refs/heads/*:refs/x/*", "refs/x/a<refs/heads/a refs/x/b<refs/heads/b"), (":b", "refs/heads/b<"),
         ("a", "src refspec a matches more than one"), ("b:dd", "dst refspec dd matches more than one"), ("zz", "src refspec zz does not match any"), (":zz", "unable to delete 'zz': remote ref does not exist")] {
         let refs: Vec<PushRef> = [PushRef { name: std.bytes.of_str(n), old: bgit.Hash.Sha1.to_id([2; 20], 0), new: bgit.Hash.Sha1.null() } for n in ["refs/heads/b", "refs/heads/dd", "refs/tags/dd"]]
-        let r = try match_push(mut refs, mine, [PushSpec.parse(std.bytes.of_str(x.0))?], [Option.None], Matching {})
+        let r = try match_push(mut refs, mine, [PushSpec.parse(std.bytes.of_str(x.0), .Sha1)?], [Option.None], Matching { hash: .Sha1 })
         assert x.1 == (match r { .Ok(_) => std.text.join(["${bgit.text(p.name)}<${bgit.text(p.peer ?? [])}" for p in refs if p.peer.is_some()], " "), .Err(e) => e.msg.clone() })
     }
 }
 
 test "orders of a push" (seed: u64, mut random: std.Tape) {
-    let x = PushOrder.parse(std.bytes.of_str("$ONE $TWO refs/heads/a b"))?
-    assert x.old.hex() == ONE && x.new.hex() == TWO && bgit.text(x.name) == "refs/heads/a b"
-    for bad in ["", "$ONE $TWO", "$ONE $TWO ", "$ONE  $TWO x", "$ONE\t$TWO x", "x$ONE $TWO x"] { assert (try PushOrder.parse(std.bytes.of_str(bad))).is_err() }
+    let kinds: [(bgit.Hash, str, str); 2] = [(.Sha1, ONE, TWO), (.Sha256, LONG_ONE, LONG_TWO)]
+    for (h, one, two) in kinds {
+        let x = PushOrder.parse(std.bytes.of_str("$one $two refs/heads/a b"), h)?
+        assert x.old.hex() == one && x.new.hex() == two && bgit.text(x.name) == "refs/heads/a b"
+        for bad in ["", "$one $two", "$one $two ", "$one  $two x", "$one\t$two x", "x$one $two x"] { assert (try PushOrder.parse(std.bytes.of_str(bad), h)).is_err() }
+        assert (try PushOrder.parse(std.bytes.of_str("$one $two x"), if h == .Sha1 { .Sha256 } else { .Sha1 })).is_err()
+    }
     let d = std.bytes.of_str("$ONE $TWO refs/heads/a")
     for _ in 0..random.pick(6) { let i = random.pick(d.len()); d[i] = random.pick(256).to_u8() }
     d.truncate(random.pick(d.len() + 1))
-    try { let y = PushOrder.parse(d)?; assert y.name.len() > 0 } catch { bgit.Fault { .. } => {} }
+    try { let y = PushOrder.parse(d, .Sha1)?; assert y.name.len() > 0 } catch { bgit.Fault { .. } => {} }
 }
 
 test "hidden refs" {
@@ -233,13 +285,13 @@ test "an entry of a pack, whole, cut and damaged" (seed: u64, mut random: std.Ta
     d.push((body.len() >> 4).to_u8() & 127)
     let z = std.compress.deflate.CompressScratch.new()
     let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(body, 6, mut z, mut d)
-    let whole = look_at(d, 0)
+    let whole = look_at(d, 0, 20)
     assert whole.0 is .Whole && whole.1 == body.len()
     // What is cut never counts as damaged: the rest may still come.
-    for n in 0..d.len() { assert look_at(d[0..n], 0).0 is .Partial }
+    for n in 0..d.len() { assert look_at(d[0..n], 0, 20).0 is .Partial }
     let i = random.pick(d.len())
     d[i] = random.pick(256).to_u8()
-    let _ = look_at(d, 0)
+    let _ = look_at(d, 0, 20)
 }
 
 test "side bands put together again" (seed: u64, mut random: std.Tape) {
