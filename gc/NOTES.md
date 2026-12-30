@@ -24,6 +24,9 @@ The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, si
   use garbage again. The default `gc` moves garbage to a cruft pack and keeps it for two weeks, which is safe with writers at work.
 - `gc.pid` is git's lock; whether its owner lives is read from /proc.
 
+## Replaced objects
+All stores here are without replacements (`Repo.unreplaced()`), as packs hold the originals. Both an original and its replacement stay, since `refs/replace/` is a root. `gc` writes no commit-graph where something is replaced.
+
 ## Differences from git 2.43
 - Deltas are chosen anew by bgit.pack, so packs have the same objects as git's and other bytes. Files that have only one right form (multi-pack-index, commit-graph, packed-refs,
   info/refs, reflogs, `.rev`, `.mtimes`) are the same.

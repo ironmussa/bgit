@@ -21,7 +21,7 @@ Lists of refs for `for-each-ref`, `branch`, `tag`, and `verify-tag --format`: wh
 - `branch` and `tag` with `--sort=ahead-behind:X` and the same field in the format: git 2.43 leaves the field empty, and crashes if the two name different commits. bgit sorts by it and shows it.
 - An object without an empty line behind its header has no message; git still shows a signature that stands in it for `contents:signature`.
 - Of two mistakes in one command another may be told first, with 128 for 129.
-- Options can't be shortened (`--contain`). Refused: replacement objects, and in walks what `bgit.rev` refuses, such as commits without a plain date.
+- Options can't be shortened (`--contain`). Refused in walks: what `bgit.rev` refuses, such as commits without a plain date.
 
 ## For core
 - `Commits.load` takes the text of a commit out of the cache and does not put it back when `parse` fails: who goes on after that Fault runs into a trap in `load_at` when the object is

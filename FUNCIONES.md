@@ -39,6 +39,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] for-each-ref, branch y tag: todos los campos de --format (también en verify-tag y tag -v), --sort por cualquiera de ellos y por versión, filtros por historia, --column, colores y comillas para scripts
 - [x] Firmas OpenPGP, SSH y X.509: commit -S, tag -s, verify-commit, verify-tag, log --show-signature, merge --verify-signatures, y -S en merge, cherry-pick, revert, rebase, am y pull
 
+- [x] Objetos sustituidos: replace (salvo --edit y --convert-graft-file), refs/replace en todas las órdenes; GIT_OBJECT_DIRECTORY y GIT_ALTERNATE_OBJECT_DIRECTORIES
 - [x] Repositorios SHA-256 (`init --object-format=sha256`): trabajo local, paquetes, clone, fetch, push, servidor, `git bundle` y submódulos
 
 ## Falta
