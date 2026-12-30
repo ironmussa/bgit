@@ -49,7 +49,8 @@ priv fn with_bitmap(repo: bgit.Repo, cfg: bgit.config.Config, o: RepackOptions, 
         if b && shallow { fail bgit.fault("unsupported: bitmaps in a shallow repository") }
         return b
     }
-    o.all && repo.workdir.is_none() && !shallow && (o.pack_kept ?? false || !q.list.any({ p => p.keep }))
+    // Commits of a partial clone lead to what is not here.
+    o.all && repo.workdir.is_none() && !shallow && !q.promised() && (o.pack_kept ?? false || !q.list.any({ p => p.keep }))
 }
 /// The second pack of a filter: what is in the old packs and not in the first one.
 priv fn left_out(q: Packs, old: [bool], mut safe: bgit.pack.Ids) -> Vec<bgit.pack.Item> {
@@ -94,7 +95,7 @@ pub fn pack_objects(repo: bgit.Repo, cfg: bgit.config.Config, words: [Vec<u8>], 
     }
     let q = Packs.open(repo.hash, repo.objects)?
     let r = try {
-        if a.all { refuse(repo.objects, cfg, q)? }
+        if a.all { refuse(cfg)?; if q.promised() || bgit.rev.promisors(cfg)?.len() > 0 { fail bgit.fault("unsupported: pack-objects --all in a partial clone") } }
         let not = if a.unpacked || a.incremental { [true for _ in q.list] } else { kept(q, a.keep, a.honor) }
         narrow(mut sel.items, q, not, a.local, a.unpacked || a.incremental, s.odb)?
     }
@@ -122,6 +123,75 @@ priv fn tips_of(list: [Root], all: bool, reflog: bool, index: bool, mut s: bgit.
         if want && seen.insert(x.id, 0) { v.push(bgit.rev.Tip { id: x.id, exclude: false, path: .Some(x.path.clone()) }) }
     }
     v
+}
+
+/// Takes out the tips that a server keeps: what is in one of its packs, and what is missing because it was only promised.
+priv fn own_tips(mut tips: Vec<bgit.rev.Tip>, k: bgit.rev.Sift, mut o: bgit.Odb, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.rev.Promises.new()
+    let v = std.mem.take(mut tips)
+    for t in move v {
+        let theirs = match o.find(f, t.id.raw(), 0) { .Some(h) => k.knows(h), .None => p.has(mut o, f, t.id.raw())? }
+        if !theirs { tips.push(t) }
+    }
+}
+/// The objects of the packs marked in `which`, each once.
+priv fn joined(q: Packs, which: [bool]) -> Vec<bgit.pack.Item> { let none: bgit.pack.Ids = bgit.pack.Ids.new(); left_out(q, which, mut none) }
+/// The objects in packs of a server that go into a new pack like them, but for those that another one of them has, which stays. Without `local`, those that only alternates have come along.
+priv fn promised(q: Packs, which: [bool], local: bool, whole: bool, o: bgit.Odb) -> Vec<bgit.pack.Item> needs { std.os.Libc } fails { bgit.Fault } {
+    let seen: bgit.pack.Ids = bgit.pack.Ids.new()
+    for k in 0..q.list.len() { if q.list[k].promisor && !which[k] { for j in 0..q.list[k].n { let _ = seen.insert(q.id(k, j), 0) } } }
+    let v = left_out(q, which, mut seen)
+    let none: Vec<bool> = [false for _ in q.list]
+    if local { narrow(mut v, q, none, true, false, o)?; return v }
+    if whole { for d in borrowed(o) {
+        let x = Packs.open(o.hash, d)?
+        v.append_move(left_out(x, [p.promisor for p in x.list], mut seen))
+        Packs.close(move x)
+    } }
+    v
+}
+/// The packs that `--geometric` joins, of those marked in `of`.
+priv fn small(q: Packs, of: [bool], factor: u64) -> Vec<bool> {
+    let order: Vec<(u64, u64)> = []
+    for k in 0..q.list.len() { if of[k] { order.push((q.list[k].n, k)) } }
+    order.sort()
+    let v: Vec<bool> = [false for _ in q.list]
+    for i in 0..split_at([x.0 for x in order], factor) { v[order[i].1] = true }
+    v
+}
+
+/// What goes where: `old` packs go away if asked to, objects in the packs of `not` are left out, `items` go into the main pack, and the packs marked in
+/// `theirs`, which come from a server that keeps what is missing, are written anew as one of the same kind.
+priv struct Choice { old: Vec<bool>, not: Vec<bool>, theirs: Vec<bool>, items: Vec<bgit.pack.Item> }
+/// The choice of `--geometric`: small packs and what is loose. Packs of a server are joined among themselves.
+priv fn by_size(q: Packs, objects: [u8], stay: [bool], factor: u64) -> Choice needs { std.os.Libc } {
+    let far: Vec<bool> = [p.promisor for p in q.list]
+    let own = small(q, [!stay[k] && q.list[k].times.is_none() && !far[k] for k in 0..q.list.len()], factor)
+    let theirs = small(q, [!stay[k] && q.list[k].times.is_none() && far[k] for k in 0..q.list.len()], factor)
+    let items = joined(q, own)
+    let seen: bgit.pack.Ids = bgit.pack.Ids.new()
+    for x in items { let _ = seen.insert(x.id, 0) }
+    for x in loose_objects(q.hash, objects).0 { if !in_any(q, far, x.id) && seen.insert(x.id, 0) { items.push(bgit.pack.Item { id: x.id, path: [] }) } }
+    let old: Vec<bool> = [own[k] || theirs[k] for k in 0..q.list.len()]
+    // With one pack to join and nothing loose, the new pack is the old one. As in git, a pack of a server that stays only for its size does not count for the others.
+    Choice { not: [stay[k] || (!old[k] && !far[k]) for k in 0..q.list.len()], old, theirs, items }
+}
+/// The choice of all other ways: what the roots lead to, without passing what a server keeps.
+priv fn by_roots(repo: bgit.Repo, cfg: bgit.config.Config, o: RepackOptions, q: Packs, stay: [bool], not: [bool], mut s: bgit.rev.Store, f: bgit.Files) -> Choice needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let tips = tips_of(roots(repo, cfg)?, true, true, true, mut s, f)
+    let known = bgit.rev.kept_by_server(mut s.odb, f)
+    let sift = bgit.pack.sift_of(o.filter, if known.len() > 0 { .Promised } else { .Fail }, mut s, f)?
+    if known.len() > 0 { if std.mem.replace(mut sift, .None) is .Some(x) { let k = x; k.known = known; own_tips(mut tips, k, mut s.odb, f)?; sift = .Some(k) } }
+    let items = bgit.pack.walked(mut s, f, tips, false, move sift)?.items
+    let old: Vec<bool> = [!x for x in stay]
+    if !o.all { return Choice { old, not: [true for _ in q.list], theirs: [false for _ in q.list], items } }
+    // A pack that only `--keep-pack` names is copied, as in git.
+    Choice { old, not: not.to_vec(), theirs: [q.list[k].promisor && !(q.list[k].keep && not[k]) for k in 0..q.list.len()], items }
+}
+/// Adds what nothing leads to, from old packs and loose files.
+priv fn unreached(q: Packs, objects: [u8], old: [bool], not: [bool], mut main: bgit.pack.Ids, mut items: Vec<bgit.pack.Item>) needs { std.os.Libc } {
+    for k in 0..q.list.len() { if old[k] { for j in 0..q.list[k].n { let id = q.id(k, j); if main.insert(id, 0) && !in_any(q, not, id) { items.push(bgit.pack.Item { id, path: [] }) } } } }
+    for x in loose_objects(q.hash, objects).0 { if main.insert(x.id, 0) && !in_any(q, not, x.id) { items.push(bgit.pack.Item { id: x.id, path: [] }) } }
 }
 
 /// How many of the smallest packs to join, given the numbers of objects in all packs, smallest first: the fewest for which the sum of what is
@@ -152,7 +222,12 @@ pub fn repack(repo: bgit.Repo, cfg: bgit.config.Config, o: RepackOptions) -> Rep
     if del && precious(cfg)? { fail bgit.fault("cannot delete packs in a precious-objects repo") }
     // Only packs that are there now can go: a new one may have what a ref is about to name.
     let q = Packs.open(repo.hash, objects)?
-    let r = try { refuse(objects, cfg, q)?; work(repo, cfg, objects, o, q, del)? }
+    let r = try {
+        refuse(cfg)?
+        // Without the server that has them, objects that only its packs refer to would be lost.
+        if o.all && q.promised() && bgit.rev.promisors(cfg)?.len() == 0 { fail bgit.fault("unsupported: packs of a promisor remote where no remote is one") }
+        work(repo, cfg, objects, o, q, del)?
+    }
     Packs.close(move q)
     let out = match move r { .Ok(v) => v, .Err(e) => fail e }
     if del { let _ = prune_packed(repo, false)? }
@@ -179,37 +254,26 @@ priv fn work(repo: bgit.Repo, cfg: bgit.config.Config, objects: [u8], o: RepackO
     let bitmap = with_bitmap(repo, cfg, o, q)?
     let asked = bitmap && (o.bitmap is .Some(_) || cfg.has(b"repack.writebitmaps"))
     let not: Vec<bool> = if o.pack_kept ?? asked { kept(q, o.keep, false) } else { stay.clone() }
-    let old: Vec<bool> = [!x for x in stay]
-    let items: Vec<bgit.pack.Item> = []
-    if o.geometric is .Some(factor) {
-        let order: Vec<(u64, u64)> = []
-        for k in 0..q.list.len() { if !stay[k] && q.list[k].times.is_none() { order.push((q.list[k].n, k)) } }
-        order.sort()
-        let split = split_at([x.0 for x in order], factor)
-        old = [false for _ in q.list]
-        for i in 0..split { old[order[i].1] = true }
-        // With one pack to join and nothing loose, the new pack is the old one.
-        not = [!x for x in old]
-        let seen: bgit.pack.Ids = bgit.pack.Ids.new()
-        for i in 0..split { let k = order[i].1; for j in 0..q.list[k].n { let id = q.id(k, j); if seen.insert(id, 0) { items.push(bgit.pack.Item { id, path: [] }) } } }
-        for x in loose_objects(repo.hash, objects).0 { if seen.insert(x.id, 0) { items.push(bgit.pack.Item { id: x.id, path: [] }) } }
-    } else {
-        let tips = tips_of(roots(repo, cfg)?, true, true, true, mut s, f)
-        items = bgit.pack.walked(mut s, f, tips, false, bgit.pack.sift_of(o.filter, .Fail, mut s, f)?)?.items
-        if !o.all { not = [true for _ in q.list] }
-    }
+    let c = if o.geometric is .Some(factor) { by_size(q, objects, stay, factor) } else { by_roots(repo, cfg, o, q, stay, not, mut s, f)? }
+    let (old, items) = (c.old, c.items)
     let main: bgit.pack.Ids = bgit.pack.Ids.new()
     for x in items { let _ = main.insert(x.id, 0) }
-    narrow(mut items, q, not, o.local, !o.all && o.geometric.is_none(), s.odb)?
+    narrow(mut items, q, c.not, o.local, !o.all && o.geometric.is_none(), s.odb)?
     let whole = o.all && o.geometric.is_none()
-    if whole && del && o.rest == .Keep && old.contains(true) {
-        for k in 0..q.list.len() { if old[k] { for j in 0..q.list[k].n { let id = q.id(k, j); if main.insert(id, 0) && !in_any(q, not, id) { items.push(bgit.pack.Item { id, path: [] }) } } } }
-        for x in loose_objects(repo.hash, objects).0 { if main.insert(x.id, 0) && !in_any(q, not, x.id) { items.push(bgit.pack.Item { id: x.id, path: [] }) } }
-    }
+    if whole { for (first, n) in s.odb.promisors() { for h in first..first + n { let _ = main.insert(s.odb.id_of(f, h.to_u32()), 0) } } }
+    if whole && del && o.rest == .Keep { unreached(q, objects, old, c.not, mut main, mut items) }
     if items.len() > 0 {
         let p = bgit.pack.Packer.new(items, [], o.pack, mut s.odb, f, mut s.cache)?
         p.rev = o.rev
         p.bitmap = bitmap
+        out.packs.push(p.save(base, mut s.odb, f, mut s.cache)?)
+    }
+    let far = promised(q, c.theirs, o.local, whole, s.odb)?
+    if far.len() > 0 {
+        let p = bgit.pack.Packer.new(far, [], o.pack, mut s.odb, f, mut s.cache)?
+        p.rev = o.rev
+        p.promisor = true
+        for x in far { let _ = main.insert(x.id, 0) }
         out.packs.push(p.save(base, mut s.odb, f, mut s.cache)?)
     }
     // Everything that is safe without the old packs.
@@ -264,6 +328,7 @@ priv fn cruft(repo: bgit.Repo, limit: i64, objects: [u8], q: Packs, stay: [bool]
     for x in loose_objects(o.hash, objects).0 { if !safe.has(x.id) && !in_any(q, stay, x.id) { all.raise(x.id, x.mtime) } }
     if limit == NEVER { return all }
     let r = Reach.new(o.hash, repo.common, false)?
+    r.stop_at(bgit.rev.kept_by_server(mut o, f))
     r.add_recent(limit, mut o, f, mut c)?
     // As in git, an old one that is only kept for a younger one becomes just old enough to go next time.
     let v: bgit.pack.Ids = bgit.pack.Ids.new()
@@ -274,6 +339,7 @@ priv fn cruft(repo: bgit.Repo, limit: i64, objects: [u8], q: Packs, stay: [bool]
 /// Writes what only the old packs have as loose objects, so that it can grow old there.
 priv fn loosen(repo: bgit.Repo, limit: i64, objects: [u8], q: Packs, old: [bool], mut safe: bgit.pack.Ids, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, level: u8) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
     let r = Reach.new(o.hash, repo.common, false)?
+    r.stop_at(bgit.rev.kept_by_server(mut o, f))
     if limit != NEVER { r.add_recent(limit, mut o, f, mut c)? }
     let stay: Vec<bool> = [!x for x in old]
     let n: u64 = 0

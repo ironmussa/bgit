@@ -20,6 +20,7 @@ pub fn gc_suite(mut s: Suite) needs { std.os.Libc, std.sys.Clock, std.sys.Env, s
     if s.section("cases") { gc_cases(mut s, w)? }
     if s.section("bitmaps") { for i in 0..s.few(2, 12) { gc_bitmaps(mut s, w, i)? } }
     if s.section("filters") { for i in 0..s.few(2, 12) { gc_filters(mut s, w, i)? } }
+    if s.section("promised") { gc_partial(mut s, w)? }
     if s.section("kill") { for i in 0..s.few(3, 12) { gc_kill(mut s, w, i)? } }
     if s.section("race") { for i in 0..s.few(3, 12) { gc_race(mut s, w, i)? } }
     if s.bad > 0 { say("GC_NOW=${w.now}") }
@@ -138,7 +139,7 @@ priv fn gc_loose(d: str) -> Vec<GcLoose> needs { std.os.Libc } fails { bgit.Faul
 }
 
 /// A pack: its name without an ending, its marks, its objects in order, and for a cruft pack their times as text.
-priv struct GcPack { name: str, keep: bool, rev: bool, bitmap: bool, ids: Vec<str>, times: Option<str> }
+priv struct GcPack { name: str, keep: bool, rev: bool, bitmap: bool, promisor: bool, ids: Vec<str>, times: Option<str> }
 priv fn gc_packs(w: GcWorld, d: str) -> Vec<GcPack> needs { std.os.Libc } fails { bgit.Fault } {
     let p = "${gc_dir(d)}/objects/pack"
     let v: Vec<GcPack> = []
@@ -148,7 +149,7 @@ priv fn gc_packs(w: GcWorld, d: str) -> Vec<GcPack> needs { std.os.Libc } fails 
         name = name[0..name.len() - 4].clone()
         if !has("$p/$name.pack") { continue }
         let idx = read(bytes("$p/$name.idx"))?
-        v.push(GcPack { keep: has("$p/$name.keep"), rev: has("$p/$name.rev"), bitmap: has("$p/$name.bitmap"), ids: gc_idx_ids(w.hash, idx), times: if has("$p/$name.mtimes") { .Some(gc_times(w, read(bytes("$p/$name.mtimes"))?, idx)?) } else { .None }, name })
+        v.push(GcPack { keep: has("$p/$name.keep"), rev: has("$p/$name.rev"), bitmap: has("$p/$name.bitmap"), promisor: has("$p/$name.promisor"), ids: gc_idx_ids(w.hash, idx), times: if has("$p/$name.mtimes") { .Some(gc_times(w, read(bytes("$p/$name.mtimes"))?, idx)?) } else { .None }, name })
     }
     v
 }
@@ -211,10 +212,13 @@ priv fn gc_state(w: GcWorld, d: str, since: i64) -> Vec<GcPart> needs { std.os.L
     let v: Vec<GcPart> = []
     let full: Vec<str> = []
     let short: Vec<str> = []
+    let empty: u64 = 0
     for p in gc_packs(w, d)? {
+        // Git writes one when nothing is left for it.
+        if p.ids.len() == 0 { empty += 1; continue }
         let t = p.times ?? "none"
-        full.push("${p.keep} ${p.rev} ${p.bitmap} ${words(p.ids)} times $t")
-        short.push("(${p.ids.len()} objects, keep ${p.keep}, rev ${p.rev}, bitmap ${p.bitmap}, times ${brief(bytes(t))[0..std.num.min<u64>(t.len(), 40)]})")
+        full.push("${p.keep} ${p.rev} ${p.bitmap} ${p.promisor} ${words(p.ids)} times $t")
+        short.push("(${p.ids.len()} objects, keep ${p.keep}, rev ${p.rev}, bitmap ${p.bitmap}, promisor ${p.promisor}, times ${brief(bytes(t))[0..std.num.min<u64>(t.len(), 40)]})")
     }
     full.sort()
     short.sort()
@@ -233,7 +237,7 @@ priv fn gc_state(w: GcWorld, d: str, since: i64) -> Vec<GcPart> needs { std.os.L
     v.push(gc_part("logs", logs))
     v.push(gc_part("tmp", "${gc_names(o, { x => x.starts_with("tmp_") })?}${gc_names("$o/pack", { x => x.starts_with("tmp_") })?}"))
     v.push(gc_part("folders", gc_names(o, { x => x.len() == 2 })?))
-    v.push(gc_part("lists", "${if has("$o/info/packs") { parts(read(bytes("$o/info/packs"))?, '\n').len() } else { 1 }}"))
+    v.push(gc_part("lists", "${if has("$o/info/packs") { parts(read(bytes("$o/info/packs"))?, '\n').len() - empty } else { 1 }}"))
     v.push(gc_part("worktrees", gc_names("$g/worktrees", { _ => true })?))
     v.push(gc_part("rr", gc_names("$g/rr-cache", { _ => true })?))
     v.push(gc_part("pid", "${has("$g/gc.pid")}"))
@@ -617,6 +621,110 @@ priv fn gc_filters(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sy
         s.check("filter $i refused $a", r.code == 128 && bgit.text(r.err).contains(word), "exit ${r.code} ${brief(r.err)}")
         s.check("filter $i refused $a: packs stay", gc_set([words(p.ids) for p in gc_packs(w, d)?]) == gc_set([words(p.ids) for p in gc_packs(w, base)?]), "")
     }
+}
+
+// Partial clones.
+
+priv fn gc_partial(mut s: Suite, w: GcWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for i in 0..s.few(3, 16) { if s.mine(i) { gc_promised(mut s, w, i)? } }
+    if s.mine(0) { gc_holes(mut s, w)? }
+}
+
+/// A partial clone with packs of the server and its own, what both have, garbage, and local copies of what was only promised. Its server is out of reach afterwards.
+priv fn gc_make_partial(mut s: Suite, w: GcWorld, d: str, seed: u64) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    s.rng = std.rand.seeded(seed)
+    let far = "$d-far"
+    folder(far)?
+    for l in ["init -q -b main", "config gc.auto 0", "config maintenance.auto false", "config uploadpack.allowFilter true", "config uploadpack.allowAnySHA1InWant true", "config receive.denyCurrentBranch updateInstead"] { gc_do(s, far, l)? }
+    for i in 0..6u64 { gc_commit(mut s, w, far, i, w.now - 100000 + i.to_i64())?; if i == 3 { gc_do(s, far, "branch side")? } }
+    gc_do(s, s.work, "clone -q --filter=${pick(mut s.rng, ["blob:none", "blob:limit=300"])} file://$far $d")?
+    for l in ["config gc.auto 0", "config maintenance.auto false"] { gc_do(s, d, l)? }
+    for i in 10..10 + pick_u64(mut s.rng, [6, 12]) {
+        match s.below(11) {
+            0 => gc_do(s, d, "repack -q -d")?,
+            1 => { let _ = gc_blob(s, d, "garbage ${s.below(1 << 30)}")? },
+            2 => gc_do(s, d, "cat-file -p HEAD~${s.below(4)}^{tree}")?,
+            3 => { gc_commit(mut s, w, far, i, w.now - 50000 + i.to_i64())?; gc_do(s, d, "fetch -q")? },
+            4 => gc_do(s, d, "push -q origin HEAD:refs/heads/p$i")?,
+            5 => { let old = pick_u64(mut s.rng, [1, 95]).to_i64(); gc_do_at(s, w, d, "reset -q --hard HEAD~1", old)? },
+            6 => { gc_copies(s, d, far, s.below(1000))? },
+            7 => { let v = gc_packs(w, d)?.filter({ p => p.promisor }); write("$d/.git/objects/pack/${v[s.below(v.len())].name}.keep", [])? },
+            8 => { let _ = gc_git(s, d, cut("pack-objects -q .git/objects/pack/pack"), [], bytes("${gc_git(s, d, cut("rev-parse origin/main origin/main^{tree}"), [], [])?}\n"))? },
+            _ => gc_commit(mut s, w, d, i, w.now - 40000 + i.to_i64())?,
+        }
+    }
+    gc_commit(mut s, w, d, 90, w.now - 1000)?
+    for x in gc_loose(d)? { gc_age(w, gc_file(d, x.id), pick_u64(mut s.rng, [1, 100, 1300, 1500, 3000]).to_i64())? }
+    for x in gc_packs(w, d)? { gc_age(w, "$d/.git/objects/pack/${x.name}.pack", pick_u64(mut s.rng, [1, 100, 1500, 3000]).to_i64())? }
+    gc_do(s, d, "remote set-url origin file:///nowhere")?
+}
+/// Writes one blob of the server into the clone, as if it had been made there.
+priv fn gc_copies(s: Suite, d: str, far: str, n: u64) needs { std.sys.Process } fails { bgit.Fault } {
+    let v = [l[5..l.len()].clone() for l in gc_git(s, far, ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)"], [], [])?.split("\n") if l.starts_with("blob ")]
+    let _ = gc_git(s, d, cut("hash-object -w --stdin"), [], s.theirs(far, ["cat-file", "blob", v[n % v.len()].clone()], [], [])?.out)?
+}
+
+const GC_PROMISED: [str; 26] = ["repack -q", "repack -q -d", "repack -q -a", "repack -q -a -d", "repack -q -A -d", "repack -q -a -d -k", "repack -q -a -d -f", "repack -q -a -d -l", "repack -q -a -d --pack-kept-objects", "repack -q -A -d --unpack-unreachable=2.weeks.ago", "repack -q --cruft -d",
+    "repack -q --cruft -d --cruft-expiration=2.weeks.ago", "repack -q --cruft -d --cruft-expiration=now", "repack -q --geometric=2 -d", "repack -q --geometric=4 -d", "repack -q --geometric=50 -d", "repack -q --geometric=3", "repack -q -a -d --filter=blob:limit=100", "gc -q", "gc -q --prune=now", "gc -q --no-cruft",
+    "gc -q --no-prune", "gc -q --keep-largest-pack", "prune-packed", "prune --expire=2.weeks.ago", "prune"]
+
+/// Needs git 2.98: 2.43 copies packs of a server that have a `.keep`, and cannot join such packs by size.
+/// What the server only promised is neither fetched nor missed, what it has stays apart in packs with its mark, and what is only here stays.
+priv fn gc_promised(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = "${s.work}/pc$i"
+    gc_make_partial(mut s, w, base, 8000 + i)?
+    for a in gc_some(mut s, GC_PROMISED.to_vec(), 14) {
+        // Git may fail here: it makes a second pack without objects even where there is one already.
+        if a.contains("--filter") { if s.theirs(gc_copy(s, base, "${s.work}/x/try")?, cut(a), [], [])?.code != 0 { continue } }
+        gc_both(mut s, w, "promised $i", base, cut(a), GcLook { skip: if a.starts_with("prune") { "info/refs" } else { "" } })?
+    }
+    let k = gc_packs(w, base)?
+    gc_line(mut s, w, "promised $i", base, "repack -q -a -d --keep-pack=${k[s.below(k.len())].name}.pack")?
+    gc_both(mut s, w, "promised $i", base, cut("prune -v --exclude-promisor-objects"), GcLook { skip: "info/refs", out: true })?
+    // A second time over the results of the first.
+    let c = gc_copy(s, base, "${s.work}/x/two")?
+    let _ = s.theirs(c, ["gc", "-q"], [], [])?
+    for a in ["gc -q", "gc -q --prune=now", "repack -q -a -d", "repack -q --geometric=2 -d"] { gc_line(mut s, w, "promised $i again", c, a)? }
+    for x in [base.clone(), c, "$base-far"] { remove(x)? }
+}
+/// Where bgit goes its own way: nothing is fetched, a hole that nobody promised stops everything, and so does a server that is not known any more.
+priv fn gc_holes(mut s: Suite, w: GcWorld) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let base = "${s.work}/ph"
+    gc_make_partial(mut s, w, base, 8100)?
+    let mine = gc_git(s, base, cut("rev-parse HEAD^{tree}"), [], [])?
+    for (name, line) in [("tree", ""), ("server", "config --unset remote.origin.promisor")] {
+        for a in ["repack -q -a -d", "repack -q --cruft -d", "gc -q --prune=now"] {
+            let d = gc_copy(s, base, "${s.work}/x/bgit/r")?
+            if line != "" { gc_do(s, d, line)? } else { unlink(gc_file(d, mine)) }
+            let was = gc_ids(w, d)?
+            let r = s.ours(d, cut(a), [], [])?
+            s.check("no $name $a", r.code == 128 && bgit.text(r.err).contains(if name == "tree" { mine } else { "unsupported: " }), "exit ${r.code} ${brief(r.err)}")
+            s.check("no $name $a: all stays", gc_ids(w, d)? == was, "")
+        }
+    }
+    // Copies in a pack that stays: git takes the originals out of the packs of the server, and then nobody promised what they lead to.
+    let k = gc_copy(s, base, "${s.work}/x/bgit/r")?
+    let name = gc_git(s, k, cut("pack-objects -q .git/objects/pack/pack"), [], bytes("${gc_git(s, k, cut("rev-parse origin/side~3 origin/side~3^{tree}"), [], [])?}\n"))?
+    write("$k/.git/objects/pack/pack-$name.keep", [])?
+    for a in ["repack -q -a -d", "gc -q --prune=now"] {
+        let r = s.ours(k, cut(a), [], [])?
+        let f = s.theirs(k, cut("rev-list --objects --all --missing=allow-promisor"), [], [])?
+        s.check("copies that stay $a", r.code == 0 && f.code == 0, "exit ${r.code} ${brief(r.err)} rev-list ${f.code} ${brief(f.err)}")
+    }
+    // Without the old trees git asks the server for them; for bgit they are where they were promised to be.
+    let d = "${s.work}/x/bgit/r"
+    remove(d)?
+    gc_do(s, s.work, "clone -q --filter=tree:0 file://$base-far $d")?
+    gc_commit(mut s, w, d, 95, w.now - 900)?
+    let lost = gc_blob(s, d, "lost")?
+    let own = gc_git(s, d, cut("rev-parse HEAD HEAD^{tree}"), [], [])?.split("\n")
+    gc_do(s, d, "remote set-url origin file:///nowhere")?
+    let r = s.ours(d, cut("prune"), [], [])?
+    let left = gc_ids(w, d)?
+    s.check("prune without old trees", r.code == 0 && !left.contains(lost) && own.all({ x => left.contains(x) }), "exit ${r.code} ${brief(r.err)}")
+    let f = s.theirs(d, cut("fsck --connectivity-only"), [], [])?
+    s.check("prune without old trees fsck", f.code == 0, brief(f.err))
+    for x in [base.clone(), "$base-far"] { remove(x)? }
 }
 
 /// Objects that are named in one place only stay, and with a root that cannot be read nothing goes. Gives the id of a tree that only a ref names.

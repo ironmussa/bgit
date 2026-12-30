@@ -16,7 +16,7 @@ Every function is a method of `Store`, except the walk. Results and their order 
 - `store.blood`: `virtual_commit` adds a commit that exists only in memory (for merges of merge bases).
 
 ## Partial clones
-`promise.blood` knows what is promised: an object in a pack with a `.promisor` file, and all that such objects refer to. `Store.must` and `Store.fill` ask the `Odb` for what is missing, which asks the helper (`Odb.ask`).
+`promise.blood` knows what is promised: an object in a pack with a `.promisor` file, and all that such objects refer to. `Store.must` and `Store.fill` ask the `Odb` for what is missing, which asks the helper (`Odb.ask`). `promisors` names the remotes that keep objects, and `kept_by_server` marks what is in their packs, for `Sift.known`.
 
 ## Not supported, with an error that starts with "unsupported:"
 `@{u}`, `@{upstream}`, `@{push}`; dates in `@{...}` other than a number of seconds or `YYYY-MM-DD HH:MM:SS` with a zone; paths with `./` or `../`;

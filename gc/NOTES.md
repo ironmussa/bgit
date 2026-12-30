@@ -24,6 +24,17 @@ The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, si
   use garbage again. The default `gc` moves garbage to a cruft pack and keeps it for two weeks, which is safe with writers at work.
 - `gc.pid` is git's lock; whether its owner lives is read from /proc.
 
+## Partial clones
+Learnt from git 2.98, which section `promised` of the suite needs: 2.43 also copies what packs of the server with a `.keep` have, and fails with `--geometric`. Nothing is ever fetched.
+- What packs with a `.promisor` file have goes into one new pack with an empty one, whether something leads to it or not. `--geometric` joins these packs among themselves.
+- The other packs get what refs, reflogs and indexes lead to without passing an object of those packs. A blob that was made here too, but that only the server's trees name, counts as unreachable: `-a -d` drops it, since the server has it.
+- `prune` looks behind the server's objects too and keeps such a blob; `prune --exclude-promisor-objects`, which `gc` uses, does not.
+- What is missing has to be named by an object in such a pack, else the command stops. Without a remote with `promisor` (or `extensions.partialClone`), `repack -a` and `gc` say "unsupported:", as nobody could give back what they drop.
+- Different from git: git's `prune` fetches old trees that are missing; here they are passed over. `gc` in a bare partial clone with commits of its own fails in git, because of the bitmaps; here it writes none.
+  An object in a pack of the server and also in another one with `.keep` stays in the new pack of the server; git leaves it out, and what it names is no longer promised. No empty packs are written.
+  `--geometric` does not bring along the packs of alternates.
+- Unsupported: `--drop-filtered`, `pack-objects --all`.
+
 ## Replaced objects
 All stores here are without replacements (`Repo.unreplaced()`), as packs hold the originals. Both an original and its replacement stay, since `refs/replace/` is a root. `gc` writes no commit-graph where something is replaced.
 
@@ -32,14 +43,14 @@ All stores here are without replacements (`Repo.unreplaced()`), as packs hold th
   info/refs, reflogs, `.rev`, `.mtimes`) are the same.
 - Bitmaps (`-b`, `repack.writeBitmaps`, and by themselves in a bare repository) are over other commits than git's, without hashes of names, and never in a shallow repository.
 - `--filter` puts what it leaves out into a second pack, which is no promisor pack; only with `-a`. A filter that hides something from a pack that is to have bitmaps fails, as in git, and nothing goes. git writes a second pack even when it is empty; bgit doesn't, and it refuses `--filter-to` into a folder that is not there before it does anything. Loose objects that the filter leaves out stay loose in both.
-- Unsupported, with a message: `gc`, `repack` and `prune` in partial clones, `--max-pack-size`,
+- Unsupported, with a message: `--drop-filtered`, `--max-pack-size`,
   `--max-cruft-size`, `--window-memory`, `--write-midx`, `--stale-fix`, `gc.recentObjectsHook`, `--strict` for unpack-objects, the pre-auto-gc hook.
 - `gc --auto` works in the foreground. No other command of bgit starts it by itself.
 - Old entries of the reflog are matched to `gc.<pattern>.*` as in git: the first section that fits decides alone.
 - `multi-pack-index repack` makes no pack without objects (git does if the chosen packs have none that count); with packs of the same age the one with the smaller name counts (git: the one
   that the folder lists first). As in git, what an older file says about its packs stays, but any new pack wins over it.
 
-`bin/suite gc [--quick] [random|midx|unpack|cases|kill|race]`: the same command by git and bgit on two copies, compared file by file; kills at random moments; writers
+`bin/suite gc [--quick] [random|midx|unpack|cases|bitmaps|filters|promised|kill|race]`: the same command by git and bgit on two copies, compared file by file; kills at random moments; writers
 (git and bgit) at work in linked worktrees while everything is packed and pruned.
 
 ## for core
