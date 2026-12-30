@@ -1,0 +1,96 @@
+/// What a new branch follows, by `--track`, `branch.autoSetupMerge` and `branch.autoSetupRebase`.
+namespace bgit.worktree
+
+/// What was asked for; `Usual` leaves it to the configuration.
+@derive(Copy, Eq)
+pub enum Follow { Usual, No, Direct, Inherit }
+/// What the configuration is to say of a branch, and whether that comes from another branch.
+pub struct Trail { remote: Vec<u8>, merges: Vec<Vec<u8>>, inherited: bool, rebase: bool }
+
+/// The configured way: whether other branches count besides tracking refs, and whether the name has to be the same.
+@derive(Copy)
+priv struct Habit { how: Follow, always: bool, same: bool }
+priv fn habit(cfg: bgit.config.Config) -> Habit fails { bgit.Fault } {
+    let name = b"branch.autosetupmerge"
+    let v = match cfg.var(name) { .Some(x) => x.value.clone() ?? b"true".to_vec(), .None => b"true".to_vec() }
+    if v.eq(b"always") { return Habit { how: .Direct, always: true, same: false } }
+    if v.eq(b"inherit") { return Habit { how: .Inherit, always: true, same: false } }
+    if v.eq(b"simple") { return Habit { how: .Direct, always: false, same: true } }
+    Habit { how: if cfg.bool(name)? ?? true { .Direct } else { .No }, always: false, same: false }
+}
+/// Whether a branch that follows something else is rebased onto it.
+priv fn rebases(cfg: bgit.config.Config, own: bool) -> bool fails { bgit.Fault } {
+    let .Some(v) = cfg.string(b"branch.autosetuprebase")? else { return false }
+    match bgit.text(v) { "always" => true, "remote" => !own, "local" => own, "never" => false, _ => fail bgit.fault("bad config variable 'branch.autosetuprebase'") }
+}
+/// Fails where the configuration has no sense, as git does before anything else.
+pub fn check_habits(cfg: bgit.config.Config) fails { bgit.Fault } { let _ = habit(cfg)?; let _ = rebases(cfg, true)? }
+/// The remotes that fetch into the ref `name`, each with its own name for it.
+priv fn sources(cfg: bgit.config.Config, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> fails { bgit.Fault } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    if bgit.starts(name, 0, b"refs/heads/") { out.push((b".".to_vec(), name.to_vec())); return out }
+    for r in cfg.subsections(b"remote") {
+        for v in cfg.all(bgit.config.name_of(b"remote", r, b"fetch")) { if mapped(v.string()?, name, true) is .Some(x) { out.push((r.clone(), x)); break } }
+    }
+    out
+}
+priv fn has_start(x: [u8], p: str) -> bool { bgit.starts(x, 0, std.bytes.of_str(p)) }
+
+/// Fails where `--track` is asked for and the start, `typed` by the user, is nothing that can be followed. This comes before the branch is made.
+pub fn check_start(cfg: bgit.config.Config, asked: Follow, from: Option<Vec<u8>>, typed: [u8]) fails { bgit.Fault } {
+    if asked != .Direct { return }
+    if from is .Some(x) { if (has_start(x, "refs/heads/") || has_start(x, "refs/remotes/")) && sources(cfg, x)?.len() > 0 { return } }
+    fail bgit.fault("cannot set up tracking information; starting point '${bgit.text(typed)}' is not a branch")
+}
+/// What branch `short` is to follow if it starts at the ref `from`; with a warning, if there is one.
+pub fn trail(cfg: bgit.config.Config, asked: Follow, from: Option<Vec<u8>>, short: [u8]) -> (Option<Trail>, str) fails { bgit.Fault } {
+    let set = if asked == .Usual { habit(cfg)? } else { Habit { how: asked, always: true, same: false } }
+    if set.how == .No { return (.None, "") }
+    let own = if from is .Some(x) { has_start(x, "refs/heads/") } else { false }
+    let v: Vec<(Vec<u8>, Vec<u8>)> = []
+    if from is .Some(x) { if own || has_start(x, "refs/remotes/") { if own && !set.always { return (.None, "") }; v = sources(cfg, x)? } }
+    if v.len() == 0 { return (.None, "") }
+    let full = from ?? []
+    if set.how == .Inherit {
+        let b = if own { short_branch(full) } else { full.clone() }
+        let start = "warning: asked to inherit tracking from '${bgit.text(b)}', but no"
+        let .Some(remote) = cfg.string(key_of(b, "remote"))? else { return (.None, "$start remote is set\n") }
+        let merges: Vec<Vec<u8>> = []
+        for m in cfg.all(key_of(b, "merge")) { merges.push(m.string()?) }
+        if merges.len() == 0 { return (.None, "$start merge configuration is set\n") }
+        let rebase = rebases(cfg, false)?
+        if rebase && merges.len() > 1 { fail bgit.fault("cannot inherit upstream tracking configuration of multiple refs when rebasing is requested") }
+        return (.Some(Trail { remote, merges, inherited: true, rebase }), "")
+    }
+    if v.len() > 1 {
+        let s = "not tracking: ambiguous information for ref '${bgit.text(full)}'"
+        if cfg.bool(b"advice.ambiguousfetchrefspec")? ?? true {
+            s.push("\nhint: There are multiple remotes whose fetch refspecs map to the remote\nhint: tracking ref '${bgit.text(full)}':\n")
+            for x in v { s.push("hint:   ${bgit.text(x.0)}\n") }
+            s.push("hint: \nhint: This is typically a configuration error.\nhint: \nhint: To support setting up tracking branches, ensure that\nhint: different remotes' fetch refspecs map into different\nhint: tracking namespaces.")
+        }
+        fail bgit.fault(s)
+    }
+    let (remote, merge) = (v[0].0.clone(), v[0].1.clone())
+    if set.same && !merge.eq(bgit.join(b"refs/heads", short)) { return (.None, "") }
+    if own && std.bytes.eq(short_branch(merge), short) { return (.None, "warning: not setting branch '${bgit.text(short)}' as its own upstream\n") }
+    (.Some(Trail { remote, merges: [merge], inherited: false, rebase: rebases(cfg, own)? }), "")
+}
+priv fn key_of(sub: [u8], k: str) -> Vec<u8> { bgit.config.name_of(b"branch", sub, std.bytes.of_str(k)) }
+/// Writes it down for branch `short`; says so in the words of git.
+pub fn Site.follow(t: Site, short: [u8], x: Trail) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let file = bgit.join(t.repo.common, "config")
+    bgit.config.replace(file, key_of(short, "remote"), x.remote, .Any)?
+    for i in 0..x.merges.len() { if i == 0 { bgit.config.replace(file, key_of(short, "merge"), x.merges[i], .Any)? } else { bgit.config.add(file, key_of(short, "merge"), x.merges[i])? } }
+    if x.rebase { bgit.config.replace(file, key_of(short, "rebase"), b"true", .Any)? }
+    let names: Vec<str> = []
+    for m in x.merges {
+        let n = bgit.text(if has_start(m, "refs/heads/") { short_branch(m) } else { m.clone() })
+        names.push(if !x.inherited && x.remote.eq(b".") { n } else { "${bgit.text(x.remote)}/$n" })
+    }
+    let s = "branch '${bgit.text(short)}' set up to track"
+    if names.len() == 1 { return "$s '${names[0]}'${if x.rebase { " by rebasing" } else { "" }}.\n" }
+    s.push(if x.rebase { " by rebasing:\n" } else { ":\n" })
+    for n in names { s.push("  $n\n") }
+    s
+}

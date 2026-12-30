@@ -1,0 +1,138 @@
+/// request-pull: a text that asks someone to take the commits from a repository.
+namespace bgit.cli
+
+const RULE: str = "----------------------------------------------------------------"
+
+/// What is asked for: its full name if it is a ref of ours, its object and its commit, and the name it goes by over there.
+priv struct PullEnd { full: Vec<u8>, object: [u8; 20], commit: [u8; 20], there: Vec<u8> }
+
+priv const REQUEST_USAGE: str = "usage: git request-pull [options] start url [end]\n\n    -p                    show patch text as well\n\n"
+priv fn fatal(mut c: Cx, s: str) -> u8 { c.err.push_str("fatal: $s\n"); 1 }
+/// The commit that `spec` stands for.
+priv fn commit_id(mut s: bgit.rev.Store, f: bgit.Files, spec: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { bgit.Fault } {
+    let r = try s.resolve(f, spec)
+    let .Ok(id) = r else { if r is .Err(e) { if e.msg.starts_with("unsupported") { fail e.clone() } }; return .None }
+    s.peel(f, id, bgit.COMMIT)?
+}
+/// The branches and tags whose last parts are `name`.
+priv fn ours_named(mut r: bgit.refs.Refs, name: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    for under in ["refs/heads/", "refs/tags/"] {
+        for x in r.list(std.bytes.of_str(under))? { if x.name.view_of() == name || (std.bytes.ends_with(x.name, name) && x.name[x.name.len() - name.len() - 1] == '/') { v.push(x.name.clone()) } }
+    }
+    v
+}
+/// The full name of the ref, or the commit if it is none; `None` if a branch and a tag have the name.
+priv fn our_end(mut c: Cx, mut r: bgit.refs.Refs, mut s: bgit.rev.Store, f: bgit.Files, local: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let names: Vec<Vec<u8>> = if local == b"HEAD" { [r.resolve(b"HEAD")?.name.clone()] } else { ours_named(mut r, local)? }
+    if names.len() > 1 { return .None }
+    let full = if names.len() == 1 { names[0].clone() } else { local.to_vec() }
+    if bgit.starts(full, 0, b"refs/") { return .Some(full) }
+    let .Some(id) = commit_id(mut s, f, full)? else { return .Some(full) }
+    let whole = std.bytes.of_str(bgit.hex(id))
+    // A part of the name of a commit is enough, and so is a HEAD that is on no branch.
+    if !bgit.starts(whole, 0, full) && !full.eq(b"HEAD") { c.err.push_str("fatal: No such ref: ${t(full)}\n"); c.say()? }
+    .Some(whole)
+}
+/// How the ref is called at `url`, and what is wrong with it.
+priv fn found_there(lines: [u8], w: PullEnd, url: str) -> (Vec<u8>, Option<str>) fails { bgit.Fault } {
+    let typed: Vec<u8> = if w.there.len() == 0 { b"HEAD".to_vec() } else { w.there.clone() }
+    let exact = typed.eq(std.bytes.of_str(bgit.hex(w.commit)))
+    let hits: Vec<(Vec<u8>, [u8; 20], [u8; 20])> = []
+    for l in lines_of(lines, '\n') {
+        if l.len() < 42 { continue }
+        let (id, name) = (bgit.parse_id(l, 0)?, l[41..l.len()].to_vec())
+        // The line behind a tag has the object it stands for.
+        if std.bytes.ends_with(name, b"^{}") { if hits.len() > 0 && hits[hits.len() - 1].0.eq(name[0..name.len() - 3].to_vec()) { let h = hits[hits.len() - 1].clone(); hits[hits.len() - 1] = (h.0, h.1, id) }; continue }
+        if exact || name.eq(typed) || (std.bytes.ends_with(name, typed) && name[name.len() - typed.len() - 1] == '/') { hits.push((name, id, id)) }
+    }
+    let plain = w.there.clone()
+    for u in ["refs/", "heads/"] { if bgit.starts(plain, 0, std.bytes.of_str(u)) { plain = plain[u.len()..plain.len()].to_vec() } }
+    let answer: (Vec<u8>, Option<str>) = (plain.clone(), .Some("No match for commit ${bgit.hex(w.commit)} found at $url"))
+    // Of several refs that fit, the last one counts; the object is that of the last ref with the name.
+    for h in hits {
+        if h.2 != w.commit { continue }
+        if exact { return (plain, .None) }
+        answer = (if h.0.eq(bgit.join(b"refs/tags", typed)) { bgit.join(b"tags", typed) } else { plain.clone() }, if hits[hits.len() - 1].1 != w.object { .Some("${t(w.full)} found at $url but points to a different object") } else { .None })
+    }
+    answer
+}
+/// The message of the tag, or what is set for the branch.
+priv fn put_description(mut c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, w: PullEnd) needs { std.os.Libc } fails { bgit.Fault } {
+    if s.kind(f, w.object)? == bgit.TAG {
+        let k = s.load(f, w.object)?
+        let d = s.cache.bytes(k)
+        let at = std.bytes.find(d, 0, d.len(), b"\n\n")
+        c.line(RULE)
+        c.out.push_bytes(d[std.num.min<u64>(at + 2, d.len())..d.len()])
+        c.line("")
+        return
+    }
+    if !bgit.starts(w.full, 0, b"refs/heads/") { return }
+    let name = w.full[11..w.full.len()].to_vec()
+    let key = b"branch.".to_vec()
+    key.push_bytes(name)
+    key.push_bytes(b".description")
+    let .Some(text) = p.cfg.string(key)? else { return }
+    c.line(RULE)
+    c.line("(from the branch description for ${t(name)} local branch)\n")
+    c.out.push_bytes(text)
+    c.line("")
+}
+/// request-pull [-p] START URL [END | OURS:THEIRS]
+fn request_pull(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, bgit.net.Wire } fails { bgit.Fault } {
+    let o = Opts.parse_front(c.args, "-p") catch { e => fail bgit.fault("${e.msg}\n${REQUEST_USAGE[0..REQUEST_USAGE.len() - 1]}") }
+    if o.words.len() < 2 || o.words[0].len() == 0 || o.words[1].len() == 0 { c.out.push_str(REQUEST_USAGE); return 1 }
+    let end = if o.words.len() > 2 { o.words[2].clone() } else { [] }
+    let cut = std.bytes.rfind_byte(end, ':') ?? end.len()
+    let local = if cut == 0 { b"HEAD".to_vec() } else { end[0..cut].to_vec() }
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let r = bgit.refs.Refs.open(p.repo, p.cfg)?
+    let .Some(full) = our_end(mut c, mut r, mut s, f, local)? else { return fatal(mut c, "Ambiguous revision: ${t(local)}") }
+    let .Some(base) = commit_id(mut s, f, o.words[0])? else { return fatal(mut c, "Not a valid revision: ${t(o.words[0])}") }
+    let .Some(head) = commit_id(mut s, f, full)? else { return fatal(mut c, "Not a valid revision: ${t(local)}") }
+    let w = PullEnd { object: s.resolve(f, full)?, full, commit: head, there: if cut < end.len() { end[cut + 1..end.len()].to_vec() } else { end } }
+    let (x, y) = (s.commit(f, base)?, s.commit(f, head)?)
+    let bases = s.merge_bases(f, x, [y])?
+    if bases.len() == 0 { return fatal(mut c, "No commits in common between ${t(o.words[0])} and ${t(w.full)}") }
+    let from = bgit.hex(s.id_of(bases[0]))
+
+    let q = c.with([b"--get-url".to_vec(), o.words[1].clone()])
+    let got = try ls_remote(mut q)
+    if got is .Err(e) { fail e.clone() }
+    let url = q.out.view_of()
+    url = url[0..std.bytes.find_byte(url, 0, url.len(), '\n')]
+    let place = t(url)
+    let k = c.with([o.words[1].clone()])
+    let asked = try ls_remote(mut k)
+    let lines = k.out.view_of().to_vec()
+    k.out.clear()
+    let _ = c.take(k, asked)?
+    let (name, wrong) = found_there(lines, w, t(o.words[1]))?
+    if wrong is .Some(m) { c.err.push_str("warn: $m\nwarn: Are you sure you pushed '${if w.there.len() == 0 { "HEAD" } else { t(w.there) }}' there?\n"); c.say()? }
+
+    let step = "The following changes since commit $from:\n"
+    for (id, more) in [(from.clone(), "are available in the Git repository at:\n\n  $place ${t(name)}\n\nfor you to fetch changes up to ${bgit.hex(head)}:\n"), (bgit.hex(head), "")] {
+        if more != "" { c.line(step) } else { c.line("") }
+        let z = c.with([b"-s".to_vec(), b"--no-show-signature".to_vec(), b"--format=  %s (%ci)".to_vec(), std.bytes.of_str(id)])
+        let done = try show(mut z)
+        let _ = c.take(z, done)?
+        c.line("")
+        if more != "" { c.out.push_str(more) }
+    }
+    put_description(mut c, p, mut s, f, w)?
+    c.line(RULE)
+    let a = c.with([std.bytes.of_str("$from..${bgit.hex(head)}")])
+    let listed = try shortlog(mut a)
+    let _ = c.take(a, listed)?
+    let words: Vec<Vec<u8>> = [b"-M".to_vec(), b"--stat".to_vec(), b"--summary".to_vec()]
+    if o.has("-p") { words.push(b"-p".to_vec()) }
+    words.push(std.bytes.of_str("$from..${bgit.hex(head)}"))
+    let d = c.with(words)
+    let shown = try any_diff(mut d)
+    let _ = c.take(d, shown)?
+    if wrong.is_some() { 1 } else { 0 }
+}

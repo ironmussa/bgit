@@ -2,19 +2,41 @@
 namespace bgit.net
 
 /// What the configuration lets a client ask for, beside the refs that it is told.
-priv struct Allowed { tip: bool = false, reachable: bool = false, any: bool = false }
+priv struct Allowed { tip: bool = false, reachable: bool = false, any: bool = false, filter: bool = false, sieves: Vec<(str, bool)> = [], others: bool = true, deep: Option<i64> = .None }
+const SIEVES: [str; 6] = ["blob:none", "blob:limit", "tree", "object:type", "sparse:oid", "combine"]
 priv fn Allowed.of(cfg: bgit.config.Config) -> Allowed fails { bgit.Fault } {
     let a = Allowed {}
     for v in cfg.vars {
         if v.name.eq(b"uploadpack.allowtipsha1inwant") { a.tip = v.bool()? } else if v.name.eq(b"uploadpack.allowreachablesha1inwant") { a.reachable = v.bool()? } else if v.name.eq(b"uploadpack.allowanysha1inwant") { a.any = v.bool()?; a.tip = a.any; a.reachable = a.any }
+        if v.name.eq(b"uploadpack.allowfilter") { a.filter = v.bool()? } else if v.name.eq(b"uploadpackfilter.allow") { a.others = v.bool()? } else if v.name.eq(b"uploadpackfilter.tree.maxdepth") { a.deep = .Some(v.int()?) }
+        for n in SIEVES { if v.name.eq(std.bytes.of_str("uploadpackfilter.$n.allow")) { a.sieves.push((n.clone(), v.bool()?)) } }
         if v.name.eq(b"uploadpack.packobjectshook") && !(cfg.origin(v).scope is .Local | .Worktree) { fail bgit.fault("unsupported: uploadpack.packObjectsHook") }
     }
     a
 }
 
+/// Refuses a filter that the settings do not allow.
+priv fn Allowed.check(set: Allowed, text: [u8]) needs { Peer } fails { bgit.Fault } {
+    let k = bgit.rev.Sift.new()
+    k.add(text)?
+    if bgit.starts(text, 0, b"combine:") { set.sieve("combine")? }
+    for x in k.all {
+        set.sieve(match x { .NoFiles => "blob:none", .Below(_) => "blob:limit", .Depth(_) => "tree", .Kind(_) => "object:type", _ => "sparse:oid" })?
+        if x is .Depth(n) { if set.deep is .Some(m) { if m >= 0 && n > m.to_u64() { refuse("tree filter allows max depth $m, but got $n")? } } }
+    }
+    if !k.sound() { refuse("unsupported: two filters by depth or paths")? }
+}
+priv fn Allowed.sieve(set: Allowed, name: str) needs { Peer } fails { bgit.Fault } {
+    let yes = set.others
+    for x in set.sieves { if x.0 == name { yes = x.1 } }
+    if !yes { refuse("filter '$name' not supported")? }
+}
+
 /// One request for a pack. `have` are ids that both sides have, `band` the size of side band packets, or 0 without them.
 priv struct Ask {
     wants: Vec<[u8; 20]>, want_set: bgit.pack.Ids, named: Vec<(Vec<u8>, [u8; 20])>, shallow: Vec<[u8; 20]>, shallow_set: bgit.pack.Ids, depth: Depth, not: Vec<[u8; 20]>, relative: bool
+    /// `sieve`: the client may filter, by version 0.
+    sieve: bool = false, filter: Vec<Vec<u8>> = [],
     have: Vec<[u8; 20]>, have_set: bgit.pack.Ids, haves: u64, thin: bool, ofs: bool, tags: bool, silent: bool, band: u64, multi: u8, no_done: bool, done: bool, wait: bool
 }
 priv fn Ask.new() -> Ask {
@@ -130,6 +152,7 @@ priv fn Giver.first(g: Giver) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Th
             all.push(h.clone())
         }
         for r in shelf.refs { all.push(r.clone()) }
+        if g.set.filter { caps.push(" filter") }
         caps.push(" object-format=sha1 agent=$AGENT")
         let out: Vec<u8> = []
         let ends: Vec<[u8; 20]> = if s.commits.shallow.len() == 0 { [] } else if shelf.hidden.len() == 0 { s.commits.shallow.clone() } else { own_border(mut s, f, [r.id for r in all])? }
@@ -152,7 +175,12 @@ priv fn Giver.first(g: Giver) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Th
             a.want(id, mut s.odb, f)?
             continue
         }
-        if bgit.starts(d, 0, b"filter ") { fail bgit.fault("git upload-pack: filtering capability not negotiated") }
+        if bgit.starts(d, 0, b"filter ") {
+            if !a.sieve || !g.set.filter { fail bgit.fault("git upload-pack: filtering capability not negotiated") }
+            g.set.check(d[7..d.len()])?
+            a.filter = [d[7..d.len()].to_vec()]
+            continue
+        }
         if d.eq(b"deepen-relative") || !a.border(d, shelf.refs, mut s, f)? { fail bgit.fault("git upload-pack: protocol error, expected to get object ID, not '${quoted(d)}'") }
     }
     if a.wants.len() == 0 { return }
@@ -175,7 +203,7 @@ priv fn Giver.first(g: Giver) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Th
 }
 priv fn Ask.capabilities(mut a: Ask, d: [u8]) fails { bgit.Fault } {
     for w in bgit.text(d).split(" ") {
-        if w == "multi_ack" { a.multi = std.num.max<u8>(a.multi, 1) } else if w == "multi_ack_detailed" { a.multi = 2 } else if w == "side-band-64k" { a.band = BAND } else if w == "side-band" { if a.band == 0 { a.band = OLD_BAND } } else if w == "thin-pack" { a.thin = true } else if w == "ofs-delta" { a.ofs = true } else if w == "no-progress" { a.silent = true } else if w == "include-tag" { a.tags = true } else if w == "no-done" { a.no_done = true } else if w == "deepen-relative" { a.relative = true }
+        if w == "filter" { a.sieve = true } else if w == "multi_ack" { a.multi = std.num.max<u8>(a.multi, 1) } else if w == "multi_ack_detailed" { a.multi = 2 } else if w == "side-band-64k" { a.band = BAND } else if w == "side-band" { if a.band == 0 { a.band = OLD_BAND } } else if w == "thin-pack" { a.thin = true } else if w == "ofs-delta" { a.ofs = true } else if w == "no-progress" { a.silent = true } else if w == "include-tag" { a.tags = true } else if w == "no-done" { a.no_done = true } else if w == "deepen-relative" { a.relative = true }
         if w.starts_with("object-format=") && w != "object-format=sha1" { fail bgit.fault("mismatched object format: server sha1; client ${quoted(std.bytes.of_str(w[14..w.len()]))}") }
     }
 }
@@ -229,11 +257,20 @@ priv fn usable(c: bgit.config.Config, name: [u8]) -> bool { match try c.bool(nam
 /// The objects for a request.
 priv fn Giver.objects(g: Giver, a: Ask, cut: Option<Cut>, mut s: bgit.rev.Store, f: bgit.Files) -> bgit.pack.Selection needs { std.os.Libc } fails { bgit.Fault } {
     let old = Ids.of(a.shallow.clone())
+    let sift = bgit.pack.sift_of(a.filter, .Fail, mut s, f)?
     if cut is .Some(c) {
         let gone = Ids.of(c.whole.clone())
         let border = c.border.clone()
         for x in a.shallow { if !gone.has(x) { border.push(x) } }
-        return pick(mut s, f, a.wants, a.have, Ids.of(move border), old, c.whole)?
+        return pick(mut s, f, a.wants, a.have, Ids.of(move border), old, c.whole, sift)?
+    }
+    if sift.is_some() {
+        if a.shallow.len() == 0 {
+            let tips: Vec<bgit.rev.Tip> = [bgit.rev.Tip { id, exclude: false, path: .None } for id in a.wants]
+            for id in a.have { tips.push(bgit.rev.Tip { id, exclude: true, path: .None }) }
+            if (try bgit.pack.walked(mut s, f, tips, a.thin, bgit.pack.sift_of(a.filter, .Fail, mut s, f)?)) is .Ok(x) { return x }
+        }
+        return pick(mut s, f, a.wants, a.have, old, old, [], sift)?
     }
     if a.shallow.len() == 0 {
         // A client that has nothing gets most often all there is; with a bitmap that is known at once.
@@ -242,7 +279,7 @@ priv fn Giver.objects(g: Giver, a: Ask, cut: Option<Cut>, mut s: bgit.rev.Store,
         }
         if (try bgit.pack.select(mut s, f, a.wants, a.have, a.thin)) is .Ok(x) { return x }
         // Something below what the client has may be missing here, which does no harm.
-        return pick(mut s, f, a.wants, a.have, old, old, [])?
+        return pick(mut s, f, a.wants, a.have, old, old, [], .None)?
     }
     // The client's history ends where it says, for what it has and for what it gets.
     let h = bgit.Files.new()
@@ -250,7 +287,7 @@ priv fn Giver.objects(g: Giver, a: Ask, cut: Option<Cut>, mut s: bgit.rev.Store,
     let t = open_store(g.sv.repo, mut h, false)?
     for x in a.shallow { t.commits.shallow.push(x) }
     if (try bgit.pack.select(mut t, h, a.wants, a.have, a.thin)) is .Ok(x) { return x }
-    pick(mut s, f, a.wants, a.have, old, old, [])?
+    pick(mut s, f, a.wants, a.have, old, old, [], .None)?
 }
 
 priv fn in_whole(sel: bgit.pack.Selection, id: [u8; 20], s: bgit.rev.Store, f: bgit.Files) -> bool { match sel.whole { .Some(w) => w.has(id, s.odb, f), .None => false } }
@@ -309,6 +346,8 @@ priv fn Giver.send(g: Giver, a: Ask, cut: Option<Cut>, shelf: Shelf, mut s: bgit
     }
     if r is .Err(e) {
         let v: Vec<u8> = []
+        // Git runs another program for this, whose words the client gets to see.
+        if a.filter.len() > 0 { tell(band, "fatal: ${e.msg}\n")? }
         if band > 0 { put_band(mut v, band, 3, std.bytes.of_str(BROKEN_HERE))?; let _ = try Peer.say(v) }
         fail bgit.fault("git upload-pack: ${e.msg}")
     }
@@ -327,7 +366,8 @@ priv fn Giver.second(g: Giver) needs { Peer, std.os.Libc, std.sys.Env, std.sys.T
     let by_name = g.sv.cfg.bool(b"uploadpack.allowrefinwant")? ?? false
     if g.o.advertise || !g.o.stateless {
         let out: Vec<u8> = []
-        for l in ["version 2", "agent=$AGENT", if unborn { "ls-refs=unborn" } else { "ls-refs" }, if by_name { "fetch=shallow wait-for-done ref-in-want" } else { "fetch=shallow wait-for-done" }, "server-option", "object-format=sha1"] { put_str(mut out, "$l\n")? }
+        let can = "fetch=shallow wait-for-done${if g.set.filter { " filter" } else { "" }}${if by_name { " ref-in-want" } else { "" }}"
+        for l in ["version 2", "agent=$AGENT", if unborn { "ls-refs=unborn" } else { "ls-refs" }, can, "server-option", "object-format=sha1"] { put_str(mut out, "$l\n")? }
         put_flush(mut out)
         Peer.say(out)?
         if g.o.advertise { return }
@@ -423,7 +463,7 @@ priv fn Giver.fetch(g: Giver, mut e: Ear, more: bool, by_name: bool) needs { Pee
             for n in a.named { if n.0.view_of().eq(name) { fail bgit.fault("duplicate want-ref ${quoted(name)}") } }
             a.named.push((name.to_vec(), i))
             a.want(i, mut s.odb, f)?
-        } else if bgit.starts(d, 0, b"have ") { if a.has(d, mut s.odb, f)? is .Some(id) { put_id(mut acks, "ACK", id, "")? } } else if d.eq(b"done") { a.done = true } else if d.eq(b"thin-pack") { a.thin = true } else if d.eq(b"no-progress") { a.silent = true } else if d.eq(b"include-tag") { a.tags = true } else if d.eq(b"ofs-delta") { a.ofs = true } else if d.eq(b"wait-for-done") { a.wait = true } else if !a.border(d, shelf.refs, mut s, f)? { fail bgit.fault("unexpected line: '${quoted(d)}'") }
+        } else if g.set.filter && bgit.starts(d, 0, b"filter ") { g.set.check(d[7..d.len()])?; a.filter = [d[7..d.len()].to_vec()] } else if bgit.starts(d, 0, b"have ") { if a.has(d, mut s.odb, f)? is .Some(id) { put_id(mut acks, "ACK", id, "")? } } else if d.eq(b"done") { a.done = true } else if d.eq(b"thin-pack") { a.thin = true } else if d.eq(b"no-progress") { a.silent = true } else if d.eq(b"include-tag") { a.tags = true } else if d.eq(b"ofs-delta") { a.ofs = true } else if d.eq(b"wait-for-done") { a.wait = true } else if !a.border(d, shelf.refs, mut s, f)? { fail bgit.fault("unexpected line: '${quoted(d)}'") }
     }
     if a.wants.len() == 0 { return }
     a.settle()?

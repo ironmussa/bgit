@@ -37,6 +37,12 @@ pub struct FetchOptions {
     pub atomic: bool = false
     /// `None` takes what the remote says. Only counts without refspecs and together with pruning.
     pub prune_tags: Option<bool> = .None
+    /// Leave out what this filter does not take; see `filter_text`.
+    pub filter: Vec<u8> = []
+    /// The server keeps for us what is missing.
+    pub promisor: bool = false
+    /// Get everything again, as if nothing were here.
+    pub refetch: bool = false
 }
 priv fn depth_of(o: FetchOptions) -> Depth { Depth { commits: if o.unshallow { .Some(WHOLE) } else { o.depth }, more: o.deepen, since: o.shallow_since, exclude: o.shallow_exclude.clone() } }
 
@@ -49,7 +55,7 @@ pub struct Update { pub dst: Vec<u8>, pub src: Vec<u8>, pub old: [u8; 20], pub n
 
 /// `packs` are the new packs (`pack-<id>`), `messages` is what the server said on side band 2.
 /// `wants` is all that was asked for, in git's order; those from `late` on are tags that only followed from what came. `fetch_head` are the lines for FETCH_HEAD.
-pub struct FetchReport { pub updates: Vec<Update>, pub packs: Vec<Vec<u8>>, pub messages: Vec<u8>, pub wants: Vec<Want> = [], pub late: u64 = 0, pub fetch_head: Vec<u8> = [] }
+pub struct FetchReport { pub updates: Vec<Update>, pub packs: Vec<Vec<u8>>, pub messages: Vec<u8>, pub wants: Vec<Want> = [], pub late: u64 = 0, pub fetch_head: Vec<u8> = [], pub unfiltered: bool = false }
 /// True when a ref was refused, which `git fetch` reports with exit status 1.
 pub fn FetchReport.rejected(r: FetchReport) -> bool {
     for u in r.updates { if u.outcome.rejected() { return true } }
@@ -169,9 +175,10 @@ priv fn transfer(q: Quarantine, mut t: Talk, l: Listing, me: Local, wants: [[u8;
     defer bgit.Files.close(move f)
     // The quarantine has the objects of an earlier round.
     let o = bgit.Odb.open(q.dir, mut f)?
+    o.alone()
     let c = bgit.Cache.new(8, 16777216)
     let tips: Vec<[u8; 20]> = []
-    for id in me.held { if commit_of(mut o, f, mut c, id)? is .Some(x) { tips.push(x) } }
+    if !opt.refetch { for id in me.held { if commit_of(mut o, f, mut c, id)? is .Some(x) { tips.push(x) } } }
     for id in also { if commit_of(mut o, f, mut c, id)? is .Some(x) { tips.push(x) } }
     let theirs: Vec<[u8; 20]> = []
     if tips.len() > 0 {
@@ -183,7 +190,7 @@ priv fn transfer(q: Quarantine, mut t: Talk, l: Listing, me: Local, wants: [[u8;
     lacking(t.conn.needs_, mut o, f)?
     let n = Negotiator.new(commits_of(me.common, me.shallow, o, mut f)?)
     n.start(mut o, f, Ids.of(move tips).v, Ids.of(move theirs).v)?
-    q.receive(mut t, wants, mut n, mut o, f, PackOptions { include_tag: tags, limit: opt.max_pack, shallow: me.shallow.clone(), depth: depth.clone() }, opt.index, links)?
+    q.receive(mut t, wants, mut n, mut o, f, PackOptions { filter: opt.filter.clone(), include_tag: tags, limit: opt.max_pack, shallow: me.shallow.clone(), depth: depth.clone() }, opt.index, links)?
 }
 
 priv fn absent(ws: [Want], mut o: bgit.Odb, f: bgit.Files) -> Vec<[u8; 20]> needs { std.os.Libc } {
@@ -292,10 +299,11 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         let f = bgit.Files.new()
         defer bgit.Files.close(move f)
         let o = bgit.Odb.open(me.objects, mut f)?
+        o.alone()
         me.held = local_ids(r, have, mut o, f)
         if follow { for w in follow_tags(l, have, ws, mut o, f) { ws.push(w.clone()) } }
         // Like git, ask for nothing if all is here and nothing below it is missing.
-        if !depth_of(opt).any() && absent(ws, mut o, f).len() == 0 { complete = try { check_connected(mut o, mut f, r.common, me.shallow, ids_of(ws).v, me.held)?; true } catch { _ => false } }
+        if !opt.refetch && !depth_of(opt).any() && absent(ws, mut o, f).len() == 0 { complete = try { check_connected(mut o, mut f, r.common, me.shallow, ids_of(ws).v, me.held)?; true } catch { _ => false } }
         if complete { d = decide(ws, have, gone, rem.url, opt.force, me, mut o, mut f)? }
     }
     let report = FetchReport { updates: [], packs: [], messages: [] }
@@ -316,6 +324,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     report.fetch_head = d.fetch_head.clone()
     report.updates = d.updates.clone()
     report.messages = t.messages.clone()
+    report.unfiltered = t.unfiltered
     if opt.dry_run { return report }
     if opt.atomic && report.rejected() { d = Decision { updates: [], prune: [], changes: [], fetch_head: [] } }
     let began = false
@@ -323,6 +332,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         let f = bgit.Files.new()
         defer bgit.Files.close(move f)
         let o = bgit.Odb.open(me.objects, mut f)?
+        o.alone()
         let c = bgit.Cache.new(8, 16777216)
         write_shallow(r.common, old_border, me.shallow)?
         if !same_ids(old_border, me.shallow) { began = true }
@@ -370,9 +380,11 @@ priv fn reaches(mut cs: bgit.Commits, mut o: bgit.Odb, f: bgit.Files, from: [u8;
 /// Proves that all of `ws` is complete up to the border, and returns those that can't be taken because they end at the border of a shallow
 /// server. With `update` that border is taken over instead.
 /// `came` are the commits of that border that were not here before.
-priv fn settle(mut me: Local, border: Border, came: Ids, asked: bool, ws: [Want], update: bool, mut o: bgit.Odb, mut f: bgit.Files) -> Ids needs { std.os.Libc } fails { bgit.Fault } {
+/// What is missing from a server that keeps it is no fault, so then nothing is looked at.
+priv fn settle(mut me: Local, border: Border, came: Ids, asked: bool, ws: [Want], update: bool, promisor: bool, mut o: bgit.Odb, mut f: bgit.Files) -> Ids needs { std.os.Libc } fails { bgit.Fault } {
     let ids = ids_of(ws).v
     if asked {
+        if promisor { return Ids.of([]) }
         // What was complete may not be so any more, so everything is looked at.
         for x in me.held { ids.push(x) }
         check_connected(mut o, mut f, me.common, me.shallow, Ids.of(move ids).v, [])?
@@ -384,7 +396,7 @@ priv fn settle(mut me: Local, border: Border, came: Ids, asked: bool, ws: [Want]
     let both = me.shallow.clone()
     for x in far { both.push(x) }
     let all = Ids.of(move both).v
-    check_connected(mut o, mut f, me.common, all, ids, me.held)?
+    if !promisor { check_connected(mut o, mut f, me.common, all, ids, me.held)? }
     if far.len() == 0 { return Ids.of([]) }
     if update { me.shallow = all; return Ids.of([]) }
     let no: Vec<[u8; 20]> = []
@@ -407,10 +419,11 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
             let f = bgit.Files.new()
             defer bgit.Files.close(move f)
             let o = bgit.Odb.open(q.dir, mut f)?
+            o.alone()
             if round > 0 && follow { if report.late == 0 { report.late = ws.len() }; for w in follow_tags(l, have, ws, mut o, f) { ws.push(w.clone()) } }
             wants = absent(ws, mut o, f)
             // Nothing is missing at first sight, but something below is: ask for all of it.
-            if round == 0 && wants.len() == 0 { wants = ids_of(ws).v }
+            if round == 0 && (wants.len() == 0 || opt.refetch) { wants = ids_of(ws).v }
             if round == 0 && depth.any() {
                 // As in git, a new depth is only asked for refs that moved, or for all if none did.
                 let moved: Vec<Want> = []
@@ -418,7 +431,7 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
                 wants = ids_of(if moved.len() > 0 { moved } else { ws.clone() }).v
             }
             if wants.len() == 0 {
-                let no = settle(mut me, border, came, depth.any(), ws, opt.update_shallow, mut o, mut f)?
+                let no = settle(mut me, border, came, depth.any(), ws, opt.update_shallow, opt.promisor, mut o, mut f)?
                 let good: Vec<Want> = [w.clone() for w in ws if !no.has(w.id)]
                 let d = decide(good, have, gone, url, opt.force, me, mut o, mut f)?
                 for w in ws { if no.has(w.id) && w.dst.len() > 0 { let (k, there) = find_ref(have, w.dst); d.updates.push(Update { dst: w.dst.clone(), src: w.src.clone(), old: if there { have[k].id } else { ZERO }, new: w.id, outcome: .RejectedShallow }) } }
@@ -430,8 +443,8 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
         if round == 1 && t.advert.version != 2 {
             let again = Talk.open(t.url, opt.connect)?
             defer Talk.close(move again)
-            if transfer(q, mut again, l, me, wants, also, opt, Depth {}, follow, false)? is .Some(n) { report.packs.push(n.name.clone()) }
-        } else if transfer(q, mut t, l, me, wants, also, opt, if round == 0 { depth.clone() } else { Depth {} }, follow, false)? is .Some(n) { report.packs.push(n.name.clone()) }
+            if transfer(q, mut again, l, me, wants, also, opt, Depth {}, follow, false)? is .Some(n) { if opt.promisor { q.promise(n.name, [])? }; report.packs.push(n.name.clone()) }
+        } else if transfer(q, mut t, l, me, wants, also, opt, if round == 0 { depth.clone() } else { Depth {} }, follow, false)? is .Some(n) { if opt.promisor { q.promise(n.name, [])? }; report.packs.push(n.name.clone()) }
         if round == 0 {
             border = t.border.clone()
             let f = bgit.Files.new()

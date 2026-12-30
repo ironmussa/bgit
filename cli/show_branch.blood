@@ -1,0 +1,355 @@
+/// show-branch: branches side by side, with the commits that tell them apart.
+namespace bgit.cli
+
+const BRANCHY: str = "--all|-a --no-all --remotes|-r --no-remotes --color? --no-color --more? --no-more --list --no-list --no-name --name --current --no-current --sha1-name --no-sha1-name --merge-base --no-merge-base --independent --no-independent --topo-order --topics --no-topics --sparse --no-sparse --date-order --reflog|-g?"
+const MOST_TIPS: u64 = 26
+const PAINTS: [str; 12] = ["31", "32", "33", "34", "35", "36", "1;31", "1;32", "1;33", "1;34", "1;35", "1;36"]
+
+/// One column. `said` stands where the subject would, for an entry of a reflog.
+priv struct Tip { name: Vec<u8>, node: u32, current: bool, said: Option<Vec<u8>> }
+
+priv struct Columns {
+    tips: Vec<Tip>
+    /// Which tips lead to a commit, a bit for each.
+    marks: Map<u32, u32>, all: u32
+    list: Vec<u32>
+    names: Map<u32, (str, u64)>
+}
+
+/// The time of a commit, for the order in which they are looked at.
+priv fn when(s: bgit.rev.Store, n: u32) -> i64 { s.commits.all[n.to_u64()].time }
+
+/// Puts `n` behind all that are not older.
+priv fn enqueue(s: bgit.rev.Store, mut v: Vec<u32>, n: u32) {
+    let (a, b) = (0u64, v.len())
+    while a < b { let m = (a + b) / 2; if when(s, v[m]) >= when(s, n) { a = m + 1 } else { b = m } }
+    v.insert(a, n) catch { _ => {} }
+}
+
+/// The same, but in front of those with its date.
+priv fn front(s: bgit.rev.Store, mut v: Vec<u32>, n: u32) {
+    let i: u64 = 0
+    while i < v.len() && when(s, v[i]) > when(s, n) { i += 1 }
+    v.insert(i, n) catch { _ => {} }
+}
+
+/// Goes back from the tips until only `more` commits after the first that all of them share.
+priv fn Columns.walk(mut x: Columns, mut s: bgit.rev.Store, f: bgit.Files, more: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    let line: Vec<u32> = []
+    for i in 0..x.tips.len() {
+        let n = x.tips[i].node
+        let had = x.marks.get_cloned(n)
+        x.marks.insert(n, (had ?? 0) | (1u32 << i.to_u32()))
+        x.all = x.all | (1u32 << i.to_u32())
+        if had.is_none() { front(s, mut line, n) }
+    }
+    let shared: u64 = 0
+    let seen: Set<u32> = Set.new()
+    // The oldest commit that not all tips had when it came. Newer ones that wait may still lead to it, where dates are wrong.
+    let oldest = std.i64.MAX
+    while line.len() > 0 {
+        if shared >= std.num.max<u64>(more, 1) && when(s, line[0]) < oldest && line.all({ n => x.marks.get_cloned(n) == .Some(x.all) }) { break }
+        let n = line.remove(0) catch { _ => break }
+        seen.insert(n)
+        x.list.push(n)
+        let m = x.marks.get_cloned(n) ?? 0
+        if m == x.all { shared += 1 } else { oldest = std.num.min<i64>(oldest, when(s, n)) }
+        for q in s.parents(n).to_vec() {
+            s.commits.load(mut s.odb, f, q)?
+            let had = x.marks.get_cloned(q)
+            if had.is_none() { enqueue(s, mut line, q) }
+            x.marks.insert(q, (had ?? 0) | m)
+            // With wrong dates a commit may be known too early: what leads to it leads to all behind it.
+            if seen.contains(q) && ((had ?? 0) | m) != (had ?? 0) { x.spread(s, q) }
+        }
+    }
+    // What still waits is part of the picture, though nothing behind it is.
+    for n in line { x.list.push(n) }
+}
+priv fn Columns.spread(mut x: Columns, s: bgit.rev.Store, from: u32) {
+    let left: Vec<u32> = [from]
+    while left.len() > 0 {
+        let n = left.pop() catch { _ => break }
+        let m = x.marks.get_cloned(n) ?? 0
+        for q in s.parents(n).to_vec() {
+            let .Some(had) = x.marks.get_cloned(q) else { continue }
+            if had | m != had { x.marks.insert(q, had | m); left.push(q) }
+        }
+    }
+}
+/// Brings the list into an order in which nothing comes before what it is a parent of.
+priv fn Columns.order(mut x: Columns, s: bgit.rev.Store, dates: bool) {
+    let waits: Map<u32, u64> = Map.new()
+    for n in x.list { waits.insert(n, 0) }
+    for n in x.list { for q in s.parents(n) { if waits.get_cloned(q) is .Some(k) { waits.insert(q, k + 1) } } }
+    let ready: Vec<u32> = []
+    for n in x.list { if waits.get_cloned(n) == .Some(0) { if dates { enqueue(s, mut ready, n) } else { ready.push(n) } } }
+    // By date the first is taken, else the last that came.
+    if !dates { ready.reverse() }
+    let out: Vec<u32> = []
+    while ready.len() > 0 {
+        let n = ready.remove(if dates { 0 } else { ready.len() - 1 }) catch { _ => break }
+        out.push(n)
+        for q in s.parents(n) {
+            let .Some(k) = waits.get_cloned(q) else { continue }
+            waits.insert(q, k - 1)
+            if k == 1 { if dates { enqueue(s, mut ready, q) } else { ready.push(q) } }
+        }
+    }
+    x.list = out
+}
+/// `NAME`, `NAME^` or `NAME~3`.
+priv fn stepped(b: (str, u64)) -> str { if b.1 == 0 { b.0.clone() } else if b.1 == 1 { "${b.0}^" } else { "${b.0}~${b.1}" } }
+/// Names the commits by the way from a tip: first along the first parents, then over the others, as long as there are some without a name.
+priv fn Columns.christen(mut x: Columns, s: bgit.rev.Store) {
+    for y in x.tips { if x.names.get_cloned(y.node).is_none() { x.names.insert(y.node, (t(y.name), 0)) } }
+    for n in x.list.clone() { x.follow(s, n) }
+    let grew = true
+    while grew {
+        grew = false
+        for n in x.list {
+            let .Some(b) = x.names.get_cloned(n) else { continue }
+            for k in 1..s.parents(n).len() {
+                let q = s.parents(n)[k]
+                if x.names.get_cloned(q).is_some() { continue }
+                x.names.insert(q, ("${stepped(b)}^${if k == 1 && s.parents(n).len() == 2 { "2" } else { "${k + 1}" }}", 0))
+                x.follow(s, q)
+                grew = true
+            }
+        }
+    }
+}
+/// Names the commits along the first parents of `from`, if it has a name itself.
+priv fn Columns.follow(mut x: Columns, s: bgit.rev.Store, from: u32) {
+    let n = from
+    while x.names.get_cloned(n) is .Some(b) {
+        if s.parents(n).len() == 0 { break }
+        let q = s.parents(n)[0]
+        if x.names.get_cloned(q).is_some() { break }
+        x.names.insert(q, (b.0.clone(), b.1 + 1))
+        n = q
+    }
+}
+
+// ---- the tips ----
+
+priv struct Pick { p: Place, r: bgit.refs.Refs, tips: Vec<Tip>, head: Option<Vec<u8>> }
+/// Whether `name`, as it was typed, is the branch of HEAD.
+priv fn Pick.is_head(k: Pick, name: [u8]) -> bool {
+    let .Some(h) = k.head else { return false }
+    std.bytes.eq(name, h) || (bgit.starts(h, 0, b"refs/heads/") && (std.bytes.eq(h[5..h.len()], name) || std.bytes.eq(h[11..h.len()], name)))
+}
+priv fn Pick.add(mut k: Pick, mut c: Cx, name: [u8], node: u32) {
+    if k.tips.any({ y => std.bytes.eq(y.name, name) }) { return }
+    if k.tips.len() == MOST_TIPS { c.err.push_str("warning: ignoring ${t(name)}; cannot handle more than $MOST_TIPS refs\n"); return }
+    k.tips.push(Tip { name: name.to_vec(), node, current: k.is_head(name), said: .None })
+}
+/// Adds the refs that `wanted` takes, those of one call in the order of their names.
+priv fn Pick.refs(mut k: Pick, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, under: str, pattern: Option<Vec<u8>>) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let from = k.tips.len()
+    for x in k.r.list(std.bytes.of_str(under))? {
+        if pattern is .Some(g) { if !fits_tail(g, x.name) { continue } }
+        let is_one = (try s.peel(f, x.id, bgit.COMMIT)) is .Ok(.Some(_))
+        if !is_one { continue }
+        let cut: u64 = if bgit.starts(x.name, 0, b"refs/heads/") { 11 } else if bgit.starts(x.name, 0, b"refs/tags/") { 5 } else if pattern.is_none() && bgit.starts(x.name, 0, b"refs/remotes/") { 13 } else { 0 }
+        k.add(mut c, x.name[cut..x.name.len()], s.commit(f, x.id)?)
+    }
+    let new = k.tips[from..k.tips.len()].to_vec()
+    new.sort_by({ (a: Tip, b: Tip) -> Ordering => by_version(a.name, b.name) })
+    k.tips = k.tips[0..from].to_vec()
+    for y in new { k.tips.push(y.clone()) }
+    k.tips.len() > from
+}
+/// Whether the last parts of `name`, as many as the pattern has, fit it.
+priv fn fits_tail(pattern: [u8], name: [u8]) -> bool {
+    let want: u64 = 0
+    for c in pattern { if c == '/' { want += 1 } }
+    let i = name.len()
+    loop {
+        let .Some(j) = std.bytes.rfind_byte(name[0..i], '/') else { return want == 0 && bgit.wildmatch(pattern, name, bgit.PATHNAME) }
+        if want == 0 { return bgit.wildmatch(pattern, name[j + 1..name.len()], bgit.PATHNAME) }
+        want -= 1
+        i = j
+    }
+}
+priv fn has_wild(d: [u8]) -> bool { d.any({ c => c == '*' || c == '?' || c == '[' }) }
+priv fn Pick.word(mut k: Pick, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, w: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let found: Option<[u8; 20]> = match try s.resolve(f, w) { .Ok(id) => .Some(id), .Err(e) => { if bgit.starts(std.bytes.of_str(e.msg), 0, b"unsupported") { fail e.clone() }; .None } }
+    if found is .Some(id) {
+        if s.peel(f, id, bgit.COMMIT)? is .Some(h) { k.add(mut c, w, s.commit(f, h)?) }
+        return
+    }
+    if !has_wild(w) { fail bgit.fault("bad sha1 reference ${t(w)}") }
+    if !k.refs(mut c, mut s, f, "refs/", .Some(w.to_vec()))? { c.err.push_str("error: no matching refs with ${t(w)}\n") }
+}
+/// The entries of a reflog as tips. Git shows with each entry what is said in the one before, but for the newest.
+priv fn Pick.entries(mut k: Pick, o: Opts, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    if o.words.len() > 1 { fail bgit.fault("--reflog option needs one branch name") }
+    let (count, base) = reflog_range(o.get("--reflog") ?? [])?
+    if count > MOST_TIPS { fail bgit.fault("only $MOST_TIPS entries can be shown at one time.") }
+    let typed: Option<Vec<u8>> = if o.words.len() > 0 { .Some(o.words[0].clone()) } else { .None }
+    let name = typed ?? k.head ?? b"HEAD".to_vec()
+    let full: Option<Vec<u8>> = .None
+    for u in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        let q = std.bytes.of_str(u)
+        q.push_bytes(name)
+        // For HEAD git reads the log of the branch it is on.
+        if full.is_none() { let y = k.r.resolve(q)?; if y.id.is_some() { full = .Some(y.name.clone()) } }
+    }
+    let .Some(q) = full else { fail bgit.fault(if typed.is_some() { "no such ref ${t(name)}" } else { "no branches given, and HEAD is not valid" }) }
+    let .Some(log) = k.r.reflog(q)? else { fail unsupported("show-branch --reflog of a ref without a reflog") }
+    let all: Vec<bgit.refs.Entry> = []
+    let at = log.data.len()
+    while log.back(mut at) is .Some(e) { all.push(e) }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    for i in base..std.num.min<u64>(base + count, all.len()) {
+        let e = all[if i > 0 { i - 1 } else { 0 }].clone()
+        let said = std.bytes.of_str("(${bgit.pretty.relative(e.time, now)}) ")
+        said.push_bytes(if e.message.len() == 0 { b"(none)".to_vec() } else { e.message.clone() })
+        k.tips.push(Tip { name: std.bytes.of_str("${t(name)}@{$i}"), node: s.commit(f, all[i].new)?, current: false, said: .Some(said) })
+    }
+}
+/// `N` or `N,FIRST` of `--reflog`; 0 stands for 4.
+priv fn reflog_range(d: [u8]) -> (u64, u64) fails { bgit.Fault } {
+    let e = std.bytes.find_byte(d, 0, d.len(), ',')
+    let n: u64 = 0
+    if e > 0 { n = bgit.write.decimal(d[0..e]) ?? fail bad_usage("unrecognized reflog param '${t(d)}'") }
+    let first: u64 = 0
+    if e < d.len() { first = bgit.write.decimal(d[e + 1..d.len()]) ?? fail unsupported("show-branch --reflog that starts at a date") }
+    (if n == 0 { 4 } else { n }, first)
+}
+
+// ---- what is shown ----
+
+priv fn put_mark(mut c: Cx, i: u64, m: u8, color: bool) {
+    if color && m != ' ' { c.out.push_str("\x1b[${PAINTS[i % 12]}m"); c.out.push_byte(m); c.out.push_str("\x1b[m") } else { c.out.push_byte(m) }
+}
+priv fn put_subject(mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, n: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let k = s.load(f, s.id_of(n))?
+    let d = s.cache.bytes(k)
+    let at = std.bytes.find(d, 0, d.len(), b"\n\n")
+    let v = subject(d[std.num.min<u64>(at + 2, d.len())..d.len()]).0
+    if v.len() == 0 { v = b"(no commit message)".to_vec() }
+    c.out.push_bytes(if bgit.starts(v, 0, b"[PATCH] ") { v[8..v.len()].to_vec() } else { v })
+    c.line("")
+}
+/// The lines on top, one for each tip. `more` is `None` for a mere list.
+priv fn Columns.heads(x: Columns, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, list: bool, color: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let n = x.tips.len()
+    for i in 0..n {
+        let y = x.tips[i]
+        if list { c.out.push_str(if y.current { "* " } else { "  " }) } else if n > 1 {
+            for _ in 0..i { c.out.push_byte(' ') }
+            put_mark(mut c, i, if y.current { '*' } else { '!' }, color)
+            c.out.push_byte(' ')
+        }
+        c.out.push_str("[${t(y.name)}] ")
+        if y.said is .Some(d) && (list || n > 1) { c.out.push_bytes(d); c.line("") } else { put_subject(mut c, mut s, f, y.node)? }
+    }
+}
+priv fn Columns.put_marks(x: Columns, mut c: Cx, m: u32, merge: bool, color: bool) {
+    // A branch that is named twice counts as the current one only in the last of its columns.
+    let own: Option<u64> = .None
+    for i in 0..x.tips.len() { if x.tips[i].current { own = .Some(i) } }
+    for i in 0..x.tips.len() { put_mark(mut c, i, if m & (1u32 << i.to_u32()) == 0 { ' ' } else if merge { '-' } else if own == .Some(i) { '*' } else { '+' }, color) }
+    c.out.push_byte(' ')
+}
+/// The commits with their marks. `more` is how many to show after the first that all tips have.
+priv fn Columns.rows(x: Columns, mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, o: Opts, more: u64, color: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let width = x.tips.len()
+    let left = more + 1
+    let (sparse, topics) = (last_of(o, "--sparse", "--no-sparse"), last_of(o, "--topics", "--no-topics"))
+    let (plain, ids) = (last_of(o, "--no-name", "--name"), last_of(o, "--sha1-name", "--no-sha1-name"))
+    for n in x.list {
+        let m = x.marks.get_cloned(n) ?? 0
+        let (shared, merge, is_tip) = (m == x.all, s.parents(n).len() > 1, x.tips.any({ y => y.node == n }))
+        if left == 0 { break }
+        if !shared && topics && m & 1 != 0 { continue }
+        if !sparse && merge && !is_tip && !shared && m & (m - 1) == 0 { continue }
+        // Behind the first shared one all that is shown counts.
+        if shared || left <= more { left -= 1 }
+        if width > 1 { x.put_marks(mut c, m, merge, color) }
+        if !plain {
+            let name = if ids { s.short(f, s.id_of(n), .None)? } else if x.names.get_cloned(n) is .Some(b) { stepped(b) } else { "" }
+            if name != "" { c.out.push_str("[$name] ") }
+        }
+        put_subject(mut c, mut s, f, n)?
+    }
+}
+
+priv fn branch_options(c: Cx, cfg: bgit.config.Config) -> Opts fails { bgit.Fault } {
+    if c.args.len() > 0 { return Opts.parse_front(c.args, BRANCHY)? }
+    let own: Vec<Vec<u8>> = []
+    for v in cfg.all(b"showbranch.default") { own.push(v.string()?) }
+    Opts.parse_front(own, BRANCHY)?
+}
+/// How many commits after the first shared one; `None` for `--list`.
+priv fn more_of(o: Opts) -> Option<u64> fails { bgit.Fault } {
+    let r: Option<u64> = .Some(0)
+    for g in o.got {
+        if g.0 == "--list" { r = .None } else if g.0 == "--no-list" || g.0 == "--no-more" { r = .Some(0) } else if g.0 == "--more" {
+            let v = if g.1.len() == 0 { b"1".to_vec() } else { g.1.clone() }
+            let less = v[0] == '-'
+            let n = bgit.write.decimal(v[if less { 1 } else { 0 }..v.len()]) ?? fail bad_usage("option `more' expects a numerical value")
+            r = if less && n > 0 { .None } else { .Some(n) }
+        }
+    }
+    r
+}
+/// Finds the tips that the words and options ask for.
+priv fn Pick.gather(mut k: Pick, mut c: Cx, o: Opts, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let at = k.r.resolve(b"HEAD")?
+    if !at.name.eq(b"HEAD") && at.id.is_some() { k.head = .Some(at.name.clone()) }
+    if o.has("--reflog") { return k.entries(o, mut s, f)? }
+    let all = last_of(o, "--all", "--no-all")
+    let far = all || last_of(o, "--remotes", "--no-remotes")
+    for w in o.words { k.word(mut c, mut s, f, w)? }
+    // With `--topics` one word is only what the branches are compared with.
+    let least: u64 = if last_of(o, "--topics", "--no-topics") { 1 } else { 0 }
+    if all || (!far && o.words.len() <= least) { let _ = k.refs(mut c, mut s, f, "refs/heads/", .None)? }
+    if far { let _ = k.refs(mut c, mut s, f, "refs/remotes/", .None)? }
+    if !last_of(o, "--current", "--no-current") || k.tips.any({ y => y.current }) { return }
+    if k.head is .Some(h) && at.id is .Some(id) { k.add(mut c, if bgit.starts(h, 0, b"refs/heads/") { h[11..h.len()].to_vec() } else { h.clone() }, s.commit(f, id)?) }
+}
+/// Fails where options do not go together.
+priv fn fit_together(o: Opts, more: Option<u64>, found: bool) fails { bgit.Fault } {
+    let few = more != .Some(0)
+    if !o.has("--reflog") {
+        if few && found { fail bad_usage("git show-branch [<options>] [(<rev> | <glob>)...]") }
+        return
+    }
+    if few && more.is_some() || found || last_of(o, "--all", "--no-all") || last_of(o, "--remotes", "--no-remotes") { fail bgit.fault("options '--reflog' and '--all/--remotes/--independent/--merge-base' cannot be used together") }
+    if last_of(o, "--current", "--no-current") { fail bgit.fault("options '--reflog' and '--current' cannot be used together") }
+}
+/// show-branch [OPTIONS] [REVISION | GLOB]...
+fn show_branch(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    let o = branch_options(c, p.cfg)?
+    let more = more_of(o)?
+    let (bases, alone) = (last_of(o, "--merge-base", "--no-merge-base"), last_of(o, "--independent", "--no-independent"))
+    fit_together(o, more, bases || alone)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let r = bgit.refs.Refs.open(p.repo, p.cfg)?
+    let k = Pick { p, r, tips: [], head: .None }
+    k.gather(mut c, o, mut s, f)?
+    if k.tips.len() == 0 { c.err.push_str("No revs to be shown.\n"); return 0 }
+    let x = Columns { tips: k.tips.clone(), marks: Map.new(), all: 0, list: [], names: Map.new() }
+    if bases || alone {
+        let nodes = [y.node for y in x.tips]
+        let found = if bases { s.octopus_bases(f, nodes)? } else { s.independent(f, nodes)? }
+        for n in found { c.id_line(s.id_of(n)) }
+        return if found.len() == 0 { 1 } else { 0 }
+    }
+    let color = colored(k.p.cfg, o, "color.showbranch")?
+    // A single one gets rows only.
+    if x.tips.len() > 1 || more.is_none() { x.heads(mut c, mut s, f, more.is_none(), color)? }
+    let .Some(extra) = more else { return 0 }
+    if x.tips.len() > 1 { for _ in x.tips { c.out.push_byte('-') }; c.line("") }
+    x.walk(mut s, f, extra)?
+    x.order(s, o.has("--date-order"))
+    x.christen(s)
+    x.rows(mut c, mut s, f, o, extra, color)?
+    0
+}

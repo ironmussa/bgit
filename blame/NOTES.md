@@ -8,7 +8,7 @@ Two searches over the same parts: `Blame` (blame.blood, main.blood) gives what `
     let g = Digger.new(file, Dig { white: true })     // the options: first_parent, white, minimal, indent, since, hidden, ignored, children, moved, copied, depth
     let c = g.draft_of(mut s, text, mode, parents, now, index)?   // only for what is not committed; `local` reads and converts the file of the worktree
     g.start(mut s, f, c)?                             // false: that commit does not have the file. From here on g.text, g.starts, g.line(i), g.count()
-    let r = g.range(b"/main/,+5", 0, headings)?       // one `-L`; `Drivers.headings` of bgit.diff gives the lines where functions begin
+    let r = g.page().range(b"/main/,+5", 0, headings)?       // one `-L`; `Drivers.headings` of bgit.diff gives the lines where functions begin
     g.run(mut s, f, c, [r])?                          // g.settled in the order of the search, g.told(x) the lines of one of these (`--incremental`), g.joined() in the order of the file
     g.edge(mut s, f, commit)?                         // INSIDE, ROOT or LIMIT: whether a commit is a boundary
 

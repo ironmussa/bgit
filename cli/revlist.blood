@@ -7,10 +7,13 @@ const DRESS: str = " --notes|--show-notes? --format|--pretty? --oneline --header
 priv struct Written {
     look: bgit.pretty.Look, form: Option<bgit.pretty.Form> = .None, user: Vec<u8> = [], dressed: bool = false, raw: bool = false, bare: bool = false, short: bool = false
     stamps: bool = false, kin: bool = false, kids: bool = false, graph: Option<bgit.history.Graph> = .None
+    /// The names of commits, with how far they are from the ends (`--bisect-all`).
+    names: Option<bgit.pretty.Decorations> = .None
 }
 /// Reads the options. Of the configuration only `core.abbrev` and `pretty.NAME` count here.
 priv fn Written.of(p: Place, o: Opts, mut s: bgit.rev.Store, f: bgit.Files, mut h: bgit.history.Options) -> Written needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    let l = Written { look: bgit.pretty.Look { now: bgit.pretty.now(), least: digits(p)? }, stamps: o.has("--timestamp"), kin: o.has("--parents"), kids: o.has("--children") && !h.still }
+    let l = Written { look: bgit.pretty.Look { now: bgit.pretty.now(), least: digits(p), charset: charset_of(p, o)? }, stamps: o.has("--timestamp"), kin: o.has("--parents"), kids: o.has("--children") && !h.still }
+    if h.words is .Some(m) { let q = m.clone(); q.charset = l.look.charset.clone(); h.words = .Some(q) }
     if l.look.least == .Some(0) { l.look.whole = true }
     let date = l.take(p, o)?
     let color = false
@@ -43,7 +46,6 @@ priv fn Written.take(mut l: Written, p: Place, o: Opts) -> Option<Vec<u8>> fails
             "--date" => date = .Some(v),
             "--relative-date" => date = .Some(b"relative".to_vec()),
             "--expand-tabs" => if v.len() > 0 { let _ = natural(v)? },
-            "--encoding" => { let e = bgit.config.lower(v); if !e.eq(b"utf-8") && !e.eq(b"utf8") { fail unsupported("--encoding=${t(v)}") } },
             _ => {},
         }
     }
@@ -87,13 +89,14 @@ priv fn Written.write(mut l: Written, mut out: std.bytes.Bytes, mut s: bgit.rev.
         v.push_bytes(std.bytes.of_str(if l.short { l.look.short(s, f, id)? } else { bgit.hex(id) }))
     }
     if l.kin || l.kids { for q in kin_of(w, s, n, l.kids) { v.push(' '); v.push_bytes(std.bytes.of_str(bgit.hex(s.id_of(q)))) } }
+    if l.names is .Some(d) { d.show(mut v, id, bgit.pretty.NameMarks.new(), if l.look.color { .Some(l.look.palette.clone()) } else { .None }) }
     if !l.dressed || named { v.push(if line { ' ' } else { '\n' }) }
     let text: Vec<u8> = []
     if l.dressed {
         let ids: Vec<[u8; 20]> = [s.id_of(q) for q in w.parents(s, n)]
-        let c = bgit.pretty.Commit.load(mut s, f, id, ids)?
+        let c = bgit.pretty.Commit.load_in(mut s, f, id, ids, if l.form.is_some() { l.look.charset } else { .None })?
         c.mark = w.mark(n)
-        if l.form is .Some(form) { l.look.fixed(mut text, s, f, c, form)? } else { text = l.look.expand(mut s, f, c, l.user, bgit.pretty.Extra {})? }
+        if l.form is .Some(form) { l.look.fixed(mut text, s, f, c, form)? } else { text = bgit.pretty.written(l.look.expand(mut s, f, c, l.user, bgit.pretty.Extra {})?, l.look.charset) }
     }
     if l.graph.is_some() { l.beside(mut v, text, line) } else {
         v.push_bytes(text)
@@ -113,19 +116,52 @@ priv fn Written.beside(mut l: Written, mut v: Vec<u8>, text: [u8], line: bool) {
     l.graph = .Some(g)
 }
 
-/// The objects of the commits that were chosen. `named`: with the paths.
-priv struct Things { walk: bgit.rev.Walk, only: Option<bgit.attr.Specs>, named: bool, count: u64, mute: bool, quiet: bool }
-priv fn Things.of(o: Opts, b: Begin, mut s: bgit.rev.Store, f: bgit.Files, only: Option<bgit.attr.Specs>) -> Things needs { std.os.Libc } fails { bgit.Fault } {
-    let w = s.walk(f, b.tips, bgit.rev.WalkOptions { first_parent: o.has("--first-parent"), objects: true })?
+/// The objects of the commits that were chosen. `named`: with the paths. `loose`: only those that are in no pack.
+priv struct Things { walk: bgit.rev.Walk, only: Option<bgit.attr.Specs>, named: bool, count: u64, mute: bool, quiet: bool, sift: Option<bgit.rev.Sift>, loose: bool, room: Option<Room> }
+/// How much room objects take, for `--disk-usage`.
+priv struct Room { sizes: bgit.rev.Disk, sum: u64 }
+priv fn Things.of(o: Opts, b: Begin, mut s: bgit.rev.Store, f: bgit.Files, only: Option<bgit.attr.Specs>, edges: Vec<u32>, move sift: Option<bgit.rev.Sift>) -> Things needs { std.os.Libc } fails { bgit.Fault } {
+    let tips: Vec<bgit.rev.Tip> = []
+    for i in 0..b.tips.len() + 1 {
+        for x in b.others { if x.0 == i { tips.push(x.1.clone()) } }
+        if i < b.tips.len() { tips.push(b.tips[i].clone()) }
+    }
+    let w = s.walk(f, tips, bgit.rev.WalkOptions { first_parent: o.has("--first-parent"), objects: true })?
     // To the end, so that the border to what is left out is known.
     while w.next(mut s, f)?.is_some() {}
-    Things { walk: w, only: only.clone(), named: !(last_of(o, "--no-object-names", "--object-names")), count: 0, mute: o.has("--count") || o.has("--quiet"), quiet: o.has("--quiet") }
+    for n in edges { w.leave_out(n) }
+    if o.has("--exclude-promisor-objects") { for (first, n) in s.odb.promisors() { for h in first..first + n { w.pass_over(h.to_u32()) } } }
+    Things { walk: w, only: only.clone(), named: !(last_of(o, "--no-object-names", "--object-names")), count: 0, mute: o.has("--count") || o.has("--quiet"), quiet: o.has("--quiet"), sift, loose: o.has("--unpacked"), room: if o.has("--disk-usage") { .Some(Room { sizes: bgit.rev.Disk.new(), sum: 0 }) } else { .None } }
+}
+/// Reads which objects are wanted at all, and what is done about missing ones; `None` for all, which must be there.
+priv fn sift_of(o: Opts) -> Option<bgit.rev.Sift> fails { bgit.Fault } {
+    let k = bgit.rev.Sift.new()
+    k.tell = o.has("--filter-print-omitted")
+    k.given = o.has("--filter-provided-objects")
+    for g in o.got {
+        if g.0 == "--unpacked" && g.1.len() > 0 { fail bgit.fault("--unpacked=<packfile> no longer supported") }
+        if g.0 == "--filter" { k.add(g.1)? } else if g.0 == "--no-filter" { k.all.clear() } else if g.0 == "--missing" {
+            k.missing = if g.1.eq(b"allow-any") { .Pass } else if g.1.eq(b"print") { .Note } else if g.1.eq(b"allow-promisor") { .Promised } else { .Fail }
+        }
+    }
+    if o.has("--exclude-promisor-objects") { k.missing = .Promised }
+    // Which other excluded ends git adds hangs on how far its walk came.
+    if o.has("--objects-edge-aggressive") { fail unsupported("rev-list --objects-edge-aggressive") }
+    if k.idle() && k.missing == .Fail { return .None }
+    if !k.sound() { fail unsupported("rev-list with two filters by depth or paths") }
+    if k.tell && k.missing != .Fail && !k.idle() { fail unsupported("--filter-print-omitted with --missing") }
+    if k.tell && !k.tellable() { fail unsupported("--filter-print-omitted with object:type and another filter") }
+    .Some(k)
 }
 /// Writes what the commits `list` have and none before them.
 priv fn Things.write(mut t: Things, mut out: std.bytes.Bytes, mut s: bgit.rev.Store, f: bgit.Files, list: Vec<u32>) needs { std.os.Libc } fails { bgit.Fault } {
     t.walk.show_instead(list.clone())
     let only = t.only.clone()
-    for x in t.walk.objects_in(mut s, f, only)? {
+    let all: Vec<bgit.rev.Found> = []
+    if std.mem.replace(mut t.sift, .None) is .Some(k) { let q = k; all = t.walk.sifted(mut s, f, mut q)?; t.sift = .Some(q) } else { all = t.walk.objects_in(mut s, f, only)? }
+    for x in all {
+        if t.loose { if s.in_pack(f, x.id) { continue } }
+        if t.room.is_some() { let q = std.mem.replace(mut t.room, .None); t.room = add_room(move q, mut s, f, x.id)?; continue }
         if !t.quiet { t.count += 1 }
         if t.mute { continue }
         out.push_str(bgit.hex(x.id))
@@ -134,6 +170,11 @@ priv fn Things.write(mut t: Things, mut out: std.bytes.Bytes, mut s: bgit.rev.St
     }
 }
 
+priv fn add_room(move r: Option<Room>, mut s: bgit.rev.Store, f: bgit.Files, id: [u8; 20]) -> Option<Room> needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(q) = move r else { return .None }
+    q.sum += q.sizes.size(mut s, f, id)?
+    .Some(q)
+}
 /// The same if objects are wanted at all; how many there were.
 priv fn put_things(mut t: Option<Things>, mut out: std.bytes.Bytes, mut s: bgit.rev.Store, f: bgit.Files, list: Vec<u32>) -> u64 needs { std.os.Libc } fails { bgit.Fault } {
     let .Some(x) = std.mem.replace(mut t, .None) else { return 0 }
@@ -185,6 +226,14 @@ fn Cx.feed_words(mut c: Cx) needs { std.sys.Stdio } fails { bgit.Fault } {
     c.args = v
     c.fed = .Some(fed)
 }
+/// `--exclude-hidden` goes only with all refs or a pattern.
+priv fn hides_all(o: Opts) fails { bgit.Fault } {
+    let hiding = false
+    for g in o.order {
+        if g.0 == "--exclude-hidden" { hiding = ["fetch", "receive", "uploadpack"].any({ x => x == t(g.1) }) } else if g.0 == "--all" || g.0 == "--glob" { hiding = false }
+        if hiding && (g.0 == "--branches" || g.0 == "--tags" || g.0 == "--remotes") { fail bad_usage("--exclude-hidden cannot be used together with ${g.0}") }
+    }
+}
 /// What goes together in git but not here.
 priv fn not_listed(o: Opts, h: bgit.history.Options, border: bool) fails { bgit.Fault } {
     if o.has("--objects") {
@@ -204,36 +253,105 @@ fn list_from(mut s: bgit.rev.Store, f: bgit.Files, b: Begin, move h: bgit.histor
     for x in b.tips { if s.peel(f, x.id, bgit.COMMIT)?.is_some() { tips.push(x.clone()) } }
     bgit.history.History.start(mut s, f, tips, b.lefts, move h)?
 }
+const HALVING: str = " --exclude-promisor-objects --bisect --bisect-vars --bisect-all --disk-usage? --unpacked? --objects-edge --objects-edge-aggressive --use-bitmap-index --missing? --filter? --no-filter --filter-print-omitted --filter-provided-objects"
+/// What does not go with `--bisect*` and the like, here or in git.
+priv fn not_halved(p: Place, o: Opts, h: bgit.history.Options) needs { std.os.Libc } fails { bgit.Fault } {
+    if halves(o) {
+        for n in ["--boundary", "--left-right", "--left-only", "--right-only", "--cherry", "--cherry-mark", "--cherry-pick", "--reverse", "--graph", "-g", "--children", "--ancestry-path", "--no-walk", "--topo-order", "--date-order", "--author-date-order", "--simplify-merges", "--simplify-by-decoration", "--full-history", "--sparse", "--objects-edge"] { if o.has(n) { fail unsupported("rev-list --bisect with $n") } }
+        if o.has("--parents") && h.paths.is_some() { fail unsupported("rev-list --bisect with --parents and paths") }
+    }
+    if o.has("--objects-edge") { for n in ["--boundary", "--graph", "--topo-order", "--date-order", "--author-date-order", "--reverse", "-g", "--no-walk", "--children", "--cherry", "--cherry-mark", "--cherry-pick", "--left-only", "--right-only", "--ancestry-path", "--simplify-merges", "--simplify-by-decoration"] { if o.has(n) { fail unsupported("rev-list --objects-edge with $n") } } }
+    if o.has("--unpacked") { for n in ["--boundary", "--graph", "-g", "--cherry", "--cherry-mark", "--cherry-pick", "--ancestry-path", "--children"] { if o.has(n) { fail unsupported("rev-list --unpacked with $n") } } }
+    if o.has("--filter") && h.paths.is_some() { fail unsupported("rev-list --filter with paths") }
+    if o.has("--missing") && h.paths.is_some() { fail unsupported("rev-list --missing with paths") }
+    // With one, git gives the objects in the order of the pack.
+    if o.has("--use-bitmap-index") && !o.has("--count") && !o.has("--disk-usage") {
+        for n in bgit.list_names(bgit.join(p.repo.common, "objects/pack")) catch { _ => [] } { if t(n).ends_with(".bitmap") { fail unsupported("rev-list --use-bitmap-index where there is a bitmap") } }
+    }
+}
+priv fn halves(o: Opts) -> bool { o.has("--bisect") || o.has("--bisect-vars") || o.has("--bisect-all") }
 /// rev-list with all that chooses commits.
 fn rev_list_chosen(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    let o = Opts.parse(words_of(c.args), "--count --objects --object-names --no-object-names --in-commit-order --timestamp --left-right -g|--walk-reflogs$DRESS$TIPS$LIMITS")?
+    let o = Opts.parse(words_of(c.args), "--count --objects --object-names --no-object-names --in-commit-order --timestamp --left-right -g|--walk-reflogs$DRESS$TIPS$LIMITS$HALVING")?
+    let edges = o.has("--objects-edge")
+    if edges && !o.has("--objects") { o.got.push(("--objects", [])) }
     let p = Place.open(c)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let sift = sift_of(o)?
+    hides_all(o)?
     let b = tips_and_paths(c, p, mut s, f, o)?
-    if !b.given { if c.fed.is_none() { fail bad_usage("rev-list needs a revision") }; b.tips.clear() }
+    if sift is .Some(k) { if k.missing != .Fail { s.odb.alone() } }
+    if o.has("--exclude-promisor-objects") {
+        // Nor what those commits lead to.
+        for (first, n) in s.odb.promisors() { for h in first..first + n { let id = s.odb.id_of(f, h.to_u32()); if s.kind(f, id)? == bgit.COMMIT { b.tips.push(bgit.rev.Tip { id, exclude: true, path: .None }) } } }
+    }
+    if o.has("--bisect") { judged_tips(p, mut b)? }
+    if sift is .Some(k) { if !k.idle() && !o.has("--objects") { fail bgit.fault("object filtering requires --objects") } }
+    for g in o.got { if g.0 == "--disk-usage" && g.1.len() > 0 && !g.1.eq(b"human") { fail bgit.fault("invalid value for '--disk-usage=<format>': '${t(g.1)}', the only allowed format is 'human'") } }
+    if !b.given { if c.fed.is_none() && !o.has("--objects") { fail bad_usage("rev-list needs a revision") }; b.tips.clear() }
     let h = limits(p, o, b)?
     not_listed(o, h, b.tips.any({ x => x.exclude }))?
+    not_halved(p, o, h)?
     h.still = c.stays(h)?
+    h.unpacked = o.has("--unpacked")
+    h.listed = edges || halves(o)
     if o.has("--simplify-by-decoration") { h.choice.marked = .Some(names_wanted(p, o, mut s, f)?.ids()) }
     let l = Written.of(p, o, mut s, f, mut h)?
-    let mute = o.has("--count") || o.has("--quiet")
+    let room: Option<Room> = if o.has("--disk-usage") { .Some(Room { sizes: bgit.rev.Disk.new(), sum: 0 }) } else { .None }
+    let mute = o.has("--count") || o.has("--quiet") || room.is_some()
     h.forget = !l.dressed && l.graph.is_none()
     let sides = h.choice.tell
     let marks = h.choice.alike == '='
-    let things: Option<Things> = if o.has("--objects") { .Some(Things.of(o, b, mut s, f, h.paths.clone())?) } else { .None }
+    if std.mem.replace(mut sift, .None) is .Some(k) { let q = k; q.settle(mut s, f)?; sift = .Some(q) }
+    let named: Vec<u32> = []
+    let plain = match sift { .Some(k) => k.takes_kind(bgit.COMMIT), .None => true }
+    if !plain && !o.has("--filter-provided-objects") { for x in b.tips { if s.peel(f, x.id, bgit.COMMIT)? is .Some(id) { named.push(s.commit(f, id)?) } } }
+    let paths = h.paths.clone()
+    let again = h.clone()
     let (same, left, right) = (0u64, 0u64, 0u64)
     let list: Vec<u32> = []
     let each = o.has("--in-commit-order")
-    let w = if !o.has("-g") { list_from(mut s, f, b, move h)? } else { let (_, v, _) = steps_walked(p, o, mut s, f, b, mut h)?; bgit.history.History.just(s, v, move h)? }
+    let vars = ""
+    let w = if halves(o) {
+        let q = list_from(mut s, f, b, move h)?
+        let r = halved(mut s, f, q, o.has("--first-parent"), o.has("--bisect-all"))?
+        if o.has("--bisect-vars") && !o.has("--bisect-all") { let .Some(x) = r else { return 1 }; c.out.push_str(x.vars); return 0 }
+        if r.is_none() && o.has("--bisect-vars") { return 1 }
+        let r = r ?? Halved { show: [], far: [], vars: "" }
+        if o.has("--bisect-all") {
+            let d = bgit.pretty.Decorations.read(mut s, f, [], [], [], true)?
+            for i in 0..r.show.len() { d.note(s.id_of(r.show[i]), std.bytes.of_str("dist=${r.far[i]}")) }
+            l.names = .Some(d.clone())
+            l.look.names = d
+            if o.has("--bisect-vars") { vars = "------\n${r.vars}" }
+        }
+        again.paths = .None
+        again.listed = false
+        bgit.history.History.just(s, r.show, move again)?
+    } else if !o.has("-g") { list_from(mut s, f, b, move h)? } else { let (_, v, _) = steps_walked(p, o, mut s, f, b, mut h)?; bgit.history.History.just(s, v, move h)? }
+    let near: Vec<u32> = if edges { borders(s, w) } else { [] }
+    for n in near { c.line("-${bgit.hex(s.id_of(n))}") }
+    let things: Option<Things> = if o.has("--objects") { .Some(Things.of(o, b, mut s, f, paths, near, move sift)?) } else { .None }
     while w.next(mut s, f)? is .Some(n) {
-        if o.has("--quiet") {} else if w.is_twin(n) { same += 1 } else if sides && w.on_left(n) { left += 1 } else { right += 1 }
+        if !plain && !named.contains(n) { if each { right += put_things(mut things, mut c.out, mut s, f, [n])? } else { list.push(n) }; continue }
+        if room.is_some() { let q = std.mem.replace(mut room, .None); room = add_room(move q, mut s, f, s.id_of(n))? } else if o.has("--quiet") {} else if w.is_twin(n) { same += 1 } else if sides && w.on_left(n) { left += 1 } else { right += 1 }
         if !mute { l.write(mut c.out, mut s, f, mut w, n)? }
         if things.is_some() && w.sign(n) != '-' { if each { right += put_things(mut things, mut c.out, mut s, f, [n])? } else { list.push(n) } }
         if c.out.len() > 1048576 { flush(mut c)? }
     }
     right += put_things(mut things, mut c.out, mut s, f, list)?
+    c.out.push_str(vars)
+    if vars.len() > 0 { return 0 }
+    if std.mem.replace(mut things, .None) is .Some(q) {
+        if q.sift is .Some(k) {
+            if k.tell { for id in k.omitted(mut s, f)? { c.line("~${bgit.hex(id)}") } }
+            for id in k.lost { c.line("?${bgit.hex(id)}") }
+        }
+        if room is .Some(r) { if q.room is .Some(x) { room = .Some(Room { sizes: bgit.rev.Disk.new(), sum: r.sum + x.sum }) } }
+    }
     if o.has("--count") { c.line("${if sides { "$left\t" } else { "" }}$right${if marks { "\t$same" } else { "" }}") }
+    if room is .Some(r) { c.line(if (o.get("--disk-usage") ?? []).len() > 0 { human(r.sum) } else { "${r.sum}" }) }
     0
 }

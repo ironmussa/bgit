@@ -1,0 +1,121 @@
+/// Programs that show differences in place of patches: `GIT_EXTERNAL_DIFF`, `diff.external` and `diff.<driver>.command`. They come from the
+/// user, never from the files of the repository.
+namespace bgit.cli
+
+/// A side as the program gets it: a file, the id and the mode; and the folder to remove afterwards.
+priv struct Handed { file: Vec<u8>, id: str, mode: str, folder: Option<Vec<u8>> = .None }
+priv fn Handed.drop(h: Handed) needs { std.os.Libc } { if h.folder is .Some(d) { bgit.remove(h.file) catch { _ => {} }; std.os.rmdir_bytes(d) catch { _ => {} } } }
+
+/// A new folder that only the user can read.
+fn private_folder(name: str) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    for k in 0..1000 {
+        let dir = bgit.join(temporary(), "$name-${std.os.current_pid()}-${std.sys.Clock.now()}-$k")
+        let code: i32 = try { std.os.mkdir_bytes(dir, 0o700)?; 0 } catch { e => e.code }
+        if code == 0 { return dir }
+        if code != std.os.EEXIST { break }
+    }
+    fail bgit.fault("unable to create temp-file")
+}
+/// Writes a file that is not there yet.
+fn write_new(path: [u8], d: [u8], mode: u32) needs { std.os.Libc } fails { bgit.Fault } {
+    let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, mode)?) } catch { e => .Err(e.code) }
+    let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("cannot create ${t(path)}: errno $code") }
+    let code: i32 = try { bgit.write_fd(fd, d)?; 0 } catch { e => e.code }
+    std.os.close_quiet(move fd)
+    if code != 0 { fail bgit.fault("cannot write ${t(path)}: errno $code") }
+}
+/// The options with the files that a program can get from the worktree.
+fn with_untouched(text: bgit.diff.PatchOptions, p: Place, ix: bgit.write.Index, pairs: [bgit.diff.Pair]) -> bgit.diff.PatchOptions needs { std.os.Libc, std.sys.Env, std.sys.Threads } fails { bgit.Fault } {
+    let v = text.clone()
+    if v.external && v.outside is .Some(o) { let way = o.clone(); way.same = untouched_files(p, ix, pairs)?; v.outside = .Some(way) }
+    v
+}
+/// The files of `pairs` that by the index alone are known to be in the worktree as they are in the index: a program gets those and no copies.
+fn untouched_files(p: Place, ix: bgit.write.Index, pairs: [bgit.diff.Pair]) -> Set<Vec<u8>> needs { std.os.Libc, std.sys.Env, std.sys.Threads } fails { bgit.Fault } {
+    let v: Set<Vec<u8>> = Set.new()
+    let asked = outside_program(p.cfg)?.is_some() || p.cfg.vars.any({ x => bgit.starts(x.name, 0, b"diff.") && std.bytes.ends_with(x.name, b".command") })
+    let .Some(top) = p.repo.workdir.clone() else { return v }
+    if !asked { return v }
+    let set = p.settings()?
+    let still = ix.clone()
+    still.time = 0
+    for e in mut still.entries { e.fresh = false }
+    for x in pairs { for y in [x.old.clone(), x.new.clone()] {
+        let (k, there) = ix.find(y.path, 0)
+        if !there || y.mode & bgit.FMT != bgit.REG || ix.entries[k].id != y.id || bgit.write.stat_scan_parallel(top, still, set, k, k + 1, true, 1).0.len() == 0 { continue }
+        // What is as young as the index may have changed since: only the content tells.
+        if ix.entries[k].st.mtime >= ix.time {
+            let d = bgit.read_file(bgit.join(top, y.path)) catch { _ => continue }
+            if bgit.object_id(bgit.BLOB, d)? != y.id { continue }
+        }
+        let _ = v.insert(y.path.clone())
+    } }
+    v
+}
+/// `live` is whether the side is the file in the worktree. `shown` has the id that is told, `whole` the path from the top.
+priv fn handed(mut c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, x: bgit.diff.Side, shown: bgit.diff.Side, whole: [u8], live: bool) -> Handed needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    if x.mode == 0 { return Handed { file: b"/dev/null".to_vec(), id: ".", mode: "." } }
+    let (id, mode) = (bgit.hex(if x.mode == bgit.write.GITLINK { x.id } else { shown.id }), six(x.mode))
+    if live && x.mode & bgit.FMT == bgit.REG { return Handed { file: whole.to_vec(), id, mode } }
+    let d = bgit.diff.side_content(mut s, f, x)?
+    if x.mode & bgit.FMT == bgit.REG { d = as_checked_out(mut c, p, whole, x.id, d)? }
+    let dir = private_folder("git-blob")?
+    let h = Handed { file: bgit.join(dir, last_part(whole)), id, mode, folder: .Some(dir) }
+    let r = try write_new(h.file, d, 0o600)
+    if r is .Err(e) { h.drop(); fail e.clone() }
+    h
+}
+/// Shows `pairs` if there is a program for one of them; otherwise it does nothing and gives `None`. It tells whether there was anything in the
+/// patches of the others: what a program finds does not count, as in git. `named` has the ids that are told, and
+/// `whole` the paths from the top.
+fn show_outside(mut c: Cx, p: Place, mut q: bgit.diff.Patcher, mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, named: Vec<bgit.diff.Pair>, whole: Vec<bgit.diff.Pair>, dirty: Set<Vec<u8>>, quiet: bool) -> Option<bool> needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(way) = q.o.outside else { return .None }
+    let programs: Vec<Option<Vec<u8>>> = []
+    for x in pairs { programs.push(q.outsider(mut s, f, x)?) }
+    if !programs.any({ x => x.is_some() }) { return .None }
+    if q.o.shows_moved() { fail unsupported("--color-moved with a program for differences") }
+    let found = false
+    let top = p.repo.workdir ?? p.repo.git_dir
+    let prefix = p.prefix.clone()
+    if prefix.len() > 0 { prefix.push('/') }
+    for i in 0..pairs.len() {
+        let (x, y, z) = (pairs[i].clone(), named[i].clone(), whole[i].clone())
+        let .Some(program) = programs[i] else {
+            if show_patches(mut c, p, mut q, mut s, f, [x.clone()], dirty, quiet)? || !quiet { found = true }
+            if quiet && found { break }
+            continue
+        }
+        let name = if x.old.mode != 0 { x.old.path.clone() } else { x.new.path.clone() }
+        let words: Vec<Vec<u8>> = [name.clone()]
+        let sides: Vec<Handed> = []
+        if x.status != 'U' {
+            sides.push(handed(mut c, p, mut s, f, x.old, y.old, z.old.path, way.files == 1 || way.same.contains(z.old.path))?)
+            let live = way.files == 2 || way.same.contains(z.new.path)
+            match try handed(mut c, p, mut s, f, x.new, y.new, z.new.path, live) { .Ok(h) => sides.push(h), .Err(e) => { sides[0].drop(); fail e } }
+            for h in sides { words.push(h.file.clone()); words.push(std.bytes.of_str(h.id)); words.push(std.bytes.of_str(h.mode)) }
+            if !x.old.path.eq(x.new.path) { words.push(x.new.path.clone()); words.push(q.moved(mut s, f, x)?) }
+        }
+        c.say()?
+        let env: Vec<(str, Vec<u8>)> = [("GIT_DIFF_PATH_COUNTER", std.bytes.of_str("${i + 1}")), ("GIT_DIFF_PATH_TOTAL", std.bytes.of_str("${pairs.len()}")), ("GIT_PREFIX", prefix.clone())]
+        let r = try outside_run(mut c, program, words, top, env)
+        for h in sides { h.drop() }
+        if !(r is .Ok(0)) { if r is .Err(e) { fail e.clone() }; fail bgit.fault("external diff died, stopping at ${t(name)}") }
+    }
+    .Some(found)
+}
+/// Runs a command of the user, for which the shell need not say that there is no such program.
+priv fn outside_run(mut c: Cx, program: [u8], words: Vec<Vec<u8>>, top: [u8], env: [(str, Vec<u8>)]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let plain = !program.any({ x => x < '-' || (x > '9' && x < 'A') || (x > 'Z' && x < '_') || x == '`' || x > 'z' })
+    if plain && !found_program(program, top) { c.err.push_str("error: cannot run ${t(program)}: No such file or directory\n"); return 127 }
+    bgit.hooks.shell(program, words, top, env)?
+}
+/// Whether the shell finds the program `name`, from the folder `top`.
+fn found_program(name: [u8], top: [u8]) -> bool needs { std.os.Libc, std.sys.Env } {
+    if name.len() == 0 { return false }
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { return bgit.exec_ok(if name[0] == '/' { name.to_vec() } else { bgit.join(top, name) }) }
+    let inside = [b"cd".to_vec(), b"echo".to_vec(), b"exit".to_vec(), b"false".to_vec(), b"true".to_vec(), b"test".to_vec(), b"printf".to_vec()]
+    if inside.any({ x => std.bytes.eq(x, name) }) { return true }
+    let dirs = env("PATH")
+    for d in lines_of(dirs, ':') { if bgit.exec_ok(bgit.join(if d.len() == 0 { b".".to_vec() } else { d }, name)) { return true } }
+    false
+}

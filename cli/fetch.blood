@@ -2,7 +2,7 @@
 namespace bgit.cli
 
 const FETCH: str = "-f|--force -t|--tags -n|--no-tags -p|--prune --no-prune -P|--prune-tags --no-prune-tags -u|--update-head-ok --no-update-head-ok -q|--quiet -v|--verbose -a|--append --no-append --all --no-all -m|--multiple --dry-run --no-dry-run --porcelain --no-porcelain --atomic --no-atomic --set-upstream --write-fetch-head --no-write-fetch-head --recurse-submodules? --no-recurse-submodules --recurse-submodules-default: --submodule-prefix: -j|--jobs: --progress --no-progress -k|--keep --upload-pack: --auto-gc --no-auto-gc --auto-maintenance --no-auto-maintenance --write-commit-graph --no-write-commit-graph --show-forced-updates --no-show-forced-updates --stdin --depth: --deepen: --unshallow --shallow-since: --shallow-exclude: --update-shallow --refetch --prefetch --refmap: -o|--server-option: --negotiation-tip: --negotiate-only --filter: --no-filter -4|--ipv4 -6|--ipv6"
-const FETCH_NOT: [str; 12] = ["--write-commit-graph", "--no-show-forced-updates", "--stdin", "--refetch", "--prefetch", "--refmap", "-o", "--negotiation-tip", "--negotiate-only", "--filter", "-4", "-6"]
+const FETCH_NOT: [str; 9] = ["--write-commit-graph", "--no-show-forced-updates", "--prefetch", "--refmap", "-o", "--negotiation-tip", "--negotiate-only", "-4", "-6"]
 
 /// `yes`, `no` or `on-demand`, as options and settings about submodules have it.
 fn recurse_word(name: str, d: [u8]) -> str fails { bgit.Fault } {
@@ -24,9 +24,9 @@ fn Place.current(p: Place) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env }
 /// What the options and the configuration ask of a fetch.
 priv struct Asked { o: Opts, loud: i64, recurse: str, format: str, dry: bool, head: bool, append: bool }
 
-fn fetch(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } { let p = Place.open(c)?; fetch_at(mut c, p)? }
+fn fetch(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire, std.sys.Stdio } fails { bgit.Fault } { let p = Place.open(c)?; fetch_at(mut c, p)? }
 /// The same in a repository that is open already.
-fn fetch_at(mut c: Cx, p: Place) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+fn fetch_at(mut c: Cx, p: Place) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire, std.sys.Stdio } fails { bgit.Fault } {
     let o = Opts.parse(c.args, FETCH)?
     for n in FETCH_NOT { if o.has(n) { fail unsupported("fetch $n") } }
     p.writable()?
@@ -72,6 +72,10 @@ fn fetch_at(mut c: Cx, p: Place) -> u8 needs { std.os.Libc, std.sys.Env, std.sys
         // The refs as they are now tell later which commits are new.
         let before: Vec<[u8; 20]> = []
         if a.recurse != "no" && p.repo.workdir.is_some() && has_modules(p)? { let r = p.refs()?; for x in r.list(b"refs/")? { if x.target.is_none() { before.push(x.id) } } }
+        if a.o.has("--stdin") {
+            // A line is one refspec whatever it says: `tag` alone is a name here, and `tag:` says so.
+            for l in lines_of(stdin()?, '\n') { words.push(if l.eq(b"tag") { b"tag:".to_vec() } else { l.clone() }) }
+        }
         let after: Vec<[u8; 20]> = []
         let code = fetch_one(mut c, p, a, name, words, mut after)?
         if code != 0 || a.recurse == "no" || p.repo.workdir.is_none() { return code }
@@ -79,6 +83,7 @@ fn fetch_at(mut c: Cx, p: Place) -> u8 needs { std.os.Libc, std.sys.Env, std.sys
     }
     // Several: each is a fetch of its own that adds to FETCH_HEAD.
     if a.o.has("--atomic") { fail bgit.fault("--atomic can only be used when fetching from one remote") }
+    if a.o.has("--stdin") { fail bgit.fault("--stdin can only be used when fetching from one remote") }
     if !a.append && a.head { bgit.net.write_file(bgit.join(p.repo.git_dir, "FETCH_HEAD"), b"")? }
     let jobs = a.o.number("-j")? ?? (cfg.int(b"fetch.parallel")? ?? 1).to_u64()
     let bad = false
@@ -132,8 +137,21 @@ priv fn Asked.passed_on(a: Asked) -> Vec<Vec<u8>> {
     [std.bytes.of_str(x) for x in v]
 }
 
+/// Notes that this remote keeps for us what `filter` leaves out.
+priv fn make_partial(p: Place, name: [u8], filter: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let file = bgit.join(p.repo.common, "config")
+    if (p.cfg.int(b"core.repositoryformatversion")? ?? 0) == 0 {
+        for v in p.cfg.vars { if bgit.starts(v.name, 0, b"extensions.") && !["noop", "preciousobjects", "partialclone", "worktreeconfig"].any({ x => x == t(v.name[11..v.name.len()]) }) {
+            fail bgit.fault("unable to upgrade repository format to support partial clone")
+        } }
+        bgit.config.set(file, b"core.repositoryformatversion", b"1")?
+    }
+    bgit.config.set(file, remote_key(name, "promisor"), b"true")?
+    bgit.config.set(file, remote_key(name, "partialclonefilter"), filter)?
+}
+
 /// Fetches from one remote and prints the table. `after` gets the ids that are new for this repository.
-priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], mut after: Vec<[u8; 20]>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], mut after: Vec<[u8; 20]>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire, std.sys.Stdio } fails { bgit.Fault } {
     let rem = bgit.net.Remote.load(p.cfg, name, p.current()?)?
     let f = bgit.net.FetchOptions {
         force: a.o.has("-f"), update_head_ok: either(a.o, "-u", "--no-update-head-ok") ?? false, place: p.far_place(rem.url)?,
@@ -155,6 +173,13 @@ priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], m
         if a.o.has("--depth") { fail bgit.fault("options '--depth' and '--unshallow' cannot be used together") }
         if bgit.net.read_shallow(p.repo.common)?.len() == 0 { fail bgit.fault("--unshallow on a complete repository does not make sense") }
     }
+    let sieves: Vec<Vec<u8>> = []
+    let none = false
+    for g in a.o.got { if g.0 == "--filter" { sieves.push(g.1.clone()); none = false } else if g.0 == "--no-filter" { sieves = []; none = true } }
+    f.filter = bgit.net.filter_text(sieves)?
+    f.promisor = p.cfg.bool(remote_key(name, "promisor"))? ?? false
+    f.refetch = a.o.has("--refetch")
+    if sieves.len() > 0 && !f.promisor { make_partial(p, name, f.filter)?; f.promisor = true } else if !none && f.promisor && sieves.len() == 0 { f.filter = p.cfg.string(remote_key(name, "partialclonefilter"))? ?? [] }
     let i: u64 = 0
     while i < words.len() {
         if words[i].eq(b"tag") {
@@ -164,6 +189,8 @@ priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], m
         } else { f.refspecs.push(words[i].clone()) }
         i += 1
     }
+    // With a refspec that makes no sense FETCH_HEAD stays as it was.
+    for x in f.refspecs { let _ = bgit.net.Spec.parse(x)? }
     if either(a.o, "-t", "-n") is .Some(b) { f.tags = .Some(if b { .All } else { .None }) }
     f.action = b"fetch".to_vec()
     for x in c.args { f.action.push(' '); f.action.push_bytes(bgit.net.anonymous(x)) }
@@ -177,6 +204,7 @@ priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], m
         fail e
     } }
     let was: Map<Vec<u8>, bgit.net.Update> = Map.new()
+    if r.unfiltered { c.err.push_str("warning: filtering not recognized by server, ignoring\n") }
     for u in r.updates { if !(u.outcome is .Pruned) { was.insert(u.dst.clone(), u.clone()) } }
     for w in r.wants { if w.dst.len() == 0 { after.push(w.id) } else if was.get_cloned(w.dst.clone()) is .Some(u) { if u.old != u.new { after.push(w.id) } } }
     if a.loud >= 0 { fetch_table(mut c, p, a, rem, r, was)? }
@@ -225,7 +253,7 @@ priv fn fetch_table(mut c: Cx, p: Place, a: Asked, rem: bgit.net.Remote, r: bgit
     if bgit.write.decimal(env("COLUMNS")) is .Some(n) { if n > 0 { most = n } }
     let compact = a.format == "compact"
     if compact { most = most * 2 / 3 }
-    let long: u64 = 7
+    let long: u64 = 0
     for i in 0..r.late {
         let w = r.wants[i]
         long = std.num.max<u64>(long, s.short(f, w.id, .None)?.len())
@@ -237,9 +265,9 @@ priv fn fetch_table(mut c: Cx, p: Place, a: Asked, rem: bgit.net.Remote, r: bgit
     }
     // Pruning comes first, with a width of its own.
     let dead: Vec<Vec<u8>> = []
-    let far: u64 = 7
+    let far: u64 = 0
     for u in r.updates { if u.outcome is .Pruned { dead.push(u.dst.clone()); far = std.num.max<u64>(far, s.short(f, u.old, .None)?.len()) } }
-    rows.sum = 2 * far + 3
+    rows.sum = 2 * (if far == 0 { 7 } else { far }) + 3
     if dead.len() > 0 {
         let store = p.refs()?
         let links = links_to(mut store, dead)?
@@ -250,7 +278,7 @@ priv fn fetch_table(mut c: Cx, p: Place, a: Asked, rem: bgit.net.Remote, r: bgit
         }
     }
     c.err.push_str(bgit.net.remote_lines(r.messages))
-    rows.sum = 2 * long + 3
+    rows.sum = 2 * (if long == 0 { 7 } else { long }) + 3
     let order: Vec<u64> = []
     for m in [bgit.net.Merge.Yes, bgit.net.Merge.No, bgit.net.Merge.Ignore] { for i in 0..r.late { if r.wants[i].merge == m { order.push(i) } } }
     for i in r.late..r.wants.len() { order.push(i) }
@@ -296,7 +324,7 @@ priv fn set_upstream(mut c: Cx, p: Place, remote: [u8], ws: Vec<bgit.net.Want>) 
 // ---- submodules ----
 
 /// Fetches in the submodules that need it: those in the index, then those that only new commits have.
-priv fn fetch_subs(mut c: Cx, p: Place, a: Asked, before: Vec<[u8; 20]>, after: Vec<[u8; 20]>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+priv fn fetch_subs(mut c: Cx, p: Place, a: Asked, before: Vec<[u8; 20]>, after: Vec<[u8; 20]>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire, std.sys.Stdio } fails { bgit.Fault } {
     if !has_modules(p)? { return 0 }
     let h = Subs.open(p)?
     let news: Vec<NewLinks> = []
@@ -348,7 +376,7 @@ priv fn fetch_subs(mut c: Cx, p: Place, a: Asked, before: Vec<[u8; 20]>, after: 
     if failed.len() > 0 { c.err.push_str("Errors during submodule fetch:\n"); for n in failed { c.err.push_str("\t${t(n)}\n") } }
     if bad { 1 } else { 0 }
 }
-priv fn fetch_sub(mut c: Cx, q: Place, a: Asked, over: [u8], path: [u8], mode: str, ids: [[u8; 20]]) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+priv fn fetch_sub(mut c: Cx, q: Place, a: Asked, over: [u8], path: [u8], mode: str, ids: [[u8; 20]]) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire, std.sys.Stdio } fails { bgit.Fault } {
     let below = over.to_vec()
     below.push_bytes(path)
     below.push('/')

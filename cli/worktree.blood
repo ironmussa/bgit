@@ -5,6 +5,7 @@ namespace bgit.cli
 struct Bench { p: Place, t: bgit.worktree.Site, s: bgit.write.Store, g: bgit.rev.Store }
 fn Bench.open(c: Cx, mut f: bgit.Files) -> Bench needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     let p = Place.open(c)?
+    bgit.worktree.check_habits(p.cfg)?
     Bench.open_place(p, mut f, false)?
 }
 /// Opens a `Bench` from an already-opened `Place`. With `read_only`, skips hooks/committer lookup and uses `rev.Store.slim`.
@@ -105,7 +106,7 @@ priv fn stopped(mut c: Cx, x: bgit.worktree.Stopped, cmd: str) -> u8 {
 }
 
 /// What `checkout` and `switch` have in common once the options are read.
-priv struct Move { word: Option<Vec<u8>>, create: Option<Vec<u8>>, reset: bool, orphan: bool, detach: bool, force: bool, quiet: bool, guess: bool, track: Option<bool>, elsewhere: bool, switching: bool, subs: bool, style: Option<bgit.merge.Style> }
+priv struct Move { word: Option<Vec<u8>>, create: Option<Vec<u8>>, reset: bool, orphan: bool, detach: bool, force: bool, quiet: bool, guess: bool, track: bgit.worktree.Follow, elsewhere: bool, switching: bool, subs: bool, style: Option<bgit.merge.Style> }
 
 priv fn go(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     c.say()?
@@ -131,7 +132,9 @@ priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: O
     let head = b.t.head()?
     let word = b.unfold(m.word ?? b"HEAD".to_vec())?
     let create = m.create.clone()
-    let track_ref: Option<Vec<u8>> = .None
+    // What the new branch starts at, and how it follows that.
+    let from: Option<Vec<u8>> = .None
+    let how = m.track
     let goal = bgit.worktree.Goal { name: word.clone(), commit: .None, branch: .None }
     let full = bgit.join(b"refs/heads", word)
     let is_branch = valid_branch(word) && b.t.refs.id(full)?.is_some()
@@ -144,8 +147,9 @@ priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: O
                 create = .Some(word.clone())
                 goal.commit = b.t.refs.id(x)?
                 goal.name = x.clone()
-                track_ref = .Some(x.clone())
+                from = .Some(x.clone())
             } else {
+                if n > 1 && (b.p.cfg.bool(b"advice.checkoutambiguousremotebranchname")? ?? true) { c.err.push_str(MANY_REMOTES) }
                 if n > 1 { fail bgit.fault("'${t(word)}' matched multiple ($n) remote tracking branches") }
                 if m.switching || create.is_some() { fail bgit.fault(if create.is_some() { "'${t(word)}' is not a commit and a branch '${t(create ?? [])}' cannot be created from it" } else { "invalid reference: ${t(word)}" }) }
                 c.err.push_str("error: pathspec '${t(word)}' did not match any file(s) known to git\n")
@@ -166,16 +170,9 @@ priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: O
         existed = b.t.refs.id(name)?.is_some()
         if existed && !m.reset { fail bgit.fault("a branch named '${t(n)}' already exists") }
         if existed { if bgit.worktree.holder(bgit.worktree.trees(b.p.repo, b.p.cfg)?, name, .Some(b.p.repo.git_dir.clone())) is .Some(at) { if !m.elsewhere { fail bgit.fault("'${t(n)}' is already used by worktree at '${t(at)}'") } } }
-        if track_ref.is_none() && !m.orphan && m.track != .Some(false) {
-            if b.ref_named(word)? is .Some(x) {
-                let remote = bgit.starts(x, 0, b"refs/remotes/")
-                let auto = bgit.config.lower(b.p.cfg.string(b"branch.autosetupmerge")? ?? b"true".to_vec())
-                if auto.eq(b"inherit") || auto.eq(b"simple") { fail unsupported("branch.autoSetupMerge=${t(auto)}") }
-                if m.track == .Some(true) || (remote && !(bgit.config.parse_bool(auto) == .Some(false))) || auto.eq(b"always") {
-                    if bgit.worktree.source_of(b.p.cfg, x)?.is_some() { track_ref = .Some(x.clone()) } else if m.track == .Some(true) { fail bgit.fault("cannot set up tracking information; starting point '${t(word)}' is not a branch") }
-                }
-            } else if m.track == .Some(true) { fail bgit.fault("cannot set up tracking information; starting point '${t(word)}' is not a branch") }
-        }
+        if from.is_none() { from = b.start_ref(word)? }
+        if m.orphan { how = .No }
+        bgit.worktree.check_start(b.p.cfg, how, from, word)?
         goal.branch = .Some(name)
         o.create = true
         if m.orphan && m.switching { goal.commit = .None }
@@ -210,20 +207,26 @@ priv fn go_there(mut c: Cx, mut b: Bench, mut f: bgit.Files, m: Move, mut new: O
         b.t.clear_state()
     } else {
         goal.name = c.as_typed(goal.name)
+        if create is .Some(n) {
+            // Git finds this out after it has made the branch, and leaves that.
+            let ok = try bgit.worktree.trail(b.p.cfg, how, from, n)
+            if ok is .Err(e) {
+                if goal.commit is .Some(id) {
+                    let note = std.bytes.of_str(if existed { "branch: Reset to " } else { "branch: Created from " })
+                    note.push_bytes(goal.name)
+                    b.t.change([bgit.refs.Edit.set(bgit.join(b"refs/heads", n), id, .Any)], b.t.action ?? note, false, mut b.s, f)?
+                }
+                fail e.clone()
+            }
+        }
         let r = try b.t.switch(mut b.s, f, goal, o)
         c.tell(mut b.t.w.notes)
         if r? is .Some(x) { let code = b.switch_merging(mut c, f, goal, o, m.style, x)?; if code != 0 { return code } }
     }
     subs_after(mut c, b.p.top()?, b.over(), turns, m.force)?
-    if m.quiet && track_ref.is_none() { return 0 }
+    if m.quiet && create.is_none() { return 0 }
     if goal.commit is .Some(id) { if !m.force && !m.quiet && !o.only_refs { b.local_changes(f, mut c, id)? } }
-    if track_ref is .Some(x) {
-        if goal.branch is .Some(n) {
-            let short = bgit.worktree.short_branch(n)
-            let _ = b.t.set_upstream(short, x)?
-            if !m.quiet { c.line("branch '${t(short)}' set up to track '${t(bgit.worktree.shown_ref(x))}'.") }
-        }
-    }
+    if create is .Some(n) { b.follow(mut c, how, from, n, m.quiet)? }
     if m.quiet { return 0 }
     if head.branch.is_none() { if head.id is .Some(old) { if goal.commit != .Some(old) { b.leaving(f, mut c, old, goal.commit)? } } }
     if goal.branch is .Some(n) {
@@ -314,6 +317,7 @@ priv fn Bench.remake(mut b: Bench, mut c: Cx, f: bgit.Files, o: Opts, style: Opt
     r.remade = .Some(m.remake(mut b.g, mut b.s, f, ix, only)?)
     for x in std.mem.take(mut m.said) { if x.0 { c.err.push_bytes(x.1) } else { c.out.push_bytes(x.1) } }
 }
+priv const MANY_REMOTES: str = "hint: If you meant to check out a remote tracking branch on, e.g. 'origin',\nhint: you can do so by fully qualifying the name with the --track option:\nhint: \nhint:     git checkout --track origin/<name>\nhint: \nhint: If you'd like to always have checkouts of an ambiguous <name> prefer\nhint: one remote, e.g. the 'origin' remote, consider setting\nhint: checkout.defaultRemote=origin in your config.\n"
 const DETACHED: str = "\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n\n"
 /// Goes on after `x` stopped a switch: with a style by merging the files. Else the exit code, with the reason told.
 priv fn Bench.switch_merging(mut b: Bench, mut c: Cx, f: bgit.Files, goal: bgit.worktree.Goal, o: bgit.worktree.SwitchOptions, style: Option<bgit.merge.Style>, x: bgit.worktree.Stopped) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
@@ -399,9 +403,9 @@ fn checkout(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proce
     // `checkout HEAD` stays on the branch, as `checkout` alone.
     if first is .Some(w) { if w.eq(b"HEAD") && !making && !o.has("-d") { first = .None } }
     apart_for_switch(o, making, style.is_some())?
-    let track = track_asked(o)?
+    let track = follow_asked(o, "-t")?
     let name: Option<Vec<u8>> = if making { .Some(create) } else { .None }
-    if track == .Some(true) && !making { name = .Some(tracked_name(first ?? [])?) }
+    if tracks(track) && !making { name = .Some(tracked_name(first ?? [])?) }
     go(mut c, mut b, mut f, Move { word: first, create: name, reset: o.has("-B"), orphan: o.has("--orphan"), detach: o.has("-d"), force: o.has("-f"), quiet: o.has("-q"),
         guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true) && o.dash.is_none(), track, elsewhere: o.has("--ignore-other-worktrees"), switching: false, subs: recursing(o, b.p.cfg)?, style })?
 }
@@ -419,11 +423,8 @@ priv fn apart_for_switch(o: Opts, making: bool, merging: bool) fails { bgit.Faul
     if making && o.has("-d") { fail bgit.fault("'--detach' cannot be used with '-b/-B/--orphan'") }
     if merging && o.has("-f") { fail bgit.fault("'-f' cannot be used with '-m'") }
 }
-/// Where a branch is to be tracked: as asked, or `None` for what the configuration says.
-priv fn track_asked(o: Opts) -> Option<bool> fails { bgit.Fault } {
-    if o.get("-t") is .Some(v) { if v.eq(b"inherit") { fail unsupported("--track=inherit") } }
-    if o.has("--no-track") { .Some(false) } else if o.has("-t") { .Some(true) } else { .None }
-}
+/// Whether `--track` asks for a branch by itself.
+priv fn tracks(x: bgit.worktree.Follow) -> bool { x == .Direct || x == .Inherit }
 /// `--track origin/x` alone makes the branch `x`.
 priv fn tracked_name(w: [u8]) -> Vec<u8> fails { bgit.Fault } {
     let v = if bgit.starts(w, 0, b"refs/") { w[5..w.len()].to_vec() } else { w.to_vec() }
@@ -447,10 +448,10 @@ fn switch_(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proces
     if making && o.has("-d") { fail bgit.fault("'--detach' cannot be used with '-c/-C/--orphan'") }
     let style = merging_style(o, b.p.cfg)?
     if style.is_some() && o.has("-f") { fail bgit.fault(if c.args.any({ x => x.eq(b"--discard-changes") }) { "'--discard-changes' cannot be used with '--merge'" } else { "'-f' cannot be used with '-m'" }) }
-    let track = track_asked(o)?
+    let track = follow_asked(o, "-t")?
     let word: Option<Vec<u8>> = if o.words.len() > 0 { .Some(o.words[0].clone()) } else { .None }
     let name: Option<Vec<u8>> = if making { .Some(o.get("-c") ?? (o.get("-C") ?? (o.get("--orphan") ?? []))) } else { .None }
-    if track == .Some(true) && !making { name = .Some(tracked_name(word ?? [])?) }
+    if tracks(track) && !making { name = .Some(tracked_name(word ?? [])?) }
     go(mut c, mut b, mut f, Move { word, create: name, reset: o.has("-C"), orphan: o.has("--orphan"), detach: o.has("-d"), force: o.has("-f"), quiet: o.has("-q"),
         guess: !o.has("--no-guess") && (b.p.cfg.bool(b"checkout.guess")? ?? true), track, elsewhere: o.has("--ignore-other-worktrees"), switching: true, subs: recursing(o, b.p.cfg)?, style })?
 }

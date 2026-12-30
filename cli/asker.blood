@@ -1,0 +1,122 @@
+/// In a partial clone: a process of ours that fetches, while a command runs, the objects that the server has only promised. The store asks it through a socket
+/// (`Odb.need`), since what reads objects cannot reach the network itself.
+namespace bgit.cli
+
+/// Commands that get along with what is here, or that say themselves what is missing.
+const CONTENT: [str; 27] = ["config", "init", "clone", "fetch", "ls-remote", "version", "var", "credential", "credential-store", "credential-cache", "credential-cache--daemon", "promised--helper", "check-ref-format", "index-pack", "verify-pack", "fsck", "gc", "prune",
+    "prune-packed", "repack", "count-objects", "upload-pack", "receive-pack", "maintenance", "stripspace", "column", "symbolic-ref"]
+
+/// The remotes that keep objects for the repository.
+fn promisors(cfg: bgit.config.Config) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    for n in cfg.subsections(b"remote") { if cfg.bool(remote_key(n, "promisor"))? ?? false { v.push(n.clone()) } }
+    if cfg.string(b"extensions.partialclone")? is .Some(n) { if n.len() > 0 { v.retain { x => x != n }; v.push(n) } }
+    v
+}
+/// Whether the repository is one. Most are not, and for those only the file is read.
+priv fn Cx.partial(c: Cx) -> Option<bgit.Repo> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = c.repo() catch { _ => return .None }
+    let d = bgit.config.lower(bgit.read_optional(bgit.join(r.common, "config"))? ?? [])
+    if ![b"promisor".to_vec(), b"partialclone".to_vec(), b"[include".to_vec()].any({ w => net_word(d, w) }) { return .None }
+    if promisors(bgit.config.Config.load(r)?)?.len() == 0 { .None } else { .Some(r) }
+}
+priv fn net_word(d: [u8], w: [u8]) -> bool { std.bytes.find(d, 0, d.len(), w) < d.len() }
+
+/// Runs a command, with such a process beside it if there may be need of one.
+fn start(mut c: Cx, cmd: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Random, http.HostLookup } fails { bgit.Fault } {
+    if CONTENT.any({ x => x == cmd }) { return grouped(mut c, cmd)? }
+    let .Some(r) = (c.partial() catch { _ => .None }) else { return grouped(mut c, cmd)? }
+    let .Some(me) = bgit.config.link_target(b"/proc/self/exe")? else { return grouped(mut c, cmd)? }
+    let k = std.sys.command(std.bytes.to_str(me) catch { _ => fail unsupported("a program whose name is not UTF-8") })
+    k.args.push("promised--helper")
+    k.args.push(std.bytes.to_str(bgit.config.real_path(r.git_dir)?) catch { _ => fail unsupported("a partial clone in a folder that is not UTF-8") })
+    k.args.push(t(bgit.config.link_target(b"/proc/self")? ?? []))
+    let o = std.sys.SpawnOptions.piped()
+    o.stderr = .Inherit
+    let p = std.sys.spawn_io(k, o) catch { _ => fail bgit.fault("cannot start the process that fetches promised objects") }
+    let b = std.bytes.Bytes.new()
+    while std.bytes.find_byte(b.view_of(), 0, b.len(), '\n') == b.len() { if (p.read_stdout_within(mut b, 10000000000) catch { _ => 0 }) == 0 { break } }
+    let r = try grouped(mut c, cmd)
+    // An empty request ends it.
+    if b.len() > 3 { let _ = try ask_cache(t(b.view_of()[3..b.len() - 1]), []) }
+    p.close_stdin()
+    let _ = std.sys.IoChild.wait(move p) catch { _ => .Unknown }
+    r?
+}
+
+/// promised--helper GIT-DIR PROCESS: serves the process with that number until an empty request, or until its own input ends. It says where it listens.
+fn promised_helper(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    if c.args.len() != 2 { fail bad_usage("promised--helper GIT-DIR PROCESS") }
+    let repo = bgit.Repo { git_dir: c.args[0].clone(), common: bgit.common_dir(c.args[0]), workdir: .None }
+    let cfg = bgit.config.Config.load(repo)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("bgit")
+    let room = env("TMPDIR")
+    // The name of a socket has to be short.
+    if room.len() == 0 || room.len() > 50 || room[0] != '/' { room = b"/tmp".to_vec() }
+    let dir = bgit.join(room, "bgit-ask-$pid-$nonce")
+    std.os.mkdir_bytes(dir, 0o700) catch { e => fail bgit.fault_io("cannot create folder", dir, e) }
+    let at = bgit.join(dir, "s")
+    let link = bgit.asker_link(bgit.join(repo.common, "objects"), t(c.args[1]))
+    let r = try {
+        let path = std.bytes.to_str(at) catch { _ => fail unsupported("a folder for temporary files that is not UTF-8") }
+        let fd = std.os.unix_listen_with_mode(path, 16, 0o700) catch { e => fail bgit.fault_io("unable to bind to", at, e) }
+        std.os.unlink_bytes_quiet(link)
+        let done = try {
+            let name = std.bytes.to_str(link) catch { _ => fail unsupported("a partial clone in a folder that is not UTF-8") }
+            std.os.symlink(path, name) catch { e => fail bgit.fault_io("cannot create the link", link, e) }
+            c.out.push_str("ok $path\n")
+            c.say()?
+            serve_wishes(fd, repo, cfg)?
+        }
+        std.os.close_quiet(move fd)
+        std.os.unlink_bytes_quiet(link)
+        std.os.unlink_bytes_quiet(at)
+        done?
+    }
+    std.os.rmdir_bytes(dir) catch { _ => {} }
+    r?
+    0
+}
+priv fn serve_wishes(fd: std.os.Fd, repo: bgit.Repo, cfg: bgit.config.Config) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
+    loop {
+        // Who asks says when it is over; if it cannot any more, its end of our input is closed.
+        if !(waits(fd, 1000) catch { _ => return }) { if input_ended() { return }; continue }
+        let one = std.os.unix_accept(fd) catch { _ => continue }
+        let d = hear(one) catch { _ => [] }
+        let said = ""
+        if d.len() >= 20 {
+            let ids: Vec<[u8; 20]> = []
+            for i in 0..d.len() / 20 { ids.push(bgit.to_id(d, i * 20)) }
+            said = grant(repo, cfg, ids)
+        }
+        let _ = try std.os.send_all(one, std.bytes.of_str(said))
+        std.os.close_quiet(move one)
+        if d.len() < 20 { return }
+    }
+}
+priv fn input_ended() -> bool needs { std.os.Libc } {
+    let w = std.os.poll_batch(0, std.os.POLLIN)
+    ((std.os.Libc.poll(mut w, std.ffi.CNfds.from_u64(1), 0)) catch { _ => 1 }) > 0
+}
+/// Fetches these objects from the first server that has them. Gives `ok`, or what is wrong.
+priv fn grant(repo: bgit.Repo, cfg: bgit.config.Config, ids: Vec<[u8; 20]>) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } {
+    let left = ids.clone()
+    let r = try {
+        let words = Opts.parse([], "")?
+        for name in promisors(cfg)? {
+            let got = try {
+                let rem = bgit.net.Remote.load(cfg, name, .None)?
+                let u = bgit.net.Url.parse(rem.url)?
+                bgit.net.fetch_promised(repo.common, u, connect_of(cfg, words, rem.url)?, left)?
+            }
+            if got is .Err(e) { std.sys.Stdio.write_err_bytes(std.bytes.Bytes.from_vec(std.bytes.of_str("fatal: ${e.msg}\n"))) catch { _ => {} } }
+            let f = bgit.Files.new()
+            defer bgit.Files.close(move f)
+            let o = bgit.Odb.open(bgit.join(repo.common, "objects"), mut f)?
+            left = [id for id in left if o.find(f, id, 0).is_none()]
+            if left.len() == 0 { break }
+        }
+    }
+    if r is .Err(e) { return e.msg.clone() }
+    if left.len() == 0 { "ok" } else { "could not fetch ${bgit.hex(left[0])} from promisor remote" }
+}

@@ -1,0 +1,122 @@
+/// Changes of submodules as `--submodule=log` and `--submodule=diff` show them.
+namespace bgit.history
+
+/// Where submodules are looked for: the top of the worktree, the git dir that has `modules`, and what `.gitmodules` says. `digits` are those of short ids.
+pub struct Yard { pub top: Vec<u8>, pub common: Vec<u8>, pub mods: bgit.submodule.Modules, pub digits: Option<u64> = .None, pub charset: Option<Vec<u8>> = .None }
+/// Whether `x` is a change that the options `o` want told in such a way.
+pub fn tells(o: bgit.diff.PatchOptions, x: bgit.diff.Pair) -> bool { o.links.is_some() && (x.old.mode == bgit.rev.GITLINK || x.new.mode == bgit.rev.GITLINK) }
+
+/// The submodule at `path`, from the worktree or from what an earlier checkout has left.
+priv fn Yard.repo(y: Yard, path: [u8]) -> Option<bgit.Repo> needs { std.os.Libc } {
+    if bgit.submodule.open(y.top, path) is .Some(r) { return .Some(r) }
+    let .Some(m) = y.mods.at(path) else { return .None }
+    let d = bgit.submodule.module_dir(y.common, m.name) catch { _ => return .None }
+    if bgit.is_git_dir(d) { .Some(bgit.Repo { common: bgit.common_dir(d), git_dir: d, workdir: .None }) } else { .None }
+}
+
+/// Writes what became of a submodule. Where a file takes its place, or the other way around, the patcher `q` writes that part.
+pub fn Yard.tell(y: Yard, mut q: bgit.diff.Patcher, mut s: bgit.rev.Store, f: bgit.Files, x: bgit.diff.Pair, mut out: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let link = bgit.rev.GITLINK
+    let none = bgit.diff.Side { mode: 0, id: [0; 20], path: [] }
+    let (a, b) = (x.old.clone(), x.new.clone())
+    if a.mode == link && (b.mode == link || b.mode == 0) || a.mode == 0 { return y.link(q.o, s, f, a, b, mut out)? }
+    let (gone, made) = (none.clone(), none.clone())
+    gone.path = a.path.clone()
+    made.path = b.path.clone()
+    if a.mode == link { y.link(q.o, s, f, a, made, mut out)? } else { q.pair(mut s, f, bgit.diff.Pair { old: a, new: made, status: 'D', score: 0 }, mut out)? }
+    if b.mode == link { y.link(q.o, s, f, gone, b, mut out)? } else { q.pair(mut s, f, bgit.diff.Pair { old: gone, new: b, status: 'A', score: 0 }, mut out)? }
+}
+
+priv fn Yard.link(y: Yard, o: bgit.diff.PatchOptions, s: bgit.rev.Store, f: bgit.Files, a: bgit.diff.Side, b: bgit.diff.Side, mut out: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(how) = o.links else { return }
+    let path = if a.mode != 0 { a.path.clone() } else { b.path.clone() }
+    let stain = (how.stains.get(path) catch { _ => 0u8 })
+    if stain & 1 != 0 { tell_line(mut out, path, "contains untracked content") }
+    if stain & 2 != 0 { tell_line(mut out, path, "contains modified content") }
+    let same = a.mode != 0 && b.mode != 0 && a.id == b.id
+    let note = if a.mode == 0 { "(new submodule)" } else if b.mode == 0 { "(submodule deleted)" } else { "" }
+    let repo = y.repo(path)
+    let g = bgit.Files.new()
+    defer bgit.Files.close(move g)
+    let .Some(r) = repo else {
+        // One that moved comes here with the same id on both sides.
+        { tell_line(mut out, path, "${s.short(f, a.id, y.digits)?}...${s.short(f, b.id, y.digits)?} ${if note.len() > 0 { note } else { "(commits not present)" }}") }
+        return
+    }
+    if !same {
+        let t = bgit.rev.Store.of(r.clone(), mut g, true)?
+        let (m, n) = (commit_in(mut t, g, a)?, commit_in(mut t, g, b)?)
+        if m.is_none() && a.mode != 0 || n.is_none() && b.mode != 0 { note = "(commits not present)" }
+        let (dots, back) = (if m.is_none() && n.is_none() { ".." } else { "..." }, false)
+        let bases: Vec<u32> = []
+        if m is .Some(i) { if n is .Some(k) {
+            bases = t.merge_bases(g, i, [k])?
+            if bases.any({ z => z == i }) { dots = ".." } else if bases.any({ z => z == k }) { dots = ".."; back = true }
+        } }
+        let head = "${t.short(g, a.id, y.digits)?}$dots${t.short(g, b.id, y.digits)?}${if back { " (rewind)" } else { "" }}"
+        tell_line(mut out, path, if note.len() > 0 { "$head $note" } else { "$head:" })
+        if note == "(commits not present)" { return }
+        if !how.deep {
+            if note.len() == 0 { if m is .Some(i) { if n is .Some(k) { y.commits(o, mut t, g, i, k, bases, mut out)? } } }
+            return
+        }
+    }
+    if !how.deep || (same && stain & 2 == 0) { return }
+    y.inner(o, r, path, a, b, stain & 2 != 0, mut out)?
+}
+priv fn tell_line(mut out: std.bytes.Bytes, path: [u8], what: str) { out.push_str("Submodule "); out.push_bytes(path); out.push_str(" $what\n") }
+priv fn commit_in(mut t: bgit.rev.Store, g: bgit.Files, x: bgit.diff.Side) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    if x.mode == 0 || t.odb.find(g, x.id, 0).is_none() { return .None }
+    let .Some(c) = (t.peel(g, x.id, bgit.COMMIT) catch { _ => .None }) else { return .None }
+    .Some(t.commit(g, c)?)
+}
+/// The subjects of the commits that only one side has, along first parents.
+priv fn Yard.commits(y: Yard, o: bgit.diff.PatchOptions, mut t: bgit.rev.Store, g: bgit.Files, a: u32, b: u32, bases: Vec<u32>, mut out: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let tips: Vec<bgit.rev.Tip> = [bgit.rev.Tip { id: t.id_of(a), exclude: false, path: .None }, bgit.rev.Tip { id: t.id_of(b), exclude: false, path: .None }]
+    for z in bases { tips.push(bgit.rev.Tip { id: t.id_of(z), exclude: true, path: .None }) }
+    let h = History.start(mut t, g, tips, [t.id_of(a)], Options { first_parent: true })?
+    while h.next(mut t, g)? is .Some(n) {
+        let c = bgit.pretty.Commit.load(mut t, g, t.id_of(n), [])?
+        let left = h.mark(n) == '<'
+        let v = if left { b"  < ".to_vec() } else { b"  > ".to_vec() }
+        let _ = bgit.pretty.subject(mut v, c.message(), " ")
+        if o.colors is .Some(k) { out.push_str(if left { k.old } else { k.new }) }
+        out.push_bytes(bgit.pretty.written(v, y.charset))
+        if o.colors is .Some(k) { out.push_str(k.reset) }
+        out.push_byte('\n')
+    }
+}
+/// The patch inside of the submodule, from a `diff` that runs there and follows its settings. `live` compares with its worktree.
+priv fn Yard.inner(y: Yard, o: bgit.diff.PatchOptions, r: bgit.Repo, path: [u8], a: bgit.diff.Side, b: bgit.diff.Side, live: bool, mut out: std.bytes.Bytes) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let failed = "(diff failed)\n"
+    let dir = bgit.join(y.top, path)
+    let there = r.workdir.is_some()
+    // git runs the command in the folder even if that is empty, and then finds no such commits.
+    if !there && bgit.lstat(dir).is_some() {
+        std.sys.Stdio.eprintln("error: Could not access '${bgit.hex(if a.mode != 0 { a.id } else { b.id })}'")
+        out.push_str(failed)
+        return
+    }
+    let .Some(me) = bgit.config.link_target(b"/proc/self/exe")? else { fail bgit.fault("unsupported: --submodule=diff without /proc") }
+    let args: Vec<Vec<u8>> = [me, if there { b"-C".to_vec() } else { b"--git-dir".to_vec() }, if there { dir } else { r.git_dir.clone() }, b"diff".to_vec(), b"--submodule=diff".to_vec()]
+    args.push(if o.colors.is_some() { b"--color=always".to_vec() } else { b"--color=never".to_vec() })
+    for (name, p) in [("--src-prefix=", o.old_prefix.clone()), ("--dst-prefix=", o.new_prefix.clone())] {
+        let v = std.bytes.of_str(name)
+        put(mut v, p)
+        v.push_bytes(path)
+        v.push('/')
+        args.push(v)
+    }
+    for x in if live { [a.clone()].to_vec() } else { [a.clone(), b.clone()].to_vec() } { args.push(std.bytes.of_str(if x.mode == 0 { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } else { bgit.hex(x.id) })) }
+    let cmd = std.sys.RawCommand.new([std.bytes.Bytes.from_vec(z.clone()) for z in args])
+    let v = std.sys.run_bytes_batch([move cmd], 1) catch { _ => fail bgit.fault("cannot run diff in the submodule ${bgit.text(path)}") }
+    let z = v[0]
+    if z.spawn.is_some() || z.truncated || z.timed_out { fail bgit.fault("cannot run diff in the submodule ${bgit.text(path)}") }
+    let word = b"unsupported: "
+    let k = std.bytes.find(z.stderr, 0, z.stderr.len(), word)
+    if k < z.stderr.len() { fail bgit.fault(bgit.text(z.stderr[k..std.bytes.find_byte(z.stderr, k, z.stderr.len(), '\n')])) }
+    if z.stderr.len() > 0 { std.sys.Stdio.write_err_bytes(z.stderr) catch { _ => {} } }
+    out.push_bytes(z.stdout)
+    let ok = match z.status { .Code(n) => n == 0, _ => false }
+    if !ok { out.push_str(failed) }
+}

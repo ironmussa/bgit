@@ -6,7 +6,9 @@ repository of its own, and fetch, checkout, merge and rebase in a submodule are 
 
 Works: add, status, init, update (checkout, merge, rebase, none, `!command`; --init --recursive --remote --force --no-fetch), sync, deinit, foreach, absorbgitdirs,
 set-url, set-branch, summary; `--depth` and `--single-branch` for new ones, and `submodule.<name>.shallow`; `mv` and `rm` of a submodule with its worktree; `clone --recurse-submodules[=PATHSPEC]`; checkout, switch and reset with `--recurse-submodules` or `submodule.recurse`; diff, diff-files,
-diff-index and the list after a checkout show submodules with changes (`-dirty`), by `submodule.<name>.ignore`.
+diff-index and the list after a checkout show submodules with changes (`-dirty`), by `submodule.<name>.ignore`. `--submodule=log` and `=diff` (`history/links.blood`)
+for diff, log, show, format-patch, diff-tree, diff-files and diff-index, and `diff.submodule`; the patch inside comes from bgit itself, run in the submodule. Not with
+`--relative`, nor in the menu of `add -p`.
 
 ## Safety
 `.gitmodules` comes with the repository. So: names with `..` are ignored; paths and URLs that begin with `-` are ignored; URLs that git's fsck would reject are not

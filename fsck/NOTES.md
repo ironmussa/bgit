@@ -4,4 +4,4 @@ Output (as a set of lines), the error and warning lines and the exit code are th
 - A tree entry whose mode does not fit its object is reported at that tree. What git reports then depends on the order in which it met the objects.
 - `.gitmodules` that cannot be parsed: git also reports what stands before the error.
 - Damaged packs: only the first problem of a pack is named; git's wording differs.
-- Not supported: --verbose, --name-objects, shallow repositories, promisor objects; multi-pack-index and bitmaps are not checked.
+- Not supported: --verbose, --name-objects, shallow repositories; objects that a partial clone was promised are no fault; multi-pack-index and bitmaps are not checked.

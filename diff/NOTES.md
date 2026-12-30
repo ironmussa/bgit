@@ -32,7 +32,7 @@ How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.4
 Patience and histogram always follow git (gix's histogram is another algorithm), with either rule for the sliding.
 
 ## Not supported
-`-B`, external drivers (`diff.<name>.command`, `diff.external`), `-I`, `--anchored`, moved lines in colours.
+`-B`, `--anchored`, moved lines in colours.
 `--cc` is in `bgit.history`.
 
 ## Differences
@@ -48,6 +48,11 @@ Patience and histogram always follow git (gix's histogram is another algorithm),
   can show the same lines, as in git (120000 random small files, all equal). With `--inter-hunk-context` or `--ignore-blank-lines` as well, about 1 of 4000 is split in another way than git's.
 - `diff --no-index` in a repository refuses `attr.tree` and `GIT_ATTR_SOURCE`.
 - `--stat=W,N` with N below 3 gives `...` alone; git writes bytes from in front of the name.
-- Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it, here the word goes on. The test takes only that, and leaves out `-a` with words.
+- Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it. A text with NUL is refused there.
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.
 - Trees deeper than 2048 folders are an error, as in git with its default `core.maxTreeDepth`.
+
+## Moved lines and anchors
+`--color-moved` (moved.blood) works on all patches of one difference together: a caller calls `Patcher.hold` before the first pair and `settle` after the last, and may write nothing out in between.
+The rules were found by experiments on random files, `bin/suite diff moved` repeats them. Refused: `--color-moved-ws=allow-indentation-change`, and moved lines together with an external program for differences.
+`--anchored` is patience whose chain has to go through the lines that begin so, if they are once on each side.

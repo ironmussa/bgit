@@ -1,0 +1,273 @@
+/// mergetool: a tool of the user for each file with a conflict.
+namespace bgit.cli
+
+priv const MERGETOOL_USAGE: str = "usage: git mergetool [--tool=tool] [--tool-help] [-y|--no-prompt|--prompt] [-g|--gui|--no-gui] [-O<orderfile>] [file to merge] ...\n"
+
+priv struct Solving { tool: Option<str> = .None, gui: Option<bool> = .None, prompt: Option<bool> = .None, help: bool = false, order: Option<Vec<u8>> = .None, words: Vec<Vec<u8>> = [] }
+/// `None` if the usage is to be shown.
+priv fn solving(args: Vec<Vec<u8>>) -> Option<Solving> {
+    let g = Solving {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let x = t(a)
+        i += 1
+        if x == "--" { break }
+        if x.starts_with("--tool-help") { g.help = true; continue }
+        if x == "-y" || x == "--no-prompt" { g.prompt = .Some(false); continue }
+        if x == "--prompt" { g.prompt = .Some(true); continue }
+        if x == "-g" || x == "--gui" { g.gui = .Some(true); continue }
+        if x == "--no-gui" { g.gui = .Some(false); continue }
+        if x.starts_with("-O") { g.order = .Some(a[2..a.len()].to_vec()); continue }
+        if x == "-t" || x.starts_with("--tool") {
+            let e = std.bytes.find_byte(a, 0, a.len(), '=')
+            if e < a.len() { g.tool = .Some(t(a[e + 1..a.len()])); continue }
+            if i == args.len() { return .None }
+            g.tool = .Some(t(args[i]))
+            i += 1
+            continue
+        }
+        if x.starts_with("-") { return .None }
+        i -= 1
+        break
+    }
+    while i < args.len() { g.words.push(args[i].clone()); i += 1 }
+    .Some(g)
+}
+/// The paths with conflicts among `words`, from the top of the worktree.
+priv fn open_paths(mut c: Cx, p: Place, g: Solving) -> Vec<Vec<u8>> needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let args: Vec<Vec<u8>> = [b"--name-only".to_vec(), b"--diff-filter=U".to_vec(), b"-z".to_vec()]
+    if g.order is .Some(v) { let o = b"-O".to_vec(); o.push_bytes(v); args.push(o) }
+    args.push(b"--".to_vec())
+    let d = if g.words.len() == 0 { let k = c.with(args); k.dir = p.top()?; k } else { for w in g.words { args.push(w.clone()) }; c.with(args) }
+    d.held = true
+    let code = try any_diff(mut d)
+    if code is .Err(e) { fail e.clone() }
+    let out: Vec<Vec<u8>> = []
+    for x in lines_of(d.out.view_of(), 0) { if x.len() > 0 && !out.any({ y => y.eq(x) }) { out.push(x.clone()) } }
+    if g.words.len() > 0 || !bgit.exists(bgit.join(p.repo.git_dir, "MERGE_RR")) { return out }
+    // What rerere has solved needs no tool.
+    let k = begin(p)?
+    let left: Vec<Vec<u8>> = []
+    let r: Result<i32, bgit.Fault> = try { left = k.rerere_remaining()?; 0 }
+    if finish(mut c, p, move k, false, r)? != 0 { fail bgit.fault("rerere remaining failed") }
+    [x.clone() for x in out if left.any({ y => y.eq(x) })]
+}
+/// mergetool [-t TOOL] [-g] [-y | --prompt] [-O FILE] [PATH...]
+fn mergetool(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(g) = solving(c.args) else { c.err.push_str(MERGETOOL_USAGE); return 1 }
+    let p = Place.open(c)?
+    let k = Kit { cfg: p.cfg.clone(), merging: true, top: bgit.config.real_path(p.top()?)? }
+    if g.help { return k.help(mut c)? }
+    let (name, guessed) = if g.tool is .Some(v) { (v.clone(), false) } else { k.chosen(mut c, g.gui ?? wants_window(k, "mergetool.guidefault")?)? }
+    c.say()?
+    let paths = open_paths(mut c, p, g)?
+    if paths.len() == 0 { c.line("No files need merging"); return 0 }
+    c.line("Merging:")
+    for x in paths { c.out.push_bytes(x); c.out.push_byte('\n') }
+    let prompt = guessed || (g.prompt ?? (p.cfg.bool(b"mergetool.prompt")? ?? false))
+    if g.prompt == .Some(false) { prompt = false }
+    let code: u8 = 0
+    for i in 0..paths.len() {
+        c.line("")
+        if solve_one(mut c, p, k, name, prompt, paths[i])? { continue }
+        code = 1
+        if i + 1 == paths.len() { break }
+        loop {
+            c.out.push_str("Continue merging other unresolved paths [y/n]? ")
+            let .Some(l) = shell_line(mut c)? else { return 1 }
+            if l.len() > 0 && (l[0] == 'y' || l[0] == 'Y') { break }
+            if l.len() > 0 && (l[0] == 'n' || l[0] == 'N') { return 1 }
+        }
+    }
+    code
+}
+
+/// One path: its versions, and the files that hold them while the tool runs.
+priv struct Clash { path: Vec<u8>, sides: Vec<Option<(u32, [u8; 20])>>, h: Handful, backup: Vec<u8>, folder: Option<Vec<u8>> }
+priv fn Clash.drop(x: Clash, k: Kit) needs { std.os.Libc } {
+    for n in [x.h.base.clone(), x.h.local.clone(), x.h.remote.clone(), x.backup.clone()] { bgit.remove(k.at(n)) catch { _ => {} } }
+    if x.folder is .Some(d) { std.os.rmdir_bytes(d) catch { _ => {} } }
+}
+/// Adds or removes the path, as the command of that name does it from the top.
+priv fn tell_index(mut c: Cx, k: Kit, path: [u8], gone: bool) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let exact = b":(literal)".to_vec()
+    exact.push_bytes(path)
+    let d = c.with([b"--".to_vec(), exact])
+    d.dir = k.top.clone()
+    if gone { d.args.insert(0, b"-q".to_vec()) catch { _ => {} } }
+    let r = if gone { try rm(mut d) } else { try add(mut d) }
+    if r is .Err(e) { fail e.clone() }
+    c.err.push_bytes(d.err)
+}
+priv fn Clash.describe(x: Clash, i: u64, mut c: Cx, k: Kit) needs { std.os.Libc } fails { bgit.Fault } {
+    let file = if i == 1 { x.h.local } else { x.h.remote }
+    let what = match x.sides[i] {
+        .None => "deleted",
+        .Some(s) => if s.0 & bgit.FMT == bgit.LNK { "a symbolic link -> '${t(bgit.read_file(k.at(file)) catch { _ => fail bgit.fault("cannot read ${t(file)}") })}'" } else if x.sides[0].is_none() { "created file" } else { "modified file" },
+    }
+    c.line("  {${if i == 1 { "local" } else { "remote" }}}: $what")
+}
+/// Asks until the answer begins with one of `letters`; the letter, or `None` at the end.
+priv fn pick_letter(mut c: Cx, ask: str, letters: str) -> Option<u8> needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    loop {
+        c.out.push_str(ask)
+        let .Some(l) = shell_line(mut c)? else { return .None }
+        if l.len() == 0 { continue }
+        let b = if l[0] >= 'A' && l[0] <= 'Z' { l[0] + 32 } else { l[0] }
+        for x in std.bytes.of_str(letters) { if x == b { return .Some(b) } }
+    }
+}
+/// The names for the files of a path: `./FOLDER/STEM_WHAT_NUMBER.EXT`, or below a folder for temporary files.
+priv fn Kit.clash(k: Kit, path: [u8], sides: Vec<Option<(u32, [u8; 20])>>) -> Clash needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let name = last_part(path)
+    let dot = std.bytes.rfind_byte(name, '.') ?? name.len()
+    let (stem, ext) = (name[0..dot].to_vec(), name[dot..name.len()].to_vec())
+    let folder: Option<Vec<u8>> = .None
+    let front = b"./".to_vec()
+    if k.cfg.bool(b"mergetool.writetotemp")? ?? false {
+        let d = private_folder("git-mergetool")?
+        front = d.clone()
+        front.push('/')
+        folder = .Some(d)
+    } else { front.push_bytes(path[0..path.len() - name.len()]) }
+    let names: Vec<Vec<u8>> = []
+    for w in ["LOCAL", "REMOTE", "BASE", "BACKUP"] { let v = front.clone(); v.push_bytes(stem); v.push_bytes(std.bytes.of_str("_${w}_${std.os.current_pid()}")); v.push_bytes(ext); names.push(v) }
+    Clash { path: path.to_vec(), sides: sides.clone(), h: Handful { local: names[0].clone(), remote: names[1].clone(), base: names[2].clone(), merged: path.to_vec() }, backup: names[3].clone(), folder }
+}
+/// Lets the user solve the conflict of `path`; whether that worked.
+priv fn solve_one(mut c: Cx, p: Place, k: Kit, name: str, prompt: bool, path: [u8]) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let ix = bgit.write.read_index(p.repo.git_dir, 2)?
+    let sides: Vec<Option<(u32, [u8; 20])>> = []
+    for n in [1u8, 2, 3] { let (i, there) = ix.find(path, n); sides.push(if there { Option<(u32, [u8; 20])>.Some((ix.entries[i].mode, ix.entries[i].id)) } else { Option<(u32, [u8; 20])>.None }) }
+    if sides.any({ s => match s { .Some(y) => y.0 == bgit.write.GITLINK, .None => false } }) { fail unsupported("mergetool with a conflict in a submodule") }
+    let command = k.command(name)?
+    let tool = tool_named(name)
+    if command.is_none() {
+        let .Some(x) = tool else { return false }
+        if !k.can(x) { c.err.push_str("error: '$name' can not be used to resolve merges\n"); c.say()?; return false }
+    }
+    let x = k.clash(path, sides)?
+    let merged = k.at(path)
+    let mode: u32 = 0o644
+    if bgit.lstat(merged) is .Some(m) { if m.mode & bgit.FMT == bgit.REG { mode = m.mode & 0o777; write_new(k.at(x.backup), bgit.read_file(merged) catch { _ => fail bgit.fault("cannot read ${t(path)}") }, mode)? } }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let files = [x.h.base.clone(), x.h.local.clone(), x.h.remote.clone()]
+    for i in 0..3 {
+        let d: Vec<u8> = []
+        if sides[i] is .Some(y) { d = bgit.diff.side_content(mut s, f, bgit.diff.Side { mode: y.0, id: y.1, path: path.to_vec() })?; if y.0 & bgit.FMT == bgit.REG { d = as_checked_out(mut c, p, path, y.1, d)? } }
+        write_new(k.at(files[i]), d, 0o644)?
+    }
+    let linked = [1u64, 2].any({ i => match sides[i] { .Some(y) => y.0 & bgit.FMT == bgit.LNK, .None => false } })
+    let kind = if sides[1].is_none() || sides[2].is_none() { "Deleted" } else if linked { "Symbolic link" } else { "Normal" }
+    c.line("$kind merge conflict for '${t(path)}':")
+    x.describe(1, mut c, k)?
+    x.describe(2, mut c, k)?
+    if kind == "Deleted" { return x.pick_deleted(mut c, k)? }
+    if kind == "Symbolic link" { return x.pick_link(mut c, k)? }
+    if command.is_none() && tool is .Some(y) {
+        let program = k.program(y)?
+        if !found_program(program, k.top) { c.say()?; c.err.push_str("The merge tool $name is not available as '${t(program)}'\n"); c.say()?; return false }
+    }
+    if prompt { c.out.push_str("Hit return to start merge resolution tool ($name): "); if shell_line(mut c)?.is_none() { return false } }
+    if k.wants(name, "hideresolved")? ?? false { x.hide_resolved(mut c, k)? }
+    if x.launch(mut c, k, name, command, tool)? { x.keep(k)?; tell_index(mut c, k, path, false)?; x.drop(k); return true }
+    c.err.push_str("merge of ${t(path)} failed\n")
+    c.say()?
+    bgit.rename(k.at(x.backup), merged) catch { _ => {} }
+    if !(k.cfg.bool(b"mergetool.keeptemporaries")? ?? false) { x.drop(k) }
+    false
+}
+/// The file as it was before stays as `PATH.orig`, unless the user does not want that.
+priv fn Clash.keep(x: Clash, k: Kit) needs { std.os.Libc } fails { bgit.Fault } {
+    if !(k.cfg.bool(b"mergetool.keepbackup")? ?? true) { return }
+    let to = x.path.clone()
+    to.push_bytes(b".orig")
+    bgit.rename(k.at(x.backup), k.at(to)) catch { _ => {} }
+}
+priv fn Clash.pick_deleted(x: Clash, mut c: Cx, k: Kit) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let .Some(b) = pick_letter(mut c, "Use (${if x.sides[0].is_some() { "m)odified" } else { "c)reated" }} or (d)eleted file, or (a)bort? ", "mcda")? else { return false }
+    if b == 'a' { x.drop(k); return false }
+    if b == 'd' { tell_index(mut c, k, x.path, true)? } else { x.keep(k)?; tell_index(mut c, k, x.path, false)? }
+    x.drop(k)
+    true
+}
+priv fn Clash.pick_link(x: Clash, mut c: Cx, k: Kit) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let .Some(b) = pick_letter(mut c, "Use (l)ocal or (r)emote, or (a)bort? ", "lra")? else { return false }
+    if b == 'a' { return false }
+    let d = c.with([b"-f".to_vec(), std.bytes.of_str("--stage=${if b == 'l' { "2" } else { "3" }}"), b"--".to_vec(), x.path.clone()])
+    d.dir = k.top.clone()
+    let r = try checkout_index(mut d)
+    if r is .Err(e) { fail e.clone() }
+    tell_index(mut c, k, x.path, false)?
+    x.drop(k)
+    true
+}
+/// Leaves in the local and the remote file only the conflicts that nobody could solve.
+priv fn Clash.hide_resolved(x: Clash, mut c: Cx, k: Kit) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let made: Vec<Vec<u8>> = []
+    for how in ["--ours", "--theirs"] {
+        let d = c.with([b"-p".to_vec(), b"-q".to_vec(), std.bytes.of_str(how), k.at(x.h.local), k.at(x.h.base), k.at(x.h.remote)])
+        let r = try merge_file(mut d)
+        if !(r is .Ok(0)) { return }
+        made.push(d.out.view_of().to_vec())
+    }
+    for i in 0..2 { let n = k.at(if i == 0 { x.h.local } else { x.h.remote }); bgit.remove(n) catch { _ => {} }; write_new(n, made[i], 0o644)? }
+}
+priv fn last_written(p: [u8]) -> (i64, i64) needs { std.os.Libc } { try { let m = std.sys.stat_mtime(std.os.stat_bytes(p)?); (m.sec, m.nsec) } catch { _ => (0, 0) } }
+/// Runs the tool, and finds out whether it solved the conflict.
+priv fn Clash.launch(x: Clash, mut c: Cx, k: Kit, name: str, command: Option<Vec<u8>>, tool: Option<Tool>) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let merged = k.at(x.path)
+    let before = last_written(merged)
+    let trust = k.cfg.bool(bgit.config.name_of(b"mergetool", std.bytes.of_str(name), b"trustexitcode"))?
+    c.say()?
+    let code: i32 = 0
+    if command is .Some(line) { code = bgit.hooks.shell(line, [], k.top, x.h.vars())? } else if tool is .Some(y) {
+        if trust.is_none() { trust = .Some(y.trusts) }
+        let based = x.sides[0].is_some()
+        if name.contains("vimdiff") && k.cfg.string(bgit.config.name_of(b"mergetool", std.bytes.of_str(name), b"layout"))?.is_some() { fail unsupported("mergetool.$name.layout") }
+        if !based && y.two == "" { c.err.push_str("${t(k.program(y)?)} cannot be used without a base\n"); code = 1 } else { code = k.run(mut c, y, if y.name == "meld" { k.meld_words(y)? } else if based { y.three.clone() } else { y.two.clone() }, x.h)? }
+    }
+    // With this layout the user edits the local file.
+    if code == 0 && command.is_none() && name.ends_with("vimdiff1") { overwrite(merged, bgit.read_file(k.at(x.h.local)) catch { _ => fail bgit.fault("cannot read ${t(x.h.local)}") })? }
+    if trust ?? false { return code == 0 }
+    let after = last_written(merged)
+    if after != before { return true }
+    let ask = "${t(x.path)} seems unchanged.\nWas the merge successful [y/n]? "
+    pick_letter(mut c, ask, "yn")? == .Some('y')
+}
+/// `mergetool.meld.hasOutput` and `useAutoMerge` tell what Meld can do, or else its own help.
+priv fn Kit.meld_words(k: Kit, x: Tool) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let help: Vec<u8> = []
+    let can: Vec<bool> = []
+    for (key, sign) in [("hasoutput", b"--output=".to_vec()), ("useautomerge", b"--auto-merge".to_vec())] {
+        let v = k.cfg.string(std.bytes.of_str("mergetool.meld.$key"))?
+        let auto = match v { .Some(y) => y.eq(b"auto"), .None => key == "hasoutput" }
+        if !auto { can.push(k.cfg.bool(std.bytes.of_str("mergetool.meld.$key"))? ?? false); continue }
+        if help.len() == 0 { help = heard(k.program(x)?, k.top)? }
+        can.push(std.bytes.find(help, 0, help.len(), sign) < help.len())
+    }
+    "${if can[1] { "--auto-merge\t" } else { "" }}${if can[0] { "--output={M}\t{L}\t{B}\t{R}" } else { "{L}\t{M}\t{R}" }}"
+}
+/// What `program --help` prints, on both outputs.
+priv fn heard(program: [u8], top: [u8]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Fault } {
+    let line = bgit.net.shell_quote(program)
+    line.push_bytes(b" --help 2>&1")
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push(t(line))
+    cmd.cwd = t(top)
+    let o = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let k = std.sys.spawn_io(cmd, o) catch { e => fail bgit.fault("cannot run ${t(program)}: ${e.kind}") }
+    let out = std.bytes.Bytes.new()
+    while (k.read_stdout_some(mut out) catch { _ => 0u64 }) > 0 {}
+    let _ = std.sys.IoChild.close_exit(move k) catch { _ => std.sys.Exit.Unknown }
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn overwrite(path: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let mode: u32 = if bgit.lstat(path) is .Some(m) { m.mode & 0o777 } else { 0o644 }
+    bgit.remove(path) catch { _ => {} }
+    write_new(path, d, mode)?
+}

@@ -20,7 +20,7 @@ pub fn Files.graph_of(f: Files, k: u64) -> [u8] { f.graph.view_linear()[k].view_
 
 /// `n` objects, numbered from `start`.
 @derive(Copy)
-struct Pack { n: u64, start: u64 }
+struct Pack { n: u64, start: u64, promisor: bool }
 
 @inline @overflow(wrap)
 pub fn pack_offset(d: [u8], n: u64, p: u64) -> u64 {
@@ -127,7 +127,8 @@ struct Late { path: Vec<u8>, idx: Vec<u8> }
 /// `alone` are the packs that no multi-pack-index covers. `known` are the paths of all indexes that were seen, and `stamps` the times of the
 /// pack folders when they were listed: a `git gc` that runs meanwhile may move objects from loose files or old packs into new ones.
 /// `given` has the objects that exist only in memory, by number.
-pub struct Odb { dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<[u8; 20]>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)> }
+/// `ask` is the socket of the process that fetches what a server has only promised, in a repository that lacks some objects: see `need`.
+pub struct Odb { ask: Option<str>, dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<[u8; 20]>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)>, blanks: bool }
 
 const MAX_OBJECT: u64 = 536870912
 
@@ -144,7 +145,7 @@ priv fn inflate(mut z: std.compress.deflate.InflateScratch, input: [u8], size: u
 
 /// Opens the object store at `objects` (usually `<common dir>/objects`) and its alternates.
 pub fn Odb.open(objects: [u8], mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
-    let o = Odb { dirs: [], packs: [], midx: [], alone: [], known: Set.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new() }
+    let o = Odb { ask: .None, dirs: [], packs: [], midx: [], alone: [], known: Set.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
     o.dirs.push(objects.to_vec())
     let k: u64 = 0
     while k < o.dirs.len() {
@@ -170,6 +171,8 @@ priv fn open_packs(mut o: Odb, mut f: Files, dir: [u8]) needs { std.os.Libc } fa
     let names = list_names(dir) catch { _ => return }
     let first = o.packs.len()
     let had: Vec<Vec<u8>> = []
+    let partial = names.any({ n => std.bytes.ends_with(n, ".promisor") })
+    if partial && o.ask.is_none() { o.ask = asker(parent(dir)) }
     for name in names {
         if !std.bytes.ends_with(name, ".idx") { continue }
         let p = join(dir, name)
@@ -187,7 +190,9 @@ priv fn open_packs(mut o: Odb, mut f: Files, dir: [u8]) needs { std.os.Libc } fa
         if idx.len() < 1072 || be32(idx, 0) != 0xff744f63 || be32(idx, 4) != 2 { fail fault("unsupported or damaged pack index") }
         let n = be32(idx, 8 + 255 * 4)
         if idx.len() < 1032 + n * 28 + 40 || pack.len() < 32 || be32(pack, 0) != 0x5041434b || be32(pack, 8) != n || !good_counts(idx, 8, n) { fail fault("bad pack") }
-        o.packs.push(Pack { n, start: o.total })
+        let mark = name[0..name.len() - 4].to_vec()
+        mark.push_bytes(b".promisor")
+        o.packs.push(Pack { n, start: o.total, promisor: partial && names.contains(mark) })
         o.total += n
         had.push(name.clone())
         let _ = o.known.insert(p)
@@ -246,6 +251,7 @@ pub fn Odb.reopen(mut o: Odb, move f: Files) -> Files needs { std.os.Libc } fail
     let g = Files.new()
     let fresh = Odb.open(dir, mut g) catch { e => { Files.close(move g); fail e } }
     for h in o.given.keys_view() { if o.given.lookup(h) is .Some(x) { fresh.give(o.loose[h.to_u64() - o.total], x.0, x.1) } }
+    fresh.blanks = o.blanks
     o = fresh
     g
 }
@@ -276,9 +282,19 @@ priv fn find_loose(mut o: Odb, id: [u8]) -> Option<u32> needs { std.os.Libc } {
     if o.loose_at.get_view(id.to_vec()) is .Some(h) { return .Some(h.to_owned()) }
     let there = false
     for d in o.dirs { if exists(loose_path(d, id)) { there = true } }
-    if !there && !o.find_late(id) { return .None }
+    if !there && !o.find_late(id) {
+        if !o.blanks || !std.bytes.eq(id, NO_FILES) { return .None }
+        o.give(NO_FILES, TREE, [])
+        return .Some(o.loose_at.get(id.to_vec()) catch { _ => return .None })
+    }
     .Some(o.add_loose(id))
 }
+/// The tree without entries, which git knows even where no object of that id is stored.
+const NO_FILES: [u8; 20] = [0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60, 0xe5, 0x4b, 0xf8, 0xd6, 0x92, 0x88, 0xfb, 0xee, 0x49, 0x04]
+/// From here on `find` has the empty tree in any repository.
+pub fn Odb.know_blanks(mut o: Odb) { o.blanks = true }
+/// Whether an object is on disk, and not only in memory: what a writer has to ask.
+pub fn Odb.stored(mut o: Odb, f: Files, id: [u8]) -> bool needs { std.os.Libc } { if o.find(f, id, 0) is .Some(h) { !o.given.contains(h) } else { false } }
 /// The time of a folder to the nanosecond.
 priv fn stamp(dir: [u8]) -> (i64, i64) needs { std.os.Libc } { try { let t = std.sys.stat_mtime(std.os.stat_bytes(dir)?); (t.sec, t.nsec) } catch { std.os.Errno { .. } => (0, 0) } }
 /// Whether a pack that came after the store was opened has the object.
@@ -304,9 +320,71 @@ priv fn Odb.find_late(mut o: Odb, id: [u8]) -> bool needs { std.os.Libc } {
     for x in o.late { if find_sorted(x.idx, 8, 1032, id, 0) != MISSING { return true } }
     false
 }
-/// Reads an object whose loose file is gone from the packs that are there now. Happens so seldom that opening all of them again does no harm.
+/// The name of the link to the socket where process `pid` finds out about promised objects, in the object folder `objects`.
+pub fn asker_link(objects: [u8], pid: str) -> Vec<u8> { join(objects, "bgit-ask-$pid") }
+priv fn link_text(p: [u8]) -> Option<str> needs { std.os.Libc } { match (try read_link_at(p)) { .Ok(v) => (try std.bytes.to_str(v)).ok(), .Err(_) => .None } }
+priv fn asker(objects: [u8]) -> Option<str> needs { std.os.Libc } {
+    let .Some(pid) = link_text(b"/proc/self") else { return .None }
+    link_text(asker_link(objects, pid))
+}
+/// Never asks for promised objects from here on: what is not there counts as missing.
+pub fn Odb.alone(mut o: Odb) { o.ask = .None }
+/// Whether `find` may miss what `need` can get.
+pub fn Odb.asks(o: Odb) -> bool { o.ask.is_some() }
+/// The numbers of the objects in packs that came from a server that keeps what they refer to: first and count.
+pub fn Odb.promisors(o: Odb) -> Vec<(u64, u64)> { [(p.start, p.n) for p in o.packs if p.promisor] }
+/// Gets those of `ids` that are not here from the server that promised them, all at once. Nothing happens in a repository without such a server.
+pub fn Odb.wish(mut o: Odb, f: Files, ids: [[u8; 20]]) needs { std.os.Libc } fails { Fault } {
+    let .Some(path) = o.ask.clone() else { return }
+    let v: Vec<u8> = []
+    let seen: Set<Vec<u8>> = Set.new()
+    for id in ids { if o.find(f, id, 0).is_none() && seen.insert(id.to_vec()) { v.push_bytes(id) } }
+    if v.len() == 0 { return }
+    let said: Vec<u8> = []
+    let r: Result<bool, std.os.Errno> = try {
+        let fd = std.os.unix_connect(path)?
+        let done: Result<bool, std.os.Errno> = try {
+            std.os.send_all(fd, v)?
+            std.os.shutdown_write(fd)?
+            let buf: [u8; 4096] = [0; 4096]
+            loop { let n = std.os.recv(fd, mut buf)?; if n == 0 { break }; said.push_bytes(buf[0..n]) }
+            true
+        }
+        std.os.close_quiet(move fd)
+        done?
+    }
+    for i in 0..o.stamps.len() { o.stamps[i] = (-1, -1) }
+    if r.is_err() || !said.eq(b"ok") {
+        // One failure is enough.
+        o.ask = .None
+        fail Fault { msg: if said.len() > 0 { text(said) } else { "could not fetch ${hex(v[0..20])} from promisor remote" } }
+    }
+}
+
+/// Reads an object whose loose file is gone, or that never had one, from the packs that came since.
 @cold
 priv fn load_late(mut o: Odb, mut c: Cache, key: u64, id: [u8; 20], pin: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    if o.find_late(id) {
+        for x in o.late {
+            let i = find_sorted(x.idx, 8, 1032, id, 0)
+            if i == MISSING { continue }
+            let stem = x.path[0..x.path.len() - 4].to_vec()
+            stem.push_bytes(b".pack")
+            let m = std.os.mmap_ro_bytes(stem) catch { _ => continue }
+            let one = Files.new()
+            defer Files.close(move one)
+            one.pack.push_linear(move m)
+            one.idx.push_linear(std.os.mmap_ro_bytes(x.path) catch { _ => continue })
+            let n = be32(x.idx, 8 + 255 * 4)
+            let own = Cache.new(4, 16777216)
+            let only = Odb { ask: .None, dirs: o.dirs.clone(), packs: [Pack { n, start: 0, promisor: false }], midx: [], alone: [0], known: Set.new(), stamps: [], late: [], total: n, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
+            let s = load_at(mut only, one, mut own, 0, pack_offset(x.idx, n, i), NOPIN, 0)?
+            c.tmp.clear()
+            c.tmp.push_bytes(own.bytes(s))
+            c.tmp_len = own.lens[s]
+            return cache_put(mut c, key, own.kinds[s], pin)
+        }
+    }
     let f = Files.new()
     defer Files.close(move f)
     let now = Odb.open(o.dirs[0], mut f)?
@@ -336,8 +414,20 @@ pub fn Odb.give(mut o: Odb, id: [u8; 20], kind: u8, d: [u8]) {
     let h = o.add_loose(id)
     o.given.insert(h, (kind, d.to_vec()))
 }
+/// Takes back an object that was given.
+pub fn Odb.take_back(mut o: Odb, id: [u8; 20]) {
+    let v = id.to_vec()
+    let .Some(h) = o.loose_at.get_cloned(v) else { return }
+    if o.given.contains(h) { let _ = o.given.remove(h); let _ = o.loose_at.remove(v) }
+}
+/// The number of an object that has to be there. If a server promised it, it is fetched now.
 pub fn Odb.need(mut o: Odb, f: Files, ids: [u8], at: u64) -> u32 needs { std.os.Libc } fails { Fault } {
-    match o.find(f, ids, at) { .Some(h) => h, .None => fail Fault { msg: "object ${hex(ids[at..at + 20])} not found" } }
+    if o.find(f, ids, at) is .Some(h) { return h }
+    if o.ask.is_some() {
+        o.wish(f, [to_id(ids, at)])?
+        if o.find(f, ids, at) is .Some(h) { return h }
+    }
+    fail Fault { msg: "object ${hex(ids[at..at + 20])} not found" }
 }
 /// The id of object number `h`.
 pub fn Odb.id_of(o: Odb, f: Files, h: u32) -> [u8; 20] {

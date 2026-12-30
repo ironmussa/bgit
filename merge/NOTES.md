@@ -9,7 +9,7 @@ CRLF markers. Follows gitoxide's `gix-merge/src/blob/builtin_driver/text/{functi
 
 ## Merging trees (names, state, collect, renames, moves, entries, trees, submodule)
 `Merger.new(TreeOptions, repo)`; `merge_trees` (three trees), `merge_commits` (finds and merges the merge bases), `merge_on` (bases given). The result is `Merged`: the
-tree, which is always complete, the index entries of paths in conflict, the messages, and whether it is clean. No worktree or index is touched; objects go through a `Writer`.
+tree, which is always complete, the index entries of paths in conflict, the messages, and whether it is clean. No worktree or index is touched; objects go through a `Writer`; a `light` one keeps them in memory.
 `Merged.report` and `Merged.listing` give git's texts (`merge-tree --write-tree`). `TreeOptions.of_repo` reads `merge.*` and the attributes.
 
 A path is a number (names.blood: folder and name). `Rec` (state.blood) is a path in question: `was` is what the trees have, `now` the versions to be merged there. The steps, in `Merger.three`:
@@ -77,9 +77,10 @@ Hooks (hooks.blood): give `Site.hooks` with `said: .Some([])`, as `begin` in cli
 post-merge, pre-commit, post-commit, post-rewrite, pre-rebase, post-checkout and reference-transaction. Without `Site.hooks` commands refuse where a hook would run.
 
 ## Not supported, with an error that starts with "unsupported:"
-Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`; `revert --reference`;
-rebase: apply backend, `-v`, dates (`--committer-date-is-author-date` ...), `fixup -C` in todo lists,
+Strategies other than ort, octopus and ours, `-X subtree`, several strategies; `merge -v`, `branch.<name>.mergeOptions`; `merge-tree --trivial-merge`;
+rebase: apply backend with `--ignore-whitespace`, `--whitespace`, `-C`; `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in other encodings than UTF-8; core.commentChar;
+`-e` in cherry-pick and revert with `commit.cleanup` set to whitespace, verbatim or scissors (tests of `--cleanup`: `bin/suite merge cleanup`);
 bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
 
 ## Differences from git
