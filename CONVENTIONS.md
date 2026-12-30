@@ -53,5 +53,9 @@ Set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, fixed dates and names fo
   What you may use: git's documentation (man pages, `Documentation/`, the format and protocol descriptions), what the program `git` does when you run it, RFCs, and gitoxide
   (MIT/Apache-2.0, /home/claude/src/gitoxide; name the file you follow in NOTES.md). The repositories above may still be used as data in tests.
 - Whoever compares our code with git's source writes down what is found as behaviour, never as code, and does not write the replacement.
+- git's own tests (`t/` of its repository) are GPL-2.0 too. They may be run against bgit, unchanged and outside of this repository; nothing of them comes in here, neither copied nor translated.
+  One agent, the examiner, runs them and may read them and what helps them (`t/`), but not git's other source. It writes down each finding as behaviour in its own words ("`git X` with an empty file
+  ends with code 1") and writes no code of bgit and no case of `suite/`. Whoever mends bgit gets that text alone, tries it with the program `git`, writes a case of their own, and does not open the tests.
+- gix is no judge: its tests may give ideas of what to try, but what is right is what `git` 2.43 does.
 - Messages that have to be the same as git's are taken from its output.
 - If you find that you remember how git does something inside, do not build on it: work out the rule by running git, design your own way, and say so in your report.
