@@ -1,9 +1,6 @@
 # blame
 
-Two searches over the same parts: `Blame` (blame.blood, main.blood) gives what `gix blame FILE` prints at HEAD (gitoxide 5fde445) and is the program `bin/blame`;
 `Digger` (git.blood, moves.blood, guess.blood, ranges.blood, local.blood) gives the lines that `git blame` finds and is what `bgit blame` and `bgit annotate` print (cli/blame.blood).
-
-# As git: `Digger`
 
     let g = Digger.new(file, Dig { white: true })     // the options: first_parent, white, minimal, indent, since, hidden, ignored, children, moved, copied, depth
     let c = g.draft_of(mut s, text, mode, parents, now, index)?   // only for what is not committed; `local` reads and converts the file of the worktree
@@ -83,66 +80,14 @@ Differences:
 - An equal file that moved to a path with another text conversion can have other commits than in git, as each version is converted by its own path.
 - With wrong dates git does not always know which commits are behind the end of a range `A..B`; here 64 commits more than needed are looked at, so that this is seldom wrong.
 
-# As gix: `Blame`
-
-## Run
-Paths are relative to the root of the worktree; the working directory is the worktree.
-
-    cd /home/claude/bench/repos/wt
-    /home/claude/src/gitoxide/target/release/gix blame revision.c
-    git blame revision.c                          # other format, and other lines where the diff heuristics differ
-    /home/claude/spike/blame/b3 .git revision.c   # Blood, x86-64-v3; b4 for v4
-    /home/claude/spike/blame/r3 .git revision.c   # Rust control, v3; r4 for v4
-
-`bin/suite blame` rebuilds everything and runs all comparisons (`SEEDS=`, `FILES=` change the amount). It needs about 10 minutes.
-
-## Files
-Each `blood/X.blood` has a twin `rust/src/X.rs` with the same design:
-`odb` (packs, loose objects, cache), `commits` (commit facts, commit-graph), `trees` (path lookup, rename detection),
-`diff` (line diff), `hunks` (unblamed ranges), `attrs` (configuration, gitattributes, line endings), `blame` (walk, output), `main`.
-`delta` is from the micro spike. The Rust control uses gix-zlib and gix's delta code; Blood uses std's inflate.
-The control has its own line diff, because the design below cannot be had through gix-imara-diff's interface;
-`rust/src/difftest.rs` checks it against gix-imara-diff, and the Blood port against it.
-
-## Design, compared with gix
-- Decoded objects stay in a two-way cache (512 trees and blobs up to 96 MiB, 1024 commits up to 32 MiB). Results are
-  put in the cache too, not only bases: walking back in history, a tree or blob is the delta base of the next.
-  Nothing is copied out, and reused buffers are not zeroed.
-- Finding a path in a tree starts from a sample of an earlier tree: equal runs are skipped by vector comparison, entry
-  borders are followed from one common border to the next, so the result is as certain as a full scan.
+## Parts that make it fast
+- Decoded objects stay in a two-way cache (512 trees and blobs up to 96 MiB, 1024 commits up to 32 MiB), results as well as bases: walking back in history, a tree or blob is the delta base of the next.
+- Finding a path in a tree starts from a sample of an earlier tree: equal runs are skipped by vector comparison, and entry borders are followed from one common border to the next, so the result is as certain as a full scan.
   Results are kept per tree id and path part, so an unchanged directory is not read again.
-- If the parent has the path with another blob, that is the modification. The tree diff only runs if the path is
-  missing, for renames, and rename detection stops when the result for the blamed path is certain.
-- Lines are interned once for the whole run. A version is split and hashed only where its bytes differ from the version
-  before. Occurrence counts for Myers are changed by the differing lines, and flags are only scanned near the change.
-- Hunks have their suspect as a number in an array of its own (compared eight at a time). Changes that only shift a hunk
-  are skipped by binary search.
-- Dates of parents are read only when the parent enters the queue. Order for equal dates is that of Rust's BinaryHeap.
+- Lines are interned once for the whole run. A version is split and hashed only where its bytes differ from the version before. Occurrence counts for Myers are changed by the differing lines.
+- Hunks have their suspect as a number in an array of its own (compared eight at a time). Changes that only shift a hunk are skipped by binary search.
 
-## Tests (`bin/suite blame`; last run: all equal; stdout byte for byte, and success or failure)
-Each count is over b3, b4, r3 and r4 together.
-- git repository: 120 files (28 chosen by hand, 92 with a fixed seed), 480 comparisons; 30 files again in a clone with a commit-graph, 120 comparisons.
-- 29 hand-made repositories with 71 files: conflicting, evil and octopus merges, renames with edits and on both sides of a merge,
-  ambiguous rename candidates, deleted and added again, equal and decreasing dates, single root commit, CRLF with attributes and
-  configuration, dirty worktree, binary, bytes that are not UTF-8, symbolic links, shallow, detached, bare.
-- 200 random histories (loose, packed, commit-graph, split commit-graph), 3104 comparisons.
-- Line diff: 108000 diffs of random edits, Rust against gix-imara-diff (Myers and minimal), then Blood against Rust.
-- Section `refuse`: configurations and paths that must end in an error.
-
-## Not supported: ends with an error (exit 1, nothing on stdout)
-`diff.algorithm` histogram or patience (myers, default and minimal work), alternates, linked worktrees, replacement objects, reftable,
-`core.worktree`, `core.bigFileThreshold`, `core.ignoreCase=true`, includes in the configuration, filter drivers, `working-tree-encoding`,
-`ident` if the file has `$Id:`, `core.safecrlf=true` with CRLF in the file, quoted patterns in gitattributes, objects above 512 MiB.
-
-## Differences that give no error
-- Options of `gix blame` (`-L`, `--since`, `--statistics`) do not exist. FILE is not resolved against the working directory.
-- Where a worktree has no `.gitattributes`, gix reads it from the index and this from HEAD. They differ only with staged attribute changes.
-- Configuration and attributes that belong to the git installation (not `/etc`) are not read.
-- Texts of errors differ from gix.
-- `--reverse --since` where a commit is older than its parent: git stops at the older one, here lines can go to a commit before it. 8 of 7600 cases made for it.
-- gix reads the index to size its cache; this does not. A missing commit that never matters may go unnoticed, as its date is not read.
-
-## Not done
-- Inflating is the largest part of the time that is left in both programs. Commit messages are inflated although only
-  the header is needed, because gix does so too and thereby checks the stream.
-- Histogram diff. Two threads (for example, decoding first parents ahead).
+## Tests
+`bin/suite blame`: `--line-porcelain` of the worktree and of HEAD for hand-made and random histories, files of git.git with and without a commit-graph, and odd names (`SEEDS=`, `FILES=` change the amount).
+`bin/suite blame-cli`: the options, the rules above, moved lines and ignored commits.
+Until December 2026 this package also had a search that printed what `gix blame` does; git is the judge now, so it is gone.
