@@ -4,7 +4,7 @@ Port of gitoxide's functions (reference: gix at commit 5fde445) with git 2.43 as
 
 ## Layout
 One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder `X/` is package `bgit.X` (namespace `bgit.X`).
-- core: `sys` (Fault, byte paths, be32/be64/hex, files), `hash` (kinds, object_id, sha1, Lanes: 8 at once), `sha` (generated), `delta`,
+- core: `sys` (Fault, byte paths, be32/be64/hex, files), `id` (Id: the id of an object with its length; `raw` for its bytes, `hex` for its digits), `hash` (kinds, object_id, sha1, Lanes: 8 at once), `sha` (generated), `delta`,
   `odb` (Files, Odb, Cache: packs, loose, alternates), `commits` (commit facts, commit-graph, shallow), `repo` (discover, resolve, head_id), `lock` (Lock).
 - A library function never prints and never exits: it returns a value or fails with `bgit.Fault { msg }`. Only `main` prints.
 - Every package has `main` in `main.blood`: a small command line for tests, `usage:` in its doc comment.
