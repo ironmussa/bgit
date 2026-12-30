@@ -4,6 +4,7 @@
 # Programs are built once, unless NO_BUILD is set; BGIT names another bgit. Every part of a suite runs in a folder of its own below TMPDIR, because a disk that many write to
 # at once is slow. The log of suite X is work/X.log, and
 # work/times.log has the seconds of each part; the folder of a part that failed stays in work/X/.
+# A part that takes more than LIMIT seconds (20 minutes in the short form, 4 hours in the long one) stands still: it is ended, fails, and its log says which programs were running.
 
 # How the long suites are split: NAME PART|PART..., where a part is SECTION,SECTION...; with @N at its end it runs as N shares of its cases.
 # One more part has all the other sections (--but), so that a new or renamed one is never left out: name all but the last of a suite. What takes longest comes first.
@@ -31,13 +32,24 @@ END
 }
 ALL="apply tools report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format"
 
+# The programs that work below folder $1: number, that of the parent, where the kernel holds it, and the words.
+running() {
+  set +f
+  for q in /proc/[0-9]*; do
+    case $(readlink "$q/cwd") in "$1"|"$1"/*) echo "  ${q#/proc/} $(sed -n 's/^PPid:.//p' "$q/status") $(cat "$q/wchan") $(tr '\0' ' ' <"$q/cmdline" | cut -c1-200)";; esac
+  done
+}
+
 # One part, called by xargs: test-all.sh --part TMP ID SUITE ARGUMENTS, these with commas between them.
 if [ "$1" = --part ]; then
   tmp=$2 id=$3 x=$4 top=$PWD; d=$tmp/run/$id; log=$tmp/log/$x.$id
   if [ "$x" = verify ]; then blood test bgit.verify >"$log" 2>&1; echo $? >"$log.exit"; exit 0; fi
   mkdir -p "$d" && cp workspace.blood "$d" && ln -s "$tmp/bin" "$d/bin" && cd "$d" || exit 0
   args=$5; IFS=,; set -f; set -- $args; unset IFS; t=$(date +%s)
-  bin/suite "$x" ${QUICK:+--quick} ${SHA256:+--sha256} "$@" >"$log" 2>&1; r=$?
+  limit=${LIMIT:-$([ -n "$QUICK" ] && echo 1200 || echo 14400)}
+  { timeout "$((limit - 3))" tail --pid=$$ -f /dev/null || running "$d" >"$log.running"; } >/dev/null 2>&1 &
+  timeout -k 10 "$limit" bin/suite "$x" ${QUICK:+--quick} ${SHA256:+--sha256} "$@" >"$log" 2>&1; r=$?
+  [ $r != 124 ] && [ $r != 137 ] || { echo "FAIL $x $args: ended after $limit seconds, while these were running"; cat "$log.running"; } >>"$log"
   cd "$top" || exit 0
   [ $r = 0 ] || { mkdir -p "work/$x" && mv "$d/work/$x/t" "work/$x/failed.$id"; } 2>/dev/null
   rm -rf "$d"
