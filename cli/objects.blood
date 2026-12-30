@@ -3,12 +3,12 @@ namespace bgit.cli
 
 /// hash-object [-t TYPE] [-w] [--no-filters | --path=PATH] (--stdin | --stdin-paths | FILE)...
 fn hash_object(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "-t: -w --stdin --stdin-paths --no-filters --path:")?
+    let o = Opts.parse(c.args, "-t: -w --stdin --stdin-paths --no-filters --path: --literally")?
     let lines = o.has("--stdin-paths")
-    let bad = if lines && o.has("--stdin") { "Can't use --stdin-paths with --stdin" } else if lines && o.words.len() > 0 { "Can't specify files with --stdin-paths" }
-        else if lines && o.has("--path") { "Can't use --stdin-paths with --path" } else if o.has("--path") && o.has("--no-filters") { "Can't use --path with --no-filters" } else { "" }
-    if bad.len() > 0 { fail bad_usage(bad) }
-    let .Some(kind) = bgit.kind_of(o.get("-t") ?? b"blob".to_vec()) else { fail bgit.fault("invalid object type \"${t(o.get("-t") ?? [])}\"") }
+    hash_fits(o, lines)?
+    let (literal, name) = (o.has("--literally"), o.get("-t") ?? b"blob".to_vec())
+    let kind = bgit.kind_of(name) ?? 0
+    if kind == 0 && !literal { fail bgit.fault("invalid object type \"${t(name)}\"") }
     let write = o.has("-w")
     let place: Option<Place> = match (try Place.open(c)) { .Ok(p) => .Some(p), .Err(e) => { if write || !e.msg.starts_with("not a git repository") { fail e }; .None } }
     let hash = format_in(place)
@@ -34,10 +34,8 @@ fn hash_object(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock,
             if kind == bgit.BLOB && !o.has("--no-filters") {
                 if named is .Some(q) { if place is .Some(p) { d = as_added(p, mut w, mut s, f, mut v, q, d, write)? } }
             }
-            check_object(hash, kind, d)?
-            let id = hash.null()
-            if write { if s is .Some(_) { id = put(mut s, f, kind, d)? } } else { id = hash.object_id(kind, d)? }
-            c.id_line(id)
+            if !literal { check_object(hash, kind, d)? }
+            c.id_line(if write { put(mut s, f, name, d)? } else { hash.sum(bgit.write.named(name, d))? })
         }
     }
     bgit.attr.Converter.close(move v)
@@ -45,10 +43,16 @@ fn hash_object(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock,
     if r is .Err(e) { fail e.clone() }
     0
 }
-priv fn put(mut s: Option<bgit.write.Store>, f: bgit.Files, kind: u8, d: [u8]) -> bgit.Id needs { std.os.Libc } fails { bgit.Fault } {
+/// Refuses options of `hash-object` that do not go together.
+priv fn hash_fits(o: Opts, lines: bool) fails { bgit.Fault } {
+    let bad = if lines && o.has("--stdin") { "Can't use --stdin-paths with --stdin" } else if lines && o.words.len() > 0 { "Can't specify files with --stdin-paths" }
+        else if lines && o.has("--path") { "Can't use --stdin-paths with --path" } else if o.has("--path") && o.has("--no-filters") { "Can't use --path with --no-filters" } else { "" }
+    if bad.len() > 0 { fail bad_usage(bad) }
+}
+priv fn put(mut s: Option<bgit.write.Store>, f: bgit.Files, name: [u8], d: [u8]) -> bgit.Id needs { std.os.Libc } fails { bgit.Fault } {
     let old: Option<bgit.write.Store> = std.mem.replace(mut s, move Option.None)
     let .Some(x) = move old else { fail bgit.fault("no repository") }
-    let id = x.write(f, kind, d)?
+    let id = x.write_named(f, name, d)?
     s = .Some(move x)
     id
 }
@@ -148,9 +152,46 @@ fn commit_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock,
 
 priv fn threads_of(o: Opts) -> u64 needs { std.os.Libc } fails { bgit.Fault } { match o.number("--threads")? { .Some(1) => 1, .Some(_) => 2, .None => std.num.min<u64>(std.os.cpu_count(), 2) } }
 
-/// index-pack [--object-format=sha1|sha256] [-o INDEX] [--threads=N] [--[no-]rev-index] PACK
+/// Whether a `.rev` file is to be written.
+priv fn wants_rev(o: Opts, cfg: bgit.config.Config) -> bool fails { bgit.Fault } {
+    let reverse = cfg.bool(b"pack.writereverseindex")? ?? true
+    if cfg.has(b"pack.indexversion") { if cfg.int(b"pack.indexversion")? != .Some(2) { fail unsupported("pack.indexVersion other than 2") } }
+    for g in o.got { if g.0 == "--rev-index" { reverse = true } else if g.0 == "--no-rev-index" { reverse = false } }
+    reverse
+}
+/// `index-pack --stdin`: the pack goes into the repository.
+priv fn index_input(mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+    if o.has("--object-format") { fail unsupported("index-pack --stdin with --object-format") }
+    if o.words.len() > 0 { fail unsupported("index-pack --stdin with a file") }
+    if o.has("-o") { fail unsupported("index-pack --stdin with -o") }
+    let r = c.repo() catch { e => if e.msg.starts_with("not a git repository") { fail bgit.fault("--stdin requires a git repository") } else { fail e } }
+    let cfg = bgit.config.Config.load(r)?
+    let reverse = wants_rev(o, cfg)?
+    let objects = bgit.join(r.common, "objects")
+    let keep: Option<Vec<u8>> = .None
+    if o.get("--keep") is .Some(x) { let v = x.clone(); if v.len() > 0 { v.push('\n') }; keep = .Some(v) }
+    let (name, kept) = bgit.net.store_pack(objects, r.hash, stdin()?, o.has("--fix-thin"), keep, bgit.net.IndexOptions { threads: threads_of(o)? })?
+    let base = bgit.join(bgit.join(objects, "pack"), name)
+    base.push_bytes(b".idx")
+    if reverse { write_rev(r.hash, base)? }
+    c.line("${if kept { "keep" } else { "pack" }}\t${t(name[5..name.len()])}")
+    0
+}
+/// Writes the `.rev` file beside the index `at`, if there is none.
+priv fn write_rev(hash: bgit.Hash, at: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let to = at[0..at.len() - 3].to_vec()
+    to.push_bytes(b"rev")
+    if bgit.exists(to) { return }
+    let m = std.os.mmap_ro_bytes(at) catch { e => fail bgit.fault_io("cannot map", at, e) }
+    defer { std.ReadMap.close(move m) catch { _ => {} } }
+    write_whole(to, reverse_index(hash, m.view_of())?)?
+}
+/// index-pack [--object-format=sha1|sha256] [-o INDEX] [--threads=N] [--[no-]rev-index] PACK | index-pack --stdin [--fix-thin] [--keep[=WHY]]
 fn index_pack(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "-o: --threads: --rev-index --no-rev-index --object-format:")?
+    let o = Opts.parse(c.args, "-o: --threads: --rev-index --no-rev-index --stdin --fix-thin --keep? --object-format:")?
+    if o.has("--fix-thin") && !o.has("--stdin") { fail bgit.fault("the option '--fix-thin' requires '--stdin'") }
+    if o.has("--stdin") { return index_input(mut c, o)? }
+    if o.has("--keep") { fail unsupported("index-pack --keep without --stdin") }
     let hash = c.format(o)?
     o.count(1, 1)?
     let from = c.path(o.words[0])
@@ -161,9 +202,7 @@ fn index_pack(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, 
         to.push_bytes(b"idx")
     }
     let cfg = match (try c.repo()) { .Ok(r) => bgit.config.Config.load(r)?, .Err(_) => bgit.config.Config.load_global()? }
-    let reverse = cfg.bool(b"pack.writereverseindex")? ?? true
-    if cfg.has(b"pack.indexversion") { if cfg.int(b"pack.indexversion")? != .Some(2) { fail unsupported("pack.indexVersion other than 2") } }
-    for g in o.got { if g.0 == "--rev-index" { reverse = true } else if g.0 == "--no-rev-index" { reverse = false } }
+    let reverse = wants_rev(o, cfg)?
     let threads = threads_of(o)?
     if reverse && !std.bytes.ends_with(to, ".idx") { fail bgit.fault("packfile index name '${t(to)}' does not end with '.idx'") }
     try { bgit.indexpack.only_index(hash, std.path.OsPath.from_bytes(from), std.path.OsPath.from_bytes(to), threads)? } catch {

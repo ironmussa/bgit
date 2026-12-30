@@ -225,7 +225,7 @@ priv fn Work.extra_headers(mut k: Work, id: bgit.Id) -> Vec<bgit.write.Header> n
     out
 }
 /// Writes the trees of the index and remembers them in it.
-fn Work.save_tree(mut k: Work) -> bgit.Id needs { std.os.Libc } fails { bgit.Fault } {
+fn Work.save_tree(mut k: Work) -> bgit.Id needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let e = bgit.write.Edit.open(k.t.repo.git_dir, k.t.repo.hash, k.t.w.set.index_version)?
     let r = try bgit.write.write_tree(mut e.ix, mut k.w.s, k.w.f)
     match r {
@@ -236,7 +236,7 @@ fn Work.save_tree(mut k: Work) -> bgit.Id needs { std.os.Libc } fails { bgit.Fau
 
 /// Applies the options for merges.
 fn Work.set_strategy(mut k: Work, o: PickOptions) fails { bgit.Fault } {
-    if o.strategy is .Some(s) { if !s.eq(b"ort") { fail bgit.fault("unsupported: the merge strategy ${bgit.text(s)}") } }
+    if o.strategy is .Some(s) { if s.eq(b"subtree") { k.m.o.older = true; if o.action != .Revert { k.m.o.subtree = .Some([]) } } else if !s.eq(b"ort") { fail bgit.fault("unsupported: the merge strategy ${bgit.text(s)}") } }
     for x in o.xopts { if !k.m.o.strategy_option(x)? { fail bgit.fault("unknown strategy option: -X${bgit.text(x)}") } }
 }
 
@@ -262,7 +262,7 @@ fn Work.tell_stages(mut k: Work, ix: bgit.write.Index) {
 /// Where a commit is applied: HEAD, and the tree that counts as ours. `root` says that what is made there has no parent.
 @derive(Copy)
 priv struct Spot { head: Option<bgit.Id>, tree: bgit.Id, root: bool }
-priv fn Work.place(mut k: Work, o: PickOptions) -> Option<Spot> needs { std.os.Libc } fails { bgit.Fault } {
+priv fn Work.place(mut k: Work, o: PickOptions) -> Option<Spot> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let head = k.id(b"HEAD")?
     let ix = bgit.write.read_index(k.t.repo.git_dir, k.t.repo.hash, k.t.w.set.index_version)?
     let bad = ix.unmerged().is_some()
@@ -312,20 +312,10 @@ fn Work.pick(mut k: Work, step: Step, mut o: PickOptions, mut reread: bool) -> F
     let text = if back { k.revert_text(c, d.parent, o.reference)? } else { c.message.clone() }
     if o.origin { text = with_origin(text, c.id) }
     if o.sign_off { text = sign_off(text, k.committer_name()?, false) }
-    let .Some(r) = k.apply_change(d, at, o)? else { return .Refused }
+    let .Some(r) = k.apply_change(d, at, o, if back { .None } else { .Some(c.id) })? else { return .Refused }
     let edit = step.cmd == .Reword || (o.edit ?? false)
     let how = o.cleanup ?? (if edit { .Strip } else if o.origin || o.sign_off { .Whitespace } else { .Verbatim })
-    if !r.clean || o.no_commit {
-        // As it is: what is to be cleaned is cleaned when the user commits.
-        let v = text.clone()
-        if !r.clean { v.push_bytes(conflict_note(paths_of(r), o.scissors)) }
-        k.write("MERGE_MSG", v)?
-        if back { k.mark("REVERT_HEAD", c.id)? } else if o.action == .Pick && !o.no_commit { k.mark("CHERRY_PICK_HEAD", c.id)? }
-        if r.clean { return .Done }
-        if rebase && !back { k.announce(c, v)?; k.drop("CHERRY_PICK_HEAD") }
-        k.tell_conflict(c, back, o)?
-        return .Conflict
-    }
+    if !r.clean || o.no_commit { return k.leave_to_user(r, c, back, text, o)? }
     let keep = d.empty && o.allow_empty
     if r.tree == at.tree && !keep {
         if !d.empty && o.drop_redundant {
@@ -350,21 +340,43 @@ fn Work.pick(mut k: Work, step: Step, mut o: PickOptions, mut reread: bool) -> F
     k.drop("REVERT_HEAD")
     .Done
 }
-/// The merge that applies a change, put into index and files. `None`, with the reasons told, if something is in the way.
-priv fn Work.apply_change(mut k: Work, d: Change3, at: Spot, o: PickOptions) -> Option<Merged> needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+/// Ends a step without a commit: the user has to look at it, or wants to make it.
+priv fn Work.leave_to_user(mut k: Work, r: Merged, c: Item, back: bool, text: [u8], o: PickOptions) -> Fate needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    // As it is: what is to be cleaned is cleaned when the user commits.
+    let v = text.to_vec()
+    if !r.clean && (back || !o.apart()) { v.push_bytes(conflict_note(paths_of(r), o.scissors)) }
+    k.write("MERGE_MSG", v)?
+    if back { k.mark("REVERT_HEAD", c.id)? } else if o.action == .Pick && !o.no_commit { k.mark("CHERRY_PICK_HEAD", c.id)? }
+    if r.clean { return .Done }
+    if o.action == .Rebase && !back { k.announce(c, v)?; k.drop("CHERRY_PICK_HEAD") }
+    k.tell_conflict(c, back, o)?
+    .Conflict
+}
+/// Whether the strategy is a program of its own in git, that knows commits by their ids only. `revert` does not ask for the strategy.
+priv fn PickOptions.apart(o: PickOptions) -> bool { if o.strategy is .Some(s) { s.eq(b"subtree") } else { false } }
+/// The merge that applies a change, put into index and files. `None`, with the reasons told, if something is in the way. `picked` is the
+/// commit that is applied, `None` for one that is taken back.
+priv fn Work.apply_change(mut k: Work, d: Change3, at: Spot, o: PickOptions, picked: Option<bgit.Id>) -> Option<Merged> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     // Each commit is merged for itself.
     k.m.trees = .None
-    let x = try k.m.merge_trees(mut k.g, k.f, mut k.w, d.from, at.tree, d.to, [b"HEAD".to_vec(), d.from_name.clone(), d.to_name.clone()])
+    let labels = [b"HEAD".to_vec(), d.from_name.clone(), d.to_name.clone()]
+    let apart = o.apart() && picked.is_some()
+    if apart {
+        if picked is .Some(id) { labels = [std.bytes.of_str((if o.no_commit { at.tree } else { at.head ?? at.tree }).hex()), b"constructed merge base".to_vec(), std.bytes.of_str(id.hex())] }
+        if d.from == d.to { k.out("Already up to date.\n") }
+    }
+    let x = try k.m.merge_trees(mut k.g, k.f, mut k.w, d.from, at.tree, d.to, labels)
     if x is .Err(e) { if e.msg == NO_MERGE { for l in std.mem.take(mut k.m.said) { k.put(l.0, l.1.clone()) }; k.err("error: $NO_MERGE\n"); return .None } }
     let r = x?
+    if k.m.o.older { return if k.land_apart(r, at.tree, true)? { .Some(r) } else { .None } }
     if k.land(r, at.tree, o.action != .Rebase || !r.clean)? { .Some(r) } else { .None }
 }
-priv fn paths_of(r: Merged) -> Vec<Vec<u8>> {
+fn paths_of(r: Merged) -> Vec<Vec<u8>> {
     let v: Vec<Vec<u8>> = []
     for x in r.conflicts { if v.len() == 0 || !v[v.len() - 1].eq(x.path) { v.push(x.path.clone()) } }
     v
 }
-priv fn Work.tell_conflict(mut k: Work, c: Item, back: bool, o: PickOptions) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+priv fn Work.tell_conflict(mut k: Work, c: Item, back: bool, o: PickOptions) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let name = o.action.name()
     k.put(true, say("error: could not ${if back { "revert" } else { "apply" }} ${k.short(c.id)?}... ").b(c.subject).t("\n").v.clone())
     if o.action == .Rebase { k.hint(RESOLVE) } else if o.no_commit { k.hint("after resolving the conflicts, mark the corrected paths\nwith 'git add <paths>' or 'git rm <paths>'") } else {
@@ -396,7 +408,7 @@ priv fn Work.pick_into(mut k: Work, step: Step, c: Item, d: Change3, at: Spot, m
     let head = k.load(h)?
     let text = k.collect(step, c, head, mut o)?
     let edit = step.last && !k.has(ONLY_FIXUPS)
-    let .Some(r) = k.apply_change(d, at, o)? else { return .Refused }
+    let .Some(r) = k.apply_change(d, at, o, .Some(c.id))? else { return .Refused }
     if !r.clean || edit { k.write("MERGE_MSG", text)?; if edit { k.write("SQUASH_MSG", text)? } }
     if !r.clean { k.write("rebase-merge/message", text)?; k.tell_conflict(c, false, o)?; return .Conflict }
     if r.tree == at.tree && !d.empty && o.drop_redundant {

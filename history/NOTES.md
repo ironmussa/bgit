@@ -28,9 +28,14 @@ Kept from git, though odd:
 - `--left-only` and `--right-only` do nothing where git has no need of the whole set: without an exclusion, an order or the like.
 - The border is in reversed order of discovery, but children before parents.
 - `--no-walk` (and `show`) with paths and an order shows all the named commits, whether they change the paths or not.
+- `--show-pulls` keeps a merge whose way leads along another parent than the first. With the simplifications it is shown, but lines go past it.
+- `--remove-empty` ends at a commit that has none of the paths, as if it were the first; with `--sparse` only merges look for that.
+- `--exit-code` tells of the last commit whose differences were looked for, not of all. Merges shown against all parents at once do not count, nor does a message of `--remerge-diff` without a change.
+- `whatchanged` walks as with `--full-history`, and does not take `--first-parent` for a way to show merges.
+- `show -g` without a number shows no commits.
 - `--children` names the children before lines are joined, `%p` the parents after.
 
-Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--no-walk`, `--boundary` and the simplifications of merges, `show -L`, `--remerge-diff` with `--reverse`, `-S`, `-G`, `--find-object`, `--diff-filter` and `--relative`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
+Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--boundary` and the simplifications of merges, `--exit-code` with `-L`, `--follow` and where some differences do not count (`-w`, `-I`), `--remerge-diff` with `--reverse`, `-S`, `-G`, `--find-object`, `--diff-filter` and `--relative`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
 There is no pager.
 
 `--remerge-diff` (`Merges.Again`): cli/remerge.blood merges the two parents once more, in memory, and `Printer.made` holds the tree and what the merge had to say; the differences go

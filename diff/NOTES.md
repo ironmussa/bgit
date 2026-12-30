@@ -32,7 +32,7 @@ How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.4
 Patience and histogram always follow git (gix's histogram is another algorithm), with either rule for the sliding.
 
 ## Not supported
-`-B`, `--anchored`, moved lines in colours.
+`-B` with `log -L` and `log --follow`.
 `--cc` is in `bgit.history`.
 
 ## Differences
@@ -51,6 +51,16 @@ Patience and histogram always follow git (gix's histogram is another algorithm),
 - Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it. A text with NUL is refused there.
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.
 - Trees deeper than 2048 folders are an error, as in git with its default `core.maxTreeDepth`.
+
+- Whether a file is binary by an attribute does not count when similarity is measured: git then keeps carriage returns before line ends, this drops them unless there is a NUL.
+
+## Rewrites (`-B`, `-D`)
+`rewrite.blood`, found by experiments; `bin/suite diff anew` repeats them.
+- A pair is cut if both sides have the same name and are files or links, the larger one has 400 bytes, the old one is not empty, and gone and new bytes together are the share `N` (50%) of the larger side.
+  Bytes are counted in the pieces of `sign`. A change between file and link is always a rewrite of 100%.
+- The number shown is the share of the old side that is gone. With less than `M` (60%) the pair is an ordinary change again, unless its new half was found elsewhere; its old half then is an origin only for copies.
+- Old and new half take part in the search for renames like files that are gone and new. As long as the new half comes from nowhere else the file is still there, so others are copies of it.
+- The patch has all old lines and then all new ones, without words, and with `-R` git leaves the prefixes above it as they were. A last line without its end is never one that moved.
 
 ## Moved lines and anchors
 `--color-moved` (moved.blood) works on all patches of one difference together: a caller calls `Patcher.hold` before the first pair and `settle` after the last, and may write nothing out in between.

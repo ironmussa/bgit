@@ -9,7 +9,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
 - `X/NOTES.md` before you change package `X`: its limits and the sources it follows.
 
 ## Do not forget
-- Never open or copy git's source code, not even from memory (`CONVENTIONS.md`, "Licence"). Learn the behaviour from the man pages and by running `git`.
+- Never open or copy git's source code, not even from memory (`CONVENTIONS.md`, "Licence"). Learn the behaviour from the man pages and by running `git`. Its tests neither: only the examiner opens them.
 - No `unsafe`, no C, no FFI symbols. Paths, names and messages are bytes, not UTF-8.
 - What is not supported fails with `unsupported:`, never with a wrong result. Never special-case a test.
 - Before you write a helper, look for it: `blood map --sig 'std.*<word>*'` and `core/`.

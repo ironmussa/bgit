@@ -46,3 +46,4 @@ The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, si
 
 ## for write
 `Store.write` fails with ENOENT if a `gc` removes the empty folder between `make_dirs` and the creation of the file, twice in a row (git has the same gap).
+- With `GIT_INDEX_FILE`, `gc` and `prune` keep what either index names; git drops what only the usual one has.

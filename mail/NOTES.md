@@ -15,7 +15,7 @@ Patches in mails. The judge is git 2.43 (`mailsplit`, `mailinfo`, `format-patch`
 - The warning about CR LF in encoded text comes once for a mail; git repeats it for some mails of several parts.
 - `From` headers with an unclosed quote or comment: git 2.43 puts stray bytes behind the name, bgit does not.
 - Character sets: those of bgit.pretty (UTF-8, ISO-8859-x, Windows, KOI8). Others make a mail "bad" with a message; git takes what iconv knows.
-- `am`: `-i`, `--rebasing`, `-S`, patches of StGit and Mercurial are "unsupported:", and so are `--skip` and `--abort` where there is no commit yet. `gc --auto` does not run at the end.
+- `am`: `-i`, `--rebasing` on the command line (a rebase runs `am` by itself, see merge/NOTES.md), patches of StGit and Mercurial are "unsupported:", and so are `--skip` and `--abort` where there is no commit yet. `gc --auto` does not run at the end.
 - `am -3`: a merge in the manner of git's older strategy, see merge/older.blood; patches to a submodule that is there already are "unsupported:". A word that `--whitespace` or `apply.whitespace` does not know stops
   the patch as one that does not fit; git ends with 129, or with a failed assertion for the setting.
 - `am -3 --reject`: the first try writes files again, also with the content they had. git then takes them for changed if their time is another one than before, and does not merge; bgit looks at the content.

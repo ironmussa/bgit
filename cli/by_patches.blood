@@ -1,0 +1,154 @@
+/// rebase --apply: by patches, as `am` applies them.
+namespace bgit.cli
+
+const RESOLVE_PATCH: str = "Resolve all conflicts manually, mark them as resolved with\n\"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nYou can instead skip this commit: run \"git rebase --skip\".\nTo abort and get back to the state before \"git rebase\", run \"git rebase --abort\"."
+/// Options that only the other way to rebase knows, with the names that git gives them, in the order in which it looks for them.
+const ONLY_MERGE: [(str, str); 9] = [("--empty", "--empty"), ("--reapply-cherry-picks", "--reapply-cherry-picks"), ("--no-reapply-cherry-picks", "--no-reapply-cherry-picks"), ("-k", "--keep-empty"), ("--no-keep-empty", "--no-keep-empty"), ("-x", "--exec"), ("-r", "--rebase-merges"), ("-s", "--strategy"), ("-X", "--strategy")]
+
+/// The way to rebase as far as it is known; `None` as long as nothing decides it.
+@derive(Copy, Eq)
+priv enum Backend { None, Merge, Apply }
+/// Takes note of an option that only the way with merges has.
+priv fn Backend.merges(mut w: Backend, name: str) fails { bgit.Fault } { if w == .Apply { fail bgit.fault("$name requires the merge backend") }; w = .Merge }
+
+/// What the options say that name a way. `busy` is that of a rebase in progress.
+priv fn way_named(o: Opts, busy: Backend) -> Backend fails { bgit.Fault } {
+    let named = busy
+    for g in o.got {
+        let w: Backend = match g.0 { "--apply" => .Apply, "-m" | "-i" => .Merge, "-k" | "--no-keep-empty" => { named.merges(if g.0 == "-k" { "--keep-empty" } else { g.0.clone() })?; .Merge }, _ => .None }
+        if w == .None { continue }
+        if named != .None && named != w { fail bgit.fault("apply options and merge options cannot be used together") }
+        named = w
+    }
+    named
+}
+/// Whether there are options for `git apply`; checks what they say.
+priv fn apply_words(o: Opts) -> bool fails { bgit.Fault } {
+    for g in o.got {
+        if g.0 == "-C" && (g.1.len() == 0 || g.1.any({ c => c < '0' || c > '9' })) { fail bgit.fault("switch `C' expects a numerical value") }
+        if g.0 == "--whitespace" && !["", "warn", "nowarn", "error", "error-all", "fix", "strip"].any({ x => g.1.eq(std.bytes.of_str(x)) }) { fail bgit.fault("Invalid whitespace option: '${t(g.1)}'") }
+    }
+    o.has("-C") || o.has("--whitespace")
+}
+/// Options that decide for the way with merges without naming it.
+priv fn Backend.implied(mut w: Backend, o: Opts) fails { bgit.Fault } {
+    if o.has("--ignore-whitespace") && w == .None { w = .Merge }
+    for x in ONLY_MERGE {
+        // A new start from the merge base takes all commits either way.
+        if !o.has(x.0) || x.0.ends_with("-cherry-picks") && o.has("--keep-base") { continue }
+        if x.0 == "-r" && either(o, "-r", "--no-rebase-merges") == .Some(false) { continue }
+        w.merges(x.1)?
+    }
+    if o.has("--root") && !o.has("--onto") { w.merges("--root without --onto")? }
+    for x in [("--autosquash", "--no-autosquash"), ("--update-refs", "--no-update-refs")] { if either(o, x.0, x.1) == .Some(true) { w.merges(x.0)? } }
+}
+/// The last value of a setting; one without a value stands for "true".
+fn last_or_true(q: bgit.config.Config, name: [u8]) -> Option<Vec<u8>> {
+    let v: Option<Vec<u8>> = .None
+    for x in q.all(name) { v = .Some(x.value.clone() ?? b"true".to_vec()) }
+    v
+}
+/// Settings that ask for what patches cannot do.
+priv fn check_settings(q: bgit.config.Config, o: Opts) fails { bgit.Fault } {
+    for (name, off) in [("autoSquash", "--no-autosquash"), ("updateRefs", "--no-update-refs"), ("rebaseMerges", "--no-rebase-merges")] {
+        if o.has(off) { continue }
+        if last_or_true(q, bgit.config.lower(std.bytes.of_str("rebase.$name"))) is .Some(v) { if bgit.config.parse_bool(v) != .Some(false) { fail bgit.fault("apply options are incompatible with rebase.$name.  Consider adding $off") } }
+    }
+}
+/// Whether a rebase goes by patches. Options that do not go together with that are refused.
+fn by_patches(p: Place, o: Opts) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let busy: Backend = if bgit.exists(bgit.join(p.repo.git_dir, "rebase-apply")) { .Apply } else if bgit.exists(bgit.join(p.repo.git_dir, "rebase-merge")) { .Merge } else { .None }
+    let w = way_named(o, busy)?
+    if o.get("--empty") is .Some(e) { check_empty(e)? }
+    for (a, b) in [("--keep-base", "--onto"), ("--keep-base", "--root"), ("--root", "--fork-point")] { if o.has(a) && o.has(b) { fail bgit.fault("options '$a' and '$b' cannot be used together") } }
+    // The new one is refused, whatever else it says.
+    if busy != .None { return busy == .Apply }
+    let words = apply_words(o)?
+    w.implied(o)?
+    if words {
+        if w == .Merge { fail bgit.fault("apply options and merge options cannot be used together") }
+        w = .Apply
+    }
+    if w == .Apply { check_settings(p.cfg, o)? }
+    if w == .None {
+        let v = p.cfg.string(b"rebase.backend")? ?? b"merge".to_vec()
+        if v.eq(b"apply") { w = .Apply } else if !v.eq(b"merge") { fail bgit.fault("Unknown rebase backend: ${t(v)}") }
+    }
+    if w == .Apply && o.has("--reschedule-failed-exec") { fail bgit.fault("--reschedule-failed-exec requires --exec or --interactive") }
+    w == .Apply
+}
+
+fn check_empty(e: [u8]) fails { bgit.Fault } { if !e.eq(b"drop") && !e.eq(b"keep") && !e.eq(b"ask") { fail bgit.fault("unrecognized empty type '${t(e)}'; valid values are \"drop\", \"keep\", and \"ask\".") } }
+
+/// The `am` that is part of a rebase.
+priv fn rebase_mails(p: Place, key: Option<Vec<u8>>) -> Mails needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let m = Mails.of(p, key)?
+    m.action = env("GIT_REFLOG_ACTION")
+    if m.action.len() == 0 { m.action = b"rebase".to_vec() }
+    m.action.push_bytes(b" (pick)")
+    m.resolve = .Some(std.bytes.of_str(RESOLVE_PATCH))
+    m
+}
+/// Rebases with patches that `upstream` does not have yet.
+fn rebase_patches(mut c: Cx, p: Place, o: Opts, x: bgit.merge.RebaseOptions) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let k = begin(p)?
+    let on = false
+    let r: Result<i32, bgit.Fault> = try { if k.patches_start(x)? is .Some(n) { n } else { on = true; 0 } }
+    let n = finish(mut c, p, move k, true, r)?
+    if !on { return if n == 0 { 0 } else { 1 } }
+    let words: Vec<Vec<u8>> = []
+    for w in ["-k", "--stdout", "--full-index", "--cherry-pick", "--right-only", "--default-prefix", "--no-renames", "--no-cover-letter", "--pretty=mboxrd", "--topo-order", "--no-base"] { words.push(std.bytes.of_str(w)) }
+    words.push(std.bytes.of_str("${(if x.reapply { x.onto } else { x.upstream ?? x.onto }).hex()}...${x.head.hex()}"))
+    if x.limit is .Some(l) { words.push(std.bytes.of_str("^${l.hex()}")) }
+    let q = c.with(words)
+    q.held = true
+    let done = try format_patch(mut q)
+    c.err.push_bytes(q.err.view_of())
+    if !(done is .Ok(0)) {
+        // Back to where it began.
+        let k = begin(p)?
+        let r: Result<i32, bgit.Fault> = try { k.patches_undo(x)?; 0 }
+        let _ = finish(mut c, p, move k, false, r)?
+        if done is .Err(e) { fail e.clone() }
+        return 1
+    }
+    let m = rebase_mails(p, x.sign.clone())?
+    for g in o.got { if g.0 == "-C" || g.0 == "--whitespace" { m.words.push(std.bytes.of_str(if g.0 == "-C" { "-C" } else { "--whitespace=" })); m.words[m.words.len() - 1].push_bytes(g.1) } }
+    if o.has("--ignore-whitespace") { m.words.push(b"--ignore-whitespace".to_vec()) }
+    m.quiet = x.quiet
+    m.sign = x.sign_off
+    m.auto = x.rerere
+    // Without --apply itself git takes no notice of these two, not even with other options that ask for patches.
+    m.author_dates = x.same_dates && o.has("--apply")
+    m.no_dates = x.fresh_dates && o.has("--apply")
+    let r = try {
+        m.start_rebase(mut c, p, q.out.view_of())?
+        // Kept from the start, so that there is a way back from whatever happens.
+        let k = begin(p)?
+        let r: Result<i32, bgit.Fault> = try { k.patches_stop(x)?; 0 }
+        let _ = finish(mut c, p, move k, false, r)?
+        m.run(mut c, p, false)?
+    }
+    after_am(mut c, p, r)?
+}
+/// What a rebase does when its `am` is through.
+priv fn after_am(mut c: Cx, p: Place, code: Result<u8, bgit.Fault>) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    match code { .Ok(n) => if n != 0 { return 1 }, .Err(e) => { c.err.push_str("fatal: ${e.msg}\n"); return 1 } }
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try { k.patches_finish()?; 0 }
+    let _ = finish(mut c, p, move k, false, r)?
+    0
+}
+/// `rebase --continue` and `rebase --skip` for a rebase by patches.
+fn patches_go_on(mut c: Cx, p: Place, skip: bool) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let k = begin(p)?
+    let r: Result<i32, bgit.Fault> = try { if skip { k.drop_changes()?; 0 } else if k.all_resolved()? { 0 } else { 1 } }
+    if finish(mut c, p, move k, false, r)? != 0 { return 1 }
+    let r: Result<u8, bgit.Fault> = try {
+        let m = rebase_mails(p, .None)?
+        let d = m.read("gpg_sign_opt")?
+        if bgit.starts(d, 0, b"-S") { m.key = .Some(trimmed_word(d[2..d.len()])) }
+        if skip { m.skip(mut c, p)? } else { m.resolved(mut c, p, "--continue")? }
+    }
+    after_am(mut c, p, r)?
+}
