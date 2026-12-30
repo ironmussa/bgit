@@ -130,7 +130,7 @@ Each count is over b3, b4, r3 and r4 together.
 - Section `refuse`: configurations and paths that must end in an error.
 
 ## Not supported: ends with an error (exit 1, nothing on stdout)
-`diff.algorithm` histogram or patience (myers, default and minimal work), SHA-256, alternates, linked worktrees, replacement objects, reftable,
+`diff.algorithm` histogram or patience (myers, default and minimal work), alternates, linked worktrees, replacement objects, reftable,
 `core.worktree`, `core.bigFileThreshold`, `core.ignoreCase=true`, includes in the configuration, filter drivers, `working-tree-encoding`,
 `ident` if the file has `$Id:`, `core.safecrlf=true` with CRLF in the file, quoted patterns in gitattributes, objects above 512 MiB.
 

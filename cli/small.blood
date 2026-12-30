@@ -58,7 +58,7 @@ priv fn logical(p: Place, name: str) -> Vec<Vec<u8>> needs { std.os.Libc, std.sy
 fn var(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "-l")?
     if o.words.len() + (if o.has("-l") { 1u64 } else { 0u64 }) != 1 { fail bad_usage("var (-l | VARIABLE)") }
-    let p = match (try Place.open(c)) { .Ok(x) => x.clone(), .Err(_) => Place { repo: bgit.Repo { git_dir: [], common: [], workdir: .None }, cfg: bgit.config.Config.load_global()?, prefix: [] } }
+    let p = match Place.if_any(c)? { .Some(x) => x.clone(), .None => Place { repo: bgit.Repo { git_dir: [], common: [], workdir: .None, hash: .Sha1 }, cfg: bgit.config.Config.load_global()?, prefix: [] } }
     if !o.has("-l") {
         let name = t(o.words[0])
         if !VARS.any({ x => x == name }) || name.len() == 0 { fail bad_usage("var (-l | VARIABLE)") }
@@ -124,15 +124,18 @@ fn get_tar_commit_id(mut c: Cx) -> u8 needs { std.sys.Stdio } fails { bgit.Fault
     while d.len() < 1024 { if (std.sys.Stdio.read_in(mut d) catch { _ => fail bgit.fault("get-tar-commit-id: read error") }) == 0 { break } }
     if d.len() < 1024 { fail bgit.fault("get-tar-commit-id: EOF before reading tar header") }
     let v = d.view_of()
-    if v[156] != 'g' || !bgit.starts(v, 512, b"52 comment=") { return 1 }
-    c.line(t(v[523..563]))
+    if v[156] != 'g' { return 1 }
+    // The length of the line tells which kind of id it is.
+    let n: u64 = if bgit.starts(v, 512, b"52 comment=") { 40 } else if bgit.starts(v, 512, b"76 comment=") { 64 } else { return 1 }
+    c.line(t(v[523..523 + n]))
     0
 }
 
-/// show-index [--object-format=sha1] < INDEX: what an index of a pack holds.
-fn show_index(mut c: Cx) -> u8 needs { std.sys.Stdio } fails { bgit.Fault } {
+/// show-index [--object-format=sha1|sha256] < INDEX: what an index of a pack holds.
+fn show_index(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "--object-format:")?
-    if o.get("--object-format") is .Some(x) { if !x.eq(b"sha1") { fail unsupported("the object format ${t(x)}") } }
+    if o.get("--object-format") is .Some(x) { if !x.eq(b"sha1") && !x.eq(b"sha256") { fail bgit.fault("Unknown hash algorithm") } }
+    let w = c.format(o)?.len()
     let d = stdin()?
     if d.len() < 1064 { fail bgit.fault("unable to read header") }
     let second = bgit.be32(d, 0) == 0xff744f63
@@ -140,13 +143,14 @@ fn show_index(mut c: Cx) -> u8 needs { std.sys.Stdio } fails { bgit.Fault } {
     let base: u64 = if second { 8 } else { 0 }
     let n = bgit.be32(d, base + 255 * 4)
     let at = base + 1024
-    let size = if second { 28 } else { 24 }
+    let size = if second { w + 8 } else { w + 4 }
     if at + n * size > d.len() { fail bgit.fault("unable to read the index: it is cut off") }
     for i in 0..n {
-        if !second { let e = at + i * 24; c.line("${bgit.be32(d, e)} ${bgit.hex(d[e + 4..e + 24])}"); continue }
-        let place = bgit.be32(d, at + n * 24 + i * 4)
-        if place & 0x80000000 != 0 { let k = at + n * 28 + (place & 0x7fffffff) * 8; if k + 8 > d.len() { fail bgit.fault("inconsistent 64b offset index") }; place = bgit.be64(d, k) }
-        c.line("$place ${bgit.hex(d[at + i * 20..at + i * 20 + 20])} (${bgit.hex(d[at + n * 20 + i * 4..at + n * 20 + i * 4 + 4])})")
+        if !second { let e = at + i * size; c.line("${bgit.be32(d, e)} ${bgit.hex(d[e + 4..e + size])}"); continue }
+        let crc = at + n * w + i * 4
+        let place = bgit.be32(d, crc + n * 4)
+        if place & 0x80000000 != 0 { let k = at + n * size + (place & 0x7fffffff) * 8; if k + 8 > d.len() { fail bgit.fault("inconsistent 64b offset index") }; place = bgit.be64(d, k) }
+        c.line("$place ${bgit.hex(d[at + i * w..at + i * w + w])} (${bgit.hex(d[crc..crc + 4])})")
     }
     0
 }
@@ -170,11 +174,11 @@ fn hook_command(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Proce
 }
 
 /// The objects that `words` tell, with the words; what is none is told and left out. `peel` takes the commit behind a tag, and nothing but commits.
-priv fn to_name(mut c: Cx, p: Place, mut g: bgit.rev.Store, f: bgit.Files, words: Vec<Vec<u8>>, peel: bool) -> (Vec<[u8; 20]>, Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let ids: Vec<[u8; 20]> = []
+priv fn to_name(mut c: Cx, p: Place, mut g: bgit.rev.Store, f: bgit.Files, words: Vec<Vec<u8>>, peel: bool) -> (Vec<bgit.Id>, Vec<Vec<u8>>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let ids: Vec<bgit.Id> = []
     let kept: Vec<Vec<u8>> = []
     for w in words {
-        let id: Option<[u8; 20]> = (try g.resolve(f, p.spec(w)?)).ok()
+        let id: Option<bgit.Id> = (try g.resolve(f, p.spec(w)?)).ok()
         let .Some(x) = id else { c.err.push_str("Could not get sha1 for ${t(w)}. Skipping.\n"); continue }
         if (try g.kind(f, x)).is_err() { c.err.push_str("Could not get object for ${t(w)}. Skipping.\n"); continue }
         if peel {
@@ -209,9 +213,9 @@ fn name_rev(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, st
             let e = at
             while e < d.len() && ((d[e] >= '0' && d[e] <= '9') || (d[e] >= 'a' && d[e] <= 'f')) { e += 1 }
             if e == at { c.out.push_byte(d[at]); at += 1; continue }
-            // A word of forty digits that names a commit gets the name behind it.
+            // A word as long as an id that names a commit gets the name behind it.
             let name: Option<Vec<u8>> = .None
-            if e - at == 40 && (e == d.len() || !((d[e] >= 'g' && d[e] <= 'z') || (d[e] >= 'A' && d[e] <= 'Z'))) { let id = bgit.parse_id(d, at)?; if (try g.kind(f, id)).is_ok() { name = n.of(mut g, f, id)? } }
+            if e - at == p.repo.hash.digits() && (e == d.len() || !((d[e] >= 'g' && d[e] <= 'z') || (d[e] >= 'A' && d[e] <= 'Z'))) { let id = p.repo.hash.parse_id(d, at)?; if (try g.kind(f, id)).is_ok() { name = n.of(mut g, f, id)? } }
             if name is .Some(x) { if !bare { c.out.push_bytes(d[at..e]); c.out.push_str(" (") }; c.out.push_bytes(if strip && bgit.starts(x, 0, b"tags/") { x[5..x.len()].to_vec() } else { x.clone() }); if !bare { c.out.push_byte(')') } } else { c.out.push_bytes(d[at..e]) }
             at = e
         }
@@ -223,13 +227,13 @@ fn name_rev(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, st
         for x in r.list(b"refs/")? { if (g.peel(f, x.id, bgit.COMMIT) catch { _ => .None }) is .Some(y) { tips.push(bgit.rev.Tip { id: y, exclude: false, path: .None }) } }
         let w = g.walk(f, tips, bgit.rev.WalkOptions {})?
         while w.next(mut g, f)? is .Some(k) { ids.push(g.id_of(k)) }
-        words = [std.bytes.of_str(bgit.hex(x)) for x in ids]
+        words = [std.bytes.of_str(x.hex()) for x in ids]
     }
     for i in 0..ids.len() {
         let name = n.of(mut g, f, ids[i])?
         if !bare { c.out.push_bytes(words[i]); c.out.push_byte(' ') }
         if name is .Some(x) { c.out.push_bytes(if strip && bgit.starts(x, 0, b"tags/") { x[5..x.len()].to_vec() } else { x.clone() }) }
-        else if !last_of(o, "--no-undefined", "--undefined") { c.out.push_str("undefined") } else if o.has("--always") { c.out.push_str(g.short(f, ids[i], .None)?) } else { fail bgit.fault("cannot describe '${bgit.hex(ids[i])}'") }
+        else if !last_of(o, "--no-undefined", "--undefined") { c.out.push_str("undefined") } else if o.has("--always") { c.out.push_str(g.short(f, ids[i], .None)?) } else { fail bgit.fault("cannot describe '${ids[i].hex()}'") }
         c.out.push_byte('\n')
     }
     0

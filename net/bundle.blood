@@ -1,11 +1,13 @@
 /// Bundles: refs and a pack in one file.
 namespace bgit.net
 
-/// The head of a bundle. `needs` are the commits that a repository must have, with their titles; the pack starts at `at`.
-pub struct Bundle { pub version: u64, pub needs: Vec<([u8; 20], Vec<u8>)>, pub refs: Vec<([u8; 20], Vec<u8>)>, pub at: u64 }
+/// The head of a bundle. `hash` is the format of its objects. `needs` are the commits that a repository must have, with their titles; the pack starts at `at`.
+pub struct Bundle { pub version: u64, pub hash: bgit.Hash, pub needs: Vec<(bgit.Id, Vec<u8>)>, pub refs: Vec<(bgit.Id, Vec<u8>)>, pub at: u64 }
 
 const V2: [u8] = b"# v2 git bundle\n"
 const V3: [u8] = b"# v3 git bundle\n"
+/// How the fault of a bundle starts whose refs need objects that neither it nor the repository has.
+pub const INCOMPLETE: str = "the bundle is not complete"
 
 /// Whether the file starts like a bundle.
 pub fn is_bundle(path: [u8]) -> bool needs { std.os.Libc } {
@@ -16,13 +18,14 @@ pub fn is_bundle(path: [u8]) -> bool needs { std.os.Libc } {
     std.ReadMap.close(move r) catch { _ => {} }
     yes
 }
-pub fn Bundle.read(path: [u8]) -> Bundle needs { std.os.Libc } fails { bgit.Fault } {
+/// `usual` is the object format of a bundle that names none, as those of version 2 do: that of the repository around.
+pub fn Bundle.read(path: [u8], usual: bgit.Hash) -> Bundle needs { std.os.Libc } fails { bgit.Fault } {
     let m = std.os.mmap_ro_bytes(path) catch { e => { if bgit.stat(path) is .Some(x) { if x.size == 0 { fail bgit.fault("'${quoted(path)}' does not look like a v2 or v3 bundle file") } }; fail bgit.fault_io("could not open", path, e) } }
     defer { std.ReadMap.close(move m) catch { _ => {} } }
-    Bundle.parse(m.view_of(), path)?
+    Bundle.parse(m.view_of(), path, usual)?
 }
-pub fn Bundle.parse(d: [u8], path: [u8]) -> Bundle fails { bgit.Fault } {
-    let b = Bundle { version: 2, needs: [], refs: [], at: 16 }
+pub fn Bundle.parse(d: [u8], path: [u8], usual: bgit.Hash) -> Bundle fails { bgit.Fault } {
+    let b = Bundle { version: 2, hash: usual, needs: [], refs: [], at: 16 }
     if bgit.starts(d, 0, V3) { b.version = 3 } else if !bgit.starts(d, 0, V2) { fail bgit.fault("'${quoted(path)}' does not look like a v2 or v3 bundle file") }
     loop {
         if b.at >= d.len() { fail bgit.fault("the bundle '${quoted(path)}' ends in its head") }
@@ -33,14 +36,19 @@ pub fn Bundle.parse(d: [u8], path: [u8]) -> Bundle fails { bgit.Fault } {
         let l: [u8] = d[from..end]
         if l.len() == 0 { return b }
         if l[0] == '@' && b.version == 3 {
-            if l.eq(b"@object-format=sha1") { continue }
+            if bgit.starts(l, 0, b"@object-format=") {
+                let .Some(h) = bgit.Hash.of_name(l[15..l.len()]) else { fail bgit.fault("unrecognized bundle hash algorithm: ${quoted(l[15..l.len()])}") }
+                b.hash = h
+                continue
+            }
             fail bgit.fault(if bgit.starts(l, 0, b"@filter=") { "unsupported: a bundle with a filter" } else { "unsupported: bundle capability '${quoted(l[1..l.len()])}'" })
         }
         let need = l[0] == '-'
         let x: [u8] = if need { l[1..l.len()] } else { l }
-        if x.len() < 40 || (x.len() > 40 && x[40] != ' ') { fail bgit.fault("unrecognized header: ${quoted(l)} (${l.len()})") }
-        let id = bgit.parse_id(x, 0) catch { _ => fail bgit.fault("unrecognized header: ${quoted(l)} (${l.len()})") }
-        let rest = x[std.num.min<u64>(41, x.len())..x.len()].to_vec()
+        let n = b.hash.digits()
+        if x.len() < n || (x.len() > n && x[n] != ' ') { fail bgit.fault("unrecognized header: ${quoted(l)} (${l.len()})") }
+        let id = b.hash.parse_id(x, 0) catch { _ => fail bgit.fault("unrecognized header: ${quoted(l)} (${l.len()})") }
+        let rest = x[std.num.min<u64>(n + 1, x.len())..x.len()].to_vec()
         if need { b.needs.push((id, rest)) } else {
             if rest.len() == 0 { fail bgit.fault("unrecognized header: ${quoted(l)} (${l.len()})") }
             b.refs.push((id, rest))
@@ -50,32 +58,33 @@ pub fn Bundle.parse(d: [u8], path: [u8]) -> Bundle fails { bgit.Fault } {
 
 /// Fails unless the repository has everything that the bundle builds on: the commits, joined to its refs.
 pub fn Bundle.check(b: Bundle, repo: bgit.Repo, cfg: bgit.config.Config) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if b.needs.len() == 0 { return }
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
-    let o = bgit.Odb.open(bgit.join(repo.common, "objects"), mut f)?
+    let o = bgit.Odb.open(bgit.join(repo.common, "objects"), repo.hash, mut f)?
     lacking(b.needs, mut o, f)?
-    if b.needs.len() == 0 { return }
     let store = bgit.refs.Refs.open(repo, cfg)?
     let tips = local_ids(repo, good_refs(mut store)?, mut o, f)
-    check_connected(mut o, mut f, repo.common, read_shallow(repo.common)?, [x.0 for x in b.needs], tips) catch { _ => fail bgit.fault("some prerequisite commits exist in the object store, but are not connected to the repository's history") }
+    check_connected(mut o, mut f, repo.common, read_shallow(repo.common, repo.hash)?, [x.0 for x in b.needs], tips) catch { _ => fail bgit.fault("some prerequisite commits exist in the object store, but are not connected to the repository's history") }
 }
-priv fn lacking(needs_: [([u8; 20], Vec<u8>)], mut o: bgit.Odb, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
+priv fn lacking(needs_: [(bgit.Id, Vec<u8>)], mut o: bgit.Odb, f: bgit.Files) needs { std.os.Libc } fails { bgit.Fault } {
     let s = ""
-    for x in needs_ { if o.find(f, x.0, 0).is_none() { s.push("\nerror: ${bgit.hex(x.0)} ") } }
+    for x in needs_ { if x.0.hash() != o.hash || o.find(f, x.0.raw(), 0).is_none() { s.push("\nerror: ${x.0.hex()} ") } }
     if s.len() > 0 { fail bgit.fault("Repository lacks these prerequisite commits:$s") }
 }
 
 /// Puts the objects of a bundle into the repository. The refs are the caller's matter.
 pub fn unbundle(path: [u8], repo: bgit.Repo, cfg: bgit.config.Config) -> Bundle needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
-    let b = Bundle.read(path)?
+    let b = Bundle.read(path, repo.hash)?
     b.check(repo, cfg)?
+    if b.hash != repo.hash { fail other_format(b.hash, repo.hash) }
     let q = Quarantine.open(bgit.join(repo.common, "objects"))?
     let r = try {
-        let name = q.take_file(path, b.at)?
+        let name = q.take_file(path, b.at, b.hash)?
         let f = bgit.Files.new()
         defer bgit.Files.close(move f)
-        let o = bgit.Odb.open(q.dir, mut f)?
-        check_connected(mut o, mut f, repo.common, read_shallow(repo.common)?, [x.0 for x in b.refs], [x.0 for x in b.needs])?
+        let o = bgit.Odb.open(q.dir, repo.hash, mut f)?
+        check_connected(mut o, mut f, repo.common, read_shallow(repo.common, repo.hash)?, [x.0 for x in b.refs], [x.0 for x in b.needs]) catch { e => fail bgit.fault("$INCOMPLETE: ${e.msg}") }
         if name is .Some(n) {
             let done: Vec<Installed> = []
             q.install_all([n], mut done)?
@@ -86,8 +95,9 @@ pub fn unbundle(path: [u8], repo: bgit.Repo, cfg: bgit.config.Config) -> Bundle 
     if r is .Err(e) { fail e.clone() }
     b
 }
+priv fn other_format(theirs: bgit.Hash, own: bgit.Hash) -> bgit.Fault { bgit.fault("the bundle is for repositories with ${theirs.name()}, and this one has ${own.name()}") }
 /// Copies a pack from the middle of a file and indexes it.
-priv fn Quarantine.take_file(q: Quarantine, path: [u8], from: u64) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+priv fn Quarantine.take_file(q: Quarantine, path: [u8], from: u64, hash: bgit.Hash) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
     let m = std.os.mmap_ro_bytes(path) catch { e => fail bgit.fault_io("could not open", path, e) }
     defer { std.ReadMap.close(move m) catch { _ => {} } }
     let tmp = bgit.join(q.dir, "pack/tmp_pack")
@@ -95,14 +105,15 @@ priv fn Quarantine.take_file(q: Quarantine, path: [u8], from: u64) -> Option<Vec
     create_file(tmp, d[from..d.len()], 0o444, true)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
-    let o = bgit.Odb.open(q.dir, mut f)?
+    let o = bgit.Odb.open(q.dir, hash, mut f)?
     let r = q.finish(tmp, .None, IndexOptions {}, mut o, f)?
     if r is .Some(x) { .Some(x.name.clone()) } else { .None }
 }
 
 /// What goes into a bundle.
 pub struct BundleOptions {
-    pub version: u64 = 2
+    /// `None` is the oldest that can tell the object format.
+    pub version: Option<u64> = .None
     /// So many commits at most, and none that are older.
     pub most: Option<u64> = .None
     pub since: Option<i64> = .None
@@ -110,7 +121,7 @@ pub struct BundleOptions {
 }
 /// One end of the history that goes in: by the name of a ref, or without a name. `out` ends are left out with all below them.
 /// `said` is the name as it was given, for messages.
-pub struct BundleTip { pub id: [u8; 20], pub name: Option<Vec<u8>>, pub said: Vec<u8>, pub out: bool }
+pub struct BundleTip { pub id: bgit.Id, pub name: Option<Vec<u8>>, pub said: Vec<u8>, pub out: bool }
 
 /// The first paragraph of a message as one line.
 priv fn title(d: [u8]) -> Vec<u8> {
@@ -133,7 +144,7 @@ priv fn title(d: [u8]) -> Vec<u8> {
 }
 
 /// Whether the commit `id` is in no history that `ends` leave out.
-priv fn open_end(mut s: bgit.rev.Store, f: bgit.Files, ends: [bgit.rev.Tip], id: [u8; 20]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+priv fn open_end(mut s: bgit.rev.Store, f: bgit.Files, ends: [bgit.rev.Tip], id: bgit.Id) -> bool needs { std.os.Libc } fails { bgit.Fault } {
     let v: Vec<bgit.rev.Tip> = [e.clone() for e in ends if e.exclude]
     v.push(bgit.rev.Tip { id, exclude: false, path: .None })
     let w = s.walk(f, v, bgit.rev.WalkOptions { max: .Some(1) })?
@@ -145,7 +156,7 @@ priv fn hidden_tags(mut s: bgit.rev.Store, f: bgit.Files, tips: [BundleTip]) -> 
     let hidden = bgit.pack.Ids.new()
     for t in tips {
         let id = t.id
-        while t.out && s.kind(f, id)? == bgit.TAG && hidden.insert(id, 0) { let i = s.load(f, id)?; id = bgit.rev.parse_tag(s.cache.bytes(i))?.target }
+        while t.out && s.kind(f, id)? == bgit.TAG && hidden.insert(id, 0) { let i = s.load(f, id)?; id = bgit.rev.parse_tag(s.odb.hash, s.cache.bytes(i))?.target }
     }
     hidden
 }
@@ -167,15 +178,27 @@ priv fn put_names(mut head: Vec<u8>, mut notes: Vec<str>, mut s: bgit.rev.Store,
             names.truncate(names.len() - 1)
             continue
         }
-        head.push_bytes(std.bytes.of_str("${bgit.hex(t.id)} "))
+        head.push_bytes(std.bytes.of_str("${t.id.hex()} "))
         head.push_bytes(name)
         head.push('\n')
     }
     names.len() > 0
 }
 
+/// The first lines of a new bundle: its version and what that version says of the objects.
+priv fn bundle_head(version: Option<u64>, hash: bgit.Hash) -> Vec<u8> fails { bgit.Fault } {
+    let least: u64 = if hash == .Sha1 { 2 } else { 3 }
+    let v = version ?? least
+    if v < least { fail bgit.fault("cannot write bundle version $v with algorithm ${hash.name()}") }
+    if v == 2 { return V2.to_vec() }
+    let head = V3.to_vec()
+    head.push_bytes(std.bytes.of_str("@object-format=${hash.name()}\n"))
+    head
+}
+
 /// Writes a bundle to `path`, or appends it to `out`. Names of refs that the limits leave out go to `notes`.
 pub fn create_bundle(repo: bgit.Repo, tips: [BundleTip], opt: BundleOptions, path: Option<Vec<u8>>, mut out: Vec<u8>, mut notes: Vec<str>) needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let head = bundle_head(opt.version, repo.hash)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = bgit.rev.Store.of(repo.clone(), mut f, true)?
@@ -185,7 +208,7 @@ pub fn create_bundle(repo: bgit.Repo, tips: [BundleTip], opt: BundleOptions, pat
     let cut = given.any({ x => x.exclude })
     if opt.since is .Some(time) {
         // An old commit hides everything below it, as in git.
-        let old: Vec<[u8; 20]> = []
+        let old: Vec<bgit.Id> = []
         let w = s.walk(f, ends, bgit.rev.WalkOptions {})?
         while w.next(mut s, f)? is .Some(n) { if s.commits.all[n.to_u64()].time < time { old.push(s.id_of(n)) } }
         for id in old { ends.push(bgit.rev.Tip { id, exclude: true, path: .None }) }
@@ -198,12 +221,11 @@ pub fn create_bundle(repo: bgit.Repo, tips: [BundleTip], opt: BundleOptions, pat
     let border = bgit.pack.Ids.new()
     for n in list { for p in s.parents(n).to_vec() { let id = s.id_of(p); if !shown.has(id) { let _ = border.insert(id, 0) } } }
     // Git lists them from the last met to the first, mostly.
-    let head = if opt.version == 3 { V3.to_vec() } else { V2.to_vec() }
-    if opt.version == 3 { head.push_bytes(b"@object-format=sha1\n") }
+
     for i in 0..border.len() {
         let id = border.list[border.len() - 1 - i]
         let slot = s.load(f, id)?
-        head.push_bytes(std.bytes.of_str("-${bgit.hex(id)} "))
+        head.push_bytes(std.bytes.of_str("-${id.hex()} "))
         head.push_bytes(title(s.cache.bytes(slot)))
         head.push('\n')
     }

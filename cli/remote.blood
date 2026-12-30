@@ -70,7 +70,7 @@ priv fn Yard.edit(y: Yard, mut c: Cx, edits: Vec<bgit.refs.Edit>, note: [u8]) ne
     if edits.len() == 0 { return }
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
-    let o = bgit.Odb.open(y.p.objects(), mut f)?
+    let o = bgit.Odb.open(y.p.objects(), y.p.repo.hash, mut f)?
     let k = bgit.Cache.new(8, 16777216)
     let r = y.p.refs()?
     c.change(y.p, mut r, edits, bgit.refs.Note { who: signer(y.p.cfg)?, message: .Some(note.to_vec()) }, mut o, f, mut k)?
@@ -188,7 +188,7 @@ priv fn remote_rename(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sy
 }
 
 priv fn inside_of(x: [u8], y: [u8]) -> bool { x.len() > y.len() && bgit.starts(x, 0, y) && x[y.len()] == '/' }
-priv struct Moving { old: Vec<u8>, new: Vec<u8>, id: [u8; 20], log: Option<Vec<u8>> }
+priv struct Moving { old: Vec<u8>, new: Vec<u8>, id: bgit.Id, log: Option<Vec<u8>> }
 /// Moves `refs/remotes/<old>/` with its reflogs. The new names come first, so that a stop in between loses nothing; if one of the
 /// names is a folder of the other it has to be the other way round.
 priv fn Yard.rename_refs(y: Yard, mut c: Cx, old: [u8], new: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
@@ -218,8 +218,9 @@ priv fn Yard.rename_refs(y: Yard, mut c: Cx, old: [u8], new: [u8]) needs { std.o
             let at = v.len()
             if at > 0 { at -= 1 }
             while at > 0 && v[at - 1] != '\n' { at -= 1 }
-            let id = std.bytes.of_str(bgit.hex(x.id))
-            if v.len() >= at + 81 && v[at + 41..at + 81].eq(id) { for i in 0..40u64 { v[at + i] = id[i] }; bgit.net.write_file(log, v)? }
+            let id = std.bytes.of_str(x.id.hex())
+            let n = id.len()
+            if v.len() >= at + 2 * n + 1 && v[at + n + 1..at + 2 * n + 1].eq(id) { for i in 0..n { v[at + i] = id[i] }; bgit.net.write_file(log, v)? }
         }
     }
     if !nested { y.edit(mut c, away, b"")? }
@@ -335,6 +336,7 @@ priv const STALE: u8 = 3
 
 /// Asks the remote for its refs and says of each what it is here.
 priv fn Yard.ask(y: Yard, c: Cx, r: Far) -> States needs { std.os.Libc, std.sys.Env, bgit.net.Wire, std.sys.Stdio } fails { bgit.Fault } {
+
     let url = r.urls[0].clone()
     if bgit.net.is_local_path(url) { url = address(c, url)? }
     let list = bgit.net.ls_remote(url, connect_of(y.p.cfg, Opts.parse([], "")?, url)?)?.refs
@@ -437,6 +439,17 @@ priv fn remote_prune(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys
 
 priv struct Pushing { src: Vec<u8>, dst: Vec<u8>, force: bool, state: str }
 
+/// How a ref of the server stands to what would be pushed to it.
+priv fn push_state(mut g: bgit.rev.Store, f: bgit.Files, x: bgit.net.PushRef) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    if x.new.is_null() { return "delete" }
+    if x.old == x.new { return "up to date" }
+    if x.old.is_null() { return "create" }
+    if x.old.hash() != g.odb.hash || g.odb.find(f, x.old.raw(), 0).is_none() { return "local out of date" }
+    let a: Option<bgit.Id> = g.peel(f, x.old, bgit.COMMIT) catch { _ => .None }
+    let b: Option<bgit.Id> = g.peel(f, x.new, bgit.COMMIT) catch { _ => .None }
+    if a is .Some(p) { if b is .Some(q) { let i = g.commit(f, p)?; let j = g.commit(f, q)?; if i == j || g.is_ancestor(f, i, j)? { return "fast-forwardable" } } }
+    "local out of date"
+}
 priv fn Yard.pushes(y: Yard, r: Far, theirs: [bgit.net.RemoteRef]) -> Vec<Pushing> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let out: Vec<Pushing> = []
     if r.mirror { return out }
@@ -451,7 +464,7 @@ priv fn Yard.pushes(y: Yard, r: Far, theirs: [bgit.net.RemoteRef]) -> Vec<Pushin
     let specs: Vec<bgit.net.PushSpec> = []
     let named: Vec<Option<bgit.net.Source>> = []
     for w in words {
-        let s = bgit.net.PushSpec.parse(w)?
+        let s = bgit.net.PushSpec.parse(w, y.p.repo.hash)?
         let from: Option<bgit.net.Source> = .None
         if !(s.negative || s.glob || s.matching || s.src.len() == 0) {
             if (try g.resolve(f, s.src)) is .Ok(i) {
@@ -464,28 +477,23 @@ priv fn Yard.pushes(y: Yard, r: Far, theirs: [bgit.net.RemoteRef]) -> Vec<Pushin
         specs.push(s)
     }
     let refs: Vec<bgit.net.PushRef> = []
-    for x in theirs { if !x.name.eq(b"HEAD") { refs.push(bgit.net.PushRef { name: x.name.clone(), old: x.id, new: bgit.refs.ZERO }) } }
-    if (try bgit.net.match_push(mut refs, local, specs, named, bgit.net.Matching {})) is .Err(e) { fail unsupported("remote show with these refspecs for push: ${e.msg}") }
+    for x in theirs { if !x.name.eq(b"HEAD") { refs.push(bgit.net.PushRef { name: x.name.clone(), old: x.id, new: y.p.repo.hash.null() }) } }
+    if (try bgit.net.match_push(mut refs, local, specs, named, bgit.net.Matching { hash: y.p.repo.hash })) is .Err(e) { fail unsupported("remote show with these refspecs for push: ${e.msg}") }
     for x in refs {
         let .Some(from) = x.peer else { continue }
-        let state = "local out of date"
-        if x.new == bgit.refs.ZERO { state = "delete" } else if x.old == x.new { state = "up to date" } else if x.old == bgit.refs.ZERO { state = "create" } else if g.odb.find(f, x.old, 0).is_some() {
-            let a: Option<[u8; 20]> = g.peel(f, x.old, bgit.COMMIT) catch { _ => .None }
-            let b: Option<[u8; 20]> = g.peel(f, x.new, bgit.COMMIT) catch { _ => .None }
-            if a is .Some(p) { if b is .Some(q) { let i = g.commit(f, p)?; let j = g.commit(f, q)?; if i == j || g.is_ancestor(f, i, j)? { state = "fast-forwardable" } } }
-        }
+        let state = push_state(mut g, f, x)?
         out.push(Pushing { src: if state == "delete" { b"(delete)".to_vec() } else { without_heads(from) }, dst: without_heads(x.name), force: x.force, state })
     }
     out
 }
 /// The same from the configuration alone.
-priv fn planned(r: Far) -> Vec<Pushing> fails { bgit.Fault } {
+priv fn planned(r: Far, hash: bgit.Hash) -> Vec<Pushing> fails { bgit.Fault } {
     let out: Vec<Pushing> = []
     if r.mirror { return out }
     let any = b"(matching)".to_vec()
     if r.push.len() == 0 { out.push(Pushing { src: any.clone(), dst: any.clone(), force: false, state: "" }) }
     for p in r.push {
-        let s = bgit.net.PushSpec.parse(p)?
+        let s = bgit.net.PushSpec.parse(p, hash)?
         let src = if s.matching { any.clone() } else if s.src.len() > 0 { s.src.clone() } else { b"(delete)".to_vec() }
         out.push(Pushing { dst: s.dst ?? src.clone(), src, force: s.force, state: "" })
     }
@@ -525,7 +533,7 @@ priv fn Yard.show(y: Yard, mut c: Cx, name: [u8], query: bool, first: bool) need
         let store = y.p.refs()?
         for x in store.list(b"refs/")? { if x.target.is_none() { if r.source(x.name) is .Some(n) { s.tracked.push(without_heads(n)) } } }
         s.tracked = sorted(s.tracked.clone())
-        pushes = planned(r)?
+        pushes = planned(r, y.p.repo.hash)?
     }
     c.line("* remote ${t(name)}\n  Fetch URL: ${t(r.urls[0])}")
     let to = if r.push_urls.len() > 0 { r.push_urls.clone() } else { r.urls.clone() }

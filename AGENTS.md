@@ -25,6 +25,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
     blood build bgit.cli.main --opt 3 --lto thin -o bin/bgit
     blood build bgit.suite.main --release -o bin/suite
     bin/suite X --quick                             # comparison with git
+    bin/suite X --quick --sha256                    # the same in repositories with SHA-256; `bin/suite format` has what works there
     QUICK=1 sh test-all.sh                          # all of them, short, as many at once as there are cores (JOBS)
     ONLY="merge gc" QUICK=1 sh test-all.sh          # some; logs in work/X.log, seconds of each part in work/times.log
     sh complexity.sh [FILE...]                      # complexity of each function against complexity.txt; `lefthook install` runs it before each commit

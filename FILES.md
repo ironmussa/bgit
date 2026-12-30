@@ -46,7 +46,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `choose` | answers, choose_tests, hunks, items, package |
 | `cli` | am, apply, archive, bisect, blame, branches, bundle, cat, changes, commit, compare, difftree, fetch, files, format, fsck, gc, graph, grep, history, hooks, index_tools, init, listing, log, look, mail, main, menu, merge, mv, names, net, notes, objects, opts, pack, package, patch, people, place, pull, push, recurse, remote, revparse, serve, settings, shortlog, sign, small, sparse, stage, stash, status, submodule, subsummary, tag, trailers, work, worktree |
 | `config` | config, config_tests, edit, extra, lex, main, package |
-| `core` | commits, core_tests, hash, lock, odb, package, repo, sys, wild |
+| `core` | commits, core_tests, hash, id, lock, odb, package, repo, sys, wild |
 | `diff` | bytes, convert, diff_tests, driver, languages, main, package, patch, pen, stat, tree |
 | `editor` | editor, editor_tests, message, package |
 | `fsck` | check, fsck, names, package |
@@ -69,7 +69,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `sign` | main, package, parts, sign_tests, tool |
 | `status` | cfg, index, main, objects, package, work |
 | `submodule` | main, modules, names, package, place, submodule_tests, url |
-| `suite` | archive, fsck, graph, init, main, notes, package, suite, suite_tests |
+| `suite` | archive, format, fsck, graph, init, main, notes, package, suite, suite_tests |
 | `verify` | main, package |
 | `worktree` | branch, changes, checkout, extra, linked, move, package, paths, site, sparse, switch, update, worktree_tests |
 | `write` | clean, extra, index, main, object, ops, package, store, tree, untracked, walk, worktree, write_tests |

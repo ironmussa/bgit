@@ -3,7 +3,42 @@ namespace bgit
 
 /// Where a repository keeps things. In a linked worktree `common` differs from `git_dir`.
 /// `digits` is `core.abbrev`: how many digits short ids have at least, 0 for all, `None` for git's own choice.
-pub struct Repo { pub git_dir: Vec<u8>, pub common: Vec<u8>, pub workdir: Option<Vec<u8>>, pub digits: Option<u64> = .None }
+pub struct Repo { pub git_dir: Vec<u8>, pub common: Vec<u8>, pub workdir: Option<Vec<u8>>, pub hash: Hash, pub digits: Option<u64> = .None }
+
+/// The repository whose git directory is `git_dir`, with the format that its configuration names.
+pub fn Repo.at(git_dir: [u8], workdir: Option<Vec<u8>>) -> Repo needs { std.os.Libc } fails { Fault } {
+    let common = common_dir(git_dir)
+    let hash = format_of(common)?
+    Repo { git_dir: git_dir.to_vec(), common, workdir: workdir.clone(), hash }
+}
+/// The object format that the file `config` in `common` names. `bgit.config` reads all of that file, but stands on this package; so this knows the plain way
+/// to write it, which is what git writes, and refuses any other. `Config.check_format` makes sure that both understood the same.
+pub fn format_of(common: [u8]) -> Hash needs { std.os.Libc } fails { Fault } {
+    let .Some(d) = read_optional(join(common, "config"))? else { return .Sha1 }
+    let low = [if c >= 'A' && c <= 'Z' { c + 32 } else { c } for c in d]
+    if std.bytes.find(low, 0, low.len(), b"objectformat") >= low.len() { return .Sha1 }
+    let inside: [u8] = b""
+    let versioned = false
+    let hash = Hash.Sha1
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let end = std.bytes.next_line(d, mut at)
+        let l = std.bytes.trim_ascii(low[from..end])
+        if l.len() > 0 && l[0] == '[' { inside = l; continue }
+        let e = std.bytes.find_byte(l, 0, l.len(), '=')
+        let key = std.bytes.trim_ascii(l[0..e])
+        if inside.eq(b"[core]") && key.eq(b"repositoryformatversion") { versioned = true }
+        if std.bytes.find(l, 0, l.len(), b"objectformat") >= l.len() || l[0] == '#' || l[0] == ';' { continue }
+        let given = std.bytes.trim_ascii(d[from..end])
+        let value = if e < l.len() { std.bytes.trim_ascii(given[e + 1..given.len()]) } else { b"" }
+        let known = Hash.of_name(value)
+        if !inside.eq(b"[extensions]") || !key.eq(b"objectformat") || known.is_none() { fail fault("unsupported: this way to write extensions.objectFormat: ${text(given)}") }
+        hash = known ?? hash
+    }
+    // Without a version the extensions do not count.
+    if versioned { hash } else { .Sha1 }
+}
 
 /// Whether `d` looks like a git directory, by the rules of git: HEAD, objects and refs.
 pub fn is_git_dir(d: [u8]) -> bool needs { std.os.Libc } {
@@ -46,15 +81,13 @@ pub fn Repo.discover_within(path: [u8], most: u64, across: bool) -> Repo needs {
     let before = start.ino
     loop {
         if git_dir_of(at) is .Some(g) {
-            let common = common_dir(g)
-            return Repo { git_dir: g, common, workdir: .Some(at) }
+            return Repo.at(g, .Some(at))?
         }
         if is_git_dir(at) {
-            let common = common_dir(at)
             // `.git` itself was named: the worktree is the folder around it.
             let n = at.len()
             let workdir: Option<Vec<u8>> = if n >= 4 && at[n - 4..n].eq(b".git") && (n == 4 || at[n - 5] == '/') { .Some(parent(at)) } else { .None }
-            return Repo { git_dir: at, common, workdir }
+            return Repo.at(at, workdir)?
         }
         if left == 0 { break }
         left -= 1
@@ -81,8 +114,17 @@ priv fn stays_inside(n: [u8]) -> bool {
     true
 }
 
+/// Where a link leads that stands for a symbolic ref, as old repositories have them: it names a ref, not the way to its file.
+priv fn old_link(p: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let s = meta(std.os.lstat_bytes(p) catch { _ => return .None })
+    if s.mode & FMT != LNK { return .None }
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let r: Result<Vec<u8>, std.os.Errno> = try read_link(cwd.borrow_dir(), p)
+    let _ = std.os.DirFd.into_raw(move cwd)
+    match move r { .Ok(v) => if stays_inside(v) { .Some(v) } else { .None }, .Err(_) => .None }
+}
 /// The id a ref stands for, following symbolic refs through loose files and `packed-refs`; `None` if it does not exist.
-pub fn Repo.resolve(r: Repo, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { Fault } {
+pub fn Repo.resolve(r: Repo, name: [u8]) -> Option<Id> needs { std.os.Libc } fails { Fault } {
     let at = name.to_vec()
     for _ in 0..5 {
         // Refs of one worktree live in its own folder; the shared ones in the common one.
@@ -90,10 +132,14 @@ pub fn Repo.resolve(r: Repo, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc
         // `refs/heads/a` may be a folder while the ref is packed.
         let file = join(if own { r.git_dir } else { r.common }, at)
         if stat(file) is .Some(m) { if m.mode & FMT == DIR { return packed(r, at)? } }
-        let .Some(d) = read_optional(file)? else { return packed(r, at)? }
+        let .Some(d) = read_optional(file)? else {
+            let .Some(to) = old_link(file) else { return packed(r, at)? }
+            at = to
+            continue
+        }
         if !starts(d, 0, b"ref:") {
-            if d.len() > 40 && d[40] > ' ' { fail fault("damaged ref: ${text(at)}") }
-            return .Some(parse_id(d, 0)?)
+            if d.len() > r.hash.digits() && d[r.hash.digits()] > ' ' { fail fault("damaged ref: ${text(at)}") }
+            return .Some(r.hash.parse_id(d, 0)?)
         }
         let a: u64 = 4
         while a < d.len() && (d[a] == ' ' || d[a] == '\t') { a += 1 }
@@ -104,18 +150,19 @@ pub fn Repo.resolve(r: Repo, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc
     }
     fail fault("too many levels of symbolic refs")
 }
-priv fn packed(r: Repo, name: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } fails { Fault } {
+priv fn packed(r: Repo, name: [u8]) -> Option<Id> needs { std.os.Libc } fails { Fault } {
     let .Some(d) = read_optional(join(r.common, "packed-refs"))? else { return .None }
     let at: u64 = 0
+    let k = r.hash.digits() + 1
     while at < d.len() {
         let from = at
         let end = std.bytes.next_line(d, mut at)
-        if end > from + 41 && d[from] != '#' && d[from] != '^' && d[from + 41..end].eq(name) { return .Some(parse_id(d, from)?) }
+        if end > from + k && d[from] != '#' && d[from] != '^' && d[from + k..end].eq(name) { return .Some(r.hash.parse_id(d, from)?) }
     }
     .None
 }
 
 /// The commit HEAD points to.
-pub fn head_id(r: Repo) -> [u8; 20] needs { std.os.Libc } fails { Fault } {
+pub fn head_id(r: Repo) -> Id needs { std.os.Libc } fails { Fault } {
     match r.resolve(b"HEAD")? { .Some(id) => id, .None => fail fault("HEAD has no commit yet") }
 }

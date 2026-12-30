@@ -95,6 +95,15 @@ first request, only to the proxy, and never shown. Unsupported: proxies over htt
 - Understood: `http.extraHeader`, `.userAgent`, `.followRedirects`, `.sslCAInfo`, `.sslVerify`, for all or for one URL. Any other `http.*` that fits the URL is refused.
 - gzip answers are undone as they come; requests of more than 1 KiB are compressed.
 
+## Object formats
+The server says its format (`Advert.hash`, from the capability `object-format`, SHA-1 without it), and all that it sends is read by that. Learned by running git 2.43:
+- A clone takes the format of the server, also of an empty one, whatever GIT_DEFAULT_HASH says; that only decides whether `[extensions]` comes before or after `[remote]` in the configuration.
+- `ls-remote` shows any server. Fetching from and pushing to the other format fails, but only when there is something to fetch or push, and a push first calls the `pre-push` hook.
+- An id in full of the other format is a name like any other in a refspec, so `Spec.parse` and `PushSpec.parse` want the format of the repository.
+- Bundles with SHA-256 are of version 3. One of version 2 names no format: it is read by that of the repository around, and by SHA-1 outside and for `clone` (`Connect.hash`).
+- A client of version 2 that names no format means SHA-1; so does one that pushes, if it names any capability. In version 0 git does not look at what a fetching client names; `upload-pack` here refuses another one.
+- There is no fetch between formats, as in git: nothing translates ids.
+
 ## Differences from git 2.43
 - Packs are always kept; git unpacks those with less than 100 objects. No `.rev` files, no hooks, `description` or `info/exclude` in a clone.
 - Refs change in one transaction per reflog text (`storing head`, `fast-forward`, ...), not one per ref: a name conflict refuses the whole fetch, where git
@@ -104,8 +113,7 @@ first request, only to the proxy, and never shown. Unsupported: proxies over htt
 - With v0/v1 servers there is one request with up to 256 ids and no `multi_ack`, so packs can be larger than needed.
 - Refused where git goes on: trees that are out of order, have the same path twice or a file and a folder of one name, or names with a slash; a server that
   lists a ref twice; an empty path (`host:`); a server that is silent for `idle_ms` (10 minutes).
-- Unsupported, with a message that says so: git://, remote helpers, dumb http, SHA-256 repositories on either
-  side, files that need `$Id$`, a filter that is configured, or another encoding,
+- Unsupported, with a message that says so: git://, remote helpers, dumb http, files that need `$Id$`, a filter that is configured, or another encoding,
   links whose name or target is not UTF-8.
 - Not read here (bgit.cli refuses or reads them): `core.sshCommand`, `protocol.*`, `fetch.fsckObjects`, `transfer.hideRefs`, `clone.*`.
 
