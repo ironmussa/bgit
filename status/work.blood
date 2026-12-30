@@ -48,7 +48,7 @@ pub fn head(hash: bgit.Hash, gitdir: [u8], common: [u8]) -> Option<bgit.Id> need
     head_with(hash, gitdir, common, .None)?
 }
 
-priv fn head_with(hash: bgit.Hash, gitdir: [u8], common: [u8], packed: Option<[u8]>) -> Option<bgit.Id> needs { std.os.Libc } fails { bgit.Fault } {
+priv fn head_with(hash: bgit.Hash, gitdir: [u8], common: [u8], packed: Option<Vec<u8>>) -> Option<bgit.Id> needs { std.os.Libc } fails { bgit.Fault } {
     let name: Vec<u8> = std.bytes.of_str("HEAD")
     for _ in 0..6 {
         let is_head = std.bytes.eq(name, "HEAD")
@@ -82,8 +82,9 @@ priv fn head_with(hash: bgit.Hash, gitdir: [u8], common: [u8], packed: Option<[u
     fail bgit.fault("symbolic refs nest too deeply")
 }
 
-/// Checks `refs/replace` (returning `packed-refs` so `head_with` can reuse it).
-priv fn check_replaced(common: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+/// Refuses `refs/replace` where nobody has read it (returning `packed-refs` so `head_with` can reuse it).
+priv fn check_replaced(common: [u8], origin: Option<Origin>) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    if origin.is_some() { return .None }
     let r: Result<std.os.DirFd, i32> = try { .Ok(std.os.DirFd.open_dir_bytes(bgit.join(common, "refs/replace"))?) } catch { std.os.Errno { code } => .Err(code) }
     if move r is .Ok(fd) {
         let buf = std.bytes.Bytes.zeroed(4096)
@@ -94,7 +95,7 @@ priv fn check_replaced(common: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bg
     }
     let t: Vec<u8> = bgit.read_file(bgit.join(common, "packed-refs")) catch { _ => [] }
     if std.bytes.find(t, 0, t.len(), " refs/replace/") < t.len() { fail bgit.fault("unsupported: replacement objects (refs/replace)") }
-    t
+    .Some(t)
 }
 
 /// The directory shared by linked worktrees.
@@ -140,7 +141,7 @@ pub fn Work.new(c: Ctx) -> Work {
     Work {
         buf: std.bytes.Bytes.zeroed(DIRENTS + 64), seen: [], names: std.bytes.Bytes.new(), list: []
         ig: Ignores { files: [], dirs: [], global: [], ready: false }, at: Attrs { files: [], dirs: [], info: [], global: [], ready: false }
-        lanes: bgit.Lanes.new(), odb: Objects.new(c.ix.hash, c.common), out: Out { changes: [], untracked: [], real: [], failed: [], subs: [], staged: [], deleted: [], filtered: [], notes: [], states: [] },
+        lanes: bgit.Lanes.new(), odb: Objects.new(c.ix.hash, c.common, c.cfg.origin), out: Out { changes: [], untracked: [], real: [], failed: [], subs: [], staged: [], deleted: [], filtered: [], notes: [], states: [] },
     }
 }
 
@@ -729,12 +730,12 @@ priv fn descend(mut w: Work, c: Ctx, di: u32, parent: std.os.BorrowedDirFd, pn: 
 // ---- HEAD against the index ----
 
 /// Resolves HEAD and its root tree id (checking `refs/replace` along the way), without needing the index yet.
-pub fn pre_head(hash: bgit.Hash, gitdir: [u8], common: [u8], base: Option<Option<bgit.Id>>) -> PreHead needs { std.os.Libc } fails { bgit.Fault } {
-    let packed = check_replaced(common)?
-    let from = match base { .Some(b) => b, .None => head_with(hash, gitdir, common, .Some(packed))? }
+pub fn pre_head(hash: bgit.Hash, gitdir: [u8], common: [u8], base: Option<Option<bgit.Id>>, origin: Option<Origin>) -> PreHead needs { std.os.Libc } fails { bgit.Fault } {
+    let packed = check_replaced(common, origin)?
+    let from = match base { .Some(b) => b, .None => head_with(hash, gitdir, common, packed)? }
     let tree: Option<bgit.Id> = .None
     if from is .Some(id) {
-        let odb = Objects.new(hash, common)
+        let odb = Objects.new(hash, common, origin)
         defer Objects.close(move odb)
         let o: Vec<u8> = []
         if odb.read(id.raw(), mut o)? != bgit.COMMIT { fail bgit.fault("HEAD is not a commit") }
@@ -745,24 +746,27 @@ pub fn pre_head(hash: bgit.Hash, gitdir: [u8], common: [u8], base: Option<Option
     PreHead { head: from, tree }
 }
 
+/// Whether the tree reads as another one than its id tells, so that the same id in the index says nothing. As git, this is only asked of the root.
+priv fn is_replaced(origin: Option<Origin>, id: bgit.Id) -> bool { match origin { .Some(x) => x.replace.contains(id), .None => false } }
+
 /// Compares `tree` with the index using the cache tree; skips opening the object store if the root matches.
-pub fn finish_head(data: [u8], ix: view Index, common: [u8], tree: Option<bgit.Id>, mut out: Out) needs { std.os.Libc } fails { bgit.Fault } {
+pub fn finish_head(data: [u8], ix: view Index, common: [u8], origin: Option<Origin>, tree: Option<bgit.Id>, mut out: Out) needs { std.os.Libc } fails { bgit.Fault } {
     if tree is .Some(t) {
-        if ix.tree.len() > 0 && ix.tree[0].valid {
+        if ix.tree.len() > 0 && ix.tree[0].valid && !is_replaced(origin, t) {
             let at = ix.tree[0].id.to_u64()
             if std.bytes.eq(data[at..at + t.raw().len()], t.raw()) { return }
         }
     }
-    let odb = Objects.new(ix.hash, common)
+    let odb = Objects.new(ix.hash, common, origin)
     defer Objects.close(move odb)
     let path: Vec<u8> = []
     level(data, ix, mut odb, tree, 0, mut path, if ix.tree.len() == 0 { NONE } else { 0 }, mut out)?
 }
 
 priv fn head_diff(mut w: Work, c: Ctx) needs { std.os.Libc } fails { bgit.Fault } {
-    let packed = check_replaced(c.common)?
+    let packed = check_replaced(c.common, c.cfg.origin)?
     let tree: Option<bgit.Id> = .None
-    let from = match c.cfg.base { .Some(b) => b, .None => head_with(c.ix.hash, c.gitdir, c.common, .Some(packed))? }
+    let from = match c.cfg.base { .Some(b) => b, .None => head_with(c.ix.hash, c.gitdir, c.common, packed)? }
     w.out.head = from
     if from is .Some(id) {
         let o: Vec<u8> = []
@@ -770,7 +774,7 @@ priv fn head_diff(mut w: Work, c: Ctx) needs { std.os.Libc } fails { bgit.Fault 
         if !std.bytes.starts_with(o, "tree ") { fail bgit.fault("corrupt commit") }
         tree = unhex(c.ix.hash, o[5..o.len()])
         let .Some(t) = tree else { fail bgit.fault("corrupt commit") }
-        if c.ix.tree.len() > 0 && c.ix.tree[0].valid {
+        if c.ix.tree.len() > 0 && c.ix.tree[0].valid && !is_replaced(c.cfg.origin, t) {
             let at = c.ix.tree[0].id.to_u64()
             if std.bytes.eq(c.data[at..at + t.raw().len()], t.raw()) { return }
         }
