@@ -5,7 +5,7 @@ namespace bgit.cli
 priv struct Shift { path: Vec<u8>, old: (u32, bgit.Id), new: (u32, bgit.Id) }
 
 /// submodule summary [--cached | --files] [--for-status] [(-n | --summary-limit) N] [COMMIT] [--] [PATH...]
-fn sub_summary(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
+fn sub_summary(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     // Options stand before all words.
     let i: u64 = 0
     let (cached, files, status) = (false, false, false)
@@ -22,11 +22,9 @@ fn sub_summary(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.sys.Threads, std.os.Li
     if limit == .Some(0) { return 0 }
     if cached && files { fail bgit.fault("options '--cached' and '--files' cannot be used together") }
     let h = Host.open(mut c, c.dir, [])?
-    let gone: (u32, bgit.Id) = (0, h.p.repo.hash.null())
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let g = bgit.rev.Store.of(h.p.repo.clone(), mut f, true)?
-    let s = h.p.store(mut f)?
     let words = a[i..a.len()].to_vec()
     // The first word may be the commit to compare with.
     let tree: Option<bgit.Id> = .None
@@ -34,8 +32,35 @@ fn sub_summary(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.sys.Threads, std.os.Li
     if words.len() > 0 && !dash { if (try g.resolve(f, words[0])).is_ok() { base = words[0].clone(); let _ = words.remove(0) catch { _ => [] } } }
     if words.len() > 0 && words[0].eq(b"--") { let _ = words.remove(0) catch { _ => [] } }
     if !files { if (try g.resolve(f, base)) is .Ok(id) { tree = g.peel(f, id, bgit.TREE)? } }
-    let old: bgit.write.Index = if files { h.ix.clone() } else if tree is .Some(id) { bgit.write.read_tree(mut s, f, id, 2)? } else { bgit.write.Index.new(h.p.repo.hash, 2) }
-    let specs = h.p.specs(words, true)?
+    h.tell_shifts(mut c, mut f, Compared { cached, files, status, tree, limit }, h.p.specs(words, true)?)?
+    0
+}
+/// What the entries are compared with: the index, a tree or nothing.
+priv fn Host.before(h: Host, mut s: bgit.write.Store, f: bgit.Files, how: Compared) -> bgit.write.Index needs { std.os.Libc } fails { bgit.Fault } {
+    if how.files { return h.ix.clone() }
+    if how.tree is .Some(id) { return bgit.write.read_tree(mut s, f, id, 2)? }
+    bgit.write.Index.new(h.p.repo.hash, 2)
+}
+/// What the worktree has now.
+priv fn Host.found_at(h: Host, x: Shift) -> (u32, bgit.Id) needs { std.os.Libc } {
+    let .Some(y) = bgit.lstat(bgit.join(h.top, x.path)) else { return (0, h.p.repo.hash.null()) }
+    if y.mode & bgit.FMT != bgit.DIR { return if x.new.0 == bgit.write.GITLINK { (y.mode, x.new.1) } else { x.new } }
+    if bgit.submodule.open(h.top, x.path) is .Some(r) { if bgit.submodule.head_of(r) is .Some(id) { return (bgit.write.GITLINK, id) } }
+    x.new
+}
+/// Whether `status` is to say nothing of this submodule.
+priv fn Host.ignores(h: Host, x: Shift) -> bool fails { bgit.Fault } {
+    if x.old.0 != bgit.write.GITLINK || x.new.0 != bgit.write.GITLINK { return false }
+    let .Some(m) = h.mods.at(x.path) else { return false }
+    (h.p.cfg.string(bgit.submodule.key(m.name, "ignore"))? ?? (m.ignore ?? [])).eq(b"all")
+}
+/// What `submodule summary` compares: `tree`, or with `files` the index, with the worktree or with `cached` the index. `status`: leave out submodules to be ignored.
+priv struct Compared { cached: bool, files: bool = false, status: bool = false, tree: Option<bgit.Id>, limit: Option<u64> }
+priv fn Host.tell_shifts(h: Host, mut c: Cx, mut f: bgit.Files, how: Compared, given: bgit.attr.Specs) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let specs = given.clone()
+    let gone: (u32, bgit.Id) = (0, h.p.repo.hash.null())
+    let s = h.p.store(mut f)?
+    let old = h.before(mut s, f, how)?
     let list: Vec<Shift> = []
     let (k, j): (u64, u64) = (0, 0)
     while k < old.entries.len() || j < h.ix.entries.len() {
@@ -46,21 +71,40 @@ fn sub_summary(mut c: Cx, a: [Vec<u8>]) -> u8 needs { std.sys.Threads, std.os.Li
         if x.old.0 != bgit.write.GITLINK && x.new.0 != bgit.write.GITLINK { continue }
         if !specs.matches(x.path, true, .None) { continue }
         let staged = x.new
-        if !cached && x.new.0 != 0 {
-            // What the worktree has now.
-            let m = bgit.lstat(bgit.join(h.top, x.path))
-            if m is .Some(y) { if y.mode & bgit.FMT == bgit.DIR { if bgit.submodule.open(h.top, x.path) is .Some(r) { if bgit.submodule.head_of(r) is .Some(id) { x.new = (bgit.write.GITLINK, id) } } } else if x.new.0 == bgit.write.GITLINK { x.new = (y.mode, x.new.1) } } else { x.new = gone }
-        }
+        if !how.cached && x.new.0 != 0 { x.new = h.found_at(x) }
         if x.old != x.new || x.old != staged { list.push(x) }
     }
     for x in list {
-        if status && x.old.0 == bgit.write.GITLINK && x.new.0 == bgit.write.GITLINK { if h.mods.at(x.path) is .Some(m) { if (h.p.cfg.string(bgit.submodule.key(m.name, "ignore"))? ?? (m.ignore ?? [])).eq(b"all") { continue } } }
-        h.tell_shift(mut c, x, limit)?
+        if how.status && h.ignores(x)? { continue }
+        h.tell_shift(mut c, x, how.limit)?
     }
-    0
 }
+/// What `status` tells of submodules that moved when `status.submoduleSummary` asks for it: a number is how many commits of each.
+fn moved_links(c: Cx, p: Place, o: bgit.report.Options) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(v) = p.cfg.var(b"status.submodulesummary") else { return [] }
+    let n: i64 = if v.value is .Some(x) { if bgit.config.parse_bool(x) is .Some(b) { if bgit.config.parse_int(x) is .Ok(m) { m } else if b { -1 } else { 0 } } else { v.int()? } } else { -1 }
+    if n == 0 || (o.ignore_submodules ?? []).eq(b"all") { return [] }
+    let k = Cx { dir: c.dir.clone(), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), git_dir: c.git_dir.clone(), work_tree: c.work_tree.clone(), held: true }
+    let h = Host.open(mut k, c.dir, [])?
+    if o.index is .Some(at) { h.ix = bgit.write.Index.parse(p.repo.hash, bgit.config.index_bytes_at(at, p.repo.git_dir, p.repo.hash)? ?? [])? }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let refs = p.refs()?
+    let tip: Option<bgit.Id> = match o.base { .Some(x) => x, .None => refs.id(b"HEAD")? }
+    let tree: Option<bgit.Id> = if tip is .Some(id) { g.peel(f, id, bgit.TREE)? } else { .None }
+    let limit: Option<u64> = if n > 0 { .Some(n.to_u64()) } else { .None }
+    let all = p.specs([], true)?
+    let v: Vec<u8> = []
+    // A commit that takes the place of the first one has nothing to compare with.
+    if tip.is_some() || o.base.is_none() { h.tell_shifts(mut k, mut f, Compared { cached: true, status: true, tree, limit }, all)?; add_part(mut v, "Submodule changes to be committed:", mut k.out) }
+    h.tell_shifts(mut k, mut f, Compared { cached: false, files: true, status: true, tree: .None, limit }, all)?
+    add_part(mut v, "Submodules changed but not updated:", mut k.out)
+    v
+}
+priv fn add_part(mut v: Vec<u8>, title: str, mut d: std.bytes.Bytes) { if d.len() > 0 { v.push_bytes(std.bytes.of_str("$title\n\n")); v.push_bytes(d.view_of()); d.clear() } }
 priv fn kind_word(m: u32) -> str { if m == bgit.write.GITLINK { "submodule" } else { "blob" } }
-fn Host.tell_shift(h: Host, mut c: Cx, x: Shift, limit: Option<u64>) needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
+fn Host.tell_shift(h: Host, mut c: Cx, x: Shift, limit: Option<u64>) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     let shown = t(h.shown(x.path))
     let at = bgit.join(h.top, x.path)
     let sub = bgit.submodule.open(h.top, x.path)

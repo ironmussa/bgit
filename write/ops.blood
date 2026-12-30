@@ -51,6 +51,19 @@ priv fn add_file(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mu
     if w.names is .Some(_) { let n = std.mem.take(mut w.names) ?? names_of(ix); n.learn(name); n.renew(ix, name); w.names = .Some(n); w.note_added(ix, name) }
 }
 priv fn Worktree.note_added(mut w: Worktree, ix: Index, name: [u8]) { let n = std.mem.take(mut w.names) ?? names_of(ix); n.added.insert(name.to_vec(), true); w.names = .Some(n) }
+/// `add_file` for one of many: what cannot be read, and a repository without a commit, is told and ends it, unless `Worktree.lenient` lets the others go on.
+priv fn enter(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, path: [u8], m: Seen, doing: str) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let r = try add_file(mut w, mut ix, mut s, f, mut c, path, m)
+    let .Err(x) = r else { return }
+    let shut = x.msg.starts_with(SHUT)
+    if !shut && !x.msg.ends_with(NO_COMMIT) { fail x }
+    w.notes.push("error: ${x.msg}")
+    if shut { w.notes.push("error: unable to index file '${bgit.text(path)}'") }
+    w.failed.push(path.to_vec())
+    if !w.lenient { fail oops("$doing files failed") }
+}
+/// How the message starts for a file that may not be read.
+pub const SHUT: str = "open(\""
 /// Writes the blob of a file or link.
 priv fn store_file(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut c: bgit.attr.Converter, path: [u8], m: Seen) -> bgit.Id needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let r = try content_of(mut w, ix, mut s, f, path, m, true)
@@ -182,7 +195,7 @@ priv fn add_known(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, m
             if !link { let _ = ix.remove(p) }
             continue
         }
-        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+        enter(mut w, mut ix, mut s, f, mut c, p, m, "updating")?
     }
 }
 
@@ -199,7 +212,7 @@ priv fn add_below(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, m
     for x in found.found {
         let p: [u8] = if x[x.len() - 1] == '/' { x[0..x.len() - 1] } else { x[0..x.len()] }
         let .Some(m) = look(full(w, p))? else { continue }
-        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+        enter(mut w, mut ix, mut s, f, mut c, p, m, "adding")?
     }
 }
 
@@ -297,12 +310,12 @@ pub fn add_wanted_parallel(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit
             if !link { let _ = ix.remove(p) }
             continue
         }
-        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+        enter(mut w, mut ix, mut s, f, mut c, p, m, "updating")?
     }
     for x in new {
         let p: [u8] = if x[x.len() - 1] == '/' { x[0..x.len() - 1] } else { x[0..x.len()] }
         let .Some(m) = look(full(w, p))? else { continue }
-        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+        enter(mut w, mut ix, mut s, f, mut c, p, m, "adding")?
     }
 }
 /// Brings what is tracked and named by `specs` up to date and adds the paths `new`.
@@ -311,7 +324,7 @@ pub fn add_wanted(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, m
     for x in new {
         let p: [u8] = if x[x.len() - 1] == '/' { x[0..x.len() - 1] } else { x[0..x.len()] }
         let .Some(m) = look(full(w, p))? else { continue }
-        add_file(mut w, mut ix, mut s, f, mut c, p, m)?
+        enter(mut w, mut ix, mut s, f, mut c, p, m, "adding")?
     }
 }
 /// Fails if `path` goes through a submodule or a link.
@@ -519,18 +532,34 @@ priv fn check_loss(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut 
     }
 }
 
+/// The same for `rm`: fails only if the first one cannot go, and leaves the others that cannot.
+pub fn delete_tracked(mut w: Worktree, paths: [Vec<u8>]) needs { std.os.Libc } fails { bgit.Fault } {
+    for i in 0..paths.len() {
+        let p: [u8] = paths[i]
+        if !is_real(mut w, folder_of(p)) { continue }
+        let code: i32 = try { std.os.unlink_bytes(full(w, p))?; 0i32 } catch { e => e.code }
+        if code != 0 && code != std.os.ENOENT && code != std.os.ENOTDIR {
+            if i == 0 { fail oops("git rm: '${bgit.text(p)}': ${if code == std.os.EISDIR { "Is a directory" } else { reason(code) }}") }
+            continue
+        }
+        w.drop_empty(p)
+    }
+}
 /// Deletes files of the worktree and the folders this leaves empty.
 pub fn delete_files(mut w: Worktree, paths: [Vec<u8>]) needs { std.os.Libc } fails { bgit.Fault } {
     for p in paths {
         if !is_real(mut w, folder_of(p)) { continue }
         let q = full(w, p)
         std.os.unlink_bytes(q) catch { e => { if e.code != std.os.ENOENT && e.code != std.os.ENOTDIR && e.code != std.os.EISDIR { fail bgit.fault_io("cannot remove", q, e) } } }
-        let d = folder_of(p)
-        while d.len() > 0 && !std.bytes.eq(d, w.stay) {
-            let gone: bool = try { std.os.rmdir_bytes(full(w, d))?; true } catch { _ => false }
-            if !gone { break }
-            d = folder_of(d)
-        }
+        w.drop_empty(p)
+    }
+}
+priv fn Worktree.drop_empty(w: Worktree, p: [u8]) needs { std.os.Libc } {
+    let d = folder_of(p)
+    while d.len() > 0 && !std.bytes.eq(d, w.stay) {
+        let gone: bool = try { std.os.rmdir_bytes(full(w, d))?; true } catch { _ => false }
+        if !gone { break }
+        d = folder_of(d)
     }
 }
 

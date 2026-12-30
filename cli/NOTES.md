@@ -18,9 +18,10 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `hash-object`: filters run and line ends are converted as in `add`.
 - `blame`, `annotate` (blame.blood): lines and output of git; see blame/NOTES.md. For `-M`, `-C` and `--ignore-rev` the choice among several origins is our own. Refused: `--score-debug`, `-M` and `-C` with something that is not a number, encodings other than UTF-8, and options of rev-list but for `--since` and `--first-parent`.
 - `diff`, `diff-tree`, `diff-index`, `diff-files`: the options of `look.blood` (white space, words, colours, whole functions, prefixes, `diff.mnemonicPrefix`, `--binary`, text conversion) and several forms at once. `diff --no-index`, also outside of repositories (compare.blood); not for pipes inside folders. External diff programs and
+  Not like git: the warning that the limit of `-l` or `diff.renameLimit` kept renames from being looked for is not given, and `--quiet` with `--find-copies-harder` ends with 1 if something differs (git ends with 0 when an unchanged file comes first).
   settings `diff.*` that would change the output and are not known are refused.
 - `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
-- `add`: no `--ignore-errors`. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete.
+- `add`: complete but for what is below. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete.
 - `update-index` (update_index.blood): all options but `--test-untracked-cache`, `--fsmonitor` with a monitor set, and `--[no-]fsmonitor-valid`, which are refused; options are not taken by their first letters. `--untracked-cache` puts in an empty cache, which git fills; what
   `--index-info` can make in git and bgit then refuses to read is a path with an entry that is merged beside others in conflict. `git grep` of a file below a file complains twice for each, in any order; bgit once.
 - `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input. The sides of a conflict (`-0` to `-3`, `--base`, `--ours`, `--theirs`, `-c`, `--cc`, `diff --merge-base`) are in changes.blood; the test is `bin/suite diff sides`.
