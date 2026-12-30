@@ -17,9 +17,12 @@
 - `Builder` (build.blood) is for packs that grow object by object without a list in advance (`fast-import`): no deltas, all in memory, and what is in it can be read back.
 - `whole_pack` reads a `.bitmap` file (written from the description of the format) and tells whether ids lead to everything in its pack; `Packer.lead` then sends that pack as it is, in
   front of the rest, and checks its checksum on the way. upload-pack uses it for clients that have nothing. If only a part of the pack is wanted, or there is a bitmap of a multi-pack-index only,
-  history is walked as without. `pack-objects` and `repack` do not use bitmaps.
+  history is walked as without. `pack-objects` and `repack` do not use bitmaps for reading.
+- `bitmap_of` writes a `.bitmap` file for a pack: type bitmaps, reachability bitmaps for selected commits with EWAH compression, and a name-hash cache.
+  `Packer.save_bitmap` and `repack -b` use it; `gc` writes one by default in a bare repository. `repack.writeBitmaps` turns it on elsewhere.
+  `git rev-list --test-bitmap` and `git fsck` accept the files, and `git clone` uses them.
 - `--filter` and `--missing` go through `bgit.rev.Sift`, as in `rev-list`; `--exclude-promisor-objects` is not there.
-- Not there: writing bitmaps, delta islands, splitting by size, objects above 512 MiB (core's limit).
+- Not there: delta islands, splitting by size, objects above 512 MiB (core's limit), multi-pack-index bitmaps.
 
 `bin/suite pack [--quick]` has git read every pack.
 
