@@ -41,13 +41,23 @@ fn part_git_dir(top: [u8], from: Option<Vec<u8>>, to: [u8]) needs { std.os.Libc,
 }
 priv fn leading_to(d: [u8]) -> Vec<u8> { let v = b"gitdir: ".to_vec(); v.push_bytes(d); v.push('\n'); v }
 
-/// init [-q] [--bare] [-b BRANCH] [--object-format=sha1] [--separate-git-dir=FOLDER] [FOLDER]. Nothing is copied from the folder of templates.
+/// The format of the repository `dir`. Fails if it can't have the one that the option or, for a new one, the environment names.
+priv fn check_format(wanted: Option<Vec<u8>>, dir: [u8], old: bool) -> bgit.Hash needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let format = wanted ?? std.bytes.of_str(bgit.net.usual_hash()?.name())
+    if !format.eq(b"sha1") && !format.eq(b"sha256") { fail bgit.fault("unknown hash algorithm '${t(format)}'") }
+    if !old { return bgit.Hash.of_name(format) ?? bgit.Hash.Sha1 }
+    if wanted.is_none() && env("GIT_DEFAULT_HASH").len() == 0 { return .Sha1 }
+    let has = bgit.config.Config.load(bgit.Repo.at(dir, .None)?)?.format.object_format
+    // git takes that of the environment and writes it down, which breaks the repository.
+    if !has.eq(format) { if wanted.is_none() { fail unsupported("init with a GIT_DEFAULT_HASH that is not the format of the repository") }; fail bgit.fault("attempt to reinitialize repository with different hash") }
+    bgit.Hash.of_name(has) ?? bgit.Hash.Sha1
+}
+/// init [-q] [--bare] [-b BRANCH] [--object-format=(sha1|sha256)] [--separate-git-dir=FOLDER] [FOLDER]. Nothing is copied from the folder of templates.
 fn init(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "-q|--quiet --bare -b|--initial-branch: --object-format: --template: --shared? --separate-git-dir:")?
     o.count(0, 1)?
     refuse(o, ["--shared"])?
     if o.get("--template") is .Some(d) { if d.len() > 0 { fail unsupported("init --template") } }
-    check_format(o)?
     let cfg = bgit.config.Config.load_global()?
     for x in cfg.vars { if x.name.eq(b"init.templatedir") || x.name.eq(b"core.sharedrepository") { fail unsupported("the setting ${t(x.name)}") } }
     if env("GIT_TEMPLATE_DIR").len() > 0 { fail unsupported("the environment variable GIT_TEMPLATE_DIR") }
@@ -61,6 +71,7 @@ fn init(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault }
     let was: Option<Vec<u8>> = .None
     if apart is .Some(d) { was = git_dir_to_move(top)?; dir = (was ?? d).clone() }
     let old = bgit.exists(bgit.join(dir, "HEAD"))
+    let hash = check_format(o.get("--object-format"), dir, old)?
     // The name is checked before anything is written.
     let name = o.get("-b")
     if old { if name is .Some(b) { c.err.push_str("warning: re-init: ignored --initial-branch=${t(b)}\n") } } else {
@@ -74,15 +85,7 @@ fn init(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault }
     let common = bgit.common_dir(dir)
     for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] { bgit.make_dirs(bgit.join(common, std.bytes.of_str(d)))? }
     if !old {
-        // A configuration that is there already keeps what else it has.
-        let d = bgit.read_file(bgit.join(dir, "config")) catch { e => if e.code == std.os.ENOENT { [] } else { fail bgit.fault_io("cannot read", bgit.join(dir, "config"), e) } }
-        let set: Vec<(str, str)> = [("repositoryformatversion", "0"), ("filemode", "true"), ("bare", "$bare")]
-        if !bare { set.push(("logallrefupdates", "true")) }
-        for x in set {
-            let .Some(y) = bgit.config.edited(d, std.bytes.of_str("core.${x.0}"), .Some(std.bytes.of_str(x.1)), .Any, false)? else { fail bgit.fault("cannot write the configuration") }
-            d = y
-        }
-        whole_file(bgit.join(dir, "config"), d)?
+        first_config(dir, hash, bare)?
         let h = b"ref: refs/heads/".to_vec()
         h.push_bytes(name ?? b"master".to_vec())
         h.push('\n')
@@ -111,10 +114,20 @@ priv fn git_dir_to_move(top: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, std.s
     if !std.bytes.ends_with(real, b"/.git") { fail bgit.fault("--separate-git-dir incompatible with bare repository") }
     .Some(real)
 }
-priv fn check_format(o: Opts) needs { std.sys.Env } fails { bgit.Fault } {
-    let format = o.get("--object-format") ?? (if env("GIT_DEFAULT_HASH").len() > 0 { env("GIT_DEFAULT_HASH") } else { b"sha1".to_vec() })
-    if format.eq(b"sha256") { fail unsupported("the object format sha256") }
-    if !format.eq(b"sha1") { fail bgit.fault("unknown hash algorithm '${t(format)}'") }
+
+/// Writes the configuration of a new repository.
+priv fn first_config(dir: [u8], hash: bgit.Hash, bare: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    // A configuration that is there already keeps what else it has.
+    let d = bgit.read_file(bgit.join(dir, "config")) catch { e => if e.code == std.os.ENOENT { [] } else { fail bgit.fault_io("cannot read", bgit.join(dir, "config"), e) } }
+    if bgit.format_of(dir)? != .Sha1 { fail unsupported("init where a configuration names an object format") }
+    let set: Vec<(str, str)> = [("core.repositoryformatversion", if hash == .Sha1 { "0" } else { "1" }), ("core.filemode", "true"), ("core.bare", "$bare")]
+    if !bare { set.push(("core.logallrefupdates", "true")) }
+    if hash != .Sha1 { set.push(("extensions.objectformat", hash.name())) }
+    for x in set {
+        let .Some(y) = bgit.config.edited(d, std.bytes.of_str(x.0), .Some(std.bytes.of_str(x.1)), .Any, false)? else { fail bgit.fault("cannot write the configuration") }
+        d = y
+    }
+    whole_file(bgit.join(dir, "config"), d)?
 }
 /// Writes a whole file under a lock. One that was there keeps its mode.
 priv fn whole_file(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {

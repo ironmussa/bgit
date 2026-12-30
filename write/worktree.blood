@@ -81,9 +81,9 @@ priv fn untouched(set: Settings, was: Stat, now: Stat) -> bool {
 priv fn by_stat(w: Worktree, ix: Index, e: Entry, path: [u8], m: Seen) -> Verdict needs { std.os.Libc } {
     if !fits_kind(w.set, e, m.mode) { return .Changed }
     // The stat data of a folder say nothing about the submodule in it.
-    if e.mode == GITLINK { return if (sub_head(w, path) ?? e.id) == e.id { .Same } else { .Changed } }
+    if e.mode == GITLINK { return if (sub_head(w, e.id.hash(), path) ?? e.id) == e.id { .Same } else { .Changed } }
     // Size 0 also marks an entry that was too young when the index was written (see `mark_young`); only for the empty blob it is a size.
-    if e.st.size == 0 && e.id != EMPTY_BLOB { return .Stale }
+    if e.st.size == 0 && !e.id.is_empty_blob() { return .Stale }
     if e.st.size != m.st.size { return .Changed }
     if !untouched(w.set, e.st, m.st) { return .Stale }
     if ix.time != 0 && m.st.mtime >= ix.time { .Young } else { .Same }
@@ -93,10 +93,11 @@ priv fn verdict(w: Worktree, ix: Index, e: Entry, path: [u8], m: Seen) -> Verdic
     if e.valid || e.skip { .Same } else if e.ita { .Changed } else { by_stat(w, ix, e, path, m) }
 }
 
-/// The commit that the repository in folder `path` has checked out.
-priv fn sub_head(w: Worktree, path: [u8]) -> Option<[u8; 20]> needs { std.os.Libc } {
+/// The commit that the repository in folder `path` has checked out. One with ids of another kind than `hash` has none that an index could hold.
+priv fn sub_head(w: Worktree, hash: bgit.Hash, path: [u8]) -> Option<bgit.Id> needs { std.os.Libc } {
     let .Some(g) = bgit.git_dir_of(full(w, path)) else { return .None }
-    let r = bgit.Repo { common: bgit.common_dir(g), git_dir: g, workdir: .None }
+    let r = bgit.Repo.at(g, .None) catch { _ => return .None }
+    if r.hash != hash { return .None }
     r.resolve(b"HEAD") catch { _ => .None }
 }
 
@@ -104,7 +105,7 @@ priv fn sub_head(w: Worktree, path: [u8]) -> Option<[u8; 20]> needs { std.os.Lib
 /// Whether the content differs from the entry; what cannot be read, or not without a filter, does. `asks` then has the path for the filter.
 priv fn other_content(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, e: Entry, path: [u8], m: Seen) -> bool needs { std.os.Libc } {
     let d = content_of(mut w, ix, mut s, f, path, m, false) catch { _ => return true }
-    let id = bgit.object_id(bgit.BLOB, d) catch { _ => return true }
+    let id = s.odb.hash.object_id(bgit.BLOB, d) catch { _ => return true }
     id != e.id
 }
 /// Whether the file is not what the index has.
@@ -179,7 +180,7 @@ priv fn open_real_dir(root: std.os.DirFd, dir: [u8]) -> (Vec<std.os.DirFd>, i32)
 @inline
 priv fn stat_matches(set: Settings, ix_time: u32, e: Entry, m: Seen) -> bool {
     if !fits_kind(set, e, m.mode) { return false }
-    if e.st.size == 0 && e.id != EMPTY_BLOB { return false }
+    if e.st.size == 0 && !e.id.is_empty_blob() { return false }
     if e.st.size != m.st.size { return false }
     if !untouched(set, e.st, m.st) { return false }
     !(ix_time != 0 && m.st.mtime >= ix_time)
@@ -210,7 +211,7 @@ priv fn scan_range_raw(top: [u8], entries: [Entry], names: [u8], ix_time: u32, s
         } else {
             if e.stage != 0 || e.ita { out.check.push(i); continue }
         }
-        if e.mode == GITLINK || (e.st.size == 0 && e.id != EMPTY_BLOB) { out.check.push(i); continue }
+        if e.mode == GITLINK || (e.st.size == 0 && !e.id.is_empty_blob()) { out.check.push(i); continue }
         let p = names[e.at.to_u64()..e.at.to_u64() + e.len.to_u64()]
         let st_r: Result<std.sys.CStat, std.os.Errno> = match std.bytes.rfind_byte(p, '/') {
             .None => try { .Ok(root.fstatat_bytes(p, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { err => .Err(err) },
@@ -315,7 +316,7 @@ pub fn Index.refresh_unchecked(mut ix: Index, mut w: Worktree, mut s: Store, f: 
 }
 
 priv struct RawScanPlan {
-    top: Vec<u8>, idx: Vec<u32>, offs: Vec<u32>, plen: Vec<u32>, poff: Vec<u32>,
+    hash: bgit.Hash, top: Vec<u8>, idx: Vec<u32>, offs: Vec<u32>, plen: Vec<u32>, poff: Vec<u32>,
     ix_time: u32, set: Settings, chunk: u64, chunks: u64, turn: std.sync.Atomic<u64>,
 }
 
@@ -332,6 +333,7 @@ priv fn raw_scan_worker(p: RawScanPlan, d: [u8]) -> RawWorkerOut needs { std.os.
     let n = p.offs.len()
     let set = p.set
     let ix_time = p.ix_time
+    let w = p.hash.len()
     loop {
         let ci = p.turn.fetch_add(1, std.sync.Ordering.Relaxed)
         if ci >= p.chunks { break }
@@ -339,15 +341,15 @@ priv fn raw_scan_worker(p: RawScanPlan, d: [u8]) -> RawWorkerOut needs { std.os.
         let b = std.num.min<u64>(a + p.chunk, n)
         for i in a..b {
             let at = p.offs[i].to_u64()
-            let flags = (d[at + 60].to_u32() << 8) | d[at + 61].to_u32()
+            let flags = (d[at + 40 + w].to_u32() << 8) | d[at + 41 + w].to_u32()
             if (flags & 0x8000) != 0 { continue }
             if (flags & 0x4000) != 0 {
-                let x = (d[at + 62].to_u32() << 8) | d[at + 63].to_u32()
+                let x = (d[at + 42 + w].to_u32() << 8) | d[at + 43 + w].to_u32()
                 if (x & 0x4000) != 0 { continue }
             }
             let mode = bgit.be32(d, at + 24).to_u32()
             let sz = bgit.be32(d, at + 36).to_u32()
-            if sz == 0 && !std.bytes.eq(d[at + 40..at + 60], EMPTY_BLOB) { out.dirty = true; continue }
+            if sz == 0 && !std.bytes.eq(d[at + 40..at + 40 + w], p.hash.empty_blob().raw()) { out.dirty = true; continue }
             let p0 = p.poff[i].to_u64()
             let pl = p.plen[i].to_u64()
             let path = d[p0..p0 + pl]
@@ -400,20 +402,20 @@ priv linear struct RawScanArg { raw: std.sync.Shared<Vec<u8>>, plan: std.sync.Sh
 /// Fast zero-parse stat-scan directly over a raw v2/v3 `.git/index` in `sh` in one parallel pass.
 /// Returns `Some((true, []))` if worktree is definitely clean, `Some((false, same))` with all clean entry indices if dirty,
 /// or `None` if index is v4 or contains unmerged/intent-to-add/initialized-gitlink entries.
-pub fn scan_raw_clean_parallel(top: [u8], sh: std.sync.Shared<Vec<u8>>, ix_time: u32, set: Settings, nth: u64) -> Option<(bool, Vec<u32>)> needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+pub fn scan_raw_clean_parallel(top: [u8], hash: bgit.Hash, sh: std.sync.Shared<Vec<u8>>, ix_time: u32, set: Settings, nth: u64) -> Option<(bool, Vec<u32>)> needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
     let idx: Vec<u32> = []
     let offs: Vec<u32> = []
     let poff: Vec<u32> = []
     let plen: Vec<u32> = []
     let ok_raw: Result<bool, bgit.Fault> = sh.with { d => try {
-        if d.len() < 32 || !std.bytes.starts_with(d, "DIRC") { fail oops("bad index file: no header") }
+        if d.len() < 12 + hash.len() || !std.bytes.starts_with(d, "DIRC") { fail oops("bad index file: no header") }
         if d.len() > 0xfffffff0 { fail oops("unsupported: index file above 4 GiB") }
         let version = bgit.be32(d, 4).to_u32()
         if version < 2 || version > 4 { fail oops("unsupported: index version $version") }
         if version == 4 { false } else {
-            let end = d.len() - 20
+            let end = d.len() - hash.len()
             let n = bgit.be32(d, 8)
-            if n > end / 62 { fail oops("bad index file: too many entries") }
+            if n > end / (42 + hash.len()) { fail oops("bad index file: too many entries") }
             idx.reserve(n)
             offs.reserve(n)
             poff.reserve(n)
@@ -421,12 +423,12 @@ pub fn scan_raw_clean_parallel(top: [u8], sh: std.sync.Shared<Vec<u8>>, ix_time:
             let at: u64 = 12
             let plain = true
             for ei in 0..n {
-                if at + 64 > end { fail oops("bad index file: cut entry") }
+                if at + 44 + hash.len() > end { fail oops("bad index file: cut entry") }
                 let from = at
                 let mode = bgit.be32(d, at + 24).to_u32()
                 if mode == bgit.DIR { fail oops("unsupported: sparse index") }
-                let flags = (d[at + 60].to_u32() << 8) | d[at + 61].to_u32()
-                at += 62
+                let flags = (d[at + 40 + hash.len()].to_u32() << 8) | d[at + 41 + hash.len()].to_u32()
+                at += 42 + hash.len()
                 if (flags & 0x3000) != 0 { plain = false }
                 if (flags & 0x4000) != 0 {
                     if version < 3 { fail oops("bad index file: version 3 flags in version 2") }
@@ -473,7 +475,7 @@ pub fn scan_raw_clean_parallel(top: [u8], sh: std.sync.Shared<Vec<u8>>, ix_time:
     let chunk: u64 = 256
     let chunks = (offs.len() + chunk - 1) / chunk
     let workers = std.num.min<u64>(std.num.min<u64>(nth, 8), chunks)
-    let plan = std.sync.Shared.new(move RawScanPlan {
+    let plan = std.sync.Shared.new(move RawScanPlan { hash,
         top: top.to_vec(), idx, offs, plen, poff, ix_time, set: set.clone(), chunk, chunks,
         turn: std.sync.Atomic.new(0u64),
     })
@@ -641,56 +643,48 @@ pub fn check_conversion(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files,
 pub linear struct Edit { lock: bgit.Lock, pub ix: Index }
 
 /// Reads `<git dir>/index`; a missing one is empty.
-pub fn read_index(git_dir: [u8], version: u32) -> Index needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
-    read_index_at(bgit.config.index_path(git_dir), version)?
+pub fn read_index(git_dir: [u8], hash: bgit.Hash, version: u32) -> Index needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    read_index_at(bgit.config.index_path(git_dir), hash, version)?
 }
 /// The same for a file with a name of its own.
-pub fn read_index_at(p: [u8], version: u32) -> Index needs { std.os.Libc } fails { bgit.Fault } {
-    let .Some(m) = look(p)? else { return Index.new(version) }
-    let .Some(d) = bgit.read_optional(p)? else { return Index.new(version) }
-    if d.len() == 0 { return Index.new(version) }
-    let ix = Index.parse(d)?
+pub fn read_index_at(p: [u8], hash: bgit.Hash, version: u32) -> Index needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(m) = look(p)? else { return Index.new(hash, version) }
+    let .Some(d) = bgit.read_optional(p)? else { return Index.new(hash, version) }
+    if d.len() == 0 { return Index.new(hash, version) }
+    let ix = Index.parse(hash, d)?
     ix.time = m.st.mtime
     ix
 }
 
 /// Faster read-only index reader for commands that only need entry paths and modes (skips cache-tree/REUC/UNTR decoding).
-pub fn read_index_paths(git_dir: [u8], version: u32) -> Index needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+pub fn read_index_paths(git_dir: [u8], hash: bgit.Hash, version: u32) -> Index needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let p = bgit.config.index_path(git_dir)
-    let .Some(d) = bgit.read_optional(p)? else { return Index.new(version) }
-    if d.len() == 0 { return Index.new(version) }
-    Index.parse_paths(d)?
+    let .Some(d) = bgit.read_optional(p)? else { return Index.new(hash, version) }
+    if d.len() == 0 { return Index.new(hash, version) }
+    Index.parse_paths(hash, d)?
 }
 
-pub fn Edit.open(git_dir: [u8], version: u32) -> Edit needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+pub fn Edit.open(git_dir: [u8], hash: bgit.Hash, version: u32) -> Edit needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let lock = bgit.Lock.take(bgit.config.index_path(git_dir))?
-    let r = try read_index(git_dir, version)
+    let r = try read_index(git_dir, hash, version)
     match move r { .Ok(ix) => Edit { lock: move lock, ix }, .Err(e) => { bgit.Lock.rollback(move lock); fail e } }
 }
 
-priv fn read_index_parallel(git_dir: [u8], version: u32, nth: u64) -> Index needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+priv fn read_index_parallel(git_dir: [u8], hash: bgit.Hash, version: u32, nth: u64) -> Index needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
     let p = bgit.config.index_path(git_dir)
-    let .Some(m) = look(p)? else { return Index.new(version) }
-    let .Some(d) = bgit.read_optional(p)? else { return Index.new(version) }
-    if d.len() == 0 { return Index.new(version) }
+    let .Some(m) = look(p)? else { return Index.new(hash, version) }
+    let .Some(d) = bgit.read_optional(p)? else { return Index.new(hash, version) }
+    if d.len() == 0 { return Index.new(hash, version) }
     if nth < 2 || d.len() < 32 {
-        let ix = Index.parse(d)?
+        let ix = Index.parse(hash, d)?
         ix.time = m.st.mtime
         return ix
     }
     let sh = std.sync.Shared.new(move d)
     let hash_th = Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()
-    let spawned = false
-    match std.sys.Thread.spawn(sh.share(), { move q =>
-        let res = q.with { buf => try check_index_hash(buf) }
-        std.sync.Shared.release(move q)
-        res
-    }) {
-        .Ok(h) => { Vec.push_linear(mut hash_th, move h); spawned = true },
-        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
-    }
-    let parsed = sh.with { buf => try Index.parse_nohash(buf) }
-    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try check_index_hash(buf) } } else { .Ok(()) }
+    let spawned = check_aside(hash, sh, mut hash_th)
+    let parsed = sh.with { buf => try Index.parse_nohash(hash, buf) }
+    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try check_index_hash(hash, buf) } } else { .Ok(()) }
     std.sync.Shared.release(move sh)
     Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hres = .Err(e) } } }
     hres?
@@ -699,32 +693,37 @@ priv fn read_index_parallel(git_dir: [u8], version: u32, nth: u64) -> Index need
     ix
 }
 
-/// An `Edit` whose `.git/index` SHA-1 checksum is still running on a background thread so the caller can overlap `Store.open` with it.
+/// Checks the checksum of the index in `sh` on another thread, which then is in `out`. False if there can be none.
+pub fn check_aside(hash: bgit.Hash, sh: std.sync.Shared<Vec<u8>>, mut out: Vec<std.sys.Thread<Result<(), bgit.Fault>>>) -> bool needs { std.sys.Threads } {
+    match std.sys.Thread.spawn((sh.share(), hash), { move a =>
+        let (q, h) = move a
+        let res = q.with { buf => try check_index_hash(h, buf) }
+        std.sync.Shared.release(move q)
+        res
+    }) {
+        .Ok(h) => { Vec.push_linear(mut out, move h); true },
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let (q, _) = move arg; std.sync.Shared.release(move q); false },
+    }
+}
+
+/// An `Edit` whose `.git/index` checksum is still running on a background thread so the caller can overlap `Store.open` with it.
 pub linear struct PendingEdit { lock: bgit.Lock, pub ix: Index, hash_th: Vec<std.sys.Thread<Result<(), bgit.Fault>>> }
 
-priv fn begin_open_inner(git_dir: [u8], version: u32, nth: u64) -> (Index, Vec<std.sys.Thread<Result<(), bgit.Fault>>>) needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+priv fn begin_open_inner(git_dir: [u8], hash: bgit.Hash, version: u32, nth: u64) -> (Index, Vec<std.sys.Thread<Result<(), bgit.Fault>>>) needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
     let p = bgit.config.index_path(git_dir)
-    let .Some(m) = look(p)? else { return (Index.new(version), Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()) }
-    let .Some(d) = bgit.read_optional(p)? else { return (Index.new(version), Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()) }
-    if d.len() == 0 { return (Index.new(version), Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()) }
+    let .Some(m) = look(p)? else { return (Index.new(hash, version), Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()) }
+    let .Some(d) = bgit.read_optional(p)? else { return (Index.new(hash, version), Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()) }
+    if d.len() == 0 { return (Index.new(hash, version), Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()) }
     if nth < 2 || d.len() < 32 {
-        let ix = Index.parse(d)?
+        let ix = Index.parse(hash, d)?
         ix.time = m.st.mtime
         return (ix, Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>())
     }
     let sh = std.sync.Shared.new(move d)
     let hash_th = Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()
-    let spawned = false
-    match std.sys.Thread.spawn(sh.share(), { move q =>
-        let res = q.with { buf => try check_index_hash(buf) }
-        std.sync.Shared.release(move q)
-        res
-    }) {
-        .Ok(h) => { Vec.push_linear(mut hash_th, move h); spawned = true },
-        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
-    }
-    let parsed = sh.with { buf => try Index.parse_nohash(buf) }
-    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try check_index_hash(buf) } } else { .Ok(()) }
+    let spawned = check_aside(hash, sh, mut hash_th)
+    let parsed = sh.with { buf => try Index.parse_nohash(hash, buf) }
+    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try check_index_hash(hash, buf) } } else { .Ok(()) }
     std.sync.Shared.release(move sh)
     match move parsed {
         .Ok(ix) => {
@@ -737,9 +736,9 @@ priv fn begin_open_inner(git_dir: [u8], version: u32, nth: u64) -> (Index, Vec<s
 }
 
 /// Takes `.git/index.lock`, reads and parses `.git/index`, and checks its SHA-1 checksum asynchronously on a background thread.
-pub fn Edit.begin_open(git_dir: [u8], version: u32, nth: u64) -> PendingEdit needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+pub fn Edit.begin_open(git_dir: [u8], hash: bgit.Hash, version: u32, nth: u64) -> PendingEdit needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
     let lock = bgit.Lock.take(bgit.config.index_path(git_dir))?
-    let r = try begin_open_inner(git_dir, version, nth)
+    let r = try begin_open_inner(git_dir, hash, version, nth)
     match move r {
         .Ok((ix, hash_th)) => PendingEdit { lock: move lock, ix, hash_th: move hash_th },
         .Err(e) => { bgit.Lock.rollback(move lock); fail e },
@@ -764,10 +763,10 @@ pub fn PendingEdit.abort(move pe: PendingEdit) needs { std.os.Libc, std.sys.Thre
 }
 
 /// Like `Edit.open`, overlapping `.git/index` SHA-1 checksum verification on a background thread with `Index.parse_nohash`.
-pub fn Edit.open_parallel(git_dir: [u8], version: u32, nth: u64) -> Edit needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
-    if nth < 2 { return Edit.open(git_dir, version)? }
+pub fn Edit.open_parallel(git_dir: [u8], hash: bgit.Hash, version: u32, nth: u64) -> Edit needs { std.sys.Env, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    if nth < 2 { return Edit.open(git_dir, hash, version)? }
     let lock = bgit.Lock.take(bgit.config.index_path(git_dir))?
-    let r = try read_index_parallel(git_dir, version, nth)
+    let r = try read_index_parallel(git_dir, hash, version, nth)
     match move r { .Ok(ix) => Edit { lock: move lock, ix }, .Err(e) => { bgit.Lock.rollback(move lock); fail e } }
 }
 

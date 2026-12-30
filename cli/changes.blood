@@ -22,7 +22,7 @@ priv linear struct PrefetchIndex {
     mtime: u32, sh: std.sync.Shared<Vec<u8>>, hash_th: Vec<std.sys.Thread<Result<(), bgit.Fault>>>, spawned: bool,
 }
 
-priv fn prefetch_index(git_dir: [u8], nth: u64) -> Vec<PrefetchIndex> needs { std.sys.Env, std.os.Libc, std.sys.Threads } {
+priv fn prefetch_index(hash: bgit.Hash, git_dir: [u8], nth: u64) -> Vec<PrefetchIndex> needs { std.sys.Env, std.os.Libc, std.sys.Threads } {
     let out = Vec.new_linear<PrefetchIndex>()
     let idx_path = bgit.config.index_path(git_dir)
     let m = bgit.write.look(idx_path) catch { _ => return move out }
@@ -34,14 +34,7 @@ priv fn prefetch_index(git_dir: [u8], nth: u64) -> Vec<PrefetchIndex> needs { st
     let hash_th = Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()
     let spawned = false
     if nth >= 2 {
-        match std.sys.Thread.spawn(sh.share(), { move q =>
-            let res = q.with { buf => try bgit.write.check_index_hash(buf) }
-            std.sync.Shared.release(move q)
-            res
-        }) {
-            .Ok(h) => { Vec.push_linear(mut hash_th, move h); spawned = true },
-            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
-        }
+        spawned = bgit.write.check_aside(hash, sh, mut hash_th)
     }
     Vec.push_linear(mut out, move PrefetchIndex { mtime: mv.st.mtime, sh: move sh, hash_th: move hash_th, spawned })
     move out
@@ -63,7 +56,7 @@ fn any_diff(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proce
         .Err(e) => { if e.msg.starts_with("not a git repository") { return compare(mut c)? }; fail e },
     }
     let has_pos = c.args.any({ a => a.len() > 0 && a[0] != '-' })
-    let pf = if !has_pos { prefetch_index(repo.git_dir, std.num.min<u64>(threads(), 8)) } else { Vec.new_linear<PrefetchIndex>() }
+    let pf = if !has_pos { prefetch_index(repo.hash, repo.git_dir, std.num.min<u64>(threads(), 8)) } else { Vec.new_linear<PrefetchIndex>() }
     let pr = try Place.open_repo(c, move repo)
     let p = match pr {
         .Ok(x) => x,
@@ -95,7 +88,7 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64, move pf_in: Vec<Pref
     let pf = move pf_in
     if pf.len_linear() == 0 {
         drop_prefetch(move pf)
-        pf = prefetch_index(p.repo.git_dir, nth)
+        pf = prefetch_index(p.repo.hash, p.repo.git_dir, nth)
     }
     if pf.len_linear() == 0 { drop_prefetch(move pf); return .Skip }
     let item = Vec.pop_linear(mut pf) catch { _ => { drop_prefetch(move pf); return .Skip } }
@@ -105,7 +98,7 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64, move pf_in: Vec<Pref
     let raw_fresh: Option<Vec<u32>> = .None
     let err: Option<bgit.Fault> = .None
     if cached {
-        let rtree = sh.with { buf => try bgit.write.index_root_tree(buf) }
+        let rtree = sh.with { buf => try bgit.write.index_root_tree(p.repo.hash, buf) }
         match rtree {
             .Err(e) => { err = .Some(e.clone()) },
             .Ok(.Some(root_id)) => {
@@ -113,12 +106,12 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64, move pf_in: Vec<Pref
                     if p.repo.resolve(b"HEAD")? is .Some(hid) {
                         let f = bgit.Files.new()
                         defer bgit.Files.close(move f)
-                        let odb = bgit.Odb.open(bgit.join(p.repo.common, "objects"), mut f)?
+                        let odb = bgit.Odb.open(bgit.join(p.repo.common, "objects"), p.repo.hash, mut f)?
                         let cache = bgit.Cache.new(3, 1048576)
-                        let oh = odb.need(f, hid, 0)?
+                        let oh = odb.need(f, hid.raw(), 0)?
                         let slot = odb.load(f, mut cache, oh, bgit.COMMIT, bgit.NOPIN)?
                         let raw = cache.bytes(slot)
-                        if bgit.starts(raw, 0, b"tree ") { bgit.parse_id(raw, 5)? == root_id } else { false }
+                        if bgit.starts(raw, 0, b"tree ") { p.repo.hash.parse_id(raw, 5)? == root_id } else { false }
                     } else { false }
                 }
                 if hres is .Ok(true) { clean = true }
@@ -129,7 +122,7 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64, move pf_in: Vec<Pref
         let set_r = try p.settings()
         if set_r is .Ok(set) {
             let top = p.repo.workdir ?? p.repo.git_dir
-            let sr = try bgit.write.scan_raw_clean_parallel(top, sh, mtime, set, nth)
+            let sr = try bgit.write.scan_raw_clean_parallel(top, p.repo.hash, sh, mtime, set, nth)
             match sr {
                 .Ok(.Some((true, _))) => { clean = true },
                 .Ok(.Some((false, same))) => { raw_fresh = .Some(same) },
@@ -139,7 +132,7 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64, move pf_in: Vec<Pref
         }
     }
     if clean && err.is_none() {
-        let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try bgit.write.check_index_hash(buf) } } else { .Ok(()) }
+        let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try bgit.write.check_index_hash(p.repo.hash, buf) } } else { .Ok(()) }
         std.sync.Shared.release(move sh)
         Vec.drain_with(move hash_th) { move h => { if std.sys.Thread.join(move h) is .Err(e) { hres = .Err(e) } } }
         hres?
@@ -151,8 +144,8 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64, move pf_in: Vec<Pref
         fail e
     }
     // Not clean: parse the already-read index buffer (no second disk read) and reuse the single-pass scan results.
-    let parsed = sh.with { buf => try bgit.write.Index.parse_nohash(buf) }
-    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try bgit.write.check_index_hash(buf) } } else { .Ok(()) }
+    let parsed = sh.with { buf => try bgit.write.Index.parse_nohash(p.repo.hash, buf) }
+    let hres: Result<(), bgit.Fault> = if !spawned { sh.with { buf => try bgit.write.check_index_hash(p.repo.hash, buf) } } else { .Ok(()) }
     std.sync.Shared.release(move sh)
     let ix = match move parsed {
         .Ok(x) => x,
@@ -243,7 +236,7 @@ priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchInde
     if stage.is_some() && (tree.is_some() || cached || cmd == "diff-index") { fail bad_usage(ONE_SIDE) }
     if o.has("--merge-base") && cmd != "diff-index" && !cached && tree.is_none() { fail bad_usage("--merge-base needs a commit") }
     let only = b.only(words, true)?
-    let base: Option<[u8; 20]> = .None
+    let base: Option<bgit.Id> = .None
     if tree is .Some(w) {
         let id = b.g.resolve(f, b.unfold(w)?)?
         if o.has("--merge-base") { id = b.parted(f, id)? }
@@ -262,7 +255,7 @@ priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchInde
 
     let (stat, _) = stat_look(p.cfg, o, plumbing, text.colors.clone(), text.high)?
     let skip = ignored_links(p.cfg, o, plumbing)?
-    let ix = match pre_ix { .Some(x) => x, .None => bgit.write.read_index(p.repo.git_dir, b.t.w.set.index_version)? }
+    let ix = match pre_ix { .Some(x) => x, .None => bgit.write.read_index(p.repo.git_dir, p.repo.hash, b.t.w.set.index_version)? }
     // The plumbing believes the stat data; `diff` looks inside, as git does after bringing the index up to date.
     // `--cached` compares only a tree against the index and never inspects the worktree.
     if b.t.sparse.is_some() && !cached { bgit.worktree.show_present(b.t.w, mut ix) }
@@ -279,14 +272,14 @@ priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchInde
     let content = !cached && (deep || how.is_some() || (!plumbing && ix.unmerged().is_some()))
     let tmp = env("TMPDIR")
     if tmp.len() == 0 { tmp = b"/tmp".to_vec() }
-    let scratch: Option<bgit.worktree.Scratch> = if content { .Some(bgit.worktree.Scratch.open(tmp)?) } else { .None }
+    let scratch: Option<bgit.worktree.Scratch> = if content { .Some(bgit.worktree.Scratch.open(ix.hash, tmp)?) } else { .None }
     let r = try b.show(f, mut v, mut c, p, move ix, base, against_tree, cached, only, mut scratch, Look { stage: stage ?? 2, joints: o.has("-c") || o.has("--cc") || (stage.is_none() && !against_tree && forms.any({ y => y == "-p" })), dense: !o.has("-c") || dense_of(o), forms, deep, picks, stat, skip, how, text, raw, plumbing, status: o.has("--exit-code") || o.has("--quiet"), full: o.has("--full-index") })
     if move scratch is .Some(x) { bgit.worktree.Scratch.close(move x) }
     match r { .Ok(code) => code, .Err(e) => fail e.clone() }
 }
 priv fn note_times(mut b: Bench, f: bgit.Files, mut v: bgit.attr.Converter, p: Place) needs { std.sys.Env, std.os.Libc, std.sys.Process } {
     let _ = try {
-        let e = bgit.write.Edit.open(p.repo.git_dir, b.t.w.set.index_version)?
+        let e = bgit.write.Edit.open(p.repo.git_dir, p.repo.hash, b.t.w.set.index_version)?
         if (try e.ix.refresh_with(mut b.t.w, mut b.s, f, mut v)) is .Err(x) { bgit.write.Edit.abort(move e); fail x.clone() }
         bgit.write.Edit.save(move e, .Some(b.t.w.clone()), b.t.w.set.skip_hash, mut b.s, f)?
     }
@@ -318,7 +311,7 @@ fn with_dirt(v: Vec<bgit.worktree.Changed>, ix: bgit.write.Index, dirt: Dirt) ->
 priv struct Look { stage: u32, joints: bool, dense: bool, forms: Vec<str>, deep: bool, picks: bgit.history.Picks, stat: bgit.diff.StatOptions, skip: Option<Vec<u8>>, how: Option<bgit.diff.RenameOptions>, text: bgit.diff.PatchOptions, raw: bgit.diff.RawOptions, plumbing: bool, status: bool, full: bool }
 
 /// Where HEAD and the commit `id` parted.
-priv fn Bench.parted(mut b: Bench, f: bgit.Files, id: [u8; 20]) -> [u8; 20] needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+priv fn Bench.parted(mut b: Bench, f: bgit.Files, id: bgit.Id) -> bgit.Id needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let .Some(one) = b.g.peel(f, id, bgit.COMMIT)? else { fail bgit.fault("--merge-base only works with commits") }
     let bases = b.g.merge_bases(f, b.g.resolve_commit(f, b"HEAD")?, [b.g.commit(f, one)?])?
     if bases.len() == 0 { fail bgit.fault("no merge base found") }
@@ -348,7 +341,7 @@ priv fn conflict_joints(p: Place, ix: bgit.write.Index, mut v: Vec<bgit.worktree
     out
 }
 /// The same for a tree and the index: a file that differs from the tree or whose entry does is shown against the index and the tree. Of a conflict the first side counts.
-priv fn Bench.tree_joints(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, base: Option<[u8; 20]>, only: bgit.attr.Specs, mut v: Vec<bgit.worktree.Changed>) -> Vec<bgit.history.Joint> needs { std.os.Libc } fails { bgit.Fault } {
+priv fn Bench.tree_joints(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, base: Option<bgit.Id>, only: bgit.attr.Specs, mut v: Vec<bgit.worktree.Changed>) -> Vec<bgit.history.Joint> needs { std.os.Libc } fails { bgit.Fault } {
     let .Some(tree) = base else { return [] }
     let y = bgit.write.read_tree(mut b.s, f, tree, 2)?
     let at: Map<Vec<u8>, u64> = Map.new()
@@ -423,7 +416,7 @@ priv fn renamed(mut b: Bench, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, how: bg
     while i < rest.len() { out.push(rest[i].clone()); i += 1 }
     out
 }
-fn Bench.show(mut b: Bench, f: bgit.Files, mut kit: bgit.attr.Converter, mut c: Cx, p: Place, move ix: bgit.write.Index, base: Option<[u8; 20]>, against_tree: bool, cached: bool, only: bgit.attr.Specs, mut scratch: Option<bgit.worktree.Scratch>, k: Look) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+fn Bench.show(mut b: Bench, f: bgit.Files, mut kit: bgit.attr.Converter, mut c: Cx, p: Place, move ix: bgit.write.Index, base: Option<bgit.Id>, against_tree: bool, cached: bool, only: bgit.attr.Specs, mut scratch: Option<bgit.worktree.Scratch>, k: Look) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let v = if against_tree { b.t.tree_to_index(base, ix, mut b.s, f, mut kit, cached, !k.plumbing, only, mut scratch)? } else { b.t.index_to_files(ix, mut b.s, f, mut kit, only, k.stage, k.joints, mut scratch)? }
     if scratch is .Some(x) { x.join(mut b.g.odb) }
     let dirt = b.dirt(f, ix, only, cached, false, k.skip)?
@@ -449,7 +442,7 @@ fn Bench.show(mut b: Bench, f: bgit.Files, mut kit: bgit.attr.Converter, mut c: 
     if k.how is .Some(how) { pairs = renamed(mut b, f, pairs, how, back, mut dirty)? }
     // Ids that git has not computed are shown as zeros. They are no objects, so only the forms without content get them.
     let named = pairs.clone()
-    for x in mut named { if back { if x.old.mode != 0 && dirty.contains(x.old.path) { x.old.id = bgit.worktree.NULL } } else if x.new.mode != 0 && dirty.contains(x.new.path) { x.new.id = bgit.worktree.NULL } }
+    for x in mut named { if back { if x.old.mode != 0 && dirty.contains(x.old.path) { x.old.id = p.repo.hash.null() } } else if x.new.mode != 0 && dirty.contains(x.new.path) { x.new.id = p.repo.hash.null() } }
     // The same goes for whether a binary file has changed: git knows that only of ids.
     for i in 0..pairs.len() {
         let side = if back { pairs[i].old.path.clone() } else { pairs[i].new.path.clone() }

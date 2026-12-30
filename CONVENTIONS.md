@@ -4,8 +4,11 @@ Port of gitoxide's functions (reference: gix at commit 5fde445) with git 2.43 as
 
 ## Layout
 One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder `X/` is package `bgit.X` (namespace `bgit.X`).
-- core: `sys` (Fault, byte paths, be32/be64/hex, files), `hash` (kinds, object_id, sha1, Lanes: 8 at once), `sha` (generated), `delta`,
+- core: `sys` (Fault, byte paths, be32/be64/hex, files), `id` (Id: the id of an object with its length; `raw` for its bytes, `hex` for its digits), `hash` (kinds, object_id, sha1, Lanes: 8 at once), `sha` (generated), `delta`,
   `odb` (Files, Odb, Cache: packs, loose, alternates), `commits` (commit facts, commit-graph, shallow), `repo` (discover, resolve, head_id), `lock` (Lock).
+- A repository names its objects with SHA-1 or SHA-256: `bgit.Hash`, which `Repo`, `Odb` and what they open carry as `hash`. Never write 20 or 40 for the length of an id: `hash.len()` and `hash.digits()`, and
+  `hash.to_id`, `hash.parse_id`, `hash.sum`, `hash.object_id` to make one. `bgit.NO_ID` stands where there is none and has no digits, so `hash.or_null(id)` writes it, and `is_null` asks for it, not `==`.
+  What another repository, a server or a bundle sends has the format that it names, not that of the repository here.
 - A library function never prints and never exits: it returns a value or fails with `bgit.Fault { msg }`. Only `main` prints.
 - Every package has `main` in `main.blood`: a small command line for tests, `usage:` in its doc comment.
 
@@ -26,6 +29,7 @@ One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder 
 The comparisons with git are in Blood, in the package `suite/`: `suite/X.blood` has the cases of X, `suite/suite.blood` what all use (running git and bgit, sections, seeded choices, counts), and two kinds of
 twin repositories stand in `suite/twins.blood` (two worktrees that get the same commands) and `suite/pairs.blood` (one worktree with two git dirs). `bin/suite X [--quick] [SECTION...]` builds what it needs,
 makes repositories below work/X, compares with git (and gix where noted) byte for byte, prints counts, and gives exit 0 only if all pass. `BGIT` names another bgit, `NO_BUILD=1` builds nothing.
+`--sha256` makes the repositories of the cases in that format (not where a suite has an environment of its own); `format` runs the commands there and between repositories of both formats, checks that what does not work says "unsupported:", and that git finds the same repository after them.
 `--but SECTION...` runs all other sections, `--share K/N` one share of the cases of those sections that ask `Suite.mine`.
 `test-all.sh` runs the suites at the same time (`JOBS`), each in a folder of its own in `/tmp`, and the long ones in parts by its table `split`; what the table does not name runs in one more part. `work/times.log` has
 the seconds of each part: split a suite that takes much longer than the others. If its sections use `s.rng`, set `s.apart`, so that they choose the same cases alone as together.

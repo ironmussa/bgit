@@ -36,19 +36,24 @@ priv fn order(ids: [Id]) -> Vec<u32> {
 
 priv fn put32(mut v: Vec<u8>, at: u64, x: u32) { std.bytes.store_u32_le_slice(mut v, at, x.swap_bytes()) }
 priv fn put64(mut v: Vec<u8>, at: u64, x: u64) { std.bytes.store_u64_le_slice(mut v, at, x.swap_bytes()) }
-priv fn put_id(mut v: Vec<u8>, at: u64, x: Id) { put64(mut v, at, x.a); put64(mut v, at + 8, x.b); put32(mut v, at + 16, x.c) }
+priv fn put_id(h: bgit.Hash, mut v: Vec<u8>, at: u64, x: Id) {
+    put64(mut v, at, x.a)
+    put64(mut v, at + 8, x.b)
+    if h == .Sha1 { put32(mut v, at + 16, (x.c >> 32).to_u32()) } else { put64(mut v, at + 16, x.c); put64(mut v, at + 24, x.d) }
+}
 
 /// The index file. Offsets above `limit` go to the 64-bit table.
-priv fn encode(es: [Entry], ids: [Id], trailer: Id, limit: u64) -> Vec<u8> fails { IndexError } {
+priv fn encode(h: bgit.Hash, es: [Entry], ids: [Id], trailer: Id, limit: u64) -> Vec<u8> fails { IndexError } {
     let n = es.len()
+    let w = h.len()
     let by = order(ids)
     let far: u64 = 0
     for e in es { if e.off > limit { far += 1 } }
     let names: u64 = 1032
-    let crcs = names + n * 20
+    let crcs = names + n * w
     let offs = crcs + n * 4
     let big = offs + n * 4
-    let size = big + far * 8 + 40
+    let size = big + far * 8 + 2 * w
     let v: Vec<u8> = Vec.filled<u8>(size, 0)
     put32(mut v, 0, 0xff744f63)
     put32(mut v, 4, 2)
@@ -58,7 +63,7 @@ priv fn encode(es: [Entry], ids: [Id], trailer: Id, limit: u64) -> Vec<u8> fails
         let i = by[k].to_u64()
         let e = es[i]
         fan[ids[i].a >> 56] += 1
-        put_id(mut v, names + k * 20, ids[i])
+        put_id(h, mut v, names + k * w, ids[i])
         put32(mut v, crcs + k * 4, e.crc)
         if e.off > limit {
             put32(mut v, offs + k * 4, 0x80000000 | next.to_u32())
@@ -68,9 +73,9 @@ priv fn encode(es: [Entry], ids: [Id], trailer: Id, limit: u64) -> Vec<u8> fails
     }
     let sum: u32 = 0
     for b in 0..256 { sum += fan[b]; put32(mut v, 8 + b * 4, sum) }
-    put_id(mut v, size - 40, trailer)
-    let own = sha1(v[0..size - 20])?
-    put_id(mut v, size - 20, own)
+    put_id(h, mut v, size - 2 * w, trailer)
+    let own = h.sum(v[0..size - w]) catch { _ => fail .Collision }
+    put_id(h, mut v, size - w, id_at(h, own.raw(), 0))
     v
 }
 
@@ -78,8 +83,8 @@ priv fn encode(es: [Entry], ids: [Id], trailer: Id, limit: u64) -> Vec<u8> fails
 /// when asked for, and false also means "not sure".
 pub struct Indexed { pub idx: Vec<u8>, pub closed: bool }
 
-priv fn head_of(pack: [u8]) -> u64 fails { IndexError } {
-    if pack.len() < 32 || std.bytes.load_u32_be(pack, 0) != 0x5041434b { fail .NotAPack }
+priv fn head_of(h: bgit.Hash, pack: [u8]) -> u64 fails { IndexError } {
+    if pack.len() < 12 + h.len() || std.bytes.load_u32_be(pack, 0) != 0x5041434b { fail .NotAPack }
     let version = std.bytes.load_u32_be(pack, 4)
     if version != 2 && version != 3 { fail .Version }
     let n = std.bytes.load_u32_be(pack, 8).to_u64()
@@ -91,16 +96,16 @@ priv fn head_of(pack: [u8]) -> u64 fails { IndexError } {
 priv fn segment(pack: [u8]) -> u64 { std.num.clamp<u64>(pack.len() / 64, 0x20000, 0x400000) }
 
 /// Checks the whole pack and returns its index.
-pub fn index(pack: [u8], threads: u64, budget: u64, limit: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { IndexError } { index_closed(pack, threads, budget, limit, false)?.idx }
+pub fn index(h: bgit.Hash, pack: [u8], threads: u64, budget: u64, limit: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { IndexError } { index_closed(h, pack, threads, budget, limit, false)?.idx }
 
 /// The same, and with `links` a look at what the objects refer to.
-pub fn index_closed(pack: [u8], threads: u64, budget: u64, limit: u64, links: bool) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
-    let n = head_of(pack)?
+pub fn index_closed(h: bgit.Hash, pack: [u8], threads: u64, budget: u64, limit: u64, links: bool) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
+    let n = head_of(h, pack)?
     let pend = Pending { ids: [], heads: [], taken: [] }
-    let a = Work.new(true, pack, budget / threads)
-    let b = Work.new(false, pack, budget / threads)
-    a.links = Links.new(links)
-    b.links = Links.new(links)
+    let a = Work.new(h, true, pack, budget / threads)
+    let b = Work.new(h, false, pack, budget / threads)
+    a.links = Links.new(h, links)
+    b.links = Links.new(h, links)
     let turn = std.sync.Atomic.new(0u64)
     let seg = segment(pack)
     if n > 0 {
@@ -121,9 +126,9 @@ pub struct Growing { w: Work, need: u64, step: u64, bad: bool }
 /// How much must be new before another look is worth it.
 const STEP: u64 = 0x80000
 
-pub fn Growing.new(budget: u64, links: bool) -> Growing {
-    let w = Work.new(false, [], budget)
-    w.links = Links.new(links)
+pub fn Growing.new(h: bgit.Hash, budget: u64, links: bool) -> Growing {
+    let w = Work.new(h, false, [], budget)
+    w.links = Links.new(h, links)
     w.runs.push(Run { from: 12, to: 12, first: 0, count: 0 })
     open_stream(mut w)
     Growing { w, need: STEP, step: STEP, bad: false }
@@ -136,8 +141,8 @@ pub fn Growing.advance(mut g: Growing, pack: [u8]) fails { IndexError } { g.adva
 /// The same, but returns early when `enough` is set, with what it has.
 pub fn Growing.advance_until(mut g: Growing, pack: [u8], enough: std.sync.Atomic<bool>) fails { IndexError } {
     if !g.wants(pack.len()) { return }
-    let n = head_of(pack) catch { _ => { g.bad = true; return } }
-    let end = pack.len() - 20
+    let n = head_of(g.w.hash, pack) catch { _ => { g.bad = true; return } }
+    let end = pack.len() - g.w.hash.len()
     let pend = Pending { ids: [], heads: [], taken: [] }
     feed_stream(mut g.w, pack)
     loop {
@@ -158,14 +163,14 @@ pub fn Growing.advance_until(mut g: Growing, pack: [u8], enough: std.sync.Atomic
 }
 /// The index of the whole pack.
 pub fn Growing.finish(move g: Growing, pack: [u8], threads: u64, budget: u64, limit: u64) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
-    if g.w.runs[0].count == 0 || g.bad { return index_closed(pack, threads, budget, limit, g.w.links.on)? }
-    let n = head_of(pack)?
+    if g.w.runs[0].count == 0 || g.bad { return index_closed(g.w.hash, pack, threads, budget, limit, g.w.links.on)? }
+    let n = head_of(g.w.hash, pack)?
     let pend = Pending { ids: [], heads: [], taken: [] }
     let Growing { w, .. } = move g
     let half = if threads < 2 { 0 } else { w.budget / 2 }
     w.budget -= half
-    let b = Work.new(false, pack, half)
-    b.links = Links.new(w.links.on)
+    let b = Work.new(w.hash, false, pack, half)
+    b.links = Links.new(w.hash, w.links.on)
     close_stream(mut w, pack)
     if threads > 1 {
         // What nobody has looked at yet is shared as in `index_closed`.
@@ -214,11 +219,11 @@ priv fn complete(move a: Work, move b: Work, pack: [u8], n: u64, threads: u64, l
     }
     let done = t.plain + a.recs.len() + b.recs.len()
     if done != n { fail .Unresolved { objects: n - done } }
-    let ids: Vec<Id> = Vec.filled<Id>(n, Id { a: 0, b: 0, c: 0 })
+    let ids: Vec<Id> = Vec.filled<Id>(n, NULL)
     for i in 0..n { let e = t.es[i]; if e.kind < 6 { ids[i] = if e.second { b.ids[e.src.to_u64()] } else { a.ids[e.src.to_u64()] } } }
     for r in a.recs { ids[r.ix.to_u64()] = r.id }
     for r in b.recs { ids[r.ix.to_u64()] = r.id }
-    let idx = encode(t.es, ids, id_at(pack, pack.len() - 20), limit)?
+    let idx = encode(a.hash, t.es, ids, id_at(a.hash, pack, pack.len() - a.hash.len()), limit)?
     let closed = a.links.on && !a.links.bad && !b.links.bad
     if closed {
         let kinds: Vec<u8> = [e.kind for e in t.es]
@@ -276,10 +281,10 @@ priv fn setting(name: str, or: u64) -> u64 needs { std.sys.Env } {
 }
 
 /// The idx-only mode: like `git index-pack -o OUT PACK`.
-pub fn only_index(from: std.path.OsPath, to: std.path.OsPath, threads: u64) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, IndexError } {
+pub fn only_index(h: bgit.Hash, from: std.path.OsPath, to: std.path.OsPath, threads: u64) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, IndexError } {
     let m = std.sys.Fs.mmap_ro_os(from)?
     defer { std.ReadMap.close(move m) ?? () }
-    let idx = index(m.view_of(), threads, setting("INDEXPACK_KEEP_MB", 64) << 20, setting("INDEXPACK_OFF32_LIMIT", 0x7fffffff))?
+    let idx = index(h, m.view_of(), threads, setting("INDEXPACK_KEEP_MB", 64) << 20, setting("INDEXPACK_OFF32_LIMIT", 0x7fffffff))?
     let (pid, nonce) = std.sys.Fs.temp_seed("idx")
     let raw = to.view_of().to_vec()
     for c in std.bytes.of_str(".tmp-$pid-$nonce") { raw.push(c) }
@@ -290,7 +295,7 @@ pub fn only_index(from: std.path.OsPath, to: std.path.OsPath, threads: u64) need
 }
 
 /// The full job of `gix free pack index create`: copies the pack into `dir`, indexes the copy, and installs both.
-priv fn bundle(from: std.path.OsPath, dir: std.path.OsPath, threads: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, IndexError } {
+priv fn bundle(h: bgit.Hash, from: std.path.OsPath, dir: std.path.OsPath, threads: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, IndexError } {
     make_dirs(dir)?
     let (pid, nonce) = std.sys.Fs.temp_seed("pack")
     let tmp = dir.join_str("tmp_pack_$pid-$nonce")
@@ -304,9 +309,9 @@ priv fn bundle(from: std.path.OsPath, dir: std.path.OsPath, threads: u64) needs 
     let m = std.sys.Fs.mmap_ro_os(tmp)?
     defer { std.ReadMap.close(move m) ?? () }
     let pack = m.view_of()
-    let idx = index(pack, threads, setting("INDEXPACK_KEEP_MB", 64) << 20, setting("INDEXPACK_OFF32_LIMIT", 0x7fffffff))?
-    let name = bgit.hex(pack[pack.len() - 20..pack.len()])
-    std.sys.Stdio.write_out("index: ${bgit.hex(idx[idx.len() - 20..idx.len()])}\npack: $name\n")?
+    let idx = index(h, pack, threads, setting("INDEXPACK_KEEP_MB", 64) << 20, setting("INDEXPACK_OFF32_LIMIT", 0x7fffffff))?
+    let name = bgit.hex(pack[pack.len() - h.len()..pack.len()])
+    std.sys.Stdio.write_out("index: ${bgit.hex(idx[idx.len() - h.len()..idx.len()])}\npack: $name\n")?
     // gix installs nothing for a pack without objects.
     if std.bytes.load_u32_be(pack, 8) == 0 { std.sys.Fs.remove_os(tmp)?; return }
     write_new(tmp_idx, idx)?
@@ -319,8 +324,8 @@ priv fn bundle(from: std.path.OsPath, dir: std.path.OsPath, threads: u64) needs 
 }
 
 /// Indexes a pack as if it came in pieces of `step` bytes; for tests.
-priv fn grown(pack: [u8], step: u64) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
-    let g = Growing.new(1u64 << 20, true)
+priv fn grown(h: bgit.Hash, pack: [u8], step: u64) -> Indexed needs { std.tasks.Tasks } fails { IndexError } {
+    let g = Growing.new(h, 1u64 << 20, true)
     g.need = step
     g.step = step
     let n: u64 = 0
@@ -342,9 +347,14 @@ pub fn reason(e: IndexError) -> str {
     }
 }
 
-/// usage: b4 X.pack OUTDIR [THREADS: 1 or 2]   or   b4 --idx OUT.idx X.pack [THREADS]
+/// The kind of ids, and the words behind it.
+priv fn formed(given: [std.bytes.Bytes]) -> (bgit.Hash, u64) { if given.len() > 0 && given[0].view_of() == b"--sha256" { (.Sha256, 1) } else { (.Sha1, 0) } }
+
+/// usage: b4 [--sha256] X.pack OUTDIR [THREADS: 1 or 2]   or   b4 [--sha256] --idx OUT.idx X.pack [THREADS]
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    let a = std.os.args_bytes()
+    let given = std.os.args_bytes()
+    let (format, first) = formed(given)
+    let a = given[first..given.len()].to_vec()
     if a.len() == 2 && a[0].view_of() == b"--sha1" {
         // Used by the tests to show that the collision detector is wired in.
         return try {
@@ -352,7 +362,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             std.sys.Fs.read_into_os(std.path.OsPath.from_bytes(a[1].view_of()), mut raw)?
             let h = sha1(raw.view_of())?
             let d: Vec<u8> = Vec.filled<u8>(20, 0)
-            put_id(mut d, 0, h)
+            put_id(.Sha1, mut d, 0, h)
             std.sys.Stdio.write_out("${bgit.hex(d)}\n")?
             0
         } catch { IndexError.Collision => { std.sys.Stdio.eprintln("error: SHA-1 collision attack detected"); 1 }, _ => 1 }
@@ -364,7 +374,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_bytes(a[2].view_of()))?
                 defer { std.ReadMap.close(move m) ?? () }
                 let at: u64 = 0
-                let x = grown(m.view_of(), std.bytes.parse_u64(a[3].view_of(), 10, mut at) ?? 1)?
+                let x = grown(format, m.view_of(), std.bytes.parse_u64(a[3].view_of(), 10, mut at) ?? 1)?
                 write_new(std.path.OsPath.from_bytes(a[1].view_of()), x.idx)?
                 std.sys.Stdio.write_out(if x.closed { "closed\n" } else { "open\n" })?
                 0
@@ -373,12 +383,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     let only = a.len() > 0 && a[0].view_of() == b"--idx"
     let k: u64 = if only { 1 } else { 0 }
-    if a.len() < k + 2 { std.sys.Stdio.eprintln("usage: X.pack OUTDIR [THREADS]  or  --idx OUT.idx X.pack [THREADS]"); return 2 }
+    if a.len() < k + 2 { std.sys.Stdio.eprintln("usage: [--sha256] X.pack OUTDIR [THREADS]  or  [--sha256] --idx OUT.idx X.pack [THREADS]"); return 2 }
     let threads: u64 = if a.len() > k + 2 && a[k + 2].view_of() != b"1" { 2 } else { 1 }
     let x = std.path.OsPath.from_bytes(a[k].view_of())
     let y = std.path.OsPath.from_bytes(a[k + 1].view_of())
     provide { std.tasks.PoolTasks } {
-        try { if only { only_index(y, x, threads)? } else { bundle(x, y, threads)? }; 0 } catch {
+        try { if only { only_index(format, y, x, threads)? } else { bundle(format, x, y, threads)? }; 0 } catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); 1 },
             e => { std.sys.Stdio.eprintln("error: ${reason(e)}"); 1 },
         }

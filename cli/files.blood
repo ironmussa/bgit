@@ -6,7 +6,7 @@ struct View { p: Place, w: bgit.write.Worktree, ix: bgit.write.Index }
 fn View.open(p: Place) -> View needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let set = p.settings()?
     let w = bgit.write.Worktree.new(p.repo.workdir ?? p.repo.git_dir, p.repo, move set)
-    View { p: p.clone(), w, ix: bgit.write.read_index(p.repo.git_dir, 2)? }
+    View { p: p.clone(), w, ix: bgit.write.read_index(p.repo.git_dir, p.repo.hash, 2)? }
 }
 
 // ---- check-ignore ----
@@ -72,7 +72,7 @@ fn check_ignore(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio
 // ---- check-attr ----
 
 /// Where attribute files come from.
-priv enum From { Worktree, Index, Tree { id: [u8; 20] } }
+priv enum From { Worktree, Index, Tree { id: bgit.Id } }
 
 /// check-attr [--cached | --source TREE] (-a | ATTRIBUTE...) [--] PATH... | ... --stdin [-z]
 fn check_attr(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
@@ -106,7 +106,7 @@ fn check_attr(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, 
         let g = bgit.Files.new()
         defer bgit.Files.close(move g)
         let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
-        let tree: Option<[u8; 20]> = try { let id = r.resolve(g, source)?; r.peel(g, id, bgit.TREE)? } catch { _ => .None }
+        let tree: Option<bgit.Id> = try { let id = r.resolve(g, source)?; r.peel(g, id, bgit.TREE)? } catch { _ => .None }
         if tree is .Some(id) { from = From.Tree { id } } else if o.has("--source") { fail bgit.fault("${t(source)}: not a valid tree-ish source") } else { from = .Index }
     }
     let a = bgit.attr.Attributes.new(p.repo.common, v.w.set.system_attributes, v.w.set.attributes, v.w.set.fold)
@@ -256,8 +256,8 @@ priv fn shorten(mut show: Show, p: Place, ix: bgit.write.Index, digits: [u8]) ne
     let g = bgit.Files.new()
     defer bgit.Files.close(move g)
     let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
-    for e in ix.entries { show.ids.insert(e.id.to_vec(), r.short(g, e.id, least)?) }
-    for u in ix.undo { for i in 0u64..3 { if u.modes[i] != 0 { show.ids.insert(u.ids[i].to_vec(), r.short(g, u.ids[i], least)?) } } }
+    for e in ix.entries { show.ids.insert(e.id.raw().to_vec(), r.short(g, e.id, least)?) }
+    for u in ix.undo { for i in 0u64..3 { if u.modes[i] != 0 { show.ids.insert(u.ids[i].raw().to_vec(), r.short(g, u.ids[i], least)?) } } }
 }
 priv const HEX_LO: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
 
@@ -268,23 +268,15 @@ priv fn ls_files_others_fast(mut c: Cx, p: Place, o: Opts, show: Show, only: boo
     let nth = std.num.min<u64>(threads(), 4)
     let raw = bgit.read_optional(bgit.config.index_path(p.repo.git_dir))?
     let hash_th = Vec.new_linear<std.sys.Thread<Result<(), bgit.Fault>>>()
-    let ix = bgit.write.Index.new(2)
+    let ix = bgit.write.Index.new(p.repo.hash, 2)
     if raw is .Some(d) {
         if d.len() > 0 {
             if nth >= 2 && d.len() >= 32 {
                 let sh = std.sync.Shared.new(move d)
-                let spawned = false
-                match std.sys.Thread.spawn(sh.share(), { move q =>
-                    let res = q.with { buf => try bgit.write.check_index_hash(buf) }
-                    std.sync.Shared.release(move q)
-                    res
-                }) {
-                    .Ok(h) => { Vec.push_linear(mut hash_th, move h); spawned = true },
-                    .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; std.sync.Shared.release(move arg) },
-                }
-                let parsed = sh.with { buf => try bgit.write.Index.parse_paths_nohash(buf) }
+                let spawned = bgit.write.check_aside(p.repo.hash, sh, mut hash_th)
+                let parsed = sh.with { buf => try bgit.write.Index.parse_paths_nohash(p.repo.hash, buf) }
                 if !spawned {
-                    let hres = sh.with { buf => try bgit.write.check_index_hash(buf) }
+                    let hres = sh.with { buf => try bgit.write.check_index_hash(p.repo.hash, buf) }
                     std.sync.Shared.release(move sh)
                     if hres is .Err(e) { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e }
                 } else {
@@ -295,7 +287,7 @@ priv fn ls_files_others_fast(mut c: Cx, p: Place, o: Opts, show: Show, only: boo
                     .Err(e) => { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e },
                 }
             } else {
-                match try bgit.write.Index.parse_paths(d) {
+                match try bgit.write.Index.parse_paths(p.repo.hash, d) {
                     .Ok(x) => ix = x,
                     .Err(e) => { Vec.drain_with(move hash_th) { move h => { let _ = std.sys.Thread.join(move h) } }; fail e },
                 }
@@ -346,6 +338,7 @@ priv fn ls_files_others_fast(mut c: Cx, p: Place, o: Opts, show: Show, only: boo
 priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unmatch: bool, mut specs: bgit.attr.Specs) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     if p.cfg.bool(b"core.protecthfs")? ?? false { fail unsupported("core.protectHFS") }
     let raw = bgit.read_optional(bgit.config.index_path(p.repo.git_dir))?
+    let w = p.repo.hash.len()
     specs.once = error_unmatch
     if raw is .Some(d) {
         if d.len() > 0 {
@@ -353,26 +346,26 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
             if d.len() > 0xfffffff0 { fail unsupported("index file above 4 GiB") }
             let version = bgit.be32(d, 4).to_u32()
             if version < 2 || version > 4 { fail unsupported("index version $version") }
-            let end = d.len() - 20
+            let end = d.len() - w
             let n = bgit.be32(d, 8)
-            if n > end / 62 { fail bgit.fault("bad index file: too many entries") }
+            if n > end / (42 + w) { fail bgit.fault("bad index file: too many entries") }
             let common = specs.common()
             specs.past_common(false)
             let has_specs = !specs.is_empty()
             let has_from = show.from.len() > 0
             let stop: u8 = if show.zero { 0 } else { '\n' }
-            c.out.reserve(n * (if show.stage { 80 } else { 32 }))
+            c.out.reserve(n * (if show.stage { 40 + 2 * w } else { 32 }))
             let v4_path: Vec<u8> = []
             let prev_path: Vec<u8> = []
-            let stage_buf: [u8; 56] = [0; 56]
+            let stage_buf: [u8; 80] = [0; 80]
             let at: u64 = 12
             for _ in 0..n {
-                if at + 64 > end { fail bgit.fault("bad index file: cut entry") }
+                if at + 44 + w > end { fail bgit.fault("bad index file: cut entry") }
                 let from = at
                 let mode = bgit.be32(d, at + 24).to_u32()
                 let id_at = at + 40
-                let flags = (d[at + 60].to_u32() << 8) | d[at + 61].to_u32()
-                at += 62
+                let flags = (d[at + 40 + w].to_u32() << 8) | d[at + 41 + w].to_u32()
+                at += 42 + w
                 let valid = flags & 0x8000 != 0
                 let stage = ((flags >> 12) & 3).to_u8()
                 let skip = false
@@ -415,19 +408,19 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
                     c.out.push_byte(' ')
                 }
                 if show.stage {
-                    // 6 octal digits + ' ' + 40 hex digits + ' ' + stage + '\t' = 50 bytes.
+                    // 6 octal digits + ' ' + the id + ' ' + stage + '\t'.
                     let m = mode
                     for k in 0u64..6 { stage_buf[5 - k] = '0' + (m & 7).to_u8(); m >>= 3 }
                     stage_buf[6] = ' '
-                    for k in 0u64..20 {
+                    for k in 0u64..w {
                         let b = d[id_at + k]
                         stage_buf[7 + 2 * k] = HEX_LO[(b >> 4).to_u64()]
                         stage_buf[7 + 2 * k + 1] = HEX_LO[(b & 15).to_u64()]
                     }
-                    stage_buf[47] = ' '
-                    stage_buf[48] = '0' + stage
-                    stage_buf[49] = '\t'
-                    c.out.push_bytes(stage_buf[0..50])
+                    stage_buf[7 + 2 * w] = ' '
+                    stage_buf[8 + 2 * w] = '0' + stage
+                    stage_buf[9 + 2 * w] = '\t'
+                    c.out.push_bytes(stage_buf[0..10 + 2 * w])
                 }
                 if !has_from {
                     if show.zero { c.out.push_bytes(path) } else { put_name(mut c.out, path, show.numbers) }
@@ -469,7 +462,7 @@ priv fn View.overlay(mut v: View, p: Place, mut s: bgit.write.Store, f: bgit.Fil
     let g = bgit.Files.new()
     defer bgit.Files.close(move g)
     let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
-    let found: Option<[u8; 20]> = try { let id = r.resolve(g, w)?; r.peel(g, id, bgit.TREE)? } catch { _ => .None }
+    let found: Option<bgit.Id> = try { let id = r.resolve(g, w)?; r.peel(g, id, bgit.TREE)? } catch { _ => .None }
     let .Some(id) = found else { fail bgit.fault("tree-ish ${t(w)} not found.") }
     for i in 0..v.ix.entries.len() { if v.ix.entries[i].stage != 0 { v.ix.entries[i].stage = 3 } }
     let y = bgit.write.read_tree(mut s, f, id, 2)?
@@ -487,7 +480,7 @@ priv fn View.overlay(mut v: View, p: Place, mut s: bgit.write.Store, f: bgit.Fil
 fn View.expand(mut v: View, common: [u8], ignored: bool, mut rules: bgit.attr.Rules) -> Vec<(Vec<u8>, Place)> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let homes: Vec<(Vec<u8>, Place)> = []
     if v.p.repo.workdir.is_none() { return homes }
-    let out = bgit.write.Index.new(2)
+    let out = bgit.write.Index.new(v.p.repo.hash, 2)
     with_modules(mut out, mut homes, v.p, v.ix, b"", common, ignored, mut rules)?
     v.ix = out
     homes
@@ -516,7 +509,7 @@ priv fn with_modules(mut out: bgit.write.Index, mut homes: Vec<(Vec<u8>, Place)>
                 if ignored && !rules.excluded(path, true) { continue }
                 path.push('/')
                 homes.push((path.clone(), q.clone()))
-                with_modules(mut out, mut homes, q, bgit.write.read_index(q.repo.git_dir, 2)?, path, common, false, mut rules)?
+                with_modules(mut out, mut homes, q, bgit.write.read_index(q.repo.git_dir, q.repo.hash, 2)?, path, common, false, mut rules)?
                 continue
             }
         }
@@ -584,7 +577,7 @@ priv fn index_ends(mut s: bgit.write.Store, f: bgit.Files, e: Option<bgit.write.
     let .Some(x) = e else { return "" }
     if x.mode & bgit.FMT != bgit.REG { return "" }
     // As with the files of a submodule, for which git asks the repository around it.
-    if !s.has(f, x.id) { return "none" }
+    if !s.has(f, x.id.raw()) { return "none" }
     bgit.attr.Stats.of(s.read(f, x.id, bgit.BLOB)?).word()
 }
 priv fn file_ends(v: View, path: [u8]) -> str needs { std.os.Libc } {
@@ -594,7 +587,7 @@ priv fn file_ends(v: View, path: [u8]) -> str needs { std.os.Libc } {
     let d = bgit.read_file(q) catch { _ => return "" }
     bgit.attr.Stats.of(d).word()
 }
-priv fn short_id(id: [u8; 20], show: Show) -> str { match show.ids.lookup(id.to_vec()) { .Some(x) => x.clone(), .None => bgit.hex(id) } }
+priv fn short_id(id: bgit.Id, show: Show) -> str { match show.ids.lookup(id.raw().to_vec()) { .Some(x) => x.clone(), .None => id.hex() } }
 
 priv fn line(mut out: std.bytes.Bytes, show: Show, mut v: View, mut s: bgit.write.Store, f: bgit.Files, tag: str, path: [u8], e: Option<bgit.write.Entry>) needs { std.os.Libc } fails { bgit.Fault } {
     let name = relative(show.from, path)

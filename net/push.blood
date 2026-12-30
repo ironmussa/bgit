@@ -55,7 +55,7 @@ pub fn PushTarget.load(cfg: bgit.config.Config, name: [u8]) -> PushTarget fails 
     }
     if t.urls.len() == 0 { t.urls.push(replaced(cfg, name, b"pushinsteadof")? ?? rewritten(cfg, name)?) }
     for v in cfg.all(bgit.config.name_of(b"remote", name, b"push")) { t.push.push(v.string()?) }
-    for v in cfg.all(bgit.config.name_of(b"remote", name, b"fetch")) { t.fetch.push(Spec.parse(v.string()?)?) }
+    for v in cfg.all(bgit.config.name_of(b"remote", name, b"fetch")) { t.fetch.push(Spec.parse(v.string()?, cfg.hash)?) }
     t.mirror = cfg.bool(bgit.config.name_of(b"remote", name, b"mirror"))? ?? false
     t
 }
@@ -118,7 +118,7 @@ pub fn mapped(cfg: bgit.config.Config, t: PushTarget, word: [u8], local: [Vec<u8
     if f.len() != 1 { return word.to_vec() }
     let name = local[f[0]].clone()
     for r in t.push {
-        let s = PushSpec.parse(r)?
+        let s = PushSpec.parse(r, cfg.hash)?
         if s.negative || s.matching { continue }
         let right: Vec<u8> = s.dst.clone() ?? s.src.clone()
         let d: Option<Vec<u8>> = if s.glob { glob_map(s.src, name, right) } else if std.bytes.eq(s.src, name) { .Some(right) } else { .None }
@@ -167,7 +167,7 @@ priv fn missing_tags(mut s: bgit.rev.Store, f: bgit.Files, local: [Source], mut 
     for r in refs {
         let _ = there.insert(r.name.clone())
         let id = if r.peer.is_some() { r.new } else { r.old }
-        if id == ZERO || s.odb.find(f, id, 0).is_none() { continue }
+        if id.is_null() || id.hash() != s.odb.hash || s.odb.find(f, id.raw(), 0).is_none() { continue }
         let c = s.peel(f, id, bgit.COMMIT) catch { _ => .None }
         if c is .Some(x) { tips.push(s.commit(f, x)?) }
     }
@@ -179,7 +179,7 @@ priv fn missing_tags(mut s: bgit.rev.Store, f: bgit.Files, local: [Source], mut 
         let c = s.commit(f, id)?
         let inside = false
         for t in tips { if s.is_ancestor(f, c, t)? { inside = true; break } }
-        if inside { refs.push(PushRef { name: x.name.clone(), old: ZERO, new: x.id, peer: .Some(x.name.clone()) }) }
+        if inside { refs.push(PushRef { name: x.name.clone(), old: s.odb.hash.null(), new: x.id, peer: .Some(x.name.clone()) }) }
     }
 }
 
@@ -189,8 +189,9 @@ priv fn judge(mut r: PushRef, force: bool, mut s: bgit.rev.Store, f: bgit.Files)
     if !r.deletes() && r.old == r.new { r.fate = .UpToDate; return }
     let why: Fate = .Untouched
     if r.expect is .Some(x) { if x != r.old { why = .Stale } else { force = true } }
-    if why is .Untouched && !r.deletes() && r.old != ZERO {
-        if bgit.starts(r.name, 0, b"refs/tags/") { why = .AlreadyExists } else if s.odb.find(f, r.old, 0).is_none() { why = .FetchFirst } else {
+    // A server with another object format is refused in the end; nothing can be known about its ids before.
+    if why is .Untouched && !r.deletes() && !r.old.is_null() && r.old.hash() == s.odb.hash {
+        if bgit.starts(r.name, 0, b"refs/tags/") { why = .AlreadyExists } else if s.odb.find(f, r.old.raw(), 0).is_none() { why = .FetchFirst } else {
             let a = s.peel(f, r.old, bgit.COMMIT) catch { _ => .None }
             let b = s.peel(f, r.new, bgit.COMMIT) catch { _ => .None }
             why = .NeedsForce
@@ -218,7 +219,7 @@ priv fn Verdicts.take(mut v: Verdicts, p: Kind, line: [u8], mut refs: Vec<PushRe
         let val: [u8] = rest[std.num.min<u64>(e + 1, rest.len())..rest.len()]
         if refs[i].changed.len() == 0 { return }
         let k = refs[i].changed.len() - 1
-        if rest[0..e].eq(b"refname") { refs[i].changed[k].name = val.to_vec() } else if rest[0..e].eq(b"old-oid") { refs[i].changed[k].old = bgit.parse_id(val, 0)? } else if rest[0..e].eq(b"new-oid") { refs[i].changed[k].new = bgit.parse_id(val, 0)? } else if rest[0..e].eq(b"forced-update") { refs[i].changed[k].forced = true }
+        if rest[0..e].eq(b"refname") { refs[i].changed[k].name = val.to_vec() } else if rest[0..e].eq(b"old-oid") { refs[i].changed[k].old = refs[i].old.hash().parse_id(val, 0)? } else if rest[0..e].eq(b"new-oid") { refs[i].changed[k].new = refs[i].old.hash().parse_id(val, 0)? } else if rest[0..e].eq(b"forced-update") { refs[i].changed[k].forced = true }
         return
     }
     let good = line[0..sp].eq(b"ok")
@@ -248,19 +249,19 @@ priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, common: [u8]
     if a.cap("quiet").is_some() { caps.push(" quiet") }
     if opt.atomic { caps.push(" atomic") }
     if opt.words.len() > 0 { caps.push(" push-options") }
-    if a.cap("object-format").is_some() { caps.push(" object-format=sha1") }
+    if a.cap("object-format").is_some() { caps.push(" object-format=${s.odb.hash.name()}") }
     if a.cap("agent").is_some() { caps.push(" agent=$AGENT") }
     let q: Vec<u8> = []
     let sent: u64 = 0
-    let want: Vec<[u8; 20]> = []
+    let want: Vec<bgit.Id> = []
     // The other side must know where the history of this one ends.
-    let border = read_shallow(common)?
+    let border = read_shallow(common, s.odb.hash)?
     let some = false
     for r in refs { if r.peer.is_some() && r.fate is .Untouched { some = true } }
-    if some { for id in border { put_str(mut q, "shallow ${bgit.hex(id)}")? } }
+    if some { for id in border { put_str(mut q, "shallow ${id.hex()}")? } }
     for i in 0..refs.len() {
         if refs[i].peer.is_none() || !(refs[i].fate is .Untouched) { continue }
-        let line = std.bytes.of_str("${bgit.hex(refs[i].old)} ${bgit.hex(refs[i].new)} ")
+        let line = std.bytes.of_str("${refs[i].old.hex()} ${refs[i].new.hex()} ")
         line.push_bytes(refs[i].name)
         if sent == 0 { line.push(0); line.push_bytes(std.bytes.of_str(caps)) }
         put(mut q, line)?
@@ -276,7 +277,7 @@ priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, common: [u8]
     }
     if want.len() > 0 {
         let have = a.have.clone()
-        for r in refs { if r.old != ZERO { have.push(r.old) } }
+        for r in refs { if !r.old.is_null() { have.push(r.old) } }
         let o = opt.pack.clone()
         o.ofs_delta = a.cap("ofs-delta").is_some()
         let sel = bgit.pack.select(mut s, f, want, have, opt.thin && a.cap("no-thin").is_none())?
@@ -308,11 +309,19 @@ priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, common: [u8]
     }
 }
 
+/// Whether the server can do what is asked of it.
+priv fn Advert.takes(a: Advert, own: bgit.Hash, opt: PushOptions) fails { bgit.Fault } {
+    if a.hash != own { fail bgit.fault("the receiving end does not support this repository's hash algorithm") }
+    if opt.atomic && a.cap("atomic").is_none() { fail bgit.fault("the receiving end does not support --atomic push") }
+    if opt.words.len() > 0 && a.cap("push-options").is_none() { fail bgit.fault("the receiving end does not support push options") }
+    for w in opt.words { if has(w, '\n') || has(w, 0) { fail bgit.fault("push options must not have new line characters") } }
+}
+
 /// Pushes from the repository `repo`, whose configuration is `cfg`, to `url`, one of those of `to`. `who` signs the reflogs of remote-tracking
 /// refs. A ref that can't move is reported and not an error; what is refused before anything is sent is one.
 pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8], who: [u8], opt: PushOptions) -> PushReport needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads } fails { bgit.Fault } {
     let specs: Vec<PushSpec> = []
-    for r in opt.refspecs { specs.push(PushSpec.parse(r)?) }
+    for r in opt.refspecs { specs.push(PushSpec.parse(r, repo.hash)?) }
     if specs.len() == 0 { specs.push(PushSpec { matching: true }) }
     let store = bgit.refs.Refs.open(repo, cfg)?
     let f = bgit.Files.new()
@@ -327,11 +336,11 @@ pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8],
     let t = Talk.open(Url.parse(url)?, how)?
     defer Talk.close(move t)
     if t.advert.version == 2 { fail bgit.fault("unsupported: protocol version 2 for push") }
-    let rep = PushReport { url: anonymous(url), refs: [PushRef { name: x.name.clone(), old: x.id, new: ZERO } for x in t.advert.refs], messages: [], errors: [], nothing: false }
-    match_push(mut rep.refs, local, specs, named, Matching { all: opt.all, mirror: opt.mirror, prune: opt.prune }) catch { e => { t.bye(); fail e } }
+    let rep = PushReport { url: anonymous(url), refs: [PushRef { name: x.name.clone(), old: x.id, new: repo.hash.null() } for x in t.advert.refs], messages: [], errors: [], nothing: false }
+    match_push(mut rep.refs, local, specs, named, Matching { hash: repo.hash, all: opt.all, mirror: opt.mirror, prune: opt.prune }) catch { e => { t.bye(); fail e } }
     if opt.follow_tags { missing_tags(mut s, f, local, mut rep.refs)? }
     if rep.refs.len() == 0 { t.bye(); rep.nothing = true; return rep }
-    lease(mut rep.refs, to, opt, mut store)?
+    lease(mut rep.refs, to, opt, repo.hash, mut store)?
     let refused: Option<u64> = .None
     for i in 0..rep.refs.len() {
         if rep.refs[i].peer.is_none() { continue }
@@ -345,9 +354,7 @@ pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8],
     if go is .Err(e) { t.bye(); rep.fault = .Some(e.clone()); return rep }
     if go is .Ok(false) { t.bye(); rep.stopped = true; return rep }
     if opt.recurse == "only" { t.bye(); return rep }
-    if opt.atomic && t.advert.cap("atomic").is_none() { t.bye(); fail bgit.fault("the receiving end does not support --atomic push") }
-    if opt.words.len() > 0 && t.advert.cap("push-options").is_none() { t.bye(); fail bgit.fault("the receiving end does not support push options") }
-    for w in opt.words { if has(w, '\n') || has(w, 0) { t.bye(); fail bgit.fault("push options must not have new line characters") } }
+    t.advert.takes(repo.hash, opt) catch { e => { t.bye(); fail e } }
     if opt.atomic && refused.is_some() {
         for i in 0..rep.refs.len() { if rep.refs[i].peer.is_some() && rep.refs[i].fate is .Untouched { rep.refs[i].fate = .Atomic } }
         t.bye()
@@ -365,14 +372,14 @@ pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8],
 }
 
 /// Fills in what `--force-with-lease` expects.
-priv fn lease(mut refs: Vec<PushRef>, to: PushTarget, opt: PushOptions, mut store: bgit.refs.Refs) needs { std.os.Libc } fails { bgit.Fault } {
+priv fn lease(mut refs: Vec<PushRef>, to: PushTarget, opt: PushOptions, hash: bgit.Hash, mut store: bgit.refs.Refs) needs { std.os.Libc } fails { bgit.Fault } {
     if opt.leases.len() == 0 && !opt.lease_rest { return }
     for i in 0..refs.len() {
-        let want: Option<Option<[u8; 20]>> = if opt.lease_rest { .Some(.None) } else { .None }
+        let want: Option<Option<bgit.Id>> = if opt.lease_rest { .Some(.None) } else { .None }
         for l in opt.leases { if short_for(l.name, refs[i].name) { want = .Some(l.expect); break } }
         let .Some(w) = want else { continue }
         // A ref without a remote-tracking one must not exist.
-        refs[i].expect = .Some(match w { .Some(id) => id, .None => match tracking_of(to.fetch, refs[i].name) { .Some(n) => store.id(n)? ?? ZERO, .None => ZERO } })
+        refs[i].expect = .Some(match w { .Some(id) => id, .None => match tracking_of(to.fetch, refs[i].name) { .Some(n) => store.id(n)? ?? hash.null(), .None => hash.null() } })
     }
 }
 
@@ -385,8 +392,8 @@ priv fn track(rep: PushReport, to: PushTarget, mut store: bgit.refs.Refs, who: [
         for c in list {
             let .Some(n) = tracking_of(to.fetch, c.name) else { continue }
             if !storable_ref(n) { continue }
-            let e = if c.new == ZERO { bgit.refs.Edit.delete(n, .Any) } else { bgit.refs.Edit.set(n, c.new, .Any) }
-            store.apply([e], bgit.refs.Note { who: who.to_vec(), message: if c.new == ZERO { .None } else { .Some(b"update by push".to_vec()) } }, mut s.odb, f, mut s.cache) catch { _ => {} }
+            let e = if c.new.is_null() { bgit.refs.Edit.delete(n, .Any) } else { bgit.refs.Edit.set(n, c.new, .Any) }
+            store.apply([e], bgit.refs.Note { who: who.to_vec(), message: if c.new.is_null() { .None } else { .Some(b"update by push".to_vec()) } }, mut s.odb, f, mut s.cache) catch { _ => {} }
         }
     }
 }
