@@ -33,6 +33,8 @@ makes repositories below work/X, compares with git byte for byte, prints counts,
 `--but SECTION...` runs all other sections, `--share K/N` one share of the cases of those sections that ask `Suite.mine`.
 `test-all.sh` runs the suites at the same time (`JOBS`), each in a folder of its own in `/tmp`, and the long ones in parts by its table `split`; what the table does not name runs in one more part. `work/times.log` has
 the seconds of each part: split a suite that takes much longer than the others. If its sections use `s.rng`, set `s.apart`, so that they choose the same cases alone as together.
+`test-changed.sh` runs only the parts that run a changed function; of those that run a function that nearly everything uses, the quickest 12 (`--wide`: all). It reads `tests-map.txt`, which `COVER=1 QUICK=1 sh test-all.sh` measures with programs that count their functions; `COVER=1 ONLY="X"` renews the lines of X. Renew it when a suite is new or split,
+and when `test-changed.sh` says that it is old. A part that is not in it always runs.
 For a new suite add the name to `suite/main.blood`, to `test-all.sh` (with the package whose program it runs, if any) and to `.github/workflows/tests.yml`. All files there share one namespace: names begin with that of the suite. A program that git calls in a
 case (a filter, a server) is `suite tool NAME`; small hooks and editors are `sh`. No Python, neither in the repository nor in what a case runs.
 Plus `test` blocks in `X/X_tests.blood` for pure functions and property tests of parsers.
@@ -44,7 +46,7 @@ Set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, fixed dates and names fo
   `blood build ... --db work/X/db -o bin/X`; only rebuild `bin/bgit` when you need it, to `work/X/bgit`.
 - Another package may be edited only by its owner of the round, except for making an item `pub` or fixing a plain bug: then rerun its suite and say so.
 - Library first: a function takes ids, stores and options and returns values or Faults; the command line only parses and prints.
-- Only two cores are shared by everyone. Test with `--quick` while developing and one full run at the end. Never time things for a claim.
+- Only two cores are shared by everyone. Test with `--quick` while developing and `sh test-changed.sh` at the end; everything runs in CI each night. Never time things for a claim.
 - Commit only when asked. Nothing is ever pushed or sent to a real server: remotes in tests are folders and local processes under work/X.
 - Hand back: what works, the public API in short, tests with counts, known differences from git, and what core or others should get.
 

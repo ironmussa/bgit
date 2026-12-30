@@ -15,7 +15,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
 - Before you write a helper, look for it: `blood map --sig 'std.*<word>*'` and `core/`.
 - New comparisons with git go in `suite/`, in Blood; write no Python. What is right comes from running `git`, never from bgit's own code.
 - Commit only when asked.
-- `main` is linear: never make a merge commit on it. Read `docs/agents/landing.md` before you land, publish or open a pull request ("aterriza", "publica", "abre PR").
+- `main` is linear: never make a merge commit on it. Work reaches it without a pull request, unless the user asks for one. Read `docs/agents/landing.md` before you land, publish or open a pull request ("aterriza", "publica", "abre PR").
 
 ## Commands
 
@@ -27,11 +27,13 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
     blood build bgit.suite.main --release -o bin/suite
     bin/suite X --quick                             # comparison with git
     bin/suite X --quick --sha256                    # the same in repositories with SHA-256; `bin/suite format` has what works there
+    sh test-changed.sh                              # what your change can break, and nothing else; --list only names it, --wide leaves nothing out
     QUICK=1 sh test-all.sh                          # all of them, short, as many at once as there are cores (JOBS)
     ONLY="merge gc" QUICK=1 sh test-all.sh          # some; logs in work/X.log, seconds of each part in work/times.log
     sh complexity.sh [FILE...]                      # complexity of each function against complexity.txt; `sh scripts/git-hooks/install.sh` makes it run before each commit
 
-Finished means: `blood check` passes, and so do the test blocks and the comparison with git of each package you touched. Say what you did not run.
+Finished means: `sh test-changed.sh` passes: it runs `blood check`, and the test blocks and comparisons with git that the change can break. Say what you did not run.
+Do not run all suites unless the user asks: CI does it each night. The smaller the change, the less runs: land each topic by itself. When `test-changed.sh` leaves parts to the night, say how many.
 
 `blood guide <topic>` and `blood show --docs <symbol>` answer offline. Builds need Clang 16 or later and lld; `$BLOOD_CC` names another clang.
 
