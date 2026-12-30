@@ -55,7 +55,7 @@ submodule's own status (run recursively) is not empty. Linked worktrees and alte
 
 ## Refused with an error and exit 1
 - split index, sparse index, unknown mandatory extensions, unsorted index, a wrong index checksum (git accepts that one)
-- SHA-256, reftable, `core.worktree` naming another directory, `includeIf`, `refs/replace`, idx v1
+- reftable, `core.worktree` naming another directory, `includeIf`, `refs/replace`, idx v1
 - Blood only: a symbolic link whose own name is not UTF-8, when its target must be read. `std` takes link names as `str`.
   Other non-UTF-8 names work, and so does such a link while its stat data settles the question.
 

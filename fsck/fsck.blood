@@ -50,26 +50,26 @@ priv fn id_of(w: Walk, o: bgit.Odb, f: bgit.Files, n: u32) -> bgit.Id { if n.to_
 priv fn word(kind: u8) -> str { if kind == 0 { "unknown" } else { bgit.text(bgit.kind_name(kind)) } }
 
 /// What an object points to; false if it cannot be read to the end.
-priv fn links(kind: u8, d: [u8], mut out: Vec<Link>) -> bool {
+priv fn links(hash: bgit.Hash, kind: u8, d: [u8], mut out: Vec<Link>) -> bool {
     out.clear()
     if kind == bgit.COMMIT {
         if !bgit.starts(d, 0, b"tree ") { return false }
-        out.push(Link { id: bgit.parse_id(d, 5) catch { _ => return false }, kind: bgit.TREE })
-        let at: u64 = 46
-        while bgit.starts(d, at, b"parent ") { out.push(Link { id: bgit.parse_id(d, at + 7) catch { _ => return false }, kind: bgit.COMMIT }); at += 48 }
+        out.push(Link { id: hash.parse_id(d, 5) catch { _ => return false }, kind: bgit.TREE })
+        let at: u64 = 6 + hash.digits()
+        while bgit.starts(d, at, b"parent ") { out.push(Link { id: hash.parse_id(d, at + 7) catch { _ => return false }, kind: bgit.COMMIT }); at += 8 + hash.digits() }
     } else if kind == bgit.TREE {
         let at: u64 = 0
         while at < d.len() {
-            let .Some(e) = raw_entry(d, at) else { return false }
+            let .Some(e) = raw_entry(hash, d, at) else { return false }
             let m = e.mode & bgit.FMT
-            if m == bgit.DIR { out.push(Link { id: bgit.to_id(d, e.end + 1), kind: bgit.TREE }) } else if m == bgit.REG || m == bgit.LNK { out.push(Link { id: bgit.to_id(d, e.end + 1), kind: bgit.BLOB }) } else if m != 0o160000 { return false }
-            at = e.end + 21
+            if m == bgit.DIR { out.push(Link { id: hash.to_id(d, e.end + 1), kind: bgit.TREE }) } else if m == bgit.REG || m == bgit.LNK { out.push(Link { id: hash.to_id(d, e.end + 1), kind: bgit.BLOB }) } else if m != 0o160000 { return false }
+            at = e.next
         }
     } else if kind == bgit.TAG {
-        if !bgit.starts(d, 0, b"object ") || !bgit.starts(d, 47, b"\ntype ") { return false }
-        let id = bgit.parse_id(d, 7) catch { _ => return false }
-        let end = std.bytes.find_byte(d, 53, d.len(), '\n')
-        let .Some(k) = bgit.kind_of(d[53..end]) else { return false }
+        if !bgit.starts(d, 0, b"object ") || !bgit.starts(d, 7 + hash.digits(), b"\ntype ") { return false }
+        let id = hash.parse_id(d, 7) catch { _ => return false }
+        let end = std.bytes.find_byte(d, 13 + hash.digits(), d.len(), '\n')
+        let .Some(k) = bgit.kind_of(d[13 + hash.digits()..end]) else { return false }
         if !bgit.starts(d, end, b"\ntag ") { return false }
         out.push(Link { id, kind: k })
     }
@@ -94,7 +94,7 @@ priv fn tell(mut r: Report, rules: Rules, skip: [bgit.Id], kind: u8, id: bgit.Id
 /// Checks the object with its content `d`: its own form and, with `mark`, what it points to.
 priv fn one(mut w: Walk, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, opt: Options, mut r: Report, mut sp: Special, mut ls: Vec<Link>, kind: u8, id: bgit.Id, d: [u8]) needs { std.os.Libc } {
     if kind == bgit.BLOB { return }
-    let whole = links(kind, d, mut ls)
+    let whole = links(o.hash, kind, d, mut ls)
     for l in ls {
         let n = number(mut w, mut o, f, l.id, l.kind)
         let i = n.to_u64()
@@ -105,7 +105,7 @@ priv fn one(mut w: Walk, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, opt:
         r.err.push_str("error in ${word(kind)} ${id.hex()}: broken links\n")
         r.code |= BAD_OBJECT
     }
-    let ps = if kind == bgit.COMMIT { check_commit(opt.rules, d) } else if kind == bgit.TREE { check_tree(opt.rules, d, mut sp) } else { check_tag(opt.rules, d) }
+    let ps = if kind == bgit.COMMIT { check_commit(o.hash, opt.rules, d) } else if kind == bgit.TREE { check_tree(o.hash, opt.rules, d, mut sp) } else { check_tag(o.hash, opt.rules, d) }
     tell(mut r, opt.rules, opt.skip, kind, id, ps)
     for p in ps { if p.level is .Error { return } }
     if kind == bgit.COMMIT && opt.root && ls.len() == 1 { r.out.push_str("root ${id.hex()}\n") }
@@ -131,8 +131,8 @@ priv fn loose_files(mut o: bgit.Odb, mut r: Report) -> Vec<LooseFile> needs { st
                 let path = bgit.join(sub, n)
                 let whole = head.clone()
                 whole.push_bytes(n)
-                let good = whole.len() == 40
-                let id = bgit.parse_id(whole, 0) catch { _ => { good = false; bgit.Id.null() } }
+                let good = whole.len() == o.hash.digits()
+                let id = o.hash.parse_id(whole, 0) catch { _ => { good = false; o.hash.null() } }
                 if !good { if !bgit.starts(n, 0, b"tmp_obj_") { r.err.push_str("bad sha1 file: ${bgit.text(path)}\n") }; continue }
                 let k = o.add_loose(id.raw())
                 out.push(LooseFile { path, id, n: k })
@@ -149,9 +149,9 @@ pub struct Head { pub name: Vec<u8>, pub id: bgit.Id, pub what: HeadKind, pub be
 pub enum HeadKind { Ref, Reflog, Index, Tree, Given }
 
 /// Checks all objects of the store at `objects`, then the links from `heads`.
-pub fn check(objects: [u8], heads: [Head], opt: Options, mut f: bgit.Files) -> Report needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+pub fn check(hash: bgit.Hash, objects: [u8], heads: [Head], opt: Options, mut f: bgit.Files) -> Report needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let r = Report { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), code: 0 }
-    let o = bgit.Odb.open(objects, mut f)?
+    let o = bgit.Odb.open(objects, hash, mut f)?
     o.alone()
     let c = bgit.Cache.new(12, 100663296)
     let files = loose_files(mut o, mut r)
@@ -164,7 +164,7 @@ pub fn check(objects: [u8], heads: [Head], opt: Options, mut f: bgit.Files) -> R
         let fine: Vec<u32> = []
         for x in files {
             let main = (o.find(f, x.id.raw(), 0) ?? x.n).to_u64()
-            let got = try { let s = o.load_any(f, mut c, x.n, bgit.NOPIN)?; (s, bgit.object_id(c.kinds[s], c.bytes(s))?) }
+            let got = try { let s = o.load_any(f, mut c, x.n, bgit.NOPIN)?; (s, hash.object_id(c.kinds[s], c.bytes(s))?) }
             match got {
                 .Err(_) => { r.err.push_str("error: ${x.id.hex()}: object corrupt or missing: ${bgit.text(x.path)}\n"); r.code |= BAD_OBJECT; if main >= o.total { w.flags[main] |= BROKEN } },
                 .Ok(g) => {
@@ -206,7 +206,7 @@ pub fn check(objects: [u8], heads: [Head], opt: Options, mut f: bgit.Files) -> R
         if h.what is .Ref { some = some || there }
         if !there { if promised(mut w, mut o, f, h.id) { root(mut w, n); continue } }
         // git has the empty tree at hand, and still counts it as missing.
-        let blank = h.what is .Ref && h.id == bgit.EMPTY_TREE
+        let blank = h.what is .Ref && h.id.is_empty_tree()
         if blank && !there { w.kinds[i] = bgit.TREE }
         if !there && !(h.what is .Index) && !blank {
             if h.what is .Given { r.err.push_str("error: ${h.id.hex()}: object missing\n"); r.code |= BAD_OBJECT } else if h.what is .Tree { r.err.push_str("error: ${h.id.hex()}: invalid sha1 pointer in cache-tree of ${bgit.text(h.name)}\n"); r.code |= BAD_REF; skip = h.below } else {
@@ -228,7 +228,7 @@ pub fn check(objects: [u8], heads: [Head], opt: Options, mut f: bgit.Files) -> R
             let k = kind_at(mut w, mut o, f, mut c, i.to_u32())
             if k == bgit.BLOB || k == 0 { continue }
             let .Ok(s) = (try o.load_any(f, mut c, i.to_u32(), bgit.NOPIN)) else { continue }
-            let _ = links(k, c.bytes(s), mut ls)
+            let _ = links(hash, k, c.bytes(s), mut ls)
             for l in ls { let n = number(mut w, mut o, f, l.id, l.kind); w.flags[n.to_u64()] |= USED }
         }
     }
@@ -261,7 +261,7 @@ priv fn follow(mut w: Walk, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, m
         if k == bgit.BLOB { continue }
         if w.promises.is_some() { let id = id_of(w, o, f, n); if promised(mut w, mut o, f, id) { continue } }
         let .Ok(s) = (try o.load_any(f, mut c, n, bgit.NOPIN)) else { w.flags[n.to_u64()] |= BROKEN; continue }
-        let _ = links(k, c.bytes(s), mut ls)
+        let _ = links(o.hash, k, c.bytes(s), mut ls)
         for l in ls {
             let m = number(mut w, mut o, f, l.id, l.kind)
             let i = m.to_u64()

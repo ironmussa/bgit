@@ -84,3 +84,10 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - bgit.rev: `describe --long` on a commit whose nearest tag is a tag of a tag: git shows the id of the inner tag, this that of the commit.
 - bgit.refs: `committer` should take author or committer; `date_of` and the author in `place.blood` repeat it.
 - init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, --separate-git-dir, --template with a folder. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
+
+## Repositories with SHA-256
+- Work: objects (also read from packs, a multi-pack-index and a commit-graph that git wrote), trees, index, refs, reflogs, history, diff, merge, stash, notes, signatures (`gpgsig-sha256`), archive, worktrees, and `init --object-format=sha256`.
+- Refused with `unsupported:`: writing packs and what stands beside them (`gc`, `repack`, `pack-objects`, `multi-pack-index`, `commit-graph`, `index-pack`, `verify-pack`, `show-index`, `fast-import`), `fsck` where there are packs or a
+  commit-graph, bundles, `fetch`, `push`, `pull`, cloning and serving, alternates with ids of another kind, `init` over a configuration that names a format, and `init` of a repository that is there with another `GIT_DEFAULT_HASH` (git writes that one down, which breaks the repository).
+- `git stash push` of git 2.43 fails there ("Cannot save the current status"): the id that it stores has its first byte cleared. bgit saves what `git stash create` and `git stash store` save.
+- `rev-parse --short=N` gives at most 40 digits, as in git.

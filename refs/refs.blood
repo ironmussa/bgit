@@ -5,7 +5,7 @@ namespace bgit.refs
 priv enum Logging { Never, Usual, Always }
 
 /// The refs of a repository, as one of its worktrees sees them.
-pub struct Refs { pub git_dir: Vec<u8>, pub common: Vec<u8>, priv packed: Packed, priv logging: Logging, priv lock_ms: i64, priv packed_ms: i64, priv refuse: Option<str>, priv hooks: Vec<u8> }
+pub struct Refs { pub hash: bgit.Hash, pub git_dir: Vec<u8>, pub common: Vec<u8>, priv packed: Packed, priv logging: Logging, priv lock_ms: i64, priv packed_ms: i64, priv refuse: Option<str>, priv hooks: Vec<u8> }
 
 /// What a ref holds: an object, or the name of another ref.
 pub enum Target { Id { id: bgit.Id }, Symbolic { name: Vec<u8> } }
@@ -24,7 +24,7 @@ pub struct Ref { pub name: Vec<u8>, pub id: bgit.Id, pub target: Option<Vec<u8>>
 /// Fails with "unsupported:" for a repository that keeps refs in another way.
 pub fn Refs.open(repo: bgit.Repo, c: bgit.config.Config) -> Refs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     c.check_format()?
-    let r = Refs { git_dir: repo.git_dir.clone(), common: repo.common.clone(), packed: Packed.none(), logging: .Never, lock_ms: c.int(b"core.filesreflocktimeout")? ?? 100, packed_ms: c.int(b"core.packedrefstimeout")? ?? 1000, refuse: .None, hooks: [] }
+    let r = Refs { hash: repo.hash, git_dir: repo.git_dir.clone(), common: repo.common.clone(), packed: Packed.none(repo.hash), logging: .Never, lock_ms: c.int(b"core.filesreflocktimeout")? ?? 100, packed_ms: c.int(b"core.packedrefstimeout")? ?? 1000, refuse: .None, hooks: [] }
     let bare = c.bool(b"core.bare")? ?? repo.workdir.is_none()
     r.logging = if c.var(b"core.logallrefupdates") is .Some(v) {
         let word = bgit.config.lower(v.value ?? [])
@@ -59,7 +59,7 @@ priv fn read_plain(p: [u8]) -> Result<Vec<u8>, i32> needs { std.os.Libc } {
     r
 }
 /// The loose ref in the file `p`.
-priv fn loose(p: [u8]) -> Raw needs { std.os.Libc } fails { bgit.Fault } {
+priv fn loose(p: [u8], hash: bgit.Hash) -> Raw needs { std.os.Libc } fails { bgit.Fault } {
     let d = match read_plain(p) {
         .Ok(d) => d,
         .Err(code) => {
@@ -76,17 +76,17 @@ priv fn loose(p: [u8]) -> Raw needs { std.os.Libc } fails { bgit.Fault } {
         },
     }
     if bgit.starts(d, 0, b"ref:") { return Raw.Symbolic { name: trimmed(d, 4).to_vec() } }
-    if d.len() > 40 && !blank(d[40]) { return .Broken }
-    match hex_id(d, 0) { .Some(id) => Raw.Id { id, packed: false }, .None => .Broken }
+    if d.len() > hash.digits() && !blank(d[hash.digits()]) { return .Broken }
+    match hex_id(hash, d, 0) { .Some(id) => Raw.Id { id, packed: false }, .None => .Broken }
 }
 
 /// Reads `packed-refs` again if it changed.
 fn Refs.refresh(mut r: Refs) needs { std.os.Libc } fails { bgit.Fault } {
     let p = bgit.join(r.common, "packed-refs")
-    if stamp(p)? != r.packed.stamp { r.packed = Packed.open(p)? }
+    if stamp(p)? != r.packed.stamp { r.packed = Packed.open(p, r.hash)? }
 }
 fn Refs.raw(mut r: Refs, name: [u8]) -> Raw needs { std.os.Libc } fails { bgit.Fault } {
-    let x = loose(r.path(name))?
+    let x = loose(r.path(name), r.hash)?
     if x is .Missing(_) {
         r.refresh()?
         if r.packed.find(name)? is .Some(w) { return Raw.Id { id: r.packed.id(w), packed: true } }
@@ -145,8 +145,8 @@ priv fn Refs.folder_buf(r: Refs, dir: [u8], mut buf: std.bytes.Bytes) -> Vec<Vec
         name.push_bytes(n)
         let kind = e.dtype
         if kind != 4 && kind != 8 {
-            // A link, or a file system that does not say.
-            let .Some(m) = bgit.stat(bgit.join(path, n)) else { if kind == 10 { out.push(name) }; continue }
+            // A link, or a file system that does not say. As in git a link to nothing is not listed, also one that stands for a symbolic ref.
+            let .Some(m) = bgit.stat(bgit.join(path, n)) else { continue }
             kind = if m.mode & bgit.FMT == bgit.DIR { 4 } else if m.mode & bgit.FMT == bgit.REG { 8 } else { continue }
         }
         if kind == 4 { name.push('/') }
@@ -169,19 +169,19 @@ priv fn Refs.walk_buf(mut r: Refs, dir: [u8], prefix: [u8], mut buf: std.bytes.B
 }
 /// The loose ref `name`, or `None` if it went away.
 fn Refs.found(mut r: Refs, name: [u8]) -> Option<Ref> needs { std.os.Libc } fails { bgit.Fault } {
-    let v = Ref { name: name.to_vec(), id: ZERO, target: .None, peeled: .None, state: .Broken, packed: false }
+    let v = Ref { name: name.to_vec(), id: r.hash.null(), target: .None, peeled: .None, state: .Broken, packed: false }
     if !valid_name(name, true, false) {
         if !safe_name(name) { fail bgit.fault("loose refname is dangerous: ${bgit.text(name)}") }
         v.state = .BadName
         return .Some(v)
     }
-    match loose(r.path(name))? {
+    match loose(r.path(name), r.hash)? {
         .Missing(_) => { if bgit.config.link_target(r.path(name))?.is_none() { return .None } },
-        .Id { id, .. } => { v.id = id; if id != ZERO { v.state = .Good } },
+        .Id { id, .. } => { v.id = id; if !id.is_null() { v.state = .Good } },
         .Symbolic(t) => {
             v.target = .Some(t.clone())
             let end = try r.resolve(name)
-            if end is .Ok(e) { v.target = .Some(e.name.clone()); if e.id is .Some(id) { v.id = id; if id != ZERO { v.state = .Good } } }
+            if end is .Ok(e) { v.target = .Some(e.name.clone()); if e.id is .Some(id) { v.id = id; if !id.is_null() { v.state = .Good } } }
         },
         .Broken => {},
     }
@@ -217,7 +217,7 @@ pub fn Refs.list(mut r: Refs, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fa
 }
 
 /// Zero-alloc streaming cursor merging loose refs with `packed-refs` under `prefix`.
-pub struct RefStream { pub own: Vec<Ref>, own_i: u64, pub packed: Vec<u8>, at: u64, prefix: Vec<u8> }
+pub struct RefStream { hash: bgit.Hash, pub own: Vec<Ref>, own_i: u64, pub packed: Vec<u8>, at: u64, prefix: Vec<u8> }
 
 /// One item yielded by `RefStream.next`: if `loose >= 0`, index into `own`; otherwise slices into `packed`.
 @derive(Copy)
@@ -234,12 +234,12 @@ pub fn Refs.stream(mut r: Refs, prefix: [u8]) -> RefStream needs { std.os.Libc }
     let at = r.packed.seek(prefix)?
     let packed = std.mem.take(mut r.packed.data)
     r.packed.stamp = .None
-    RefStream { own, own_i: 0, packed, at, prefix: prefix.to_vec() }
+    RefStream { hash: r.hash, own, own_i: 0, packed, at, prefix: prefix.to_vec() }
 }
 
 pub fn RefStream.next(mut s: RefStream) -> Option<StreamStep> fails { bgit.Fault } {
     if s.at < s.packed.len() {
-        let w = packed_row_raw(s.packed, s.at)?
+        let w = packed_row_raw(s.hash, s.packed, s.at)?
         let n = s.packed[w.from..w.to]
         if !bgit.starts(n, 0, s.prefix) {
             s.at = s.packed.len()
@@ -290,6 +290,6 @@ pub fn peel(mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, id: bgit.Id) -> O
         if c.kinds[s] != bgit.TAG { return .Some(at) }
         let d = c.bytes(s)
         if !bgit.starts(d, 0, b"object ") { fail bgit.fault("bad tag ${at.hex()}") }
-        at = bgit.parse_id(d, 7)?
+        at = o.hash.parse_id(d, 7)?
     }
 }

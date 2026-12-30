@@ -8,7 +8,7 @@ edit.blood: requests are followed to the refs they end at (`Goal`), all names ar
 locks on (check, write the lock files, then on commit new values with the reflog before the ref, then deletions) follows gitoxide's gix-ref/src/store/file/transaction/{prepare,commit}.rs (MIT/Apache-2.0); there the entry in
 `packed-refs` goes after the reflog, here first. If two refs of one request are in each other's way, bgit always says so; git names the existing one if it is to be deleted in the same request. A symbolic ref that names something
 that is no valid ref is refused; git writes there.
-Unsupported: reftable, SHA-256, unknown extensions, the reference-transaction hook in `apply` and `pack_all`, core.sharedRepository, core.preferSymlinkRefs, other date forms in
+Unsupported: reftable, unknown extensions, the reference-transaction hook in `apply` and `pack_all`, core.sharedRepository, core.preferSymlinkRefs, other date forms in
 GIT_COMMITTER_DATE than `[@]<seconds> <zone>`.
 
 ## for core
