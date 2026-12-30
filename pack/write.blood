@@ -44,18 +44,18 @@ pub struct Packer {
     pub times: Option<Ids>,
     /// Whether `save` writes a `.rev` file.
     pub rev: bool,
-    /// Whether `save` writes a `.bitmap` file; needs a `bgit.rev.Store` for the reachability walk.
+    /// Whether `save` writes a `.bitmap` file. It fails, and leaves nothing, if the pack lacks something that its commits lead to.
     pub bitmap: bool,
     /// A pack that goes out first as it is, with all its objects; `check` is over its bytes. Such objects are not in `entries`, so `save` refuses them.
     whole: Option<u64>, from: u64, check: Sum,
 }
 
 /// Prepares a pack of `items`, each written once. Deltas may also refer to `outer`, objects that the reader is known to have:
-/// the pack is thin then. `o` must be the store at `objects`.
-pub fn Packer.new(objects: [u8], items: [Item], outer: [Item], opt: Options, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Packer needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+/// the pack is thin then. `o` is the store that has them.
+pub fn Packer.new(items: [Item], outer: [Item], opt: Options, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Packer needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
     let (recs, by) = gather(mut o, f, items, outer)?
     locate(mut recs, by, mut o, f, mut c, opt)?
-    let made = compare(o.hash, objects, mut recs, opt)?
+    let made = compare(o.hash, o.dirs, mut recs, opt)?
     let p = Packer { made, opt: opt.clone(), at: 0, off: Vec.filled<u64>(recs.len(), 0), pos: 0, sum: Sum.new(o.hash), done: false, z: std.compress.deflate.CompressScratch.new(), count: 0, deltas: 0, reused: 0, entries: [], id: o.hash.null(), times: .None, rev: true, bitmap: false, whole: .None, from: 0, check: Sum.new(o.hash), recs }
     for r in p.recs {
         if r.outer { continue }
@@ -160,7 +160,7 @@ priv fn Packer.put(mut p: Packer, i: u64, mut out: Vec<u8>, mut o: bgit.Odb, f: 
         push_head(mut out, r.kind, r.size)
         if r.pack != NONE && r.ekind < 5 && p.opt.reuse_object { out.push_bytes(f.pack_of(r.pack.to_u64())[r.at..r.end]) } else {
             let h = o.need(f, r.id.raw(), 0)?
-            let s = o.load(f, mut c, h, r.kind, bgit.NOPIN)?
+            let s = o.load_raw(f, mut c, h, bgit.NOPIN)?
             let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(c.bytes(s), p.opt.level, mut p.z, mut out)
         }
     }
@@ -230,28 +230,8 @@ pub fn Packer.save(mut p: Packer, base: [u8], mut o: bgit.Odb, f: bgit.Files, mu
     }
     std.os.close_quiet(move fd)
     if r is .Err(e) { std.os.unlink_bytes_quiet(tmp); fail e.clone() }
-    publish(tmp, base, p.id, p.entries.clone(), p.rev, p.times.clone(), .None)?
-}
-
-/// Like `save`, but also writes a `.bitmap` file. `repo` is the repository whose refs and history decide the bitmap entries.
-pub fn Packer.save_bitmap(mut p: Packer, base: [u8], repo: bgit.Repo, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
-    if p.whole.is_some() || p.from > 0 { fail bgit.fault("unsupported: files for a pack that was not looked into") }
-    let (tmp, fd) = spare_file(base)?
-    let r = try {
-        let buf: Vec<u8> = []
-        while p.next(mut buf, mut o, f, mut c)? { bgit.write_fd(fd, buf) catch { e => fail bgit.fault_io("cannot write", tmp, e) }; buf.clear() }
-        std.os.sync(fd) catch { e => fail bgit.fault_io("cannot write", tmp, e) }
-    }
-    std.os.close_quiet(move fd)
-    if r is .Err(e) { std.os.unlink_bytes_quiet(tmp); fail e.clone() }
-    let bmp: Option<Vec<u8>> = .None
-    if p.bitmap && p.entries.len() > 0 {
-        let g = bgit.Files.new()
-        defer bgit.Files.close(move g)
-        let s = bgit.rev.Store.of(repo.clone(), mut g, true)?
-        bmp = .Some(bitmap_of(p.entries, p.id, mut s, g)?)
-    }
-    publish(tmp, base, p.id, p.entries.clone(), p.rev, p.times.clone(), bmp)?
+    let bits: Option<Vec<u8>> = if p.bitmap { .Some(bitmap_of(p.entries, p.id, mut o, f, mut c) catch { e => { std.os.unlink_bytes_quiet(tmp); fail e } }) } else { .None }
+    publish(tmp, base, p.id, p.entries.clone(), p.rev, p.times.clone(), move bits)?
 }
 /// A new file beside `base`, open for writing.
 fn spare_file(base: [u8]) -> (Vec<u8>, std.os.Fd) needs { std.os.Libc } fails { bgit.Fault } {
@@ -267,7 +247,7 @@ fn spare_file(base: [u8]) -> (Vec<u8>, std.os.Fd) needs { std.os.Libc } fails { 
     (tmp, std.os.from_raw(raw))
 }
 /// Gives the pack `tmp`, which is whole, its files beside it and its name `<base>-<id>.pack`; returns that without the ending.
-fn publish(tmp: Vec<u8>, base: [u8], id: bgit.Id, entries: Vec<Entry>, rev: bool, times: Option<Ids>, move bmp: Option<Vec<u8>>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+fn publish(tmp: Vec<u8>, base: [u8], id: bgit.Id, entries: Vec<Entry>, rev: bool, times: Option<Ids>, move bits: Option<Vec<u8>>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
     let side: Vec<Vec<u8>> = []
     let done: Result<Vec<u8>, bgit.Fault> = try {
         let to = with_end(base, "-${id.hex()}")
@@ -275,7 +255,7 @@ fn publish(tmp: Vec<u8>, base: [u8], id: bgit.Id, entries: Vec<Entry>, rev: bool
         let files: Vec<(str, Vec<u8>)> = []
         if rev { files.push((".rev", reverse_of(entries, id)?)) }
         if times is .Some(t) { files.push((".mtimes", times_of(id.hash(), idx, t)?)) }
-        match move bmp { .Some(b) => files.push((".bitmap", b)), .None => {} }
+        if move bits is .Some(b) { files.push((".bitmap", b)) }
         files.push((".idx", idx))
         for x in files { let q = with_end(tmp, x.0); side.push(q.clone()); put_file(q, x.1)? }
         bgit.rename(tmp, with_end(to, ".pack")) catch { e => fail bgit.fault_io("cannot rename", tmp, e) }

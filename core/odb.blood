@@ -131,7 +131,7 @@ struct Late { path: Vec<u8>, idx: Vec<u8> }
 /// pack folders when they were listed: a `git gc` that runs meanwhile may move objects from loose files or old packs into new ones.
 /// `given` has the objects that exist only in memory, by number.
 /// `ask` is the socket of the process that fetches what a server has only promised, in a repository that lacks some objects: see `need`.
-pub struct Odb { hash: Hash, ask: Option<str>, dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<Id>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)>, blanks: bool }
+pub struct Odb { hash: Hash, ask: Option<str>, dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<Id>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)>, blanks: bool, replace: Map<Id, Id> = Map.new() }
 
 const MAX_OBJECT: u64 = 536870912
 
@@ -150,7 +150,38 @@ priv fn inflate(mut z: std.compress.deflate.InflateScratch, input: [u8], size: u
 pub fn Odb.open(objects: [u8], hash: Hash, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
     let o = Odb { hash, ask: .None, dirs: [], packs: [], midx: [], alone: [], known: Set.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
     o.dirs.push(objects.to_vec())
-    let k: u64 = 0
+    scan_dirs(mut o, mut f, 0)?
+    o
+}
+
+/// Opens the object store of `repo`, with its alternates.
+pub fn Odb.of(repo: Repo, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
+    let o = Odb.open(repo.objects, repo.hash, mut f)?
+    if repo.alternates.len() > 0 { o.add_dirs(repo.alternates, mut f)? }
+    o
+}
+
+/// Opens the folders `dirs`, as `Odb.dirs` has them: the first is where new objects go. No replacements are set.
+pub fn Odb.over(dirs: [Vec<u8>], hash: Hash, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
+    let o = Odb.open(dirs[0], hash, mut f)?
+    if dirs.len() > 1 { o.add_dirs(dirs[1..dirs.len()], mut f)? }
+    o
+}
+
+/// Opens packs and alternates in directories not seen yet.
+pub fn Odb.add_dirs(mut o: Odb, dirs: [Vec<u8>], mut f: Files) needs { std.os.Libc } fails { Fault } {
+    let start = o.dirs.len()
+    for d in dirs {
+        let dup = false
+        for x in o.dirs { if std.bytes.eq(x, d) { dup = true } }
+        if !dup { o.dirs.push(d.view_of().to_vec()) }
+    }
+    if start < o.dirs.len() { scan_dirs(mut o, mut f, start)? }
+}
+
+priv fn scan_dirs(mut o: Odb, mut f: Files, start: u64) needs { std.os.Libc } fails { Fault } {
+    let hash = o.hash
+    let k = start
     while k < o.dirs.len() {
         if o.dirs.len() > 64 { fail fault("too many alternates") }
         let t = read_optional(join(o.dirs[k], "info/alternates"))? ?? []
@@ -170,7 +201,6 @@ pub fn Odb.open(objects: [u8], hash: Hash, mut f: Files) -> Odb needs { std.os.L
         open_packs(mut o, mut f, join(o.dirs[k], "pack"))?
         k += 1
     }
-    o
 }
 priv fn open_packs(mut o: Odb, mut f: Files, dir: [u8]) needs { std.os.Libc } fails { Fault } {
     o.stamps.push(stamp(dir))
@@ -253,12 +283,13 @@ priv fn midx_of(h: Hash, d: [u8], had: [Vec<u8>], first: u64) -> Option<Midx> {
 
 /// Looks again for packs and loose objects, after something was written by another program.
 pub fn Odb.reopen(mut o: Odb, move f: Files) -> Files needs { std.os.Libc } fails { Fault } {
-    let dir = o.dirs[0].clone()
+    let dirs = o.dirs.clone()
     Files.close(move f)
     let g = Files.new()
-    let fresh = Odb.open(dir, o.hash, mut g) catch { e => { Files.close(move g); fail e } }
+    let fresh = Odb.over(dirs, o.hash, mut g) catch { e => { Files.close(move g); fail e } }
     for h in o.given.keys_view() { if o.given.lookup(h) is .Some(x) { fresh.give(o.loose[h.to_u64() - o.total], x.0, x.1) } }
     fresh.blanks = o.blanks
+    fresh.replace = std.mem.replace(mut o.replace, Map.new())
     o = fresh
     g
 }
@@ -275,7 +306,6 @@ pub fn Odb.find(mut o: Odb, f: Files, ids: [u8], at: u64) -> Option<u32> needs {
     }
     for k in o.alone { if in_pack(o, f, k.to_u64(), ids, at) is .Some(h) { return .Some(h) } }
     if find_loose(mut o, ids[at..at + o.hash.len()]) is .Some(h) { return .Some(h) }
-    // A multi-pack-index that is not up to date may not tell all.
     if o.midx.len() > 0 { for k in 0..o.packs.len() { if in_pack(o, f, k, ids, at) is .Some(h) { return .Some(h) } } }
     .None
 }
@@ -333,6 +363,11 @@ priv fn asker(objects: [u8]) -> Option<str> needs { std.os.Libc } {
     let .Some(pid) = link_text(b"/proc/self") else { return .None }
     link_text(asker_link(objects, pid))
 }
+/// Whether something else is read for `id`.
+pub fn Odb.is_replaced(o: Odb, id: Id) -> bool { o.replace.len() > 0 && o.replace.contains(id) }
+/// Sets the replacement objects, by the id of the original. `find` and `need` still give the original's number, but `load`, `load_any`, `kind` and `size`
+/// read the replacement. What goes into a pack or is checked against its id has to be read with `load_raw` or from a store without replacements.
+pub fn Odb.set_replace(mut o: Odb, move pairs: Map<Id, Id>) { o.replace = pairs }
 /// Never asks for promised objects from here on: what is not there counts as missing.
 pub fn Odb.alone(mut o: Odb) { o.ask = .None }
 /// Whether `find` may miss what `need` can get.
@@ -393,7 +428,7 @@ priv fn load_late(mut o: Odb, mut c: Cache, key: u64, id: Id, pin: u64) -> u64 n
     }
     let f = Files.new()
     defer Files.close(move f)
-    let now = Odb.open(o.dirs[0], o.hash, mut f)?
+    let now = Odb.over(o.dirs, o.hash, mut f)?
     for k in 0..now.packs.len() {
         let i = find_sorted(o.hash, f.idx_of(k), 8, 1032, id.raw(), 0)
         if i == MISSING { continue }
@@ -453,7 +488,29 @@ pub fn Odb.load(mut o: Odb, f: Files, mut c: Cache, h: u32, kind: u8, pin: u64) 
     s
 }
 /// Decodes object `h` into the cache and returns its slot; slot `pin` stays as it is. `c.kinds[slot]` is its type.
+/// Of a replaced object it is the replacement.
 pub fn Odb.load_any(mut o: Odb, f: Files, mut c: Cache, h: u32, pin: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let at = if o.replace.len() > 0 { o.replaced(f, h)? } else { h }
+    o.load_raw(f, mut c, at, pin)?
+}
+/// The number of what stands for object `h`: a replacement may be replaced in its turn.
+@cold
+priv fn Odb.replaced(mut o: Odb, f: Files, h: u32) -> u32 needs { std.os.Libc } fails { Fault } {
+    let first = o.id_of(f, h)
+    let id = first
+    for _ in 0..5 {
+        let .Some(r) = o.replace.get_cloned(id) else {
+            if id == first { return h }
+            let .Some(n) = o.find(f, id.raw(), 0) else { fail Fault { msg: "replacement ${id.hex()} not found for ${first.hex()}" } }
+            return n
+        }
+        id = r
+    }
+    fail Fault { msg: "replace depth too high for object ${first.hex()}" }
+}
+
+/// Like `load_any`, but always the object `h` itself.
+pub fn Odb.load_raw(mut o: Odb, f: Files, mut c: Cache, h: u32, pin: u64) -> u64 needs { std.os.Libc } fails { Fault } {
     let n = h.to_u64()
     if n < o.total {
         let k: u64 = 0
@@ -575,8 +632,8 @@ priv fn load_at(mut o: Odb, f: Files, mut c: Cache, k: u64, off: u64, pin: u64, 
 }
 /// Size of the object, without resolving its delta chain.
 pub fn Odb.size(mut o: Odb, f: Files, mut c: Cache, h: u32) -> u64 needs { std.os.Libc } fails { Fault } {
-    let n = h.to_u64()
-    if n >= o.total { let s = load_loose(mut o, mut c, h, NOPIN)?; return c.lens[s] }
+    let n = (if o.replace.len() > 0 { o.replaced(f, h)? } else { h }).to_u64()
+    if n >= o.total { let s = load_loose(mut o, mut c, n.to_u32(), NOPIN)?; return c.lens[s] }
     let k: u64 = 0
     while n >= o.packs[k].start + o.packs[k].n { k += 1 }
     let e = entry_head(o, f, k, pack_offset(o.hash, f.idx_of(k), o.packs[k].n, n - o.packs[k].start))?
@@ -590,8 +647,8 @@ pub fn Odb.size(mut o: Odb, f: Files, mut c: Cache, h: u32) -> u64 needs { std.o
 
 /// The type of object `h`, without decoding it unless it is loose.
 pub fn Odb.kind(mut o: Odb, f: Files, mut c: Cache, h: u32) -> u8 needs { std.os.Libc } fails { Fault } {
-    let n = h.to_u64()
-    if n >= o.total { let s = load_loose(mut o, mut c, h, NOPIN)?; return c.kinds[s] }
+    let n = (if o.replace.len() > 0 { o.replaced(f, h)? } else { h }).to_u64()
+    if n >= o.total { let s = load_loose(mut o, mut c, n.to_u32(), NOPIN)?; return c.kinds[s] }
     let k: u64 = 0
     while n >= o.packs[k].start + o.packs[k].n { k += 1 }
     let off = pack_offset(o.hash, f.idx_of(k), o.packs[k].n, n - o.packs[k].start)

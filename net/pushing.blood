@@ -2,7 +2,7 @@
 namespace bgit.net
 
 const TAKES_VALUE: [str; 6] = ["-o", "--push-option", "--repo", "--receive-pack", "--exec", "--recurse-submodules"]
-const PLAIN: [str; 26] = ["--all", "--branches", "--mirror", "--tags", "--follow-tags", "--no-follow-tags", "--prune", "--delete", "--force", "--no-force", "--dry-run", "--porcelain", "--quiet", "--verbose", "--set-upstream", "--atomic", "--no-atomic", "--thin", "--no-thin", "--verify", "--no-verify", "--progress", "--no-progress", "--no-force-with-lease", "--no-recurse-submodules", "--no-signed"]
+const PLAIN: [str; 26] = ["--no-signed", "--all", "--branches", "--mirror", "--tags", "--follow-tags", "--no-follow-tags", "--prune", "--delete", "--force", "--no-force", "--dry-run", "--porcelain", "--quiet", "--verbose", "--set-upstream", "--atomic", "--no-atomic", "--thin", "--no-thin", "--verify", "--no-verify", "--progress", "--no-progress", "--no-force-with-lease", "--no-recurse-submodules"]
 const SHORT: [(str, str); 7] = [("n", "--dry-run"), ("f", "--force"), ("d", "--delete"), ("u", "--set-upstream"), ("q", "--quiet"), ("v", "--verbose"), ("4", "")]
 
 priv struct PushArgs { on: Set<str>, values: Vec<(str, Vec<u8>)>, words: Vec<Vec<u8>> }
@@ -46,6 +46,7 @@ priv fn PushArgs.parse(args: [Vec<u8>]) -> PushArgs fails { bgit.Fault } {
             // The last of an option and its opposite counts.
             let _ = a.on.remove("--${name[5..name.len()]}")
             if name == "--no-force-with-lease" { a.values.retain({ v => v.0 != "--force-with-lease" }) }
+            if name == "--no-signed" { a.values.push(("--signed", b"no".to_vec())) }
             let _ = a.on.insert(name)
         } else { let _ = a.on.insert(if name == "--branches" { "--all" } else { name }) }
     }
@@ -160,11 +161,72 @@ priv fn advice(cfg: bgit.config.Config, rep: PushReport, head: [u8]) -> str fail
     out
 }
 
-/// `[OPTIONS] [REPOSITORY [REFSPEC...]]` as `git push`, in the folder `dir`. `out` and `err` get what git prints there. 1 if something was refused.
-pub fn push_command(args: [Vec<u8>], dir: [u8], connect: Connect, mut out: str, mut err: str) -> u8 needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+/// `[OPTIONS] URL [REFSPEC...]` as `git send-pack`: the push alone. Nothing in the configuration about remotes and pushes counts, no hook runs here,
+/// and without refspecs the branches go that both sides have. `dir` is where a relative path begins. `out` gets what git prints on standard error.
+pub fn send_pack(args: [Vec<u8>], move repo: bgit.Repo, cfg: bgit.config.Config, dir: [u8], move connect: Connect, mut out: str) -> u8 needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let a = PushArgs.parse(args)?
+    for x in ["--delete", "--tags", "--follow-tags", "--set-upstream", "--porcelain", "--prune", "--force-if-includes"] { if a.has(x) { fail bgit.fault("unsupported: send-pack $x") } }
+    for x in a.values { if !["--signed", "--push-option", "--receive-pack", "--exec"].any({ y => y == x.0 }) { fail bgit.fault("unsupported: send-pack ${x.0}") } }
+    if a.words.len() == 0 || ((a.has("--all") || a.has("--mirror")) && a.words.len() > 1) { fail bgit.fault("usage: send-pack [OPTIONS] URL (--all | REFSPEC...)") }
+    let program = a.all("--receive-pack", "--exec")
+    if program.len() > 0 { connect.receive_pack = bgit.text(program[program.len() - 1]) }
+    let opt = PushOptions {
+        refspecs: [x.clone() for x in a.words[1..a.words.len()]], all: a.has("--all"), mirror: a.has("--mirror"), force: a.has("--force"), dry_run: a.has("--dry-run"), atomic: a.has("--atomic"),
+        thin: !a.has("--no-thin"), words: a.all("--push-option", ""), verify: false, connect,
+    }
+    opt.signed = last_signing(a, .Never)?
+    opt.pushee = a.words[0].clone()
+    if opt.refspecs.len() == 0 && !opt.all && !opt.mirror { opt.refspecs.push(b":".to_vec()) }
+    let url = a.words[0].clone()
+    let to = PushTarget { name: url.clone(), urls: [url.clone()], push: [], fetch: [], mirror: false }
+    let place = placed(dir, url)?
+    check_protocol(cfg, place)?
+    let rep = push(repo, cfg, to, place, signer(cfg)?, opt) catch { e => {
+        if !["src refspec", "dst ref", "unable to delete"].any({ x => e.msg.starts_with(x) }) { fail e }
+        out.push("error: ${e.msg}\n")
+        return 255
+    } }
+    rep.url = anonymous(url)
+    out.push(bgit.text(rep.said))
+    if rep.fault is .Some(e) { fail e.clone() }
+    out.push(remote_lines(rep.messages))
+    if opt.atomic { out.push(atomic_failure(rep)) }
+    for e in rep.errors { out.push("error: $e\n") }
+    if rep.nothing { out.push("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.\n"); return 128 }
+    finish_sent(rep, repo, a.has("--verbose"), mut out)?
+}
+/// The address `url` with a relative path taken from `dir`.
+priv fn placed(dir: [u8], url: Vec<u8>) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { if is_local_path(url) && url[0] != '/' { bgit.config.absolute(bgit.join(dir, url))? } else { url.clone() } }
+/// The table of a `send-pack`, and its exit code.
+priv fn finish_sent(rep: PushReport, repo: bgit.Repo, verbose: bool, mut out: str) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.rev.Store.of(repo.clone(), mut f, true)?
+    out.push(table(rep, false, verbose, mut s, f)?)
+    if !rep.ok() { return 255 }
+    if !rep.refs.any({ x => !(x.fate is .Untouched | .UpToDate) }) { out.push("Everything up-to-date\n") }
+    0
+}
+/// The line about the ref for which an atomic push failed. Its number is the place in git's own list of outcomes.
+priv fn atomic_failure(rep: PushReport) -> str {
+    for x in rep.refs {
+        let n: u64 = match x.fate { .NonFastForward => 2, .AlreadyExists => 3, .NoDelete => 4, .FetchFirst => 5, .NeedsForce => 6, .Stale => 7, _ => 0 }
+        if n > 0 { return "error: atomic push failed for ref ${bgit.text(x.name)}. status: $n\n\n" }
+    }
+    ""
+}
+/// What the options say about signing, the last one first; `usual` if they say nothing.
+priv fn last_signing(a: PushArgs, usual: Signing) -> Signing fails { bgit.Fault } {
+    let v = a.all("--signed", "")
+    if v.len() == 0 { return usual }
+    let w = v[v.len() - 1].clone()
+    if w.len() == 0 { .Always } else { signing(w) ?? fail bgit.fault("bad signed argument: ${quoted(w)}") }
+}
+
+/// `[OPTIONS] [REPOSITORY [REFSPEC...]]` as `git push`, in `repo`. `out` and `err` get what git prints there. 1 if something was refused.
+pub fn push_command(args: [Vec<u8>], move repo: bgit.Repo, connect: Connect, mut out: str, mut err: str) -> u8 needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
     let a = PushArgs.parse(args)?
     for x in ["--delete"] { for y in ["--all", "--mirror", "--tags"] { if a.has(x) && a.has(y) { fail bgit.fault("options '$x' and '$y/--branches/--mirror/--tags' cannot be used together") } } }
-    let repo = bgit.Repo.discover(dir)?
     let cfg = bgit.config.Config.load(repo)?
     cfg.check_format()?
 
@@ -179,7 +241,7 @@ pub fn push_command(args: [Vec<u8>], dir: [u8], connect: Connect, mut out: str, 
         fail bgit.fault("No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n")
     }
     let opt = PushOptions {
-        all: a.has("--all"), mirror: a.has("--mirror") || (to.mirror && words.len() < 2), prune: a.has("--prune"), force: a.has("--force"), dry_run: a.has("--dry-run"),
+        all: a.has("--all"), mirror: a.has("--mirror") || (to.mirror && words.len() < 2), prune: a.has("--prune"), force: a.has("--force") || a.has("--mirror") || (to.mirror && words.len() < 2), dry_run: a.has("--dry-run"),
         atomic: a.has("--atomic"), thin: !a.has("--no-thin"), set_upstream: a.has("--set-upstream"), connect: connect.clone(),
         follow_tags: a.has("--follow-tags") || (!a.has("--no-follow-tags") && (cfg.bool(b"push.followtags")? ?? false)),
     }
@@ -195,15 +257,9 @@ pub fn push_command(args: [Vec<u8>], dir: [u8], connect: Connect, mut out: str, 
     }
     if a.has("--no-recurse-submodules") { opt.recurse = "no" }
     opt.verify = !a.has("--no-verify")
-    for v in a.all("--signed", "--signed") {
-        if v.eq(b"true") || v.eq(b"yes") || v.len() == 0 { opt.signed = "true" } else if v.eq(b"if-asked") { opt.signed = "if-asked" } else if v.eq(b"false") || v.eq(b"no") { opt.signed = "" }
-    }
-    if a.has("--no-signed") { opt.signed = "" }
-    if opt.signed.len() == 0 {
-        let g = cfg.string(b"push.gpgsign")?
-        if g is .Some(v) { if v.eq(b"true") { opt.signed = "true" } else if v.eq(b"if-asked") { opt.signed = "if-asked" } }
-    }
-    opt.signing_key = bgit.sign.wanted(cfg, [])?
+    if (cfg.string(b"push.gpgsign") catch { _ => .None }) is .Some(v) { opt.signed = signing(v) ?? fail bgit.fault("bad config variable 'push.gpgsign'") }
+    else if cfg.bool(b"push.gpgsign")? ?? false { opt.signed = .Always }
+    opt.signed = last_signing(a, opt.signed)?
     if cfg.bool(b"push.useforceifincludes")? ?? false { fail bgit.fault("unsupported: the setting push.useForceIfIncludes") }
     for v in a.all("--receive-pack", "--exec") { opt.connect.receive_pack = bgit.text(v) }
     if a.all("--receive-pack", "--exec").len() == 0 { if cfg.string(bgit.config.name_of(b"remote", to.name, b"receivepack"))? is .Some(v) { opt.connect.receive_pack = bgit.text(v) } }
@@ -262,10 +318,10 @@ pub fn push_command(args: [Vec<u8>], dir: [u8], connect: Connect, mut out: str, 
     let code: u8 = 0
     for shown in to.urls {
         // A relative path starts at the top of the worktree.
-        let url = shown.clone()
-        if is_local_path(url) && url[0] != '/' { url = bgit.config.absolute(bgit.join(repo.workdir ?? repo.git_dir, url))? }
+        let url = placed(repo.workdir ?? repo.git_dir, shown)?
         check_protocol(cfg, url)?
         if a.has("--verbose") { err.push("Pushing to ${bgit.text(anonymous(shown))}\n") }
+        opt.pushee = shown.clone()
         let r = try push(repo, cfg, to, url, who, opt)
         match move r {
             .Err(e) => {
@@ -283,13 +339,7 @@ pub fn push_command(args: [Vec<u8>], dir: [u8], connect: Connect, mut out: str, 
                 if rep.stopped { code = 1; err.push("error: failed to push some refs to '${bgit.text(anonymous(shown))}'\n"); continue }
                 let bad = !rep.ok() || rep.nothing
                 err.push(remote_lines(rep.messages))
-                if opt.atomic {
-                    // The number is the place in git's own list of outcomes.
-                    for x in rep.refs {
-                        let n: u64 = match x.fate { .NonFastForward => 2, .AlreadyExists => 3, .NoDelete => 4, .FetchFirst => 5, .NeedsForce => 6, .Stale => 7, _ => 0 }
-                        if n > 0 { err.push("error: atomic push failed for ref ${bgit.text(x.name)}. status: $n\n\n"); break }
-                    }
-                }
+                if opt.atomic { err.push(atomic_failure(rep)) }
                 for e in rep.errors { err.push("error: $e\n") }
                 if rep.nothing { err.push("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.\n") }
                 if !quiet || bad { let t = table(rep, porcelain, a.has("--verbose"), mut s, f)?; if porcelain { out.push(t) } else { err.push(t) } }
@@ -313,6 +363,11 @@ pub fn push_command(args: [Vec<u8>], dir: [u8], connect: Connect, mut out: str, 
     code
 }
 
+/// What a word says about signing.
+priv fn signing(v: [u8]) -> Option<Signing> {
+    if bgit.config.lower(v).eq(b"if-asked") { return .Some(.IfAsked) }
+    match bgit.config.parse_bool(v) { .Some(true) => .Some(.Always), .Some(false) => .Some(.Never), .None => .None }
+}
 priv fn recursion(name: str, d: [u8]) -> str fails { bgit.Fault } {
     if bgit.config.parse_bool(d) is .Some(false) { return "no" }
     for w in ["check", "on-demand", "only"] { if std.bytes.eq(d, w) { return w.clone() } }

@@ -24,14 +24,15 @@ The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, si
   use garbage again. The default `gc` moves garbage to a cruft pack and keeps it for two weeks, which is safe with writers at work.
 - `gc.pid` is git's lock; whether its owner lives is read from /proc.
 
+## Replaced objects
+All stores here are without replacements (`Repo.unreplaced()`), as packs hold the originals. Both an original and its replacement stay, since `refs/replace/` is a root. `gc` writes no commit-graph where something is replaced.
+
 ## Differences from git 2.43
 - Deltas are chosen anew by bgit.pack, so packs have the same objects as git's and other bytes. Files that have only one right form (multi-pack-index, commit-graph, packed-refs,
   info/refs, reflogs, `.rev`, `.mtimes`) are the same.
-- Writing bitmaps: `repack -b` writes a `.bitmap` file, `repack.writeBitmaps` enables it, and `gc` writes one by default in a bare repository (as git does).
-- Partial clones: `gc` and `repack` work in repositories with promisor packs. Promisor packs are kept unless `--filter` re-filters them.
-  `repack --filter=SPEC` moves matching objects to a promisor pack; `--filter-to=DIR` puts that pack elsewhere. `--max-pack-size=N` splits large packs (minimum 1 MiB).
-  `pack-objects --exclude-promisor-objects` leaves out what promisor packs have. `index-pack --promisor` creates a `.promisor` file.
-- Also unsupported, with a message:
+- Bitmaps (`-b`, `repack.writeBitmaps`, and by themselves in a bare repository) are over other commits than git's, without hashes of names, and never in a shallow repository.
+- `--filter` puts what it leaves out into a second pack, which is no promisor pack; only with `-a`. A filter that hides something from a pack that is to have bitmaps fails, as in git, and nothing goes. git writes a second pack even when it is empty; bgit doesn't, and it refuses `--filter-to` into a folder that is not there before it does anything. Loose objects that the filter leaves out stay loose in both.
+- Unsupported, with a message: `gc`, `repack` and `prune` in partial clones, `--max-pack-size`,
   `--max-cruft-size`, `--window-memory`, `--write-midx`, `--stale-fix`, `gc.recentObjectsHook`, `--strict` for unpack-objects, the pre-auto-gc hook.
 - `gc --auto` works in the foreground. No other command of bgit starts it by itself.
 - Old entries of the reflog are matched to `gc.<pattern>.*` as in git: the first section that fits decides alone.

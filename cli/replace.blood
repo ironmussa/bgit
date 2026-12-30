@@ -1,0 +1,150 @@
+/// `replace`: lists, creates and deletes replacements of objects.
+namespace bgit.cli
+
+const REPLACE_USAGE: str = "replace [-f] OBJECT REPLACEMENT | replace [-f] --graft COMMIT [PARENT]... | replace -d OBJECT... | replace [--format=FORMAT] [-l [PATTERN]]"
+
+/// replace [-f] OBJECT REPLACEMENT | replace [-f] -g|--graft COMMIT [PARENT]... | replace -d OBJECT...
+/// | replace [--format=short|medium|long] [-l [PATTERN]]
+fn replace(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "-l|--list -d|--delete -e|--edit -g|--graft --convert-graft-file -f|--force --raw --no-raw --format:")?
+    let ways = [x.clone() for x in ["-l", "-d", "-e", "-g", "--convert-graft-file"] if o.has(x)]
+    if ways.len() > 1 { fail bad_usage("${ways[1]} is incompatible with ${ways[0]}") }
+    let way = if ways.len() > 0 { ways[0] } else if o.words.len() == 0 { "-l" } else { "" }
+    if way != "-l" && o.has("--format") { fail bad_usage("--format cannot be used when not listing") }
+    if o.has("-f") && (way == "-l" || way == "-d") { fail bad_usage("-f only makes sense when writing a replacement") }
+    refuse(o, ["-e", "--convert-graft-file", "--raw", "--no-raw"])?
+    let p = Place.open(c)?
+    // Here objects are what they are.
+    p.repo = p.repo.unreplaced()
+    if way == "-l" { return p.list_replacements(mut c, o)? }
+    p.writable()?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.slim(p.repo.clone(), mut f)?
+    if way == "-d" { return p.unreplace(mut c, o, mut g, f)? }
+    if way == "-g" { return p.graft(mut c, o, mut g, f)? }
+    if o.words.len() != 2 { fail bad_usage(REPLACE_USAGE) }
+    let ids: Vec<bgit.Id> = []
+    for w in o.words { ids.push(g.resolve(f, w) catch { _ => { c.err.push_str("error: failed to resolve '${t(w)}' as a valid ref\n"); return 255 } }) }
+    if !o.has("-f") {
+        let (a, b) = (g.kind(f, ids[0])?, g.kind(f, ids[1])?)
+        if a != b {
+            c.err.push_str("error: Objects must be of the same type.\n'${t(o.words[0])}' points to a replaced object of type '${t(bgit.kind_name(a))}'\nwhile '${t(o.words[1])}' points to a replacement object of type '${t(bgit.kind_name(b))}'.\n")
+            return 255
+        }
+    }
+    p.put_replacement(mut c, o, ids[0], ids[1], mut g, f)?
+}
+/// The ref that names what stands for `id`.
+priv fn replace_ref(r: bgit.Repo, id: bgit.Id) -> Vec<u8> {
+    let v = replace_base(r)
+    v.push_bytes(std.bytes.of_str(id.hex()))
+    v
+}
+priv fn replace_base(r: bgit.Repo) -> Vec<u8> { if r.replace_base.len() > 0 { r.replace_base.clone() } else { b"refs/replace/".to_vec() } }
+
+priv fn Place.put_replacement(p: Place, mut c: Cx, o: Opts, original: bgit.Id, by: bgit.Id, mut g: bgit.rev.Store, f: bgit.Files) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    let name = replace_ref(p.repo, original)
+    let r = p.refs()?
+    let old = r.id(name)?
+    if old.is_some() && !o.has("-f") { c.err.push_str("error: replace ref '${t(name)}' already exists\n"); return 255 }
+    r.apply([bgit.refs.Edit.set(name, by, match old { .Some(id) => .Is { id }, .None => .Missing })], bgit.refs.Note { who: [] }, mut g.odb, f, mut g.cache)?
+    0
+}
+
+priv fn Place.list_replacements(p: Place, mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if o.words.len() > 1 { fail bad_usage("only one pattern can be given with -l") }
+    let form = t(o.get("--format") ?? b"short".to_vec())
+    if !["", "short", "medium", "long"].any({ x => x == form }) {
+        c.err.push_str("error: invalid replace format '$form'\nvalid formats are 'short', 'medium' and 'long'\n")
+        return 255
+    }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.slim(p.repo.clone(), mut f)?
+    let base = replace_base(p.repo)
+    let r = p.refs()?
+    for x in r.list(base)? {
+        let name: [u8] = x.name[base.len()..x.name.len()]
+        if o.words.len() > 0 && !bgit.wildmatch(o.words[0], name, 0) { continue }
+        if form == "medium" { c.line("${t(name)} -> ${x.id.hex()}") } else if form == "long" {
+            let id = p.repo.hash.parse_id(name, 0) catch { _ => { c.err.push_str("error: failed to resolve '${t(name)}' as a valid ref\n"); return 1 } }
+            c.line("${t(name)} (${type_shown(mut g, f, id)}) -> ${x.id.hex()} (${type_shown(mut g, f, x.id)})")
+        } else { c.line(t(name)) }
+    }
+    0
+}
+/// The type of an object, or what git prints for one that is not there.
+priv fn type_shown(mut g: bgit.rev.Store, f: bgit.Files, id: bgit.Id) -> str needs { std.os.Libc } { match (try g.kind(f, id)) { .Ok(k) => t(bgit.kind_name(k)), .Err(_) => "(null)" } }
+
+priv fn Place.unreplace(p: Place, mut c: Cx, o: Opts, mut g: bgit.rev.Store, f: bgit.Files) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if o.words.len() == 0 { fail bad_usage("-d needs at least one argument") }
+    let r = p.refs()?
+    let code: u8 = 0
+    for w in o.words {
+        let id = g.resolve(f, w) catch { _ => { c.err.push_str("error: failed to resolve '${t(w)}' as a valid ref\n"); code = 1; continue } }
+        let name = replace_ref(p.repo, id)
+        if r.id(name)?.is_none() { c.err.push_str("error: replace ref '${id.hex()}' not found\n"); code = 1; continue }
+        r.apply([bgit.refs.Edit.delete(name, .Any)], bgit.refs.Note { who: [] }, mut g.odb, f, mut g.cache)?
+        c.line("Deleted replace ref '${id.hex()}'")
+    }
+    code
+}
+
+/// The commit that `w` names, through tags; else a line about why there is none, and the id of what is no commit.
+priv fn commit_for(mut g: bgit.rev.Store, f: bgit.Files, w: [u8], mut err: std.bytes.Bytes) -> Result<bgit.Id, bool> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let id = g.resolve(f, w) catch { _ => { err.push_str("error: not a valid object name: '${t(w)}'\n"); return .Err(false) } }
+    while g.kind(f, id)? == bgit.TAG { let s = g.load(f, id)?; id = bgit.rev.parse_tag(g.odb.hash, g.cache.bytes(s))?.target }
+    let k = g.kind(f, id)?
+    if k == bgit.COMMIT { return .Ok(id) }
+    err.push_str("error: object ${id.hex()} is a ${t(bgit.kind_name(k))}, not a commit\n")
+    .Err(true)
+}
+
+/// `--graft`: a copy of the commit with other parents, and without its signature, in its place.
+priv fn Place.graft(p: Place, mut c: Cx, o: Opts, mut g: bgit.rev.Store, f: bgit.Files) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    if o.words.len() == 0 { fail bad_usage("-g needs at least one argument") }
+    let ids: Vec<bgit.Id> = []
+    for i in 0..o.words.len() {
+        let w = o.words[i].clone()
+        match commit_for(mut g, f, w, mut c.err)? {
+            .Ok(id) => ids.push(id),
+            .Err(other) => { if other { c.err.push_str("error: could not parse ${t(w)}${if i > 0 { " as a commit" } else { "" }}\n") }; return 255 },
+        }
+    }
+    let old = ids[0]
+    let hash = p.repo.hash
+    let s = g.load(f, old)?
+    let was = g.cache.bytes(s).to_vec()
+    let (d, sig) = bgit.sign.split_commit(hash, was)
+    if sig.len() > 0 { c.err.push_str("warning: the original commit '${old.hex()}' has a gpg signature\nwarning: the signature will be removed in the replacement commit!\n") }
+    let parents = ids[1..ids.len()]
+    for h in bgit.write.Commit.parse(hash, d)?.rec.headers {
+        if !std.bytes.eq(h.key, "mergetag") { continue }
+        let tag = h.value.clone()
+        tag.push('\n')
+        let of = bgit.write.Tag.parse(hash, tag)?.object()?
+        if !parents.any({ x => x == of }) {
+            c.err.push_str("error: original commit '${old.hex()}' contains mergetag '${hash.object_id(bgit.TAG, tag)?.hex()}' that is discarded; use --edit instead of --graft\n")
+            return 255
+        }
+    }
+    let new = with_parents(d, parents)
+    if std.bytes.eq(new, was) { c.err.push_str("error: new commit is the same as the old one: '${old.hex()}'\n"); return 255 }
+    let b = bgit.Files.new()
+    defer bgit.Files.close(move b)
+    let store = p.store(mut b)?
+    let by = store.write(b, bgit.COMMIT, new)?
+    // The first store does not have it.
+    g.odb.give(by, bgit.COMMIT, new)
+    p.put_replacement(mut c, o, old, by, mut g, f)?
+}
+/// The commit `d` with these parents instead of its own.
+priv fn with_parents(d: [u8], parents: [bgit.Id]) -> Vec<u8> {
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n') + 1
+    let v = d[0..at].to_vec()
+    for x in parents { v.push_bytes(std.bytes.of_str("parent ${x.hex()}\n")) }
+    while bgit.starts(d, at, b"parent ") { let _ = std.bytes.next_line(d, mut at) }
+    v.push_bytes(d[at..d.len()])
+    v
+}

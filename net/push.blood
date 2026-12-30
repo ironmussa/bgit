@@ -1,6 +1,9 @@
 /// `git push`: the refs, the objects they need, and what the server says about it.
 namespace bgit.net
 
+/// When a push is signed.
+@derive(Copy, Eq)
+pub enum Signing { Never, Always, IfAsked }
 /// What to push and how; without refspecs, what the remote or `push.default` says.
 pub struct PushOptions {
     pub refspecs: Vec<Vec<u8>> = []
@@ -27,9 +30,10 @@ pub struct PushOptions {
     pub recurse: str = ""
     /// Run the pre-push hook. It is the `Gate` that does it.
     pub verify: bool = true
-    /// `"true"` requires signing, `"if-asked"` signs only when the server offers it. With a key, that is what `Tool.sign` gets.
-    pub signed: str = ""
-    pub signing_key: Option<Vec<u8>> = .None
+    /// Send a signed push certificate: always, which fails if the server takes none, or only if it does.
+    pub signed: Signing = .Never
+    /// The address as it was given, for a certificate.
+    pub pushee: Vec<u8> = []
     pub pack: bgit.pack.Options = bgit.pack.Options {}
 }
 
@@ -241,8 +245,54 @@ priv fn Verdicts.take(mut v: Verdicts, p: Kind, line: [u8], mut refs: Vec<PushRe
     v.errors.push("remote reported status on unknown ref: ${quoted(name)}")
 }
 
+/// The certificate of a push: who pushes what where, with the server's `nonce`, signed. It has a line for each change, as they go out without one.
+priv fn certificate(refs: [PushRef], nonce: [u8], url: [u8], words: [Vec<u8>], mut tool: bgit.sign.Tool) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let v = b"certificate version 0.1\npusher ".to_vec()
+    v.push_bytes(tool.signer()?)
+    v.push(' ')
+    v.push_bytes(bgit.refs.now())
+    v.push_bytes(b"\npushee ")
+    v.push_bytes(url)
+    if nonce.len() > 0 { v.push_bytes(b"\nnonce "); v.push_bytes(nonce) }
+    for w in words { v.push_bytes(b"\npush-option "); v.push_bytes(w) }
+    v.push_bytes(b"\n\n")
+    for r in refs {
+        if r.peer.is_none() || !(r.fate is .Untouched) { continue }
+        v.push_bytes(std.bytes.of_str("${r.old.hex()} ${r.new.hex()} "))
+        v.push_bytes(r.name)
+        v.push('\n')
+    }
+    let sig = tool.sign(v, .None)? ?? fail bgit.fault("failed to sign the push certificate")
+    v.push_bytes(sig)
+    v
+}
+/// Puts the certificate in packets, one for each line.
+priv fn put_certificate(mut q: Vec<u8>, cert: [u8], caps: str) fails { bgit.Fault } {
+    let head = b"push-cert".to_vec()
+    head.push(0)
+    head.push_bytes(std.bytes.of_str(caps))
+    head.push('\n')
+    put(mut q, head)?
+    let at: u64 = 0
+    while at < cert.len() {
+        let end = std.num.min<u64>(std.bytes.find_byte(cert, at, cert.len(), '\n') + 1, cert.len())
+        put(mut q, cert[at..end])?
+        at = end
+    }
+    put(mut q, b"push-cert-end\n")?
+}
+/// The signed certificate, or nothing if the push goes without one. `said` gets what the signing program says.
+priv fn PushOptions.certify(opt: PushOptions, a: Advert, repo: bgit.Repo, cfg: bgit.config.Config, refs: [PushRef], url: [u8], mut said: Vec<u8>) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let .Some(nonce) = a.cap("push-cert") else { return [] }
+    if opt.signed == .Never || !refs.any({ r => r.peer.is_some() && r.fate is .Untouched }) { return [] }
+    let tool = bgit.sign.Tool.of(repo, cfg)?
+    let r = try certificate(refs, nonce, url, opt.words, mut tool)
+    said.push_bytes(tool.told)
+    r?
+}
+
 /// Sends commands and objects over `t`, and reads the report.
-priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, cert: [u8], common: [u8], mut s: bgit.rev.Store, f: bgit.Files, mut errors: Vec<str>) needs { Wire, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, cert: [u8], mut s: bgit.rev.Store, f: bgit.Files, mut errors: Vec<str>) needs { Wire, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
     let a = t.advert.clone()
     let caps: str = ""
     let report = a.cap("report-status-v2").is_some() || a.cap("report-status").is_some()
@@ -254,29 +304,26 @@ priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, cert: [u8], 
     if opt.words.len() > 0 { caps.push(" push-options") }
     if a.cap("object-format").is_some() { caps.push(" object-format=${s.odb.hash.name()}") }
     if a.cap("agent").is_some() { caps.push(" agent=$AGENT") }
-    let signing = cert.len() > 0
     let q: Vec<u8> = []
     let sent: u64 = 0
     let want: Vec<bgit.Id> = []
-    let border = read_shallow(common, s.odb.hash)?
+    // The other side must know where the history of this one ends.
+    let border = read_shallow(s.repo.common, s.odb.hash)?
     let some = false
     for r in refs { if r.peer.is_some() && r.fate is .Untouched { some = true } }
     if some { for id in border { put_str(mut q, "shallow ${id.hex()}")? } }
-    if signing {
-        send_cert(mut q, mut refs, cert, mut want, report, caps)?
-    } else {
-        for i in 0..refs.len() {
-            if refs[i].peer.is_none() || !(refs[i].fate is .Untouched) { continue }
-            let line = std.bytes.of_str("${refs[i].old.hex()} ${refs[i].new.hex()} ")
-            line.push_bytes(refs[i].name)
-            if sent == 0 { line.push(0); line.push_bytes(std.bytes.of_str(caps)) }
-            put(mut q, line)?
-            sent += 1
-            if !refs[i].deletes() { want.push(refs[i].new) }
-            refs[i].fate = if report { .Unknown } else { .Ok }
-        }
-        if sent == 0 { t.bye(); return }
+    if cert.len() > 0 { put_certificate(mut q, cert, caps)? }
+    for i in 0..refs.len() {
+        if refs[i].peer.is_none() || !(refs[i].fate is .Untouched) { continue }
+        let line = std.bytes.of_str("${refs[i].old.hex()} ${refs[i].new.hex()} ")
+        line.push_bytes(refs[i].name)
+        if sent == 0 { line.push(0); line.push_bytes(std.bytes.of_str(caps)) }
+        if cert.len() == 0 { put(mut q, line)? }
+        sent += 1
+        if !refs[i].deletes() { want.push(refs[i].new) }
+        refs[i].fate = if report { .Unknown } else { .Ok }
     }
+    if sent == 0 { t.bye(); return }
     put_flush(mut q)
     if opt.words.len() > 0 {
         for w in opt.words { put(mut q, w)? }
@@ -287,9 +334,14 @@ priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, cert: [u8], 
         for r in refs { if !r.old.is_null() { have.push(r.old) } }
         let o = opt.pack.clone()
         o.ofs_delta = a.cap("ofs-delta").is_some()
-        let sel = bgit.pack.select(mut s, f, want, have, opt.thin && a.cap("no-thin").is_none())?
-        let p = bgit.pack.Packer.new(bgit.join(common, "objects"), sel.items, sel.outer, o, mut s.odb, f, mut s.cache)?
-        while p.next(mut q, mut s.odb, f, mut s.cache)? { if !t.conn.stateless { t.send(q)?; q.clear() } }
+        let thin = opt.thin && a.cap("no-thin").is_none()
+        if s.odb.replace.len() == 0 { pour(mut t, mut q, want, have, thin, o, mut s, f)? } else {
+            // Objects go out as they are, not as what replaces them here.
+            let g = bgit.Files.new()
+            defer bgit.Files.close(move g)
+            let raw = bgit.rev.Store.of(s.repo.unreplaced(), mut g, true)?
+            pour(mut t, mut q, want, have, thin, o, mut raw, g)?
+        }
     }
     if q.len() > 0 { t.send(q)? }
     let v = Verdicts { first: true, last: .None, errors: [], done: !report }
@@ -316,43 +368,18 @@ priv fn send(mut t: Talk, mut refs: Vec<PushRef>, opt: PushOptions, cert: [u8], 
     }
 }
 
-/// Builds a push certificate and signs it.
-priv fn build_cert(refs: [PushRef], nonce: str, url: [u8], who: [u8], mut tool: bgit.sign.Tool, key: Option<Vec<u8>>) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
-    let cert: Vec<u8> = []
-    cert.push_bytes(b"certificate version 0.1\npusher ")
-    cert.push_bytes(who)
-    cert.push_bytes(std.bytes.of_str("\npushee ${bgit.text(url)}\nnonce $nonce\n\n"))
-    for r in refs {
-        if r.peer.is_none() || !(r.fate is .Untouched) { continue }
-        cert.push_bytes(std.bytes.of_str("${r.old.hex()} ${r.new.hex()} "))
-        cert.push_bytes(r.name)
-        cert.push('\n')
-    }
-    let sig = tool.sign(cert, key)? ?? fail bgit.fault("failed to sign the push certificate")
-    cert.push_bytes(sig)
-    cert
-}
-
-/// Sends ref updates wrapped in a signed push certificate.
-priv fn send_cert(mut q: Vec<u8>, mut refs: Vec<PushRef>, cert: [u8], mut want: Vec<bgit.Id>, report: bool, caps: str) fails { bgit.Fault } {
-    let line = b"push-cert".to_vec()
-    line.push(0)
-    line.push_bytes(std.bytes.of_str(caps))
-    put(mut q, line)?
-    let at: u64 = 0
-    while at < cert.len() { let from = at; let end = std.bytes.next_line(cert, mut at); put(mut q, cert[from..end].to_vec())? }
-    put(mut q, b"push-cert-end".to_vec())?
-    for i in 0..refs.len() {
-        if refs[i].peer.is_none() || !(refs[i].fate is .Untouched) { continue }
-        if !refs[i].deletes() { want.push(refs[i].new) }
-        refs[i].fate = if report { .Unknown } else { .Ok }
-    }
+/// Sends the pack with what `want` leads to and `have` does not.
+priv fn pour(mut t: Talk, mut q: Vec<u8>, want: [bgit.Id], have: [bgit.Id], thin: bool, o: bgit.pack.Options, mut s: bgit.rev.Store, f: bgit.Files) needs { Wire, std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+    let sel = bgit.pack.select(mut s, f, want, have, thin)?
+    let p = bgit.pack.Packer.new(sel.items, sel.outer, o, mut s.odb, f, mut s.cache)?
+    while p.next(mut q, mut s.odb, f, mut s.cache)? { if !t.conn.stateless { t.send(q)?; q.clear() } }
 }
 
 /// Whether the server can do what is asked of it.
 priv fn Advert.takes(a: Advert, own: bgit.Hash, opt: PushOptions) fails { bgit.Fault } {
     if a.hash != own { fail bgit.fault("the receiving end does not support this repository's hash algorithm") }
     if opt.atomic && a.cap("atomic").is_none() { fail bgit.fault("the receiving end does not support --atomic push") }
+    if opt.signed == .Always && a.cap("push-cert").is_none() { fail bgit.fault("the receiving end does not support --signed push") }
     if opt.words.len() > 0 && a.cap("push-options").is_none() { fail bgit.fault("the receiving end does not support push options") }
     for w in opt.words { if has(w, '\n') || has(w, 0) { fail bgit.fault("push options must not have new line characters") } }
 }
@@ -385,7 +412,7 @@ pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8],
     for i in 0..rep.refs.len() {
         if rep.refs[i].peer.is_none() { continue }
         let r = rep.refs[i].clone()
-        judge(mut r, opt.force || opt.mirror, mut s, f)?
+        judge(mut r, opt.force, mut s, f)?
         if r.deletes() && r.fate is .Untouched && t.advert.cap("delete-refs").is_none() { r.fate = .NoDelete }
         if refused.is_none() && !r.fate.good() { refused = .Some(i) }
         rep.refs[i] = move r
@@ -395,6 +422,7 @@ pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8],
     if go is .Ok(false) { t.bye(); rep.stopped = true; return rep }
     if opt.recurse == "only" { t.bye(); return rep }
     t.advert.takes(repo.hash, opt) catch { e => { t.bye(); fail e } }
+    if opt.signed == .IfAsked && t.advert.cap("push-cert").is_none() { rep.said.push_bytes(b"warning: not sending a push certificate since the receiving end does not support --signed push\n") }
     if opt.atomic && refused.is_some() {
         for i in 0..rep.refs.len() { if rep.refs[i].peer.is_some() && rep.refs[i].fate is .Untouched { rep.refs[i].fate = .Atomic } }
         t.bye()
@@ -405,17 +433,10 @@ pub fn push(repo: bgit.Repo, cfg: bgit.config.Config, to: PushTarget, url: [u8],
         t.bye()
         return rep
     }
-    let cert: Vec<u8> = []
-    if opt.signed == "true" || opt.signed == "if-asked" {
-        let do_sign = opt.signed == "true" || t.advert.cap("push-cert").is_some()
-        if opt.signed == "true" && t.advert.cap("push-cert").is_none() { t.bye(); fail bgit.fault("the receiving end does not support --signed push") }
-        if do_sign {
-            let nonce = bgit.text(t.advert.cap("push-cert") ?? [])
-            let tool = bgit.sign.Tool.of(repo, cfg)?
-            cert = build_cert(rep.refs, nonce, url, who, mut tool, opt.signing_key)?
-        }
-    }
-    send(mut t, mut rep.refs, opt, cert, repo.common, mut s, f, mut rep.errors)?
+    let made = try opt.certify(t.advert, repo, cfg, rep.refs, anonymous(if opt.pushee.len() > 0 { opt.pushee.clone() } else { url.to_vec() }), mut rep.said)
+    if made is .Err(e) { t.bye(); rep.fault = .Some(e.clone()); return rep }
+    let cert = made?
+    send(mut t, mut rep.refs, opt, cert, mut s, f, mut rep.errors)?
     rep.messages = t.messages.clone()
     track(rep, to, mut store, who, mut s, f)?
     rep

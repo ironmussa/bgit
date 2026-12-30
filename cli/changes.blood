@@ -106,7 +106,7 @@ priv fn pre_diff(p: Place, o: Opts, cached: bool, nth: u64, move pf_in: Vec<Pref
                     if p.repo.resolve(b"HEAD")? is .Some(hid) {
                         let f = bgit.Files.new()
                         defer bgit.Files.close(move f)
-                        let odb = bgit.Odb.open(bgit.join(p.repo.common, "objects"), p.repo.hash, mut f)?
+                        let odb = bgit.Odb.of(p.repo, mut f)?
                         let cache = bgit.Cache.new(3, 1048576)
                         let oh = odb.need(f, hid.raw(), 0)?
                         let slot = odb.load(f, mut cache, oh, bgit.COMMIT, bgit.NOPIN)?
@@ -186,7 +186,6 @@ priv fn local_ask(c: Cx, p: Place, cmd: str) -> LocalAsk needs { std.os.Libc, st
     let forms = forms_of(o, if plumbing && !o.has("-c") && !o.has("--cc") { "--raw" } else { "-p" })?
     if o.has("--cached") && ["-0", "-1", "-2", "-3", "--base", "--ours", "--theirs"].any({ y => o.has(y) }) { fail bad_usage(ONE_SIDE) }
     let how = renames_of(p.cfg, o, plumbing)?
-    if how is .Some(h) { if h.harder { fail unsupported("--find-copies-harder with the index or the worktree") } }
     if o.get("--abbrev") is .Some(v) {
         if v.len() > 0 { text.abbrev = .Some(natural(v)?) }
     }
@@ -247,7 +246,7 @@ priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchInde
     if tree.is_some() && o.has("-q") { fail bad_usage(NO_Q) }
 
     if !plumbing { mnemonic(mut text, p.cfg, o, if cached || tree.is_some() { "c/" } else { "i/" }, if cached { "i/" } else { "w/" })? }
-    let raw = bgit.diff.RawOptions { nul: o.has("-z"), high: text.high }
+    let raw = bgit.diff.RawOptions { nul: o.has("-z"), high: text.high, dots: with_dots() }
     if o.has("--abbrev") { raw.abbrev = .Some(text.abbrev ?? b.g.default_abbrev()) } else if !plumbing && !o.has("--no-abbrev") { raw.abbrev = .Some(b.g.default_abbrev()) }
     if o.has("--full-index") { text.abbrev = .Some(0) }
     let picks = picks_of(c, p, o, mut b.g, f, plumbing)?
@@ -381,16 +380,43 @@ priv fn Bench.show_joints(mut b: Bench, f: bgit.Files, mut c: Cx, p: Place, ix: 
     let line: u8 = if k.forms.contains("--raw") { 'r' } else if k.forms.contains("--name-status") { 's' } else if k.forms.contains("--name-only") { 'n' } else { 0 }
     if line == 0 && !k.forms.contains("-p") { return }
     for j in v {
-        if line != 0 { j.line(b.g, f, line, .Some(k.raw.abbrev ?? 0), k.raw.nul, mut c.out)?; continue }
+        if line != 0 { j.line(b.g, f, line, k.raw, mut c.out)?; continue }
         for y in j.pairs() { text_of_files(p, mut by, mut b.g, f, y)? }
         j.patch(mut b.g, f, mut lines, mut by, k.dense, text.context, if k.full { .Some(0) } else { .None }, paint, mut c.out)?
         if c.out.len() > 1048576 { flush(mut c)? }
     }
 }
-priv fn stays_out(x: bgit.diff.Pair) -> bool { x.status == 'U' || (x.new.mode == bgit.write.GITLINK && x.old.mode == x.new.mode && x.old.id == x.new.id) }
-/// Finds renames in `pairs`. Paths with conflicts and dirty submodules take no part. `dirty` are the files whose ids are not known; `back`: they are the
-/// old side.
-priv fn renamed(mut b: Bench, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, how: bgit.diff.RenameOptions, back: bool, mut dirty: Set<Vec<u8>>) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+priv fn stays_out(x: bgit.diff.Pair) -> bool { x.new.mode == bgit.write.GITLINK && x.old.mode == x.new.mode && x.old.id == x.new.id }
+/// `pairs` together with the files of the index that did not change, where `--find-copies-harder` looks too.
+priv fn unchanged_too(ix: bgit.write.Index, only: bgit.attr.Specs, pairs: Vec<bgit.diff.Pair>, how: bgit.diff.RenameOptions) -> Vec<bgit.diff.Pair> {
+    if !how.harder || pairs.len() == 0 { return pairs.clone() }
+    let specs = only.clone()
+    let known: Set<Vec<u8>> = Set.new()
+    for x in pairs { let _ = known.insert(if x.new.exists() { x.new.path.clone() } else { x.old.path.clone() }) }
+    let all = pairs.clone()
+    for e in ix.entries {
+        let p = ix.path(e).to_vec()
+        if e.stage != 0 || e.ita || e.mode == bgit.write.GITLINK || known.contains(p) || !specs.matches(p, false, .None) { continue }
+        let side = bgit.diff.Side { mode: e.mode, id: e.id, path: p }
+        all.push(bgit.diff.Pair { old: side.clone(), new: side, status: 0, score: 0 })
+    }
+    all.sort_by { (a: bgit.diff.Pair, b: bgit.diff.Pair) -> Ordering => std.bytes.cmp(if a.new.exists() { a.new.path } else { a.old.path }, if b.new.exists() { b.new.path } else { b.old.path }) }
+    all
+}
+/// The pairs without the ids that git has not computed: those of `dirty` files, on the old side with `back`, and those of files with conflicts unless `shown`.
+priv fn names_of(pairs: Vec<bgit.diff.Pair>, dirty: Set<Vec<u8>>, back: bool, shown: bool, none: bgit.Id) -> Vec<bgit.diff.Pair> {
+    let v = pairs.clone()
+    for x in mut v {
+        if x.status == 'U' { if !shown && x.old.mode == 0 { x.new.id = none }; continue }
+        if back { if x.old.mode != 0 && dirty.contains(x.old.path) { x.old.id = none } } else if x.new.mode != 0 && dirty.contains(x.new.path) { x.new.id = none }
+    }
+    v
+}
+/// Whether git computes the id of the file of this pair while it looks for renames; `half`: it was written anew.
+priv fn looked_at(x: bgit.diff.Pair, how: bgit.diff.RenameOptions, back: bool, half: bool) -> bool { half || (if back { how.copies || !x.new.exists() } else { !x.old.exists() }) }
+/// Finds renames in `pairs`. Dirty submodules take no part. `dirty` are the files whose ids are not known; `back`: they are the
+/// old side. `shown` becomes true if git computes the ids of the files that are new.
+priv fn renamed(mut b: Bench, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, how: bgit.diff.RenameOptions, back: bool, mut dirty: Set<Vec<u8>>, mut shown: bool) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
     let part: Vec<bgit.diff.Pair> = []
     let rest: Vec<bgit.diff.Pair> = []
     for x in pairs { if stays_out(x) { rest.push(x.clone()) } else { part.push(x.clone()) } }
@@ -399,10 +425,10 @@ priv fn renamed(mut b: Bench, f: bgit.Files, pairs: Vec<bgit.diff.Pair>, how: bg
     let cut = bgit.diff.rewrites(mut b.g, f, part, how)?
     let made = part.any({ x => !x.old.exists() }) || cut.len() > 0
     if how.moves && made && (part.any({ x => !x.new.exists() || (how.copies && x.old.exists()) }) || cut.len() > 0) {
+        shown = true
         for i in 0..part.len() {
             let x = part[i]
-            let half = cut.get_cloned(i)
-            if if back { how.copies || !x.new.exists() || half.is_some() } else { !x.old.exists() || half.is_some() } { let _ = dirty.remove(x.new.path); let _ = dirty.remove(x.old.path) }
+            if x.status != 'U' && looked_at(x, how, back, cut.get_cloned(i).is_some()) { let _ = dirty.remove(x.new.path); let _ = dirty.remove(x.old.path) }
         }
     }
     let _ = bgit.diff.find_renames(mut b.g, f, mut part, how)?
@@ -439,12 +465,14 @@ fn Bench.show(mut b: Bench, f: bgit.Files, mut kit: bgit.attr.Converter, mut c: 
     }
     pairs = k.picks.near(pairs)
     let changed = dirty.clone()
-    if k.how is .Some(how) { pairs = renamed(mut b, f, pairs, how, back, mut dirty)? }
+    // Whether git computed the ids of files with conflicts.
+    let shown = false
+    if k.how is .Some(how) { pairs = renamed(mut b, f, k.picks.near(unchanged_too(ix, only, pairs, how)), how, back, mut dirty, mut shown)?; pairs.retain { x => x.status != 0 } }
     // Ids that git has not computed are shown as zeros. They are no objects, so only the forms without content get them.
-    let named = pairs.clone()
-    for x in mut named { if back { if x.old.mode != 0 && dirty.contains(x.old.path) { x.old.id = p.repo.hash.null() } } else if x.new.mode != 0 && dirty.contains(x.new.path) { x.new.id = p.repo.hash.null() } }
+    let named = names_of(pairs, dirty, back, shown, p.repo.hash.null())
     // The same goes for whether a binary file has changed: git knows that only of ids.
     for i in 0..pairs.len() {
+        if pairs[i].status == 'U' { continue }
         let side = if back { pairs[i].old.path.clone() } else { pairs[i].new.path.clone() }
         if named[i].new.id != pairs[i].new.id || named[i].old.id != pairs[i].old.id || (pairs[i].status != 'D' && pairs[i].old.id == pairs[i].new.id && changed.contains(side)) { pairs[i].unsure = true }
     }

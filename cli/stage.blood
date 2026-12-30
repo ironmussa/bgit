@@ -38,9 +38,11 @@ priv fn thinned(p: Place, w: bgit.write.Worktree, mut ix: bgit.write.Index, mut 
 }
 
 /// What an `add` does to a path. `gone` paths leave the index.
+priv fn without_slash(x: [u8]) -> Vec<u8> { if x[x.len() - 1] == '/' { x[0..x.len() - 1].to_vec() } else { x.to_vec() } }
+priv fn unborn(w: bgit.write.Worktree, path: [u8]) -> bool needs { std.os.Libc } { let r = bgit.submodule.open(w.top, path); if r is .Some(y) { bgit.submodule.head_of(y).is_none() } else { false } }
 priv struct Doing { path: Vec<u8>, gone: bool }
 /// Finds it out before anything changes: first what is tracked, in the order of the index, then what is new. With `all` unchanged files count, too.
-priv fn doings(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut specs: bgit.attr.Specs, new: [Vec<u8>], all: bool, removals: bool) -> Vec<Doing> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+priv fn doings(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, mut specs: bgit.attr.Specs, new: [Vec<u8>], all: bool, removals: bool, dry: bool) -> Vec<Doing> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let out: Vec<Doing> = []
     for i in 0..ix.entries.len() {
         let e = ix.entries[i]
@@ -53,16 +55,37 @@ priv fn doings(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.wri
         if !all && e.stage == 0 && !(ix.differs_now(mut w, mut s, f, mut v, i)? ?? false) { continue }
         out.push(Doing { path: p, gone: false })
     }
-    for x in new { out.push(Doing { path: if x[x.len() - 1] == '/' { x[0..x.len() - 1].to_vec() } else { x.clone() }, gone: false }) }
+    for x in new {
+        let p = without_slash(x)
+        // Repositories without a commit are known not to work, and that is told even if nothing is to be done.
+        if dry && unborn(w, p) {
+            w.notes.push("error: '${t(p)}/'${bgit.write.NO_COMMIT}")
+            w.failed.push(p)
+            if !w.lenient { return out }
+            continue
+        }
+        out.push(Doing { path: p, gone: false })
+    }
     out
+}
+
+/// Tells what is done, unless files may still fail and be left out: then it comes back, to be told afterwards.
+priv fn told_now(mut c: Cx, w: bgit.write.Worktree, list: Vec<Doing>, shown: bool) -> Vec<Doing> fails { bgit.Fault } {
+    let told: Vec<Doing> = if shown { list } else { [] }
+    if w.lenient { return told }
+    tell_doings(mut c, told, [])
+    if w.failed.len() > 0 { fail bgit.fault("adding files failed") }
+    []
+}
+priv fn tell_doings(mut c: Cx, list: [Doing], failed: [Vec<u8>]) {
+    for x in list { if failed.any({ y => y.eq(x.path) }) { continue }; c.out.push_str(if x.gone { "remove '" } else { "add '" }); c.out.push_bytes(x.path); c.out.push_str("'\n") }
 }
 
 /// add [-n] [-v] [-f] [-A | --no-all | -u] [-N] [--refresh] [--renormalize] [--chmod=(+|-)x] [--ignore-missing] [--sparse] [--pathspec-from-file=FILE [--pathspec-file-nul]] [--] [PATHSPEC...]
 fn add(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "-n|--dry-run -v|--verbose -i|--interactive -p|--patch -e|--edit -f|--force -A|--all|--no-ignore-removal --no-all|--ignore-removal -u|--update -N|--intent-to-add --refresh --renormalize --ignore-errors --ignore-missing --chmod: --sparse --no-warn-embedded-repo$FROM_FILE")?
+    let o = Opts.parse(c.args, "-n|--dry-run -v|--verbose -i|--interactive -p|--patch -e|--edit -f|--force -A|--all|--no-ignore-removal --no-all|--ignore-removal -u|--update -N|--intent-to-add --refresh --renormalize --ignore-errors --no-ignore-errors --ignore-missing --chmod: --sparse --no-warn-embedded-repo$FROM_FILE")?
     if o.has("-i") || o.has("-p") { return add_by_hand(mut c, o)? }
     if o.has("-e") { return add_edited(mut c, o)? }
-    refuse(o, ["--ignore-errors"])?
     let p = Place.open(c)?
     let w = p.files()?
     let (dry, update, later) = (o.has("-n"), o.has("-u"), o.has("-N"))
@@ -71,6 +94,7 @@ fn add(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys
     if o.has("--ignore-missing") && !dry { fail bgit.fault("the option '--ignore-missing' requires '--dry-run'") }
     let mode = o.get("--chmod")
     if mode is .Some(m) { if !m.eq(b"+x") && !m.eq(b"-x") { fail bgit.fault("--chmod param '${t(m)}' must be either -x or +x") } }
+    w.lenient = goes_on(p.cfg, o)?
     let words = c.pathspecs(o)?
     if words.len() == 0 && !everything && !update && !o.has("--renormalize") {
         c.err.push_str("Nothing specified, nothing added.\n")
@@ -103,6 +127,12 @@ fn add(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys
         .Err(x) => { bgit.write.Edit.abort(move e); fail x },
     }
 }
+/// Whether files that cannot be read are left out: the option, else the last of the two spellings of the setting.
+priv fn goes_on(cfg: bgit.config.Config, o: Opts) -> bool fails { bgit.Fault } {
+    let on = false
+    for v in cfg.vars { if v.name.eq(b"add.ignoreerrors") || v.name.eq(b"add.ignore-errors") { on = v.bool()? } }
+    either(o, "--ignore-errors", "--no-ignore-errors") ?? on
+}
 /// The pathspecs without plain paths where there is nothing.
 priv fn that_exist(p: Place, w: bgit.write.Worktree, words: [Vec<u8>]) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let kept: Vec<Vec<u8>> = []
@@ -128,9 +158,10 @@ priv fn add_steps(mut c: Cx, p: Place, o: Opts, many: u64, mut w: bgit.write.Wor
     for x in r.new { if !all { if sparse is .Some(m) { if !m.wants(x[0..if x[x.len() - 1] == '/' { x.len() - 1 } else { x.len() }]) { outside.push(x.clone()); continue } } }; new.push(x.clone()) }
     let later = o.has("-N")
     let removals = !(many > 0 && !o.has("-u") && !last_of(o, "-A", "--no-all") && o.has("--no-all"))
+    let told: Vec<Doing> = []
     if o.has("-n") || o.has("-v") || o.has("--chmod") {
-        let list = doings(mut w, ix, mut s, f, mut v, mut specs, new, later, removals)?
-        if o.has("-n") || o.has("-v") { for x in list { c.out.push_str(if x.gone { "remove '" } else { "add '" }); c.out.push_bytes(x.path); c.out.push_str("'\n") } }
+        let list = doings(mut w, ix, mut s, f, mut v, mut specs, new, later, removals, o.has("-n"))?
+        told = told_now(mut c, w, list, o.has("-n") || o.has("-v"))?
     }
     let code: u8 = 0
     if !o.has("-n") {
@@ -186,6 +217,8 @@ priv fn add_steps(mut c: Cx, p: Place, o: Opts, many: u64, mut w: bgit.write.Wor
         if p.cfg.bool(b"advice.addignoredfile")? ?? true { c.err.push_str("hint: Use -f if you really want to add them.\nhint: Turn this message off by running\nhint: \"git config advice.addIgnoredFile false\"\n") }
         code = 1
     }
+    tell_doings(mut c, told, w.failed)
+    if w.failed.len() > 0 { code = 1 }
     c.outside(p, outside)?
     if outside.len() > 0 && code == 0 { code = 1 }
     code
@@ -269,7 +302,7 @@ priv fn rm_steps(mut c: Cx, p: Place, o: Opts, mut w: bgit.write.Worktree, mut i
             if changed { bgit.write.update_path(mut w, mut ix, mut s, f, mut v, std.bytes.of_str(bgit.submodule.FILE), true, true, true)? }
         }
     }
-    bgit.write.delete_files(mut w, gone)?
+    bgit.write.delete_tracked(mut w, gone)?
     code
 }
 /// Fails, in the words of `rm`, if removing a submodule would lose something: commits that the index does not have, changes, untracked files.

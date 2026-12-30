@@ -34,6 +34,8 @@ Kept from git, though odd:
 - `whatchanged` walks as with `--full-history`, and does not take `--first-parent` for a way to show merges.
 - `show -g` without a number shows no commits.
 - `--children` names the children before lines are joined, `%p` the parents after.
+- `--show-linear-break` writes its line as soon as the walk comes to a commit that does not follow from the one before, also if that commit is then not shown. Commits of the border do not count.
+- The colours of `--grep`, `--author` and `--committer` (`Dye`): where a word fits at the beginning (`^`), it does not fit again in the rest of the line.
 
 Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--boundary` and the simplifications of merges, `--exit-code` with `-L`, `--follow` and where some differences do not count (`-w`, `-I`), `--remerge-diff` with `--reverse`, `-S`, `-G`, `--find-object`, `--diff-filter` and `--relative`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
 There is no pager.
