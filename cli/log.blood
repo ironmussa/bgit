@@ -196,10 +196,23 @@ priv fn named_tips(mut s: bgit.rev.Store, f: bgit.Files, k: str, v: Vec<u8>, not
     }
     if k == "--all" && !without.any({ x => x.eq(b"HEAD") }) { if s.repo.resolve(b"HEAD")? is .Some(h) { b.tips.push(bgit.rev.Tip { id: h, exclude: not, path: .None }); if !not { b.asked.push((b"HEAD".to_vec(), h)); b.names.push((h, b"HEAD".to_vec())) } } }
 }
+/// The objects of the index: those of the files, then the trees that it knows.
+priv fn indexed_tips(p: Place, not: bool, mut b: Begin) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    b.given = true
+    let ix = bgit.write.read_index(p.repo.git_dir, p.repo.hash, 2)?
+    for e in ix.entries { if e.mode != bgit.write.GITLINK { b.others.push((b.tips.len(), bgit.rev.Tip { id: e.id, exclude: not, path: .Some(ix.path(e).to_vec()) })) } }
+    let names: Vec<Vec<u8>> = [[] for _ in ix.tree]
+    for i in 0..ix.tree.len() {
+        let n = ix.tree[i]
+        for k in n.kids { names[k.to_u64()] = if names[i].len() == 0 { ix.tree[k.to_u64()].name.clone() } else { bgit.join(names[i], ix.tree[k.to_u64()].name) } }
+        if n.count >= 0 { b.others.push((b.tips.len(), bgit.rev.Tip { id: n.id, exclude: not, path: .Some(names[i].clone()) })) }
+    }
+}
 /// What `--reflog`, `--merge` and `--ancestry-path` say about the ends.
 priv fn other_tips(p: Place, mut s: bgit.rev.Store, f: bgit.Files, k: str, v: Vec<u8>, not: bool, mut b: Begin) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     if k == "--reflog" { b.given = true; for id in seen_by_reflogs(p, mut s, f)? { b.tips.push(bgit.rev.Tip { id, exclude: not, path: .None }) } }
     if k == "--ancestry-path" { if v.len() > 0 { let n = s.resolve_commit(f, p.spec(v)?) catch { _ => fail bgit.fault("could not get commit for ancestry-path argument ${t(v)}") }; b.through.push(s.id_of(n)) } }
+    if k == "--indexed-objects" { indexed_tips(p, not, mut b)? }
     if k == "--bisect" { judged_tips(p, not, mut b)? }
     if k == "--merge" { unmerged_tips(p, mut s, f, mut b)? }
 }
@@ -266,16 +279,16 @@ fn tips_and_paths(c: Cx, p: Place, mut s: bgit.rev.Store, f: bgit.Files, o: Opts
 
 priv fn signed(d: [u8]) -> i64 { let neg = d.len() > 0 && d[0] == '-'; let n: i64 = 0; for x in d[(if neg { 1u64 } else { 0u64 })..d.len()] { if x < '0' || x > '9' || n > 1000000000000 { break }; n = n * 10 + (x - '0').to_i64() }; if neg { 0 - n } else { n } }
 
-/// How patterns are read; `used` is whether there are any, else the configuration does not count.
-priv fn pattern_kind(p: Place, o: Opts, used: bool) -> bgit.history.Way fails { bgit.Fault } {
+/// How patterns are read; `set` is whether the configuration counts.
+priv fn pattern_kind(p: Place, o: Opts, set: bool) -> bgit.history.Way needs { std.sys.Env } fails { bgit.Fault } {
     let way: bgit.history.Way = .Basic
-    if used {
-        let kind = p.cfg.string(b"grep.patterntype")? ?? []
+    if set {
+        let kind = p.cfg.string(b"grep.patterntype")? ?? b"default".to_vec()
         let old = p.cfg.bool(b"grep.extendedregexp")? ?? false
-        if kind.eq(b"extended") || ((kind.len() == 0 || kind.eq(b"default")) && old) { way = .Extended } else if kind.eq(b"fixed") { way = .Fixed } else if kind.eq(b"perl") { fail unsupported("grep.patternType=perl") }
+        if kind.eq(b"extended") || (kind.eq(b"default") && old) { way = .Extended } else if kind.eq(b"fixed") { way = .Fixed } else if kind.eq(b"perl") { way = .Perl } else if !kind.eq(b"default") && !kind.eq(b"basic") { fail bad_kind(kind) }
     }
-    for g in o.got { if g.0 == "-E" { way = .Extended } else if g.0 == "-F" { way = .Fixed } else if g.0 == "-G" { way = .Basic } else if g.0 == "-P" { fail unsupported("$${g.0}") } }
-    way
+    for g in o.got { if g.0 == "-E" { way = .Extended } else if g.0 == "-F" { way = .Fixed } else if g.0 == "-G" { way = .Basic } else if g.0 == "-P" { way = .Perl } }
+    if way == .Perl && in_utf8() { .Wide } else { way }
 }
 /// The revisions of the word `w` as git walks from them, which counts where dates are equal. `all` is as `expand` gives them: as `rev-parse` prints.
 fn walk_order(w: [u8], all: Vec<bgit.rev.Tip>) -> Vec<bgit.rev.Tip> {
@@ -305,14 +318,13 @@ priv fn unsorted(v: [u8]) -> bool fails { bgit.Fault } {
     if v.len() > 0 && !v.eq(b"sorted") && !v.eq(b"unsorted") { fail bgit.fault("invalid argument to --no-walk") }
     v.eq(b"unsorted")
 }
-/// The options that choose commits.
-fn limits(p: Place, o: Opts, b: Begin) -> bgit.history.Options needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+/// The options that choose commits. `set` is whether the settings `grep.*` count, as they do for `log` and its like and not for `rev-list`.
+fn limits(p: Place, o: Opts, b: Begin, set: bool) -> bgit.history.Options needs { std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     let h = bgit.history.Options {}
     let m = bgit.history.Match.new()
-    let has_grep = o.has("--author") || o.has("--committer") || o.has("--grep") || o.has("--grep-reflog")
-    let steps = bgit.history.Match.new()
+        let steps = bgit.history.Match.new()
     let now: i64 = if o.has("--since") || o.has("--since-as-filter") || o.has("--until") { bgit.pretty.now() } else { 0 }
-    let way = pattern_kind(p, o, has_grep)?
+    let way = pattern_kind(p, o, set)?
     let fold = o.has("-i")
     for g in o.got {
         let v = g.1.clone()
@@ -327,7 +339,7 @@ fn limits(p: Place, o: Opts, b: Begin) -> bgit.history.Options needs { std.os.Li
             "--author" => m.add('a', v, way, fold)?,
             "--committer" => m.add('c', v, way, fold)?,
             "--grep" => m.add('m', v, way, fold)?,
-            "--grep-reflog" => steps.add('m', v, way, fold)?,
+            "--grep-reflog" => steps.add('r', v, way, fold)?,
             "--topo-order" => h.order = .Topo,
             "--date-order" => h.order = .Date,
             "--author-date-order" => h.order = .Author,
@@ -733,16 +745,33 @@ priv fn words_of(a: [Vec<u8>]) -> Vec<Vec<u8>> {
     for x in mut v { if x.eq(b"--") { break }; if x.eq(b"--pretty") { x = b"--pretty=medium".to_vec() } }
     v
 }
+/// The options of the walk stand alone; only those of the changes can be put together after one `-`.
+priv fn lone_ones(move a: Vec<Vec<u8>>) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let takes_next = false
+    for i in 0..a.len() {
+        let x = a[i].clone()
+        if x.eq(b"--") || x.eq(b"--end-of-options") { break }
+        let wanted = takes_next
+        takes_next = false
+        if x.len() < 2 || x[0] != '-' || x[1] == '-' || wanted { continue }
+        if x[1] >= '0' && x[1] <= '9' { fail bgit.fault("'${t(x[1..x.len()])}': not a non-negative integer") }
+        for j in 1..x.len() {
+            if x.len() > 2 && b"giEFPmcrt".any({ y => y == x[j] }) { fail bgit.fault("unrecognized argument: ${t(x)}") }
+            if !b"psuzwbaRW".any({ y => y == x[j] }) { takes_next = j + 1 == x.len() && b"SGOnL".any({ y => y == x[j] }); break }
+        }
+    }
+    a
+}
 /// log [OPTIONS] [REVISION...] [--] [PATH...]
 fn log(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     c.feed_words()?
-    let o = stats_too(Opts.parse(words_of(c.args), "$TIPS$LIMITS$SHOWS$CHANGES$LOOKS$PICKS_OF$STATS -L:")?)
+    let o = stats_too(Opts.parse(lone_ones(words_of(c.args))?, "$TIPS$LIMITS$SHOWS$CHANGES$LOOKS$PICKS_OF$STATS -L:")?)
     let p = Place.open(c)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
     let b = tips_and_paths(c, p, mut s, f, o)?
-    let h = limits(p, o, b)?
+    let h = limits(p, o, b, true)?
     h.forget = true
     let color = colored(p.cfg, o, "color.diff")?
     let r = printer(p, o, mut s, mut f, color, mut h)?
@@ -788,13 +817,13 @@ priv fn tag_text(mut c: Cx, r: bgit.history.Printer, name: [u8], d: [u8]) needs 
 /// show [OPTIONS] [OBJECT...]
 fn show(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     c.feed_words()?
-    let o = stats_too(Opts.parse(words_of(c.args), "$TIPS$LIMITS$SHOWS$CHANGES$LOOKS$PICKS_OF$STATS -L:")?)
+    let o = stats_too(Opts.parse(lone_ones(words_of(c.args))?, "$TIPS$LIMITS$SHOWS$CHANGES$LOOKS$PICKS_OF$STATS -L:")?)
     let p = Place.open(c)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
     let b = tips_and_paths(c, p, mut s, f, o)?
-    let h = limits(p, o, b)?
+    let h = limits(p, o, b, true)?
     let color = colored(p.cfg, o, "color.diff")?
     let r = printer(p, o, mut s, mut f, color, mut h)?
     b.name_ends(p, o, mut s, f, r, mut h)?

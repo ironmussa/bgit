@@ -14,8 +14,9 @@ A Git library written in Blood, designed after gitoxide's functions, with git 2.
 | `bgit.listing` | lists of refs, branches and tags: fields, sorting, filters |
 | `bgit.merge` | merge, cherry-pick, revert, rebase, stash, rerere, bisect |
 | `bgit.status`, `bgit.report`, `bgit.editor` | the state of the worktree; its long, short and porcelain forms; the editor and clean-up of messages |
-| `bgit.log`, `bgit.blame` | `gix log`; blame |
+| `bgit.log`, `bgit.blame` | `gix log`; `git blame` |
 | `bgit.sign` | signatures of commits and tags through gpg, gpgsm and ssh-keygen |
+| `bgit.perl` | Perl's regular expressions for `grep -P` and `log -P` |
 | `bgit.pack`, `bgit.indexpack`, `bgit.verify`, `bgit.gc` | make, index and check packs; gc, repack, prune |
 | `bgit.graph`, `bgit.fsck`, `bgit.archive`, `bgit.notes` | commit-graph; the check of a whole repository; tar and zip; notes |
 | `bgit.net` | clone, fetch, push, ls-remote, bundles, shallow repositories, over local processes, ssh, http and https |
@@ -68,7 +69,7 @@ bgit is under the MIT licence, Copyright (c) 2026 Argenis Alberto Leon Rendon, s
 |---|---|
 | `diff/lines.blood` | Apache-2.0 only (from gix-imara-diff) |
 | `diff/unique.blood`, function `rarest` | Eclipse Distribution License 1.0 (after JGit) |
-| `pretty/width_tables.blood` | Unicode License v3 (data) |
+| `pretty/width_tables.blood`, `perl/tables.blood` | Unicode License v3 (data) |
 
 Other files follow gitoxide, sha1dc or the Rust standard library, which are used under MIT. `THIRD-PARTY.md` names them and has all notices, `FILES.md` lists every file; whoever passes bgit on keeps it.
 

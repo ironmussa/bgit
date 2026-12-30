@@ -20,7 +20,7 @@ Every function is a method of `Store`, except the walk. Results and their order 
 
 ## Not supported, with an error that starts with "unsupported:"
 `@{u}`, `@{upstream}`, `@{push}`; dates in `@{...}` other than a number of seconds or `YYYY-MM-DD HH:MM:SS` with a zone; paths with `./` or `../`;
-`info/grafts`, reftable, split and sparse index; back references and collating elements in expressions.
+`info/grafts`, reftable, sparse index; back references and collating elements in expressions.
 
 ## Differences
 - Git ends a walk with excluded commits soon after the last included one, so with wrong dates, or with a commit-graph and `--first-parent`, it now and then shows a commit that is excluded.

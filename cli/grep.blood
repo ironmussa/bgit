@@ -2,7 +2,7 @@
 namespace bgit.cli
 
 /// A pattern: plain bytes where they are enough, else an expression.
-struct Needle { plain: Option<Vec<u8>>, re: Option<bgit.rev.Regex>, fold: bool = false }
+struct Needle { plain: Option<Vec<u8>>, re: Option<bgit.rev.Regex>, perl: Option<bgit.perl.Perl> = .None, fold: bool = false }
 @derive(Copy, Eq)
 priv enum Join { Leaf { at: u32 }, Not, And, Or }
 /// What a line has to fit: the patterns, joined as in a reverse Polish expression.
@@ -88,21 +88,24 @@ priv struct GrepPlan {
 priv struct GrepChunk { idx: u64, out: std.bytes.Bytes, err: std.bytes.Bytes, any: bool }
 
 priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
-/// The first match in the line at or behind `from`.
-fn Needle.find(n: Needle, l: [u8], from: u64, word: bool) -> Option<(u64, u64)> {
+/// Whether the match from `a` to `b` is made of whole words, seen from `from`.
+priv fn whole_word(l: [u8], from: u64, a: u64, b: u64) -> bool { b > a && (a == from || !is_word(l[a - 1])) && (b == l.len() || !is_word(l[b])) }
+/// The first match in the line at or behind `from`. With `word` git takes the place where it goes on after a match for the begin of a word, whatever stands before it.
+fn Needle.find(n: Needle, l: [u8], from: u64, word: bool) -> Option<(u64, u64)> fails { bgit.Fault } {
     let at = from
     while at <= l.len() {
         let hit: Option<(u64, u64)> = if n.plain is .Some(p) { let i = find_plain(l, at, p, n.fold); if i + p.len() > l.len() || (i == l.len() && p.len() > 0) { .None } else { .Some((i, i + p.len())) } }
+            else if n.perl is .Some(r) { if at > 0 && at == l.len() { .None } else { match r.find(l[at..l.len()], at > 0)? { .Some(m) => .Some((m.0 + at, m.1 + at)), .None => .None } } }
             else if n.re is .Some(r) { if at > 0 && at == l.len() { .None } else { match r.find(l[at..l.len()]) { .Some(m) => .Some((m.0 + at, m.1 + at)), .None => .None } } } else { .None }
         let .Some(m) = hit else { return .None }
-        if !word || ((m.0 == 0 || !is_word(l[m.0 - 1])) && (m.1 == l.len() || !is_word(l[m.1])) && m.1 > m.0) { return hit }
+        if !word || whole_word(l, from, m.0, m.1) { return hit }
         at = m.0 + 1
     }
     .None
 }
 /// Whether a line fits, and where the first match in it is, if there is one to point at.
-fn Quest.fits(q: Quest, l: [u8]) -> (bool, Option<u64>) {
-    let r = q.holds(q.plan, l)
+fn Quest.fits(q: Quest, l: [u8]) -> (bool, Option<u64>) fails { bgit.Fault } {
+    let r = q.holds(q.plan, l)?
     let hit = r.0 != q.invert
     (hit, if q.invert && hit { r.2 } else { r.1 })
 }
@@ -122,11 +125,11 @@ fn Quest.parts(q: Quest) -> Vec<(u64, u64)> {
     v
 }
 /// Whether part of an expression holds, where the first match in the line is, and where the first is of those that `--not` turns round.
-fn Quest.holds(q: Quest, plan: [Join], l: [u8]) -> (bool, Option<u64>, Option<u64>) {
+fn Quest.holds(q: Quest, plan: [Join], l: [u8]) -> (bool, Option<u64>, Option<u64>) fails { bgit.Fault } {
     let stack: Vec<(bool, Option<u64>, Option<u64>)> = []
     let none = (false, Option<u64>.None, Option<u64>.None)
     for x in plan {
-        if x is .Leaf(i) { let m = q.needles[i.to_u64()].find(l, 0, q.word); stack.push(if m is .Some(y) { (true, Option<u64>.Some(y.0), Option<u64>.None) } else { none }); continue }
+        if x is .Leaf(i) { let m = q.needles[i.to_u64()].find(l, 0, q.word)?; stack.push(if m is .Some(y) { (true, Option<u64>.Some(y.0), Option<u64>.None) } else { none }); continue }
         let a = stack.pop() ?? none
         if x is .Not { stack.push((!a.0, a.2, a.1)); continue }
         let b = stack.pop() ?? none
@@ -143,8 +146,26 @@ fn Quest.simple(q: Quest) -> Option<(Vec<u8>, bool)> {
     .None
 }
 
+/// With Perl's expressions git first looks through all that is left of the file, so that `\z` is the end of the file and `\A` where the search began; only the line where that
+/// finds something is then looked at by itself.
+fn Quest.looks_far(q: Quest) -> bool { !q.invert && !q.whole && !q.plan.any({ x => x is .And || x is .Not }) && q.needles.any({ n => n.perl.is_some() }) }
+/// Where the first match of any pattern begins.
+fn Quest.far(q: Quest, d: [u8]) -> Option<u64> fails { bgit.Fault } {
+    let best: Option<u64> = .None
+    for n in q.needles { if n.find(d, 0, false)? is .Some(m) { best = .Some(std.num.min<u64>(best ?? m.0, m.0)) } }
+    best
+}
+
+/// Where the line begins, at `at` or later, in which the next match begins.
+fn Quest.next_line(q: Quest, d: [u8], at: u64) -> Option<u64> fails { bgit.Fault } {
+    let .Some(i) = q.far(d[at..d.len()])? else { return .None }
+    i += at
+    while i > at && d[i - 1] != '\n' { i -= 1 }
+    .Some(i)
+}
+
 /// Reads `-e A --and --not \( -e B --or -e C \)` and the like.
-priv struct Wished { words: Vec<(u8, Vec<u8>)>, at: u64 }
+priv struct Wished { words: Vec<(u8, Vec<u8>)>, at: u64, whence: Vec<str> = [] }
 priv fn Wished.any(mut a: Wished, mut out: Vec<Join>, mut n: u32) fails { bgit.Fault } {
     a.all(mut out, mut n)?
     let ors: u64 = 0
@@ -165,18 +186,26 @@ priv fn Wished.one(mut a: Wished, mut out: Vec<Join>, mut n: u32) fails { bgit.F
     fail bgit.fault("incomplete pattern expression")
 }
 
-/// The pattern as a program. A text without operators is looked for as it is.
-priv fn needle_of(p: [u8], kind: u8, fold: bool) -> Needle fails { bgit.Fault } {
-    let simple = kind == 'F' || !p.any({ c => c == '\\' || c == '[' || c == ']' || c == '.' || c == '*' || c == '^' || c == '$' || (kind == 'E' && (c == '+' || c == '?' || c == '{' || c == '}' || c == '(' || c == ')' || c == '|')) })
+priv fn perl_needle(p: [u8], wide: bool, fold: bool, whence: str) -> Needle fails { bgit.Fault } {
+    let r = bgit.perl.Perl.with(p, bgit.perl.Ways { fold, wide }) catch { e => fail if e.msg.starts_with("unsupported:") { e } else { bgit.fault("$whence '${t(p)}': ${e.msg}") } }
+    Needle { plain: .None, re: .None, perl: .Some(r) }
+}
+/// Whether it has no operators.
+priv fn is_text(p: [u8], kind: u8) -> bool { !p.any({ c => c == '\\' || c == '[' || c == ']' || c == '.' || c == '*' || c == '^' || c == '$' || (kind != 'G' && (c == '+' || c == '?' || c == '{' || c == '}' || c == '(' || c == ')' || c == '|')) }) }
+/// The pattern as a program; `whence` is how messages name the place it comes from. A text without operators is looked for as it is.
+/// `kind` is `F`, `G`, `E`, or for Perl's expressions `P`, and `U` where the text is UTF-8.
+priv fn needle_of(p: [u8], kind: u8, fold: bool, whence: str) -> Needle fails { bgit.Fault } {
+    let simple = kind == 'F' || (kind != 'U' || !fold) && is_text(p, kind)
     if simple {
         if !fold { return Needle { plain: .Some(p.to_vec()), re: .None, fold: false } }
         let low: Vec<u8> = Vec.with_capacity_u8(p.len())
         for c in p { low.push(low_b(c)) }
         return Needle { plain: .Some(low), re: .None, fold: true }
     }
+    if kind == 'P' || kind == 'U' { return perl_needle(p, kind == 'U', fold, whence)? }
     let text: Vec<u8> = []
     if kind == 'F' { for c in p { if c == '\\' || c == '[' || c == '.' || c == '*' || c == '^' || c == '$' || c == '+' || c == '?' || c == '{' || c == '(' || c == ')' || c == '|' { text.push('\\') }; text.push(c) } } else { text = p.to_vec() }
-    let .Some(r) = bgit.rev.Regex.with(text, bgit.rev.RegexOptions { basic: kind == 'G', fold })? else { fail bgit.fault("command line, '${t(p)}': Invalid regular expression") }
+    let .Some(r) = bgit.rev.Regex.with(text, bgit.rev.RegexOptions { basic: kind == 'G', fold })? else { fail bgit.fault("$whence '${t(p)}': Invalid regular expression") }
     Needle { plain: .None, re: .Some(r) }
 }
 
@@ -201,10 +230,11 @@ priv fn grep_wished(c: Cx, o: Opts) -> Wished needs { std.os.Libc, std.sys.Stdio
     let ask = Wished { words: [], at: 0 }
     for g in o.got {
         match g.0 {
-            "-e" => for l in lines_or_one(g.1) { ask.words.push(('e', l.clone())) },
+            "-e" => for l in lines_or_one(g.1) { ask.whence.push("-e option,"); ask.words.push(('e', l.clone())) },
             "-f" => {
                 if !g.1.eq(b"-") && bgit.stat(c.path(g.1)).is_none() { fail bgit.fault("cannot open '${t(g.1)}': No such file or directory") }
-                for l in lines_of(c.file(g.1)?, '\n') { ask.words.push(('e', l.clone())) }
+                let n: u64 = 0
+                for l in lines_of(c.file(g.1)?, '\n') { n += 1; ask.whence.push("In '${t(g.1)}' at $n,"); ask.words.push(('e', l.clone())) }
             },
             "--and" => ask.words.push(('&', [])), "--or" => ask.words.push(('|', [])), "--not" => ask.words.push(('!', [])), "--open" => ask.words.push(('(', [])), "--shut" => ask.words.push((')', [])),
             _ => {},
@@ -212,12 +242,24 @@ priv fn grep_wished(c: Cx, o: Opts) -> Wished needs { std.os.Libc, std.sys.Stdio
     }
     ask
 }
+/// Whether the environment says that text is UTF-8, by the name of the locale alone.
+fn in_utf8() -> bool needs { std.sys.Env } {
+    for x in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let v = env(x)
+        if v.len() == 0 { continue }
+        let at = std.bytes.find_byte(v, 0, v.len(), '.')
+        let w = bgit.config.lower(v[at..std.bytes.find_byte(v, at, v.len(), '@')])
+        return w.eq(b".utf-8") || w.eq(b".utf8")
+    }
+    false
+}
+fn bad_kind(w: [u8]) -> bgit.Fault { bgit.fault("bad grep.patterntype argument: ${t(w)}") }
 /// Which language the patterns are in.
-priv fn grep_kind(o: Opts, cfg: bgit.config.Config) -> u8 fails { bgit.Fault } {
+priv fn grep_kind(o: Opts, cfg: bgit.config.Config) -> u8 needs { std.sys.Env } fails { bgit.Fault } {
     let kind: u8 = if cfg.bool(b"grep.extendedregexp")? ?? false { 'E' } else { 'G' }
-    if cfg.string(b"grep.patterntype")? is .Some(w) { match t(bgit.config.lower(w)) { "basic" => kind = 'G', "extended" => kind = 'E', "fixed" => kind = 'F', "perl" => kind = 'P', "default" => {}, _ => { fail bgit.fault("bad config variable 'grep.patterntype'") } } }
+    if cfg.string(b"grep.patterntype")? is .Some(w) { match t(w) { "basic" => kind = 'G', "extended" => kind = 'E', "fixed" => kind = 'F', "perl" => kind = 'P', "default" => {}, _ => { fail bad_kind(w) } } }
     for g in o.got { match g.0 { "-E" => kind = 'E', "-G" => kind = 'G', "-F" => kind = 'F', "-P" => kind = 'P', _ => {} } }
-    if kind == 'P' { fail unsupported("Perl's expressions for grep") }
+    if kind == 'P' && in_utf8() { return 'U' }
     kind
 }
 priv fn grep_show(o: Opts, p: Place) -> GrepShow fails { bgit.Fault } {
@@ -402,7 +444,8 @@ priv fn grep_listed(p: Place, o: Opts, v: View, mut f: bgit.Files, mut r: GrepRa
         if e.mode & bgit.FMT != bgit.REG || (i > 0 && v.ix.at_path(i - 1, v.ix.path(e))) { continue }
         let path = v.ix.path(e)
         if !r.takes(path) { continue }
-        if cached || e.valid { if e.stage == 0 { list.push((path.to_vec(), .Some(e.id))) } } else if !e.skip { list.push((path.to_vec(), .None)) }
+        if e.skip && !cached { continue }
+        if cached || e.valid { if e.stage == 0 { list.push((path.to_vec(), .Some(e.id))) } } else { list.push((path.to_vec(), .None)) }
     }
     if o.has("--untracked") {
         let v = View.open(p)?
@@ -458,13 +501,13 @@ fn grep(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sy
     if ask.words.len() == 0 {
         if o.has("-f") { return 1 }
         if words.len() == 0 { fail bgit.fault("no pattern given") }
-        for l in lines_or_one(words[0]) { ask.words.push(('e', l.clone())) }
+        for l in lines_or_one(words[0]) { ask.whence.push("command line,"); ask.words.push(('e', l.clone())) }
         let _ = words.remove(0) catch { _ => [] }
         if dash is .Some(k) { if k > 0 { dash = .Some(k - 1) } }
     }
     let fold = o.has("-i")
     let q = Quest { needles: [], plan: [], word: o.has("-w"), invert: o.has("-v"), whole: o.has("--all-match") }
-    for w in ask.words { if w.0 == 'e' { q.needles.push(needle_of(w.1, kind, fold)?) } }
+    for w in ask.words { if w.0 == 'e' { q.needles.push(needle_of(w.1, kind, fold, ask.whence[q.needles.len()])?) } }
     let n: u32 = 0
     ask.any(mut q.plan, mut n)?
     if ask.at < ask.words.len() { fail bgit.fault("incomplete pattern expression: ${t([ask.words[ask.at].0])}") }
@@ -587,7 +630,7 @@ priv fn grep_files(mut c: Cx, mut j: GrepJob, mut s: bgit.rev.Store, mut f: bgit
             d = std.mem.take(mut ahead[n - from])
         } else if x.1 is .Some(id) { let i = s.load(f, id)?; d = s.cache.bytes(i).to_vec() } else {
             let file = bgit.join(j.top, x.0)
-            let .Some(m) = bgit.lstat(file) else { continue }
+            let .Some(m) = bgit.lstat(file) else { if below_file(j.top, x.0) { c.err.push_str("error: failed to stat '${t(x.0)}': Not a directory\n") }; continue }
             if m.mode & bgit.FMT != bgit.REG { continue }
             d = bgit.read_file(file) catch { e => { c.err.push_str("error: '${t(x.0)}': errno ${e.code}\n"); continue } }
         }
@@ -604,7 +647,7 @@ priv const GREP_CHUNK: u64 = 64
 priv fn grep_worker(p: GrepPlan) -> Vec<GrepChunk> needs { std.os.Libc } fails { bgit.Fault } {
     let ask = Wished { words: p.words.clone(), at: 0 }
     let q = Quest { needles: [], plan: [], word: p.word, invert: p.invert, whole: p.whole }
-    for w in ask.words { if w.0 == 'e' { q.needles.push(needle_of(w.1, p.kind, p.fold)?) } }
+    for w in ask.words { if w.0 == 'e' { q.needles.push(needle_of(w.1, p.kind, p.fold, "")?) } }
     let n: u32 = 0
     ask.any(mut q.plan, mut n)?
     let simple = q.simple()
@@ -720,3 +763,8 @@ priv fn shallow_enough(specs: bgit.attr.Specs, path: [u8], deep: Option<u64>) ->
     false
 }
 priv fn folders_in(path: [u8], from: u64) -> u64 { let n: u64 = 0; for b in path[from..path.len()] { if b == '/' { n += 1 } }; n }
+/// Whether one of the folders above `path` is a file.
+priv fn below_file(top: [u8], path: [u8]) -> bool needs { std.os.Libc } {
+    for k in 0..path.len() { if path[k] == '/' { if bgit.stat(bgit.join(top, path[0..k])) is .Some(m) { if m.mode & bgit.FMT != bgit.DIR { return true } } else { return false } } }
+    false
+}

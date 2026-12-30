@@ -7,7 +7,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] Paquetes: leer, crear el índice (index-pack), verificar
 - [x] Configuración: leer con includes, escribir
 - [x] Referencias: leer, cambiar con transacciones, reflog, pack-refs
-- [x] Índice: leer y escribir, add, rm, write-tree, read-tree, update-index
+- [x] Índice: leer y escribir, add, rm, write-tree, read-tree, update-index (todas las opciones salvo las del monitor de archivos); índice partido en dos
 - [x] commit, commit-tree, tag
 - [x] Historia: log, rev-list, rev-parse, merge-base, describe
 - [x] diff entre dos versiones, con renombres, parches y estadísticas
@@ -30,7 +30,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [x] bundle, clones superficiales (depth, deepen, unshallow)
 - [x] mv (con submódulos y sparse-checkout); rm de un submódulo; add y rm con --sparse; add con -n, -v, -N, --chmod, --refresh, --renormalize y --pathspec-from-file; submodule summary y --depth
 - [x] GIT_DIR, GIT_WORK_TREE, core.worktree, GIT_CEILING_DIRECTORIES, `--git-dir`, `--work-tree`, `--bare`; rev-parse casi completo; `@{upstream}`
-- [x] grep (también con --recurse-submodules); diff entre versiones con rutas, `A...B` y --merge-base; diff-tree de commits, whatchanged
+- [x] grep (también con --recurse-submodules y con -P, como log); diff entre versiones con rutas, `A...B` y --merge-base; diff-tree de commits, whatchanged
 - [x] Órdenes pequeñas de scripts: var, version, stripspace, column, interpret-trailers, name-rev, patch-id, hook, checkout-index, merge-index, merge-one-file, show-index, get-tar-commit-id, for-each-repo, maintenance run
 - [x] Lado servidor: upload-pack y receive-pack; proxies http
 - [x] merge con autostash, octopus, drivers y hooks; rebase con --rebase-merges y --update-refs, y por parches (--apply, --whitespace, -C, --ignore-whitespace, rebase.backend); merge -s subtree y -X subtree
@@ -45,8 +45,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 - [ ] push --signed
 - [ ] Escribir bitmaps de paquetes (leerlos ya sirve para atender clones completos); gc y repack de clones parciales (clonar con --filter ya funciona)
 - [ ] Órdenes de `git help -a` que faltan: fetch-pack, send-pack, pack-redundant, bugreport, diagnose, filter-branch, quiltimport, send-email, imap-send
-- [ ] Opciones: grep -P
-- [ ] reftable, índice dividido
+- [ ] reftable
 
 - [ ] LFS propio, fsmonitor
 
