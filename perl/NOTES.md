@@ -10,4 +10,4 @@ Refused with `unsupported:`: the names of scripts and the long names in `\p{...}
 over 32 characters or not of ASCII, `(?(VERSION)`, `(?(R&name)`, calls and references in a look behind, an expression that calls itself without end, and a search of more
 than 60 million steps. git gives up some of those last two too, by the limits of its stack.
 
-PCRE2 changes between versions, and git uses the one of the system. bgit follows 10.46. Not compared for that reason: `{,2}`, blanks in braces, where `\X` parts.
+PCRE2 changes between versions, and git uses the one of the system. bgit follows 10.46. Not compared for that reason: `{,2}`, blanks in braces, where `\X` parts. With a PCRE2 before 10.43 the suite leaves out more: see `perl_changed` in suite/perl.blood.
