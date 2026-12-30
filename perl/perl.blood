@@ -1,0 +1,123 @@
+/// Perl's regular expressions as PCRE2 understands them: `Perl.with` reads one, `Perl.find` looks for the first match. Written from pcre2pattern(3) and
+/// by asking `git grep -P`; the search goes back over its steps, so that some expressions take very long, and those are given up.
+namespace bgit.perl
+
+/// `fold`: capital and small letters are the same. `wide`: text and expression are UTF-8, else each byte is a character and only ASCII has kinds and cases.
+@derive(Copy)
+pub struct Ways { pub fold: bool = false, pub wide: bool = false }
+
+/// One part of a set in brackets, turned round with `not`: a range, a kind of `is_kind`, or categories.
+@derive(Copy)
+enum Part { Span { lo: u32, hi: u32 }, Kind { k: u8, not: bool }, Mask { m: u32, not: bool } }
+/// What a character has to be: one of `low` below 256, else in one of `parts`.
+struct Class { low: [bool; 256], parts: Vec<Part>, not: bool, fold: bool }
+/// What takes one character. `Fold` has it without its case.
+@derive(Copy)
+enum Atom { Char { c: u32 }, Fold { c: u32 }, Dot, All, Class { at: u32 } }
+
+@derive(Copy, Eq)
+enum How { Greedy, Lazy, Possessive }
+@derive(Copy, Eq)
+enum Edge { Start, LineStart, End, LineEnd, LastEnd, Word, NotWord, From }
+/// What decides between the two sides of `(?(...)...)`: a group that took part, being in a call (of a group, or of any), nothing at all, or a look.
+@derive(Copy)
+enum Ask { Group { n: u32 }, Called { n: u32 }, Never, Look }
+const ANY: u32 = 0xffffffff
+/// Without an upper end.
+const ENDLESS: u32 = 0xffffffff
+
+/// A step. Places are numbers of steps.
+@derive(Copy)
+enum Step {
+    One { a: u32 }
+    /// As many as there are between `min` and `max`.
+    Run { a: u32, min: u32, max: u32, how: How }
+    Edge { e: Edge }
+    /// Goes on, and at `to` if that fails; `Go` just goes there.
+    Fork { to: u32 }, Go { to: u32 }
+    Open { n: u32 }, Close { n: u32 }, Keep
+    Same { n: u32, fold: bool }
+    /// A loop over the steps up to `end`.
+    Loop { min: u32, max: u32, lazy: bool, end: u32 }, Again { to: u32 }
+    /// `Hold` to `Free`: once through, there is no way back into it. `Look` to `Seen`: the same, and the place is as before; without a match it goes on at `or`, with one at `to`.
+    Hold, Free, Look { or: u32, after: u32 }, Seen { to: u32 }
+    /// Goes back by `min` to `max` characters; `There` holds where the look began.
+    Back { min: u32, max: u32 }, There
+    Call { n: u32 }, Which { ask: Ask, no: u32 }
+    /// `\R` and `\X`.
+    Newline, Cluster
+    Fail, Done
+}
+
+pub struct Perl { code: Vec<Step>, atoms: Vec<Atom>, classes: Vec<Class>, starts: Vec<u32>, groups: u64, ways: Ways, first: Option<Vec<bool>> }
+
+/// Reads an expression. The fault has PCRE2's words, or begins with `unsupported:`.
+pub fn Perl.with(text: [u8], ways: Ways) -> Perl fails { bgit.Fault } {
+    let r = Reader { p: text.to_vec(), at: 0, ways, nodes: [], atoms: [], classes: [], groups: 0, names: [], later: [], flags: Flags { fold: ways.fold }, deep: 0 }
+    let top = r.either()?
+    if r.at < r.p.len() { fail bgit.fault("unmatched closing parenthesis") }
+    r.settle()?
+    let m = Maker { nodes: r.nodes.clone(), code: [], starts: Vec.filled<u32>(r.groups + 1, 0) }
+    m.node(top)?
+    m.code.push(.Close { n: 0 })
+    m.code.push(.Done)
+    let p = Perl { code: m.code.clone(), atoms: r.atoms.clone(), classes: r.classes.clone(), starts: m.starts.clone(), groups: r.groups + 1, ways, first: .None }
+    p.first = p.firsts()
+    p
+}
+
+fn Class.new(move parts: Vec<Part>, not: bool, fold: bool, wide: bool) -> Class {
+    let c = Class { low: [false; 256], parts, not, fold }
+    for i in 0u32..256 { c.low[i.to_u64()] = c.asks(i, wide) != not }
+    c
+}
+priv fn Class.asks(c: Class, x: u32, wide: bool) -> bool {
+    let all: Vec<u32> = if c.fold { cases(x, wide) } else { [x] }
+    for p in c.parts {
+        let hit = match p {
+            .Span { lo, hi } => all.any({ y => y >= lo && y <= hi }),
+            .Kind { k, not } => is_kind(if c.fold && !wide && (k == 'L' || k == 'U') { 'A' } else { k }, x, wide) != not,
+            .Mask { m, not } => (category(x) & m != 0) != not,
+        }
+        if hit { return true }
+    }
+    false
+}
+fn Perl.takes(p: Perl, a: Atom, x: u32) -> bool {
+    if x == BROKEN { return false }
+    match a {
+        .Char { c } => x == c, .Fold { c } => plain(x, p.ways.wide) == c, .Dot => x != '\n', .All => true,
+        .Class { at } => { let c = p.classes[at.to_u64()]; if x < 256 { c.low[x.to_u64()] } else { c.asks(x, p.ways.wide) != c.not } },
+    }
+}
+
+/// The bytes that a match can begin with; `None` if it can be empty or that is not known.
+priv fn Perl.firsts(p: Perl) -> Option<Vec<bool>> {
+    let on = Vec.filled<bool>(256, false)
+    let seen = Vec.filled<bool>(p.code.len(), false)
+    let todo: Vec<u32> = [0]
+    while todo.len() > 0 {
+        let k = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if seen[k.to_u64()] { continue }
+        seen[k.to_u64()] = true
+        match p.code[k.to_u64()] {
+            .One { a } => p.begins(p.atoms[a.to_u64()], mut on),
+            .Run { a, min, .. } => { p.begins(p.atoms[a.to_u64()], mut on); if min == 0 { todo.push(k + 1) } },
+            .Fork { to } => { todo.push(to); todo.push(k + 1) },
+            .Go { to } => todo.push(to),
+            .Loop { min, end, .. } => { todo.push(k + 1); if min == 0 { todo.push(end) } },
+            .Look { after, .. } => { todo.push(after - 1); todo.push(after) },
+            .Edge { .. } | .Open { .. } | .Close { .. } | .Keep | .Again { .. } | .Hold | .Free => todo.push(k + 1),
+            .Fail => {},
+            _ => return .None,
+        }
+    }
+    .Some(on)
+}
+priv fn Perl.begins(p: Perl, a: Atom, mut on: Vec<bool>) {
+    if !p.ways.wide { for i in 0u32..256 { if p.takes(a, i) { on[i.to_u64()] = true } }; return }
+    let far = match a { .Char { c } => c >= 128, .Fold { c } => cases(c, true).any({ x => x >= 128 }), _ => true }
+    for i in 0u32..128 { if p.takes(a, i) { on[i.to_u64()] = true } }
+    if far { for i in 128u64..256 { on[i] = true } }
+}

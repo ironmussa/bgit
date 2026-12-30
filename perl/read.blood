@@ -1,0 +1,567 @@
+/// From the text of an expression to a tree.
+namespace bgit.perl
+
+@derive(Copy)
+enum Kind {
+    Empty, Atom { a: u32 }, List, Either, Group { n: u32 }, Edge { e: Edge }, Keep, Newline, Cluster, Fail
+    Repeat { min: u32, max: u32, how: How }, Hold
+    Look { back: bool, not: bool }
+    /// `on` is its number in `later` when a name or a group that may still come decides.
+    Same { n: u32, fold: bool }, Call { n: u32 }, Which { ask: Ask }
+}
+struct Node { is: Kind, kids: Vec<u32> = [] }
+
+/// What `(?i)` and the like set.
+@derive(Copy)
+struct Flags { fold: bool = false, lines: bool = true, dot: bool = false, blank: bool = false, more: bool = false, unnamed: bool = false, swap: bool = false }
+/// A reference to a group, looked at once all groups are known.
+struct Later { node: u32, name: Vec<u8>, n: u32 }
+
+/// `bad` is a fault that counts only when all groups that are named exist. `looks` is how many looks are open, and `kept` whether `\K` stands in one, which PCRE2 forbids.
+struct Reader { p: Vec<u8>, at: u64, ways: Ways, nodes: Vec<Node>, atoms: Vec<Atom>, classes: Vec<Class>, groups: u64, names: Vec<(Vec<u8>, u32)>, later: Vec<Later>, flags: Flags, deep: u64, bad: Option<str> = .None, looks: u64 = 0, kept: bool = false }
+
+/// What a backslash and the bytes behind it stand for.
+@derive(Copy)
+enum Escape { Char { c: u32 }, Kind { k: u8, not: bool }, Mask { m: u32, not: bool }, Node { n: u32 }, Edge { e: Edge }, Keep, Line, End }
+
+priv const DIGITS: str = "digits missing after \\x or in \\x{} or \\o{} or \\N{U+}"
+priv const NO_GROUP: str = "reference to non-existent subpattern"
+priv const NO_END: str = "missing closing parenthesis"
+priv const OLD_CASE: str = "PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u"
+
+priv fn no(what: str) -> bgit.Fault { bgit.fault(what) }
+priv fn not_yet(what: str) -> bgit.Fault { bgit.fault("unsupported: $what in Perl's expressions") }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn word_byte(c: u8) -> bool { digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn blank(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn Reader.add(mut r: Reader, is: Kind, move kids: Vec<u32>) -> u32 { r.nodes.push(Node { is, kids }); (r.nodes.len() - 1).to_u32() }
+priv fn Reader.see(r: Reader, i: u64) -> u8 { if r.at + i < r.p.len() { r.p[r.at + i] } else { 0 } }
+priv fn Reader.left(r: Reader) -> bool { r.at < r.p.len() }
+priv fn Reader.meets(r: Reader, w: [u8]) -> bool { bgit.starts(r.p, r.at, w) }
+/// The next character.
+priv fn Reader.char(mut r: Reader) -> u32 {
+    let (c, n) = decode(r.p, r.at, r.ways.wide)
+    r.at += n
+    c
+}
+priv fn Reader.atom(mut r: Reader, a: Atom) -> u32 { r.atoms.push(a); let i = (r.atoms.len() - 1).to_u32(); r.add(.Atom { a: i }, []) }
+priv fn Reader.class_of(mut r: Reader, move parts: Vec<Part>, not: bool) -> u32 {
+    r.classes.push(Class.new(move parts, not, r.flags.fold, r.ways.wide))
+    let at = (r.classes.len() - 1).to_u32()
+    r.atom(.Class { at })
+}
+priv fn Reader.letter(mut r: Reader, c: u32) -> u32 {
+    let f = plain(c, r.ways.wide)
+    if r.flags.fold && cases(c, r.ways.wide).len() > 1 { r.atom(.Fold { c: f }) } else { r.atom(.Char { c }) }
+}
+
+/// Alternatives up to `)` or the end. What flags are set in them holds up to there.
+fn Reader.either(mut r: Reader) -> u32 fails { bgit.Fault } {
+    let before = r.flags
+    let v = r.sides(false)?
+    r.flags = before
+    if v.len() == 1 { v[0] } else { r.add(.Either, v) }
+}
+/// With `same_numbers`, `(?|`: the groups of all sides are counted from the same number.
+priv fn Reader.sides(mut r: Reader, same_numbers: bool) -> Vec<u32> fails { bgit.Fault } {
+    r.deep += 1
+    if r.deep > 200 { fail not_yet("groups more than 200 deep") }
+    let v: Vec<u32> = []
+    let (from, most) = (r.groups, r.groups)
+    loop {
+        if same_numbers { r.groups = from }
+        let x = r.list()?
+        v.push(x)
+        if r.groups > most { most = r.groups }
+        if r.see(0) != '|' || !r.left() { break }
+        r.at += 1
+    }
+    r.groups = most
+    r.deep -= 1
+    v
+}
+/// Passes over comments, and over blanks where they do not count.
+priv fn Reader.pass(mut r: Reader) fails { bgit.Fault } {
+    while r.left() {
+        if r.meets(b"\\E") { r.at += 2; continue }
+        if r.meets(b"(?#") {
+            let e = std.bytes.find_byte(r.p, r.at, r.p.len(), ')')
+            if e == r.p.len() { fail no("missing ) after (?# comment") }
+            r.at = e + 1
+            continue
+        }
+        if !r.flags.blank { return }
+        if blank(r.see(0)) { r.at += 1; continue }
+        if r.see(0) != '#' { return }
+        r.at = std.num.min<u64>(std.bytes.find_byte(r.p, r.at, r.p.len(), '\n') + 1, r.p.len())
+    }
+}
+priv fn Reader.list(mut r: Reader) -> u32 fails { bgit.Fault } {
+    let v: Vec<u32> = []
+    // Whether what came last can be repeated.
+    let can = false
+    loop {
+        r.pass()?
+        if !r.left() || r.see(0) == '|' || r.see(0) == ')' { break }
+        if r.meets(b"\\Q") { can = r.quoted(mut v) || can; continue }
+        if r.quantifier()? is .Some(q) {
+            if !can { fail no("quantifier does not follow a repeatable item") }
+            let last = v[v.len() - 1]
+            v[v.len() - 1] = r.add(.Repeat { min: q.0, max: q.1, how: q.2 }, [last])
+            can = false
+            continue
+        }
+        let x = r.item()?
+        can = false
+        if x is .Some(n) { v.push(n); can = match r.nodes[n.to_u64()].is { .Edge { .. } | .Keep | .Fail => false, _ => true } }
+    }
+    r.add(.List, v)
+}
+/// `\Q...\E`: plain text. Says whether there was any.
+priv fn Reader.quoted(mut r: Reader, mut v: Vec<u32>) -> bool {
+    r.at += 2
+    let any = false
+    while r.left() && !r.meets(b"\\E") { let c = r.char(); let n = r.letter(c); v.push(n); any = true }
+    if r.left() { r.at += 2 }
+    any
+}
+/// `*`, `+`, `?` or `{...}` with what makes it lazy or possessive.
+priv fn Reader.quantifier(mut r: Reader) -> Option<(u32, u32, How)> fails { bgit.Fault } {
+    let c = r.see(0)
+    let q: (u32, u32) = (0, ENDLESS)
+    if c == '*' { r.at += 1 } else if c == '+' { r.at += 1; q.0 = 1 } else if c == '?' { r.at += 1; q.1 = 1 } else if c == '{' {
+        let .Some(x) = r.counted()? else { return .None }
+        q = x
+    } else { return .None }
+    r.pass()?
+    let how: How = if r.flags.swap { .Lazy } else { .Greedy }
+    if r.see(0) == '?' { r.at += 1; how = if r.flags.swap { .Greedy } else { .Lazy } } else if r.see(0) == '+' { r.at += 1; how = .Possessive }
+    .Some((q.0, q.1, how))
+}
+/// `{2}`, `{2,}`, `{2,3}` or `{,3}`; anything else is plain text.
+priv fn Reader.counted(mut r: Reader) -> Option<(u32, u32)> fails { bgit.Fault } {
+    let i = r.at + 1
+    let ends: Vec<Option<u32>> = []
+    let big = false
+    loop {
+        while i < r.p.len() && (r.p[i] == ' ' || r.p[i] == '\t') { i += 1 }
+        let from = i
+        let n: u32 = 0
+        while i < r.p.len() && digit(r.p[i]) { if n <= 65535 { n = n * 10 + (r.p[i] - '0').to_u32() }; i += 1 }
+        if n > 65535 { big = true }
+        ends.push(if i > from { .Some(n) } else { .None })
+        while i < r.p.len() && (r.p[i] == ' ' || r.p[i] == '\t') { i += 1 }
+        if i == r.p.len() { return .None }
+        if r.p[i] == '}' { break }
+        if r.p[i] != ',' || ends.len() == 2 { return .None }
+        i += 1
+    }
+    if ends[0].is_none() && (ends.len() == 1 || ends[1].is_none()) { return .None }
+    if big { fail no("number too big in {} quantifier") }
+    let min = ends[0] ?? 0
+    let max = if ends.len() == 1 { min } else { ends[1] ?? ENDLESS }
+    if max < min { fail no("numbers out of order in {} quantifier") }
+    r.at = i + 1
+    .Some((min, max))
+}
+
+/// One character, set, group or place; `None` for what only sets flags.
+priv fn Reader.item(mut r: Reader) -> Option<u32> fails { bgit.Fault } {
+    let c = r.see(0)
+    if c == '(' { r.at += 1; return r.group()? }
+    if c == '[' { r.at += 1; return .Some(r.set()?) }
+    if c == '\\' { r.at += 1; return .Some(r.escaped()?) }
+    if c == '.' { r.at += 1; return .Some(r.atom(if r.flags.dot { .All } else { .Dot })) }
+    if c == '^' { r.at += 1; return .Some(r.add(.Edge { e: if r.flags.lines { .LineStart } else { .Start } }, [])) }
+    if c == '$' { r.at += 1; return .Some(r.add(.Edge { e: if r.flags.lines { .LineEnd } else { .LastEnd } }, [])) }
+    let x = r.char()
+    .Some(r.letter(x))
+}
+priv fn Reader.escaped(mut r: Reader) -> u32 fails { bgit.Fault } {
+    match r.escape(false)? {
+        .Char { c } => r.letter(c),
+        .Kind { k, not } => r.class_of([.Kind { k, not }], false),
+        .Mask { m, not } => r.class_of([.Mask { m, not }], false),
+        .Node { n } => n,
+        .Edge { e } => r.add(.Edge { e }, []),
+        .Keep => { if r.looks > 0 { r.kept = true }; r.add(.Keep, []) },
+        .Line => r.atom(.Dot),
+        .End => r.add(.Empty, []),
+    }
+}
+
+/// What stands behind a backslash; `inside` brackets some of them mean other things.
+priv fn Reader.escape(mut r: Reader, inside: bool) -> Escape fails { bgit.Fault } {
+    if !r.left() { fail no("\\ at end of pattern") }
+    let c = r.see(0)
+    if c >= '1' && c <= '9' { return r.numbered(inside)? }
+    if !word_byte(c) || c == '_' { let x = r.char(); return .Char { c: x } }
+    r.at += 1
+    let small = c | 32
+    if (small == 'd' || small == 'w' || small == 's' || small == 'h' || small == 'v') { return .Kind { k: small, not: c != small } }
+    match c {
+        'a' => .Char { c: 7 }, 'e' => .Char { c: 27 }, 'f' => .Char { c: 12 }, 'n' => .Char { c: 10 }, 'r' => .Char { c: 13 }, 't' => .Char { c: 9 },
+        '0' => { let n: u32 = 0; for _ in 0..2 { if r.see(0) >= '0' && r.see(0) <= '7' && r.left() { n = n * 8 + (r.see(0) - '0').to_u32(); r.at += 1 } }; .Char { c: n } },
+        'x' | 'o' | 'c' => .Char { c: r.coded(c)? },
+        'p' | 'P' => r.propertied(c == 'P')?,
+        'N' => r.not_newline(inside)?,
+        'E' => .End,
+        'F' | 'L' | 'l' | 'U' | 'u' => fail no(OLD_CASE),
+        _ => if inside { if c == 'b' { .Char { c: 8 } } else if c == 'B' || c == 'R' || c == 'X' { fail no("escape sequence is invalid in character class") } else { fail no("unrecognized character follows \\") } } else { r.placed(c)? },
+    }
+}
+/// The letters that stand for a place or a group.
+priv fn Reader.placed(mut r: Reader, c: u8) -> Escape fails { bgit.Fault } {
+    match c {
+        'A' => .Edge { e: .Start }, 'Z' => .Edge { e: .LastEnd }, 'z' => .Edge { e: .End }, 'G' => .Edge { e: .From }, 'b' => .Edge { e: .Word }, 'B' => .Edge { e: .NotWord },
+        'K' => .Keep, 'R' => .Node { n: r.add(.Newline, []) }, 'X' => .Node { n: r.add(.Cluster, []) },
+        'C' => fail not_yet("\\C"),
+        'k' => {
+            let end: u8 = match r.see(0) { '{' => '}', '<' => '>', 39 => 39, _ => { fail no("\\k is not followed by a braced, angle-bracketed, or quoted name") } }
+            r.at += 1
+            let name = r.name(end)?
+            .Node { n: r.same_as(name, 0) }
+        },
+        'g' => r.by_g()?,
+        _ => fail no("unrecognized character follows \\"),
+    }
+}
+priv fn Reader.same_as(mut r: Reader, move name: Vec<u8>, n: u32) -> u32 {
+    let node = r.add(.Same { n, fold: r.flags.fold }, [])
+    r.later.push(Later { node, name, n })
+    node
+}
+priv fn Reader.call_of(mut r: Reader, move name: Vec<u8>, n: u32) -> u32 {
+    let node = r.add(.Call { n }, [])
+    r.later.push(Later { node, name, n })
+    node
+}
+/// `\g{2}`, `\g-1`, `\g{name}`: the same text; `\g<2>` and `\g'name'`: a call.
+priv fn Reader.by_g(mut r: Reader) -> Escape fails { bgit.Fault } {
+    let c = r.see(0)
+    let calls = c == '<' || c == 39
+    let end: u8 = if c == '{' { '}' } else if c == '<' { '>' } else if calls { c } else { 0 }
+    if end != 0 { r.at += 1 }
+    let first = r.see(0)
+    if digit(first) || first == '-' || first == '+' {
+        let n = r.count_of(calls)?
+        if end != 0 { if r.see(0) != end { fail no("\\g is not followed by a braced, angle-bracketed, or quoted name/number or by a plain number") }; r.at += 1 }
+        if n == 0 && !calls { fail no(NO_GROUP) }
+        return .Node { n: if calls { r.call_of([], n) } else { r.same_as([], n) } }
+    }
+    if end == 0 { fail no("\\g is not followed by a braced, angle-bracketed, or quoted name/number or by a plain number") }
+    let name = r.name(end)?
+    .Node { n: if calls { r.call_of(name, 0) } else { r.same_as(name, 0) } }
+}
+/// A number of a group, with a sign counted from here. `calls`: `+1` is the group that comes next.
+priv fn Reader.count_of(mut r: Reader, calls: bool) -> u32 fails { bgit.Fault } {
+    let _ = calls
+    let sign = r.see(0)
+    if sign == '-' || sign == '+' { r.at += 1 }
+    if !digit(r.see(0)) { fail no("(?+ or (?- or (?(+ or (?(- must be followed by a non-zero digit") }
+    let n: u64 = 0
+    while r.left() && digit(r.see(0)) { n = std.num.min<u64>(n * 10 + (r.see(0) - '0').to_u64(), 1000000); r.at += 1 }
+    if sign == '-' { if n == 0 || n > r.groups { fail no(NO_GROUP) }; return (r.groups + 1 - n).to_u32() }
+    if sign == '+' { return (r.groups + n).to_u32() }
+    n.to_u32()
+}
+/// `\1` to `\9` are groups, and so are larger numbers if there are that many so far; the others are bytes in base 8.
+priv fn Reader.numbered(mut r: Reader, inside: bool) -> Escape fails { bgit.Fault } {
+    if !inside {
+        let from = r.at
+        let n: u64 = 0
+        while r.left() && digit(r.see(0)) { n = std.num.min<u64>(n * 10 + (r.see(0) - '0').to_u64(), 1000000); r.at += 1 }
+        if n < 10 || r.p[from] >= '8' || n <= r.groups { return .Node { n: r.same_as([], n.to_u32()) } }
+        r.at = from
+    }
+    if r.see(0) >= '8' { let c = r.see(0).to_u32(); r.at += 1; return .Char { c } }
+    let n: u32 = 0
+    for _ in 0..3 { if r.left() && r.see(0) >= '0' && r.see(0) <= '7' { n = n * 8 + (r.see(0) - '0').to_u32(); r.at += 1 } }
+    if n > 255 && !r.ways.wide { fail no("octal value is greater than \\377 in 8-bit non-UTF-8 mode") }
+    .Char { c: n }
+}
+/// Digits up to `}`, whose value has to be a character.
+priv fn Reader.braced(mut r: Reader, base: u32) -> u32 fails { bgit.Fault } {
+    while r.see(0) == ' ' { r.at += 1 }
+    let (n, any) = (0u32, false)
+    while r.left() {
+        let c = r.see(0)
+        let d: u32 = if digit(c) { (c - '0').to_u32() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 } else { 99 }
+        if d >= base { break }
+        n = std.num.min<u32>(n * base + d, 0xffffff)
+        any = true
+        r.at += 1
+    }
+    while r.see(0) == ' ' { r.at += 1 }
+    if r.see(0) != '}' && any || (r.left() && !any && r.see(0) != '}') { fail no(if base == 8 { "non-octal character in \\o{} (closing brace missing?)" } else { "non-hex character in \\x{} (closing brace missing?)" }) }
+    if !any { fail no(DIGITS) }
+    r.at += 1
+    if n > (if r.ways.wide { 0x10ffffu32 } else { 255u32 }) { fail no("character code point value in \\x{} or \\o{} is too large") }
+    if n >= 0xd800 && n <= 0xdfff { fail no("disallowed Unicode code point (>= 0xd800 && <= 0xdfff)") }
+    n
+}
+priv fn Reader.coded(mut r: Reader, how: u8) -> u32 fails { bgit.Fault } {
+    let c = r.see(0)
+    if how == 'c' {
+        if !r.left() { fail no("\\c at end of pattern") }
+        if c < 32 || c > 126 { fail no("\\c must be followed by a printable ASCII character") }
+        r.at += 1
+        return ((if c >= 'a' && c <= 'z' { c - 32 } else { c }) ^ 64).to_u32()
+    }
+    if c == '{' { r.at += 1; return r.braced(if how == 'o' { 8 } else { 16 })? }
+    if how == 'o' { fail no("missing opening brace after \\o") }
+    let (n, k) = (0u32, 0u64)
+    while k < 2 && r.left() {
+        let d = r.see(0)
+        if !digit(d) && !((d | 32) >= 'a' && (d | 32) <= 'f') { break }
+        n = n * 16 + (if digit(d) { d - '0' } else { (d | 32) - 'a' + 10 }).to_u32()
+        r.at += 1
+        k += 1
+    }
+    if k == 0 { fail no(DIGITS) }
+    n
+}
+priv fn Reader.propertied(mut r: Reader, turned: bool) -> Escape fails { bgit.Fault } {
+    let not = turned
+    if !r.left() { fail no("malformed \\P or \\p sequence") }
+    let name: Vec<u8> = [r.see(0)]
+    r.at += 1
+    if name[0] == '{' {
+        let e = std.bytes.find_byte(r.p, r.at, r.p.len(), '}')
+        if e == r.p.len() { fail no("malformed \\P or \\p sequence") }
+        name = r.p[r.at..e].to_vec()
+        r.at = e + 1
+        let i: u64 = 0
+        while i < name.len() && name[i] == ' ' { i += 1 }
+        if i < name.len() && name[i] == '^' { not = !not; name = name[i + 1..name.len()].to_vec() }
+    }
+    if name.eq(b"Xsp") || name.eq(b"Xps") { return .Kind { k: 'Z', not } }
+    let m = property(name)
+    if m == 0 { if name.len() < 3 { fail no("unknown property after \\P or \\p") }; fail not_yet("the property ${bgit.text(name)}") }
+    // Without regard to case a capital letter is as good as a small one.
+    if r.flags.fold && (m == 1 || m == 2 || m == 4) { m = CASED }
+    .Mask { m, not }
+}
+/// `\N`, or `\N{U+...}`.
+priv fn Reader.not_newline(mut r: Reader, inside: bool) -> Escape fails { bgit.Fault } {
+    if r.see(0) == '{' {
+        let from = r.at
+        if r.counted()?.is_some() { r.at = from } else {
+            if !r.meets(b"{U+") { fail no(OLD_CASE) }
+            if !r.ways.wide { fail no("\\N{U+dddd} is supported only in Unicode (UTF) mode") }
+            r.at += 3
+            return .Char { c: r.braced(16)? }
+        }
+    }
+    if inside { fail no("\\N is not supported in a class") }
+    .Line
+}
+
+/// A set in brackets, behind the first of them.
+priv fn Reader.set(mut r: Reader) -> u32 fails { bgit.Fault } {
+    for m in b":.=" {  
+        if r.see(0) != m { continue }
+        let e = r.at + 1
+        while e < r.p.len() && (word_byte(r.p[e]) || r.p[e] == '^') { e += 1 }
+        if e + 1 < r.p.len() && r.p[e] == m && r.p[e + 1] == ']' { fail no("POSIX named classes are supported only within a class") }
+    }
+    let not = r.see(0) == '^'
+    if not { r.at += 1 }
+    let parts: Vec<Part> = []
+    let first = true
+    let quoted = false
+    loop {
+        if !r.left() { fail no("missing terminating ] for character class") }
+        if r.meets(b"\\E") { r.at += 2; quoted = false; continue }
+        if !quoted {
+            if r.meets(b"\\Q") { r.at += 2; quoted = true; continue }
+            if r.flags.more && (r.see(0) == ' ' || r.see(0) == '\t') { r.at += 1; continue }
+            if r.see(0) == ']' && !first { break }
+        }
+        first = false
+        let x = r.member(quoted)?
+        let ranged = !quoted && r.see(0) == '-' && r.at + 1 < r.p.len() && r.see(1) != ']'
+        if !(x is .Span { .. }) { if ranged { fail no("invalid range in character class") }; parts.push(x); continue }
+        if !ranged { parts.push(x); continue }
+        r.at += 1
+        let y = r.member(false)?
+        if x is .Span { lo, .. } { if y is .Span { hi, .. } { if hi < lo { fail no("range out of order in character class") }; parts.push(.Span { lo, hi }); continue } }
+        fail no("invalid range in character class")
+    }
+    r.at += 1
+    r.class_of(move parts, not)
+}
+/// One character of a set, as a range of its own, or a kind.
+priv fn Reader.member(mut r: Reader, quoted: bool) -> Part fails { bgit.Fault } {
+    if !quoted && r.see(0) == '[' && (r.see(1) == ':' || r.see(1) == '.' || r.see(1) == '=') {
+        let m = r.see(1)
+        let not = r.see(2) == '^'
+        let from = r.at + (if not { 3 } else { 2 })
+        let e = from
+        while e < r.p.len() && word_byte(r.p[e]) { e += 1 }
+        if e + 1 < r.p.len() && r.p[e] == m && r.p[e + 1] == ']' {
+            if m != ':' { fail no("POSIX collating elements are not supported") }
+            let .Some(k) = posix_kind(r.p[from..e]) else { fail no("unknown POSIX class name") }
+            r.at = e + 2
+            return .Kind { k, not }
+        }
+    }
+    if quoted || r.see(0) != '\\' { let c = r.char(); return .Span { lo: c, hi: c } }
+    r.at += 1
+    match r.escape(true)? { .Char { c } => .Span { lo: c, hi: c }, .Kind { k, not } => .Kind { k, not }, .Mask { m, not } => .Mask { m, not }, _ => fail no("escape sequence is invalid in character class") }
+}
+
+/// A name up to `end`.
+priv fn Reader.name(mut r: Reader, end: u8) -> Vec<u8> fails { bgit.Fault } {
+    let from = r.at
+    if !r.left() { fail no("subpattern name expected") }
+    if digit(r.see(0)) { fail no("subpattern name must start with a non-digit") }
+    while r.left() && word_byte(r.see(0)) { r.at += 1 }
+    if r.left() && r.see(0) >= 128 { fail not_yet("a name with other letters") }
+    if r.at == from { fail no("subpattern name expected") }
+    if r.see(0) != end || !r.left() { fail no("syntax error in subpattern name (missing terminator?)") }
+    if r.at - from > 32 { fail not_yet("a name of more than 32 letters") }
+    let v = r.p[from..r.at].to_vec()
+    r.at += 1
+    v
+}
+priv fn Reader.close(mut r: Reader) fails { bgit.Fault } { if r.see(0) != ')' || !r.left() { fail no(NO_END) }; r.at += 1 }
+/// The inside of a group, and the `)` behind it.
+priv fn Reader.inside(mut r: Reader) -> u32 fails { bgit.Fault } { let x = r.either()?; r.close()?; x }
+/// The same for a look.
+priv fn Reader.looked(mut r: Reader) -> u32 fails { bgit.Fault } { r.looks += 1; let x = r.inside()?; r.looks -= 1; x }
+
+/// What stands behind `(`.
+priv fn Reader.group(mut r: Reader) -> Option<u32> fails { bgit.Fault } {
+    if r.see(0) == '*' {
+        for w in ["*F)", "*FAIL)"] { if r.meets(std.bytes.of_str(w)) { r.at += w.len(); return .Some(r.add(.Fail, [])) } }
+        fail not_yet("(*...)")
+    }
+    if r.see(0) != '?' {
+        if r.flags.unnamed { return .Some(r.inside()?) }
+        let none: Vec<u8> = []; return .Some(r.kept(move none)?)
+    }
+    r.at += 1
+    if !r.left() { fail no(NO_END) }
+    let c = r.see(0)
+    let next = r.see(1)
+    if c == ':' { r.at += 1; return .Some(r.inside()?) }
+    if c == '>' { r.at += 1; let x = r.inside()?; return .Some(r.add(.Hold, [x])) }
+    if c == '|' {
+        r.at += 1
+        let before = r.flags
+        let v = r.sides(true)?
+        r.flags = before
+        r.close()?
+        return .Some(r.add(.Either, v))
+    }
+    if c == '=' || c == '!' { r.at += 1; let x = r.looked()?; return .Some(r.add(.Look { back: false, not: c == '!' }, [x])) }
+    if c == '<' && (next == '=' || next == '!') { r.at += 2; let x = r.looked()?; return .Some(r.add(.Look { back: true, not: next == '!' }, [x])) }
+    if c == '<' || c == 39 { r.at += 1; let name = r.name(if c == '<' { '>' } else { c })?; return .Some(r.kept(name)?) }
+    if c == 'P' { r.at += 1; return .Some(r.python()?) }
+    if c == '(' { r.at += 1; return .Some(r.choice()?) }
+    if c == '&' { r.at += 1; let name = r.name(')')?; return .Some(r.call_of(name, 0)) }
+    if c == 'R' { r.at += 1; if r.see(0) != ')' { fail no("(?R (recursive pattern call) must be followed by a closing parenthesis") }; r.at += 1; return .Some(r.call_of([], 0)) }
+    if c == 'C' { fail not_yet("(?C)") }
+    if digit(c) || c == '+' || (c == '-' && digit(next)) { let n = r.count_of(true)?; r.close()?; return .Some(r.call_of([], n)) }
+    r.settings()?
+}
+/// A group that keeps what it matched.
+priv fn Reader.kept(mut r: Reader, move name: Vec<u8>) -> u32 fails { bgit.Fault } {
+    r.groups += 1
+    let n = r.groups.to_u32()
+    if name.len() > 0 {
+        for x in r.names { if x.0 == name { if x.1 == n { continue }; fail no("two named subpatterns have the same name (PCRE2_DUPNAMES not set)") } }
+        r.names.push((name, n))
+    }
+    let x = r.inside()?
+    r.add(.Group { n }, [x])
+}
+/// `(?P<name>`, `(?P=name)`, `(?P>name)`.
+priv fn Reader.python(mut r: Reader) -> u32 fails { bgit.Fault } {
+    let c = r.see(0)
+    if c != '<' && c != '=' && c != '>' { fail no("unrecognized character after (?P") }
+    r.at += 1
+    let name = r.name(if c == '<' { '>' } else { ')' })?
+    if c == '<' { r.kept(name)? } else if c == '=' { r.same_as(name, 0) } else { r.call_of(name, 0) }
+}
+/// `(?i)`, `(?i-m:...)`.
+priv fn Reader.settings(mut r: Reader) -> Option<u32> fails { bgit.Fault } {
+    let f = r.flags
+    let on = true
+    if r.see(0) == '^' { r.at += 1; f = Flags { lines: false } }
+    loop {
+        if !r.left() { fail no(NO_END) }
+        let c = r.see(0)
+        r.at += 1
+        match c {
+            '-' => { if !on { fail no("invalid hyphen in option setting") }; on = false },
+            'i' => f.fold = on, 'm' => f.lines = on, 's' => f.dot = on, 'n' => f.unnamed = on, 'U' => f.swap = on, 'J' => fail not_yet("(?J)"), 'a' => fail not_yet("(?a)"),
+            'x' => { f.blank = on; f.more = false; if r.see(0) == 'x' { r.at += 1; f.more = on } },
+            ')' => { r.flags = f; return .None },
+            ':' => { let before = r.flags; r.flags = f; let x = r.inside()?; r.flags = before; return .Some(x) },
+            _ => fail no("unrecognized character after (? or (?-"),
+        }
+    }
+}
+/// `(?(condition)yes|no)`, behind the second bracket.
+priv fn Reader.choice(mut r: Reader) -> u32 fails { bgit.Fault } {
+    let kids: Vec<u32> = []
+    let name: Vec<u8> = []
+    let ask: Ask = .Never
+    let c = r.see(0)
+    if c == '?' {
+        r.at += 1
+        let back = r.see(0) == '<'
+        if back { r.at += 1 }
+        let not = r.see(0) == '!'
+        if !not && r.see(0) != '=' { fail no("assertion expected after (?( or (?(?C)") }
+        r.at += 1
+        let x = r.looked()?
+        kids.push(r.add(.Look { back, not }, [x]))
+        ask = .Look
+    } else if c == '*' { fail not_yet("(*...)") }
+    else if digit(c) || c == '-' || c == '+' { let n = r.count_of(false)?; r.close()?; ask = .Group { n } }
+    else if r.meets(b"DEFINE)") { r.at += 7 }
+    else if r.meets(b"VERSION") { fail not_yet("(?(VERSION)") }
+    else if r.meets(b"R)") { r.at += 2; ask = .Called { n: ANY } }
+    else if c == 'R' && digit(r.see(1)) { r.at += 1; let n = r.count_of(false)?; r.close()?; ask = .Called { n } }
+    else if r.meets(b"R&") { fail not_yet("(?(R&name)") }
+    else {
+        let end: u8 = if c == '<' { '>' } else if c == 39 { c } else { ')' }
+        if end != ')' { r.at += 1 }
+        name = r.name(end)?
+        if end != ')' { r.close()? }
+        ask = .Group { n: 0 }
+    }
+    let before = r.flags
+    let v = r.sides(false)?
+    r.flags = before
+    r.close()?
+    if v.len() > 2 && r.bad.is_none() { r.bad = .Some("conditional subpattern contains more than two branches") }
+    if ask is .Never { if v.len() > 1 && r.bad.is_none() { r.bad = .Some("DEFINE subpattern contains more than one branch") } }
+    for x in v { kids.push(x) }
+    if v.len() == 1 { kids.push(r.add(.Empty, [])) }
+    let node = r.add(.Which { ask }, kids)
+    if ask is .Group { n } { r.later.push(Later { node, name, n }) }
+    if ask is .Called { n } { if n != ANY { r.later.push(Later { node, name: [], n }) } }
+    node
+}
+
+/// Now that all groups are known: gives references their numbers, or finds that there is no such group.
+fn Reader.settle(mut r: Reader) fails { bgit.Fault } {
+    if r.kept { fail no("\\K is not allowed in lookarounds (but see PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK)") }
+    for x in r.later.clone() {
+        let n = x.n
+        if x.name.len() > 0 {
+            let hit: Option<u32> = .None
+            for y in r.names { if y.0 == x.name { hit = .Some(y.1) } }
+            let .Some(k) = hit else { fail no(NO_GROUP) }
+            n = k
+        } else if n.to_u64() > r.groups { fail no(NO_GROUP) }
+        let i = x.node.to_u64()
+        r.nodes[i].is = match r.nodes[i].is { .Same { fold, .. } => .Same { n, fold }, .Call { .. } => .Call { n }, .Which { ask } => .Which { ask: if ask is .Called { .. } { .Called { n } } else { if n == 0 { fail no(NO_GROUP) }; .Group { n } } }, y => y }
+    }
+    if r.bad is .Some(x) { fail no(x) }
+}
