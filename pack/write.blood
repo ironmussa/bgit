@@ -1,10 +1,11 @@
 /// The pack itself, piece by piece, and its index.
 namespace bgit.pack
 
-/// SHA-1 of a stream.
-struct Sum { h: [u32; 5], rest: Vec<u8>, total: u64, q: bgit.Queue }
-fn Sum.new() -> Sum { Sum { h: bgit.IV, rest: [], total: 0, q: bgit.Queue.new() } }
+/// The hash of a stream. `long` has it for SHA-256, and the rest for SHA-1.
+struct Sum { hash: bgit.Hash, h: [u32; 5], rest: Vec<u8>, total: u64, q: bgit.Queue, long: std.crypto.Sha256 }
+fn Sum.new(hash: bgit.Hash) -> Sum { Sum { hash, h: bgit.IV, rest: [], total: 0, q: bgit.Queue.new(), long: std.crypto.Sha256.new() } }
 fn Sum.push(mut s: Sum, d: [u8]) {
+    if s.hash != .Sha1 { s.long.update(d); return }
     s.total += d.len()
     let at: u64 = 0
     if s.rest.len() > 0 {
@@ -19,6 +20,7 @@ fn Sum.push(mut s: Sum, d: [u8]) {
     s.rest.push_bytes(d[at + k..d.len()])
 }
 fn Sum.end(mut s: Sum) -> bgit.Id {
+    if s.hash != .Sha1 { return s.hash.to_id(s.long.finish(), 0) }
     let t = std.mem.take(mut s.rest)
     let n = s.total
     bgit.close_digest(mut s.h, mut t, n, mut s.q)
@@ -49,11 +51,10 @@ pub struct Packer {
 /// Prepares a pack of `items`, each written once. Deltas may also refer to `outer`, objects that the reader is known to have:
 /// the pack is thin then. `o` must be the store at `objects`.
 pub fn Packer.new(objects: [u8], items: [Item], outer: [Item], opt: Options, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Packer needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
-    o.hash.only_sha1("writing a pack")?
     let (recs, by) = gather(mut o, f, items, outer)?
     locate(mut recs, by, mut o, f, mut c, opt)?
-    let made = compare(objects, mut recs, opt)?
-    let p = Packer { made, opt: opt.clone(), at: 0, off: Vec.filled<u64>(recs.len(), 0), pos: 0, sum: Sum.new(), done: false, z: std.compress.deflate.CompressScratch.new(), count: 0, deltas: 0, reused: 0, entries: [], id: o.hash.null(), times: .None, rev: true, whole: .None, from: 0, check: Sum.new(), recs }
+    let made = compare(o.hash, objects, mut recs, opt)?
+    let p = Packer { made, opt: opt.clone(), at: 0, off: Vec.filled<u64>(recs.len(), 0), pos: 0, sum: Sum.new(o.hash), done: false, z: std.compress.deflate.CompressScratch.new(), count: 0, deltas: 0, reused: 0, entries: [], id: o.hash.null(), times: .None, rev: true, whole: .None, from: 0, check: Sum.new(o.hash), recs }
     for r in p.recs {
         if r.outer { continue }
         p.count += 1
@@ -88,7 +89,7 @@ pub fn Packer.lead(mut p: Packer, k: u64, o: bgit.Odb, f: bgit.Files) fails { bg
     if p.pos != 0 || p.count + n > 0xffffffff { fail bgit.fault("too many objects for a pack") }
     let deltas: u64 = 0
     let d = f.pack_of(k)
-    for i in 0..n { let at = bgit.pack_offset(o.hash, f.idx_of(k), n, i); if at + 20 < d.len() && (d[at] >> 4) & 7 > 5 { deltas += 1 } }
+    for i in 0..n { let at = bgit.pack_offset(o.hash, f.idx_of(k), n, i); if at + o.hash.len() < d.len() && (d[at] >> 4) & 7 > 5 { deltas += 1 } }
     p.whole = .Some(k)
     p.count += n
     p.deltas += deltas
@@ -107,7 +108,7 @@ pub fn Packer.next(mut p: Packer, mut out: Vec<u8>, mut o: bgit.Odb, f: bgit.Fil
     }
     if p.whole is .Some(k) {
         let d = f.pack_of(k)
-        let end = d.len() - 20
+        let end = d.len() - o.hash.len()
         if p.from == 0 { p.check.push(d[0..12]); p.from = 12 }
         let to = std.num.min<u64>(p.from + 1048576, end)
         out.push_bytes(d[p.from..to])
@@ -169,7 +170,7 @@ priv fn Packer.put(mut p: Packer, i: u64, mut out: Vec<u8>, mut o: bgit.Odb, f: 
 pub fn index_of(entries: [Entry], pack: bgit.Id) -> Vec<u8> fails { bgit.Fault } {
     let v = entries.to_vec()
     v.sort_unstable_by({ (a: Entry, b: Entry) -> Ordering => std.bytes.cmp(a.id.raw(), b.id.raw()) })
-    let out: Vec<u8> = Vec.with_capacity_u8(1072 + v.len() * 28)
+    let out: Vec<u8> = Vec.with_capacity_u8(1032 + pack.raw().len() * (v.len() + 2) + v.len() * 8)
     out.push_bytes(b"\xfftOc")
     out.push_u32_be(2)
     let k: u64 = 0
@@ -190,18 +191,21 @@ pub fn reverse_of(entries: [Entry], pack: bgit.Id) -> Vec<u8> fails { bgit.Fault
     v.sort_unstable_by({ (a: u32, b: u32) -> Ordering => std.bytes.cmp(entries[a.to_u64()].id.raw(), entries[b.to_u64()].id.raw()) })
     let pos: Vec<u32> = Vec.filled<u32>(v.len(), 0)
     for i in 0..v.len() { pos[v[i].to_u64()] = i.to_u32() }
-    let out: Vec<u8> = b"RIDX\0\0\0\x01\0\0\0\x01".to_vec()
+    let out: Vec<u8> = b"RIDX\0\0\0\x01\0\0\0".to_vec()
+    out.push(pack.hash().version())
     for x in pos { out.push_u32_be(x) }
     out.push_bytes(pack.raw())
     out.push_bytes(pack.hash().sum(out)?.raw())
     out
 }
 /// The `.mtimes` file of a pack with this index.
-priv fn times_of(idx: [u8], times: Ids) -> Vec<u8> fails { bgit.Fault } {
-    let v: Vec<u8> = b"MTME\0\0\0\x01\0\0\0\x01".to_vec()
-    for i in 0..bgit.be32(idx, 8 + 255 * 4) { v.push_u32_be(std.num.clamp<i64>(times.get(bgit.Hash.Sha1.to_id(idx, 1032 + i * 20)) ?? 0, 0, 0xffffffff).to_u32()) }
-    v.push_bytes(idx[idx.len() - 40..idx.len() - 20])
-    v.push_bytes(bgit.Hash.Sha1.sum(v)?.raw())
+priv fn times_of(hash: bgit.Hash, idx: [u8], times: Ids) -> Vec<u8> fails { bgit.Fault } {
+    let w = hash.len()
+    let v: Vec<u8> = b"MTME\0\0\0\x01\0\0\0".to_vec()
+    v.push(hash.version())
+    for i in 0..bgit.be32(idx, 8 + 255 * 4) { v.push_u32_be(std.num.clamp<i64>(times.get(hash.to_id(idx, 1032 + i * w)) ?? 0, 0, 0xffffffff).to_u32()) }
+    v.push_bytes(idx[idx.len() - 2 * w..idx.len() - w])
+    v.push_bytes(hash.sum(v)?.raw())
     v
 }
 /// Writes a whole file and waits until the disk has it.
@@ -247,7 +251,7 @@ fn publish(tmp: Vec<u8>, base: [u8], id: bgit.Id, entries: Vec<Entry>, rev: bool
         let idx = index_of(entries, id)?
         let files: Vec<(str, Vec<u8>)> = []
         if rev { files.push((".rev", reverse_of(entries, id)?)) }
-        if times is .Some(t) { files.push((".mtimes", times_of(idx, t)?)) }
+        if times is .Some(t) { files.push((".mtimes", times_of(id.hash(), idx, t)?)) }
         files.push((".idx", idx))
         for x in files { let q = with_end(tmp, x.0); side.push(q.clone()); put_file(q, x.1)? }
         bgit.rename(tmp, with_end(to, ".pack")) catch { e => fail bgit.fault_io("cannot rename", tmp, e) }

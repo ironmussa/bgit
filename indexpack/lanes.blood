@@ -1,4 +1,5 @@
-/// The per-thread state: eight SHA-1 lanes with collision detection, and what the finished objects feed.
+/// The per-thread state: eight SHA-1 lanes with collision detection, and what the finished objects feed. SHA-256 needs no lanes: an object is hashed when it is
+/// handed in, and the pack by the first worker before it looks for entries.
 namespace bgit.indexpack
 
 @derive(Copy, Eq, Show)
@@ -14,11 +15,16 @@ const RING: u64 = 32
 /// Objects above this size do not stay in memory just because they were the last ones.
 const LARGE: u64 = 16777216
 
-/// An object id as three big-endian numbers, so that the derived order is the byte order.
+/// An object id as big-endian numbers, so that the derived order is the byte order. What SHA-1 does not fill is 0.
 @derive(Copy, Eq, Ord)
-pub struct Id { a: u64, b: u64, c: u32 }
+pub struct Id { a: u64, b: u64, c: u64, d: u64 }
+const NULL: Id = Id { a: 0, b: 0, c: 0, d: 0 }
 
-priv fn id_at(d: [u8], at: u64) -> Id { Id { a: std.bytes.load_u64_be(d, at), b: std.bytes.load_u64_be(d, at + 8), c: std.bytes.load_u32_be(d, at + 16) } }
+@inline
+priv fn id_at(h: bgit.Hash, v: [u8], at: u64) -> Id {
+    let (c, d) = if h == .Sha1 { (std.bytes.load_u32_be(v, at + 16).to_u64() << 32, 0u64) } else { (std.bytes.load_u64_be(v, at + 16), std.bytes.load_u64_be(v, at + 24)) }
+    Id { a: std.bytes.load_u64_be(v, at), b: std.bytes.load_u64_be(v, at + 8), c, d }
+}
 
 /// One entry as a worker parsed it. `base` is an offset (kind 6) or a position in `refs` (kind 7).
 @derive(Copy)
@@ -32,9 +38,9 @@ pub struct Rec { id: Id, ix: u32, kind: u8 }
 pub struct Need { id: Id, kind: u8 }
 
 /// What the objects of a pack refer to. `recent` has what was seen lately: most entries of a tree are in the next one too.
-pub struct Links { on: bool, recent: Vec<Need>, out: Vec<Need>, bad: bool }
+pub struct Links { hash: bgit.Hash, on: bool, recent: Vec<Need>, out: Vec<Need>, bad: bool }
 const RECENT: u64 = 131072
-pub fn Links.new(on: bool) -> Links { Links { on, recent: if on { Vec.filled<Need>(RECENT, Need { id: Id { a: 0, b: 0, c: 0 }, kind: 0 }) } else { [] }, out: [], bad: false } }
+pub fn Links.new(hash: bgit.Hash, on: bool) -> Links { Links { hash, on, recent: if on { Vec.filled<Need>(RECENT, Need { id: NULL, kind: 0 }) } else { [] }, out: [], bad: false } }
 @inline
 priv fn Links.add(mut l: Links, id: Id, kind: u8) {
     let n = Need { id, kind }
@@ -43,32 +49,35 @@ priv fn Links.add(mut l: Links, id: Id, kind: u8) {
     l.recent[k] = n
     l.out.push(n)
 }
-priv fn hex_need(d: [u8], at: u64) -> Option<Id> {
-    let id = bgit.Hash.Sha1.parse_id(d, at) catch { _ => return .None }
-    .Some(id_at(id.raw(), 0))
+priv fn hex_need(h: bgit.Hash, d: [u8], at: u64) -> Option<Id> {
+    let id = h.parse_id(d, at) catch { _ => return .None }
+    .Some(id_at(h, id.raw(), 0))
 }
 /// Notes the links of the object `d`. One that is not in good form counts as `bad`, and is left to a closer look.
 priv fn Links.read(mut l: Links, d: [u8], kind: u8) {
     if kind == bgit.BLOB { return }
+    let h = l.hash
     if kind == bgit.TREE {
+        let w = h.len()
         let at: u64 = 0
         while at < d.len() {
             let nul = std.bytes.find_byte(d, at, d.len(), 0)
-            if nul + 21 > d.len() || nul < at + 6 { l.bad = true; return }
-            if d[at] == '4' { l.add(id_at(d, nul + 1), bgit.TREE) } else if !bgit.starts(d, at, b"160000 ") { l.add(id_at(d, nul + 1), bgit.BLOB) }
-            at = nul + 21
+            if nul + 1 + w > d.len() || nul < at + 6 { l.bad = true; return }
+            if d[at] == '4' { l.add(id_at(h, d, nul + 1), bgit.TREE) } else if !bgit.starts(d, at, b"160000 ") { l.add(id_at(h, d, nul + 1), bgit.BLOB) }
+            at = nul + 1 + w
         }
         return
     }
+    let w = h.digits()
     if kind == bgit.COMMIT {
         if !bgit.starts(d, 0, b"tree ") { l.bad = true; return }
         let at: u64 = 5
         let what = bgit.TREE
         loop {
-            let .Some(id) = hex_need(d, at) else { l.bad = true; return }
+            let .Some(id) = hex_need(h, d, at) else { l.bad = true; return }
             l.add(id, what)
-            if !bgit.starts(d, at + 40, b"\n") { l.bad = true; return }
-            at += 41
+            if !bgit.starts(d, at + w, b"\n") { l.bad = true; return }
+            at += w + 1
             if !bgit.starts(d, at, b"parent ") { break }
             at += 7
             what = bgit.COMMIT
@@ -76,8 +85,8 @@ priv fn Links.read(mut l: Links, d: [u8], kind: u8) {
         if !bgit.starts(d, at, b"author ") { l.bad = true }
         return
     }
-    let e = if bgit.starts(d, 0, b"object ") && bgit.starts(d, 47, b"\ntype ") { std.bytes.find_byte(d, 53, d.len(), '\n') } else { 0 }
-    if e < d.len() && e > 0 { if bgit.kind_of(d[53..e]) is .Some(k) { if hex_need(d, 7) is .Some(id) { l.add(id, k); return } } }
+    let e = if bgit.starts(d, 0, b"object ") && bgit.starts(d, w + 7, b"\ntype ") { std.bytes.find_byte(d, w + 13, d.len(), '\n') } else { 0 }
+    if e < d.len() && e > 0 { if bgit.kind_of(d[w + 13..e]) is .Some(k) { if hex_need(h, d, 7) is .Some(id) { l.add(id, k); return } } }
     l.bad = true
 }
 
@@ -95,6 +104,10 @@ pub struct Frame { buf: Vec<u8>, from: u32, size: u64, next: u32, tag: u32, kind
 pub struct Pending { ids: Vec<Id>, heads: Vec<u32>, taken: Vec<std.sync.Atomic<bool>> }
 
 pub struct Work {
+    hash: bgit.Hash
+    /// With SHA-256, the checksum of the first `fed` bytes of the pack.
+    whole: std.crypto.Sha256
+    fed: u64
     st: [u32; 40]
     bufs: Vec<Vec<u8>>
     at: [u64; 8]
@@ -141,13 +154,14 @@ priv fn padded_tail(whole: [u8]) -> Vec<u8> {
     v
 }
 
-pub fn Work.new(stream: bool, pack: [u8], budget: u64) -> Work {
+pub fn Work.new(hash: bgit.Hash, stream: bool, pack: [u8], budget: u64) -> Work {
     let bufs: Vec<Vec<u8>> = []
     for _ in 0..8 { bufs.push([]) }
     let l = Work {
+        hash, whole: std.crypto.Sha256.new(), fed: 0,
         st: [0; 40], bufs, at: [0; 8], left: [0; 8], tags: [0; 8], size: [0; 8], kind: [0; 8], stage: 2, open: false, q: bgit.Queue.new(), pool: [],
         scratch: std.compress.deflate.InflateScratch.new(), delta: [], es: [], ids: [], refs: [], runs: [], pos: 0,
-        blocks: [], block: [], room: 0, kept: [], ring: [], turn: 0, budget, recs: [], stack: [], links: Links.new(false),
+        blocks: [], block: [], room: 0, kept: [], ring: [], turn: 0, budget, recs: [], stack: [], links: Links.new(hash, false),
     }
     if stream { start_stream(mut l, pack) }
     l
@@ -163,11 +177,23 @@ priv fn open_stream(mut l: Work) {
     l.stage = 0
     l.open = true
 }
-/// Gives lane 7 what has come; the last 20 bytes may be the checksum itself.
-priv fn feed_stream(mut l: Work, pack: [u8]) { l.left[7] = (pack.len() - 20) / 64 - l.at[7] / 64 }
+/// Gives lane 7 what has come; the end may be the checksum itself.
+priv fn feed_stream(mut l: Work, pack: [u8]) {
+    let end = pack.len() - l.hash.len()
+    if l.hash == .Sha1 { l.left[7] = end / 64 - l.at[7] / 64; return }
+    if end > l.fed { l.whole.update(pack[l.fed..end]); l.fed = end }
+}
+/// The checksum of a whole pack with SHA-256, if it is this worker's to look at and still to do.
+priv fn check_stream(mut l: Work, pack: [u8]) fails { IndexError } {
+    if l.hash == .Sha1 || l.stage == 2 { return }
+    feed_stream(mut l, pack)
+    l.stage = 2
+    if l.hash.to_id(l.whole.finish(), 0) != l.hash.to_id(pack, l.fed) { fail .PackChecksum }
+}
 /// The pack is all there.
 priv fn close_stream(mut l: Work, pack: [u8]) {
     l.open = false
+    if l.hash != .Sha1 { return }
     feed_stream(mut l, pack)
     if l.left[7] == 0 { stream_tail(mut l, pack) }
 }
@@ -181,7 +207,7 @@ priv fn stream_tail(mut l: Work, pack: [u8]) {
 }
 
 priv fn lane_id(l: Work, i: u64) -> Id {
-    Id { a: (l.st[i].to_u64() << 32) | l.st[8 + i].to_u64(), b: (l.st[16 + i].to_u64() << 32) | l.st[24 + i].to_u64(), c: l.st[32 + i] }
+    Id { a: (l.st[i].to_u64() << 32) | l.st[8 + i].to_u64(), b: (l.st[16 + i].to_u64() << 32) | l.st[24 + i].to_u64(), c: l.st[32 + i].to_u64() << 32, d: 0 }
 }
 
 /// Position of `id` in the sorted `ids`.
@@ -195,20 +221,24 @@ priv fn find_pending(ids: [Id], id: Id) -> Option<u64> {
     .None
 }
 
-/// Hands on the buffer of a hashed object: to the ring, to waiting ref-deltas, or back to the pool.
+/// Hands on the buffer of an object that lane `i` has hashed.
 priv fn retire(mut l: Work, i: u64, pend: Pending) {
     let id = lane_id(l, i)
-    let tag = l.tags[i]
     let buf = std.mem.take(mut l.bufs[i])
-    if l.links.on { let n = l.size[i]; let k = l.kind[i]; l.links.read(buf[PRE..PRE + n], k) }
+    let (size, kind, tag) = (l.size[i], l.kind[i], l.tags[i])
+    hashed(mut l, move buf, id, size, kind, tag, pend)
+}
+/// Hands on the buffer of a hashed object: to the ring, to waiting ref-deltas, or back to the pool.
+priv fn hashed(mut l: Work, move buf: Vec<u8>, id: Id, size: u64, kind: u8, tag: u64, pend: Pending) {
+    if l.links.on { l.links.read(buf[PRE..PRE + size], kind) }
     if tag & GLOBAL != 0 {
         let ix = (tag & 0xffffffff).to_u32()
-        l.recs.push(Rec { id, ix, kind: l.kind[i] })
+        l.recs.push(Rec { id, ix, kind })
         if pend.ids.len() > 0 {
             if find_pending(pend.ids, id) is .Some(g) {
                 let (_, first) = pend.taken[g].compare_exchange(false, true, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
                 if first {
-                    l.stack.push(Frame { buf: move buf, from: NONE, size: l.size[i], next: pend.heads[g], tag: ix, kind: l.kind[i], hashed: true })
+                    l.stack.push(Frame { buf: move buf, from: NONE, size, next: pend.heads[g], tag: ix, kind, hashed: true })
                     return
                 }
             }
@@ -219,7 +249,7 @@ priv fn retire(mut l: Work, i: u64, pend: Pending) {
     l.ids[tag] = id
     let held = Held { buf: move buf, ent: tag.to_u32() }
     // Large ones would fill the memory: what a delta needs of them is inflated again.
-    if l.size[i] > LARGE { release(mut l, move held); return }
+    if size > LARGE { release(mut l, move held); return }
     if l.ring.len() < RING { l.ring.push(move held); return }
     let k = l.turn
     l.turn = (k + 1) % RING
@@ -269,7 +299,7 @@ pub fn step(mut l: Work, pack: [u8], pend: Pending) fails { IndexError } {
         if i == 7 && l.stage < 2 {
             if l.stage == 0 { if !l.open { stream_tail(mut l, pack) }; continue }
             l.stage = 2
-            if lane_id(l, 7) != id_at(pack, pack.len() - 20) { fail .PackChecksum }
+            if lane_id(l, 7) != id_at(.Sha1, pack, pack.len() - 20) { fail .PackChecksum }
             continue
         }
         retire(mut l, i, pend)
@@ -319,6 +349,11 @@ pub fn submit(mut l: Work, move buf: Vec<u8>, size: u64, kind: u8, tag: u64, pac
     let name: [u8] = if kind == 1 { b"commit " } else if kind == 2 { b"tree " } else if kind == 3 { b"blob " } else { b"tag " }
     at -= name.len()
     for i in 0..name.len() { buf[at + i] = name[i] }
+    if l.hash != .Sha1 {
+        let id = id_at(l.hash, std.crypto.sha256(buf[at..PRE + size]), 0)
+        hashed(mut l, move buf, id, size, kind, tag, pend)
+        return
+    }
     let total = PRE - at + size
     let blocks = (total + 72) / 64
     let e = PRE + size
@@ -345,5 +380,5 @@ pub fn submit(mut l: Work, move buf: Vec<u8>, size: u64, kind: u8, tag: u64, pac
 /// SHA-1 of one message, with collision detection.
 pub fn sha1(d: [u8]) -> Id fails { IndexError } {
     let h = bgit.Hash.Sha1.sum(d) catch { _ => fail .Collision }
-    id_at(h.raw(), 0)
+    id_at(.Sha1, h.raw(), 0)
 }

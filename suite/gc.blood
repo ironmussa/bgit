@@ -6,12 +6,12 @@ const GC_DAY: i64 = 86400
 
 /// The time that all ages count from.
 @derive(Copy)
-pub struct GcWorld { now: i64 }
+pub struct GcWorld { now: i64, hash: bgit.Hash }
 
 pub fn gc_suite(mut s: Suite) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Fault } {
     s.person("a", "a", "")
     for x in ["HOME=${s.work}", "TZ=UTC", "LC_ALL=C"] { s.set(x) }
-    let w = GcWorld { now: std.sys.Clock.wall().ns / 1_000_000_000 }
+    let w = GcWorld { now: std.sys.Clock.wall().ns / 1_000_000_000, hash: s.hash() }
     if std.sys.Env.var("GC_NOW") is .Some(t) { w.now = std.num.parse_i64(t) catch { _ => fail bgit.fault("GC_NOW is no number") } }
     folder("${s.work}/x")?
     if s.section("random") { for i in 0..s.few(8, 60) { gc_random(mut s, w, i)? } }
@@ -36,6 +36,7 @@ priv fn gc_do(s: Suite, d: str, line: str) needs { std.sys.Process } fails { bgi
 /// The same, committed so many days ago.
 priv fn gc_do_at(s: Suite, w: GcWorld, d: str, line: str, days: i64) needs { std.sys.Process } fails { bgit.Fault } { let _ = gc_git(s, d, cut(line), ["GIT_COMMITTER_DATE=${w.now - days * GC_DAY} +0000"], [])? }
 /// Writes a blob and gives its id.
+priv fn gc_stash(s: Suite, d: str) needs { std.sys.Process } fails { bgit.Fault } { if s.long() { s.put_away(d)? } else { gc_do(s, d, "stash -q")? } }
 priv fn gc_blob(s: Suite, d: str, text: str) -> str needs { std.sys.Process } fails { bgit.Fault } { gc_git(s, d, ["hash-object", "-w", "--stdin"], [], bytes(text))? }
 
 /// The git directory.
@@ -92,7 +93,7 @@ priv fn gc_make(mut s: Suite, w: GcWorld, d: str, seed: u64) needs { std.os.Libc
                 text.push_bytes(b"stash\n")
                 write("$d/a", text)?
                 gc_do(s, d, "add -A")?
-                gc_do(s, d, "stash -q")?
+                gc_stash(s, d)?
             },
             10 => { let v = gc_packs(w, d)?; if v.len() > 0 { write("$d/.git/objects/pack/${v[s.below(v.len())].name}.keep", [])? } },
             _ => if gc_packs(w, d)?.len() > 0 { gc_do(s, d, "repack -q -A -d")? },
@@ -145,19 +146,20 @@ priv fn gc_packs(w: GcWorld, d: str) -> Vec<GcPack> needs { std.os.Libc } fails 
         name = name[0..name.len() - 4].clone()
         if !has("$p/$name.pack") { continue }
         let idx = read(bytes("$p/$name.idx"))?
-        v.push(GcPack { keep: has("$p/$name.keep"), rev: has("$p/$name.rev"), ids: gc_idx_ids(idx), times: if has("$p/$name.mtimes") { .Some(gc_times(w, read(bytes("$p/$name.mtimes"))?, idx)?) } else { .None }, name })
+        v.push(GcPack { keep: has("$p/$name.keep"), rev: has("$p/$name.rev"), ids: gc_idx_ids(w.hash, idx), times: if has("$p/$name.mtimes") { .Some(gc_times(w, read(bytes("$p/$name.mtimes"))?, idx)?) } else { .None }, name })
     }
     v
 }
-priv fn gc_idx_ids(idx: [u8]) -> Vec<str> {
+priv fn gc_idx_ids(h: bgit.Hash, idx: [u8]) -> Vec<str> {
     let ids: Vec<str> = []
-    for i in 0..bgit.be32(idx, 1028) { ids.push(bgit.hex(idx[1032 + 20 * i..1052 + 20 * i])) }
+    for i in 0..bgit.be32(idx, 1028) { ids.push(h.to_id(idx, 1032 + h.len() * i).hex()) }
     ids
 }
 /// The times of a cruft pack, or what is wrong with the file.
 priv fn gc_times(w: GcWorld, m: [u8], idx: [u8]) -> str fails { bgit.Fault } {
     let n = bgit.be32(idx, 1028)
-    if m.len() != 52 + 4 * n || !std.bytes.starts_with(m, b"MTME\0\0\0\x01\0\0\0\x01") || !gc_sum_ok(m)? || !std.bytes.eq(m[m.len() - 40..m.len() - 20], idx[idx.len() - 40..idx.len() - 20]) { return "a damaged .mtimes" }
+    let k = w.hash.len()
+    if m.len() != 12 + 2 * k + 4 * n || !std.bytes.starts_with(m, b"MTME\0\0\0\x01\0\0\0") || m[11] != w.hash.version() || !gc_sum_ok(w.hash, m)? || !std.bytes.eq(m[m.len() - 2 * k..m.len() - k], idx[idx.len() - 2 * k..idx.len() - k]) { return "a damaged .mtimes" }
     let out = ""
     for i in 0..n {
         let t = bgit.be32(m, 12 + 4 * i).to_i64()
@@ -167,11 +169,11 @@ priv fn gc_times(w: GcWorld, m: [u8], idx: [u8]) -> str fails { bgit.Fault } {
     }
     out
 }
-priv fn gc_sum_ok(b: [u8]) -> bool fails { bgit.Fault } { std.bytes.eq(bgit.sha1(b[0..b.len() - 20])?.raw(), b[b.len() - 20..b.len()]) }
-/// The bytes with the right sum in place of the last twenty.
-priv fn gc_summed(b: [u8]) -> Vec<u8> fails { bgit.Fault } {
-    let v = b[0..b.len() - std.num.min<u64>(b.len(), 20)].to_vec()
-    v.push_bytes(bgit.sha1(v)?.raw())
+priv fn gc_sum_ok(h: bgit.Hash, b: [u8]) -> bool fails { bgit.Fault } { let end = b.len() - h.len(); h.sum(b[0..end])? == h.to_id(b, end) }
+/// The bytes with the right sum in place of the last ones.
+priv fn gc_summed(h: bgit.Hash, b: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let v = b[0..b.len() - std.num.min<u64>(b.len(), h.len())].to_vec()
+    v.push_bytes(h.sum(v)?.raw())
     v
 }
 
@@ -415,7 +417,7 @@ priv fn gc_midx_damage(mut s: Suite, name: str, base: str, m: str) needs { std.o
         let x = good.clone()
         for _ in 0..pick_u64(mut s.rng, [1, 1, 5]) { let at = s.below(x.len()); x[at] = x[at] ^ (1u8 << s.below(8).to_u8()) }
         if j % 5 == 0 { x.truncate(s.below(x.len())) }
-        if j % 3 == 0 { x = gc_summed(x)? }
+        if j % 3 == 0 { x = gc_summed(s.hash(), x)? }
         // What a program wrote is read only.
         unlink(g)
         write(g, x)?
@@ -463,12 +465,12 @@ priv fn gc_unpack(mut s: Suite, w: GcWorld, i: u64) needs { std.os.Libc, std.sys
         let k = s.below(3)
         if k == 0 { x.truncate(s.below(x.len())) }
         for _ in 0..k { let at = s.below(x.len()); x[at] = x[at] ^ (1u8 << s.below(8).to_u8()) }
-        if j % 2 == 1 && x.len() > 32 { x = gc_summed(x)? }
+        if j % 2 == 1 && x.len() > 12 + s.hash().len() { x = gc_summed(s.hash(), x)? }
         let p = s.theirs(gc_copy(s, e, "${s.work}/x/badg")?, ["unpack-objects", "-q"], [], x)?
         let q = s.ours(gc_copy(s, e, "${s.work}/x/bad")?, ["unpack-objects", "-q"], [], x)?
         s.check("$name damage $j", q.code == 128 || q.code == 0 && p.code == 0, "${p.code} ${q.code}\n  git  ${brief(p.err)}\n  bgit ${brief(q.err)}")
     }
-    let args: Vec<str> = ["unpack-file", if has("$base/a") { "HEAD:a" } else { many("0", 40) }]
+    let args: Vec<str> = ["unpack-file", if has("$base/a") { "HEAD:a" } else { many("0", s.digits()) }]
     let x = s.theirs(base, args, [], [])?
     let y = s.ours(base, args, [], [])?
     s.check("$name unpack-file", x.code == y.code, "${x.code} ${y.code} ${brief(y.err)}")
@@ -628,7 +630,7 @@ priv fn gc_thresholds(mut s: Suite, w: GcWorld) needs { std.os.Libc, std.sys.Pro
         // Loose objects are guessed from this one folder.
         let m: u64 = 0
         while names_in(bytes("$d/.git/objects/17"))?.len() < k {
-            if bgit.hex(bgit.Hash.Sha1.object_id(bgit.BLOB, bytes("$m"))?.raw()).starts_with("17") { let _ = gc_blob(s, d, "$m")? }
+            if s.hash().object_id(bgit.BLOB, bytes("$m"))?.hex().starts_with("17") { let _ = gc_blob(s, d, "$m")? }
             m += 1
         }
         for v in ["0", "1", "256", "257", "512", "513"] { gc_line(mut s, w, "auto $k", d, "-c gc.auto=$v gc --auto -q")? }
@@ -654,7 +656,7 @@ priv fn gc_pack_objects(mut s: Suite, base: str) needs { std.os.Libc, std.sys.Pr
             let line = with(cut("pack-objects -q $z"), ["$d/out"])
             let r = if ours { s.ours(d, line, [], [])? } else { s.theirs(d, line, [], [])? }
             let v: Vec<str> = []
-            for f in names_in(bytes(d))? { if std.bytes.ends_with(f, b".idx") { v = gc_idx_ids(read(bgit.join(bytes(d), f))?); break } }
+            for f in names_in(bytes(d))? { if std.bytes.ends_with(f, b".idx") { v = gc_idx_ids(s.hash(), read(bgit.join(bytes(d), f))?); break } }
             told.push(" exit ${r.code}, ${r.out.len()} bytes, ${v.len()} objects ${brief(r.err)}")
             codes.push(r.code)
             lens.push(r.out.len())
