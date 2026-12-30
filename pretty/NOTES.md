@@ -14,6 +14,8 @@ How git shows dates, people and commits. Nothing here prints.
 Differences from git:
 - The forms email and mboxrd, and sets with several bytes for a character are refused.
 - Dates that git's C library formats by the locale are always those of the C locale.
+- A commit that ends within its header, has a line of CR in it or a null byte in the name of its encoding: git shows what is left in its memory for the message, bgit nothing.
+- An encoding that does not exist is `unsupported:`, like the ones that bgit lacks; git shows the text as it is stored.
 - `%<|(-N)` counts from column 80, whatever `COLUMNS` says.
 
 Tests: `bin/suite pretty` (dates, against git), `bin/suite history` (all else, through `log`, `show`, `archive`, `check-mailmap`).

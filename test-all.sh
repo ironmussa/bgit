@@ -31,7 +31,7 @@ remote pull|pushsubs,subs
 write young_entries
 END
 }
-ALL="apply tools report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format"
+ALL="apply tools report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format objects"
 
 # The names of all parts, as in ONLY.
 if [ "$1" = --parts ]; then

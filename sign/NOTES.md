@@ -26,7 +26,9 @@ Signatures of commits and tags, made and checked by the programs that git uses: 
 - Doubtful status lines are grade `E` in bgit: a good verdict without a key or a signer, a `VALIDSIG` that is cut off or has empty fields, and two different fingerprints. git reads on into the next line there. Of several lines `TRUST_*` the
   lowest counts, in git the last. The first line of all is never a good verdict, as in git: the programs announce a signature first.
 - Names of temporary files in messages. `gpg.ssh.defaultKeyCommand` runs in `sh`; git splits it into words itself. Programs, keys, principals and folders whose names are not UTF-8 are "unsupported:".
-- `log` refuses commits whose headers are damaged, where git shows them with the grade `N` or `B`; both programs refuse to verify them.
+- `log` refuses commits whose line of the tree or of a parent is damaged; both programs refuse to verify them. Without a date or a person they are shown, as in git.
+- Only a commit whose committer, or a tag whose tagger, has a mail address in `<>` has its signature checked, as in git; any other has the grade `N`.
+- As in git, a wrong `gpg.format` or `gpg.minTrustLevel` counts only once there is something to sign or to check.
 - A signature text without a line end at its end: git then runs the header into the message, bgit ends the line. The three programs always write one.
 - An ssh signature that only `check-novalidate` was content with is never `G`, whatever the program prints.
 - What gpg or a wrong setting (`gpg.format`, `gpg.minTrustLevel`) causes is told in one line, with other words than git's two.

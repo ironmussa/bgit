@@ -34,6 +34,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `refs/edit` | order of the steps of a transaction after gitoxide, gix-ref; the rest own |
 | `rev/bases` | function `meet` after gitoxide, gix-revision |
 | `rev/describe` | search after gitoxide, gix-revision; choice of names own |
+| `suite/objects` | own; the inputs follow the tests of gitoxide, gix-object |
 
 ## Own work
 

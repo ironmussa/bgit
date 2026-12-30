@@ -27,6 +27,9 @@ Every function is a method of `Store`, except the walk. Results and their order 
   With a commit-graph, `--topo-order --first-parent` and an exclusion it can also show a parent before its child; here children always come first.
   Here the result is the set that is really left. With `--objects` it depends on where the walk ended which objects of excluded commits are left out. The test proves both against the
   whole history (`rev_hidden` in suite/rev.blood) and counts the cases.
+- Dates of commits: what git takes from a line that is odd is in `bgit.date_of` (learnt by running it). git orders by unsigned numbers, so one before 1970 is later than all others; `Commit.time` ends at
+  2^63-1, and beyond that all are equal. `bgit.commit_date` has the exact number, for `rev-list --timestamp`.
+- A tag whose `type` is not what its object is cannot be followed, as in git. A parent that is no commit is noticed only when it is read; git notices it when it has seen that object before.
 - Expressions work on bytes: `.` is one byte, also in UTF-8 text. git in a UTF-8 locale takes a character.
 - Warnings ("refname is ambiguous") are not given. `git rev-parse` prints the name of an existing file; here that is an unknown revision.
 - `^a^@` and other marks after `^` are an error, as in `git rev-parse` (`git rev-list` takes them).
@@ -34,5 +37,4 @@ Every function is a method of `Store`, except the walk. Results and their order 
 ## For core
 - `Commits` skips generation numbers; `Gens` in store.blood reads them (GDA2, GDO2, levels). They belong into `Commit`.
 - `Commits.open` needs the common folder, not the git folder: `shallow` is there too.
-- Commits without a plain committer date fail in core; git takes the date 0.
 - One tree entry parser: `entry` in store.blood (with git's `canon_mode`).

@@ -46,6 +46,9 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - Before the command: no `--namespace`, no `--attr-source`; the `--*-pathspecs` work in all commands but `bisect`.
 
 ## Differences
+- Objects whose header does not fit what follows (`docs/gitoxide-tests/gix-object.md`): `cat-file -t` and `-s` refuse a loose object of another size than its header says, `--batch-check` calls it missing; git
+  believes the header. Trees with a mode of too many digits are refused, and so are those out of order or with a name twice by `read-tree`; git takes them.
+- `hash-object` checks with `bgit.fsck`, all rules as errors but `extraHeaderEntry`, as git does. `mktree` refuses an empty name.
 - `remote remove` also takes `branch.<name>.merge` away if it has several values; git warns and leaves them. `remote rename` and `remove` write the configuration once, after the refs.
 - `commit` with nothing to commit prints that one line, not the status. Its summary has no "rewrite" lines (git breaks files that changed almost completely).
 - Pathspecs with all of git's magic work in `add`, `rm`, `ls-files`, `clean` and `check-ignore`; those with attributes are refused in history and in `checkout`, `restore`, `reset` and `diff`. `status` takes none yet.

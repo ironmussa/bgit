@@ -31,6 +31,7 @@ The files translate it, or were written anew after a file of it:
 | `rev/bases` | gix-revision (`merge_base`) |
 | `rev/describe` | gix-revision (`describe.rs`) |
 | `pretty/parse` | gix-date (time zones) |
+| `suite/objects`, whose inputs follow its tests | gix-object (`tests/object/`, `tests/fixtures/`, and the tests in `src/`) |
 
 The `NOTES.md` of a package says which file follows which. Who writes another one adds it here.
 
