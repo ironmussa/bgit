@@ -1,0 +1,114 @@
+/// Files that were written anew (`-B`): before renames are looked for such a pair becomes a file that is gone and one that is new, and what is left of both afterwards is one pair again.
+namespace bgit.diff
+
+/// Shares out of `MAX_SCORE`. `least`: how much has to be gone or new, measured by the larger side, for a pair to be cut. `keep`: how much of the
+/// old side has to be gone for the pair to stay a rewrite; one with less is an ordinary change if nothing was moved to its place.
+@derive(Copy)
+pub struct Breaks { pub least: u32 = 30000, pub keep: u32 = 36000 }
+/// The smallest file that is cut, by its larger side.
+const LEAST_SIZE: u64 = 400
+
+/// Reads `N/M`; what is missing or 0 is the default.
+pub fn Breaks.parse(t: [u8]) -> Option<Breaks> {
+    let r = Breaks {}
+    let slash = std.bytes.find_byte(t, 0, t.len(), '/')
+    let a = parse_score(t[0..slash])?
+    if a > 0 { r.least = a }
+    if slash < t.len() { let b = parse_score(t[slash + 1..t.len()])?; if b > 0 { r.keep = b } }
+    .Some(r)
+}
+
+/// How much of `x` is gone, if it is a rewrite.
+priv fn Measure.rewritten(mut m: Measure, mut s: bgit.rev.Store, f: bgit.Files, x: Pair, b: Breaks) -> Option<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    // Two files that a caller put against each other are no rewrite of one.
+    if !std.bytes.eq(x.old.path, x.new.path) { return .None }
+    let (p, q) = (x.old.mode & bgit.FMT, x.new.mode & bgit.FMT)
+    if x.old.mode == 0 || x.new.mode == 0 || p == bgit.DIR || q == bgit.DIR || p == bgit.rev.GITLINK || q == bgit.rev.GITLINK { return .None }
+    if p != q { return .Some(MAX_SCORE) }
+    if x.old.id == x.new.id { return .None }
+    let (ka, kb) = (Known.new(), Known.new())
+    let old = know_size(mut s, f, x.old.id, mut ka)?
+    let new = know_size(mut s, f, x.new.id, mut kb)?
+    let most = std.num.max<u64>(old, new)
+    if most < LEAST_SIZE || old == 0 { return .None }
+    know_spans(mut s, f, x.old.id, mut ka, mut m.counts, m.tail)?
+    know_spans(mut s, f, x.new.id, mut kb, mut m.counts, m.tail)?
+    let .Some(v) = ka.spans else { return .None }
+    let .Some(w) = kb.spans else { return .None }
+    let both = std.num.min<u64>(shared(v, w), old)
+    let fresh: u64 = 0
+    for y in w { fresh += y.count.to_u64() }
+    let all = MAX_SCORE.to_u64()
+    if (old - both + fresh - std.num.min<u64>(both, fresh)) * all < most * b.least.to_u64() { return .None }
+    .Some(((old - both) * all / most_of(old)).to_u32())
+}
+priv fn most_of(n: u64) -> u64 { std.num.max<u64>(n, 1) }
+
+/// Which of `pairs` `find_renames` would cut, and whether each stays a rewrite if nothing else is found for it.
+pub fn rewrites(mut s: bgit.rev.Store, f: bgit.Files, pairs: Vec<Pair>, o: RenameOptions) -> Map<u64, bool> needs { std.os.Libc } fails { bgit.Fault } {
+    let r: Map<u64, bool> = Map.new()
+    let .Some(b) = o.breaks else { return r }
+    let m = Measure.new(o.count_tail)
+    for i in 0..pairs.len() { if m.rewritten(mut s, f, pairs[i], b)? is .Some(n) { let _ = r.insert(i, n >= b.keep) } }
+    r
+}
+/// Cuts the rewrites among `pairs`; gives them back whole, with what is gone as their score. The halves count them from 1 in `cut`.
+fn cut_pairs(mut s: bgit.rev.Store, f: bgit.Files, mut pairs: Vec<Pair>, o: RenameOptions, b: Breaks) -> Vec<Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    let whole: Vec<Pair> = []
+    let m = Measure.new(o.count_tail)
+    let out: Vec<Pair> = []
+    for x in move std.mem.take(mut pairs) {
+        let .Some(n) = m.rewritten(mut s, f, x, b)? else { out.push(x); continue }
+        let y = x.clone()
+        y.score = n
+        y.broken = n >= b.keep
+        whole.push(y)
+        let i = whole.len().to_u32()
+        out.push(Pair { old: x.old.clone(), new: Side { mode: 0, id: NULL_ID, path: x.new.path.clone() }, status: 0, score: 0, cut: i })
+        out.push(Pair { old: Side { mode: 0, id: NULL_ID, path: x.old.path.clone() }, new: x.new.clone(), status: 0, score: 0, cut: i })
+    }
+    pairs = out
+    whole
+}
+/// Puts the halves together again whose new side came from nowhere else.
+fn join_pairs(mut pairs: Vec<Pair>, whole: Vec<Pair>) {
+    let out: Vec<Pair> = []
+    for x in move std.mem.take(mut pairs) {
+        if x.cut == 0 { out.push(x); continue }
+        if x.new.mode == 0 { continue }
+        if x.old.mode != 0 && !std.bytes.eq(x.old.path, x.new.path) { x.cut = 0; out.push(x); continue }
+        let y = whole[(x.cut - 1).to_u64()].clone()
+        if !y.broken { y.score = 0 }
+        out.push(y)
+    }
+    pairs = out
+}
+
+/// The patch of a rewrite: all old lines, then all new ones, whatever they have in common.
+fn Patcher.rewrite(mut p: Patcher, old: [u8], new: [u8], mut out: std.bytes.Bytes) fails { bgit.Fault } {
+    tokenise(mut p.lines, old, mut p.old)
+    tokenise(mut p.lines, new, mut p.new)
+    let (n, m) = (p.old.toks.view_of().len(), p.new.toks.view_of().len())
+    let at = out.len()
+    p.pen.wait.seq += 1
+    out.push_str("@@")
+    if p.o.lossy { out.push_str(" -?,?") } else { put_range(mut out, '-', 0, n) }
+    put_range(mut out, '+', 0, m)
+    out.push_str(" @@")
+    if p.o.colors is .Some(c) { c.around(mut out, at, c.frag) }
+    out.push_byte('\n')
+    p.pen.old_line = if n == 0 { 0 } else { 1 }
+    p.pen.new_line = if m == 0 { 0 } else { 1 }
+    // Differences of words are not looked for.
+    let words = std.mem.replace(mut p.o.words, .None)
+    p.pen.anew = true
+    let r = try {
+        if !p.o.lossy { for i in 0..n { p.pen.line(p.o, '-', line_of(old, p.old, i), mut out)? } }
+        for i in 0..m { p.pen.line(p.o, '+', line_of(new, p.new, i), mut out)? }
+    }
+    p.o.words = words
+    p.pen.anew = false
+    r?
+}
+/// How many lines a text has.
+fn lines_in(d: [u8]) -> u64 { let n: u64 = 0; for c in d { if c == '\n' { n += 1 } }; if d.len() > 0 && d[d.len() - 1] != '\n' { n + 1 } else { n } }
