@@ -5,7 +5,7 @@
 - `History.start(s, f, tips, lefts, Options)`, then `next` until `None`. Without exclusions and `--topo-order` it reads no more of history than it gives out.
   `Options` has order, dates, numbers, parents, people and words (`Match`), and paths with git's simplification: a commit that leaves the paths as a parent has them is passed over, and of a merge only such a parent is followed. `full` and `sparse` change that; `join` gives shown commits shown parents (`--parents`, `--graph`).
 - `Choice` (choice.blood) is what needs all commits first: `--boundary`, `--left-only`, `--cherry-pick` and `--cherry-mark`, `--ancestry-path`, `--children`, `--source`; simplify.blood has `--simplify-merges` and `--simplify-by-decoration`.
-- `Graph`: the picture beside the commits, one line at a time.
+- `Graph`: the picture beside the commits, one line at a time. Where the lines of several merges of three or more parents cross, a few rows may differ from git's.
 - `Changes`: which differences belong to a commit (`-M`, `--follow`, `--full-diff`) and in which forms. `Picks` (picks.blood) chooses among them for all commands that compare: `-R`, `-S`, `-G`, `--find-object`, `-O`, `--skip-to`, `--rotate-to`, `--relative`, `--diff-filter`. `Joint` is a merge against all parents (`-c`, `--cc`).
 - `Printer.tool` (from `bgit.sign`) answers the placeholders about signatures, and with `signed` shows them above each commit. Without it no signature is looked at.
 - `Printer.commit` puts head, message, notes, differences and graph together.
