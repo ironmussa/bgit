@@ -44,7 +44,7 @@ Referencia: los comandos y paquetes de gitoxide (5fde445) más lo que Git usa a 
 ## Falta
 - [ ] push --signed
 - [x] Escribir bitmaps de paquetes (`repack -b`, `repack.writeBitmaps`, `gc` en bare); gc y repack de clones parciales (`repack --filter`, `--filter-to`, `--max-pack-size`, `--exclude-promisor-objects`, `index-pack --promisor`)
-- [ ] Órdenes de `git help -a` que faltan: replace (tampoco se leen los objetos reemplazados), fetch-pack, send-pack, pack-redundant, bugreport, diagnose, filter-branch, quiltimport, send-email, imap-send
+- [ ] Órdenes de `git help -a` que faltan: replace (tampoco se leen los objetos reemplazados), pack-redundant, bugreport, diagnose, filter-branch, quiltimport, send-email, imap-send
 - [ ] Opciones: GIT_OBJECT_DIRECTORY y GIT_ALTERNATE_OBJECT_DIRECTORIES
 - [ ] reftable
 
