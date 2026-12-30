@@ -21,7 +21,7 @@
 - `bitmap_of` writes a `.bitmap` file for a pack: type bitmaps, reachability bitmaps for selected commits with EWAH compression, and a name-hash cache.
   `Packer.save_bitmap` and `repack -b` use it; `gc` writes one by default in a bare repository. `repack.writeBitmaps` turns it on elsewhere.
   `git rev-list --test-bitmap` and `git fsck` accept the files, and `git clone` uses them.
-- `--filter` and `--missing` go through `bgit.rev.Sift`, as in `rev-list`; `--exclude-promisor-objects` is not there.
+- `--filter` and `--missing` go through `bgit.rev.Sift`, as in `rev-list`. `--exclude-promisor-objects` leaves out what promisor packs have.
 - Not there: delta islands, splitting by size, objects above 512 MiB (core's limit), multi-pack-index bitmaps.
 
 `bin/suite pack [--quick]` has git read every pack.
