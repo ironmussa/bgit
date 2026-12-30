@@ -1,0 +1,192 @@
+/// `log -L`: which commits changed some lines of files, followed back through changes, renames and merges, and those lines in each of them.
+///
+/// The set is known before the first commit is shown. From children to parents each commit hands the lines on that it did not make itself, so
+/// a commit has been told by all its children when its turn comes.
+namespace bgit.history
+
+/// Lines of a file: from, to, counted from 0; in order and without overlaps.
+pub struct Followed { pub path: Vec<u8>, pub parts: Vec<(u64, u64)> }
+/// Which lines are followed from which commit on, and how files that moved are found.
+pub struct Trail { pub files: Vec<Followed>, pub renames: Option<bgit.diff.RenameOptions> = .None }
+/// A file whose lines a commit changed.
+pub struct Touched { old: bgit.diff.Side, new: bgit.diff.Side, parts: Vec<(u64, u64)> }
+
+/// From lines in any order, files more than once.
+pub fn Trail.new(files: Vec<Followed>, renames: Option<bgit.diff.RenameOptions>) -> Trail { let t = Trail { files: [], renames: renames.clone() }; for x in files { add(mut t.files, Followed { path: x.path.clone(), parts: joined(x.parts) }) }; t }
+
+/// Whether a change touches the lines from `a` to `b`. Lines that went just above or below them do not count.
+priv fn touches(c: bgit.diff.Edit, a: u64, b: u64) -> bool { if c.add == 0 { a < c.y && c.y < b } else { c.y < b && a < c.y + c.add } }
+/// For each change the one of `parts` that has it, if any. As in git each change is looked at once, with the first part that ends no earlier
+/// than where the change begins. So it is lost for the parts behind, also where that one only borders on it.
+priv fn owners(v: [bgit.diff.Edit], parts: [(u64, u64)]) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    let i: u64 = 0
+    for c in v {
+        while i < parts.len() && parts[i].1 < c.y { i += 1 }
+        let own: Option<u64> = .None
+        if i < parts.len() { if touches(c, parts[i].0, parts[i].1) { own = .Some(i) } }
+        out.push(own)
+    }
+    out
+}
+/// The lines before the changes that stand for `a..b` behind them: those that did not change, and all that the changes which touch them took away.
+/// `own` is what `owners` says; a change that no part has only moves the lines, though they are its own.
+priv fn before(v: [bgit.diff.Edit], own: [Option<u64>], a: u64, b: u64) -> (u64, u64) {
+    let (from, to) = (a, b)
+    let first = true
+    for i in 0..v.len() {
+        let c = v[i]
+        let (end, gone) = (c.y + c.add, c.x + c.del)
+        if touches(c, a, b) && own[i].is_some() {
+            if first && c.y <= a { from = c.x }
+            to = if end < b { gone + (b - end) } else { gone }
+            first = false
+        } else if end <= a || (c.y <= a && c.add > 0) { from = less(gone + a, end); to = less(gone + b, end) }
+    }
+    (from, to)
+}
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+priv fn joined(all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let v = all.clone()
+    v.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<(u64, u64)> = []
+    for x in v {
+        let n = out.len()
+        if x.1 <= x.0 { continue }
+        if n > 0 { if x.0 <= out[n - 1].1 { out[n - 1] = (out[n - 1].0, std.num.max<u64>(out[n - 1].1, x.1)); continue } }
+        out.push(x)
+    }
+    out
+}
+/// Adds what is followed in one more file; the files stay in the order of their names.
+priv fn add(mut v: Vec<Followed>, x: Followed) {
+    if x.parts.len() == 0 { return }
+    for y in mut v { if y.path.eq(x.path) { let all = y.parts.clone(); all.append_move(x.parts.clone()); y.parts = joined(all); return } }
+    v.push(x.clone())
+    v.sort_by { (a: Followed, b: Followed) -> Ordering => std.bytes.cmp(a.path, b.path) }
+}
+
+/// What compares files, as git does it for this: with no regard to the options about differences.
+fn plain_patcher() -> bgit.diff.Patcher { bgit.diff.Patcher.new(bgit.diff.PatchOptions { indent: false }) }
+
+/// The files of `v` that the commit with `tree` moved. Only files that are followed can have come from one that went, so that others do not
+/// take it from them.
+priv fn moves_of(mut s: bgit.rev.Store, f: bgit.Files, v: Vec<Followed>, old: [u8; 20], tree: [u8; 20], r: bgit.diff.RenameOptions) -> Vec<bgit.diff.Pair> needs { std.os.Libc } fails { bgit.Fault } {
+    let near: Vec<bgit.diff.Pair> = []
+    for y in bgit.diff.trees(mut s, f, .Some(old), .Some(tree), bgit.diff.TreeOptions {})? { if y.new.mode == 0 || (y.old.mode == 0 && v.any({ z => z.path.eq(y.new.path) })) { near.push(y.clone()) } }
+    let _ = bgit.diff.find_renames(mut s, f, mut near, r)?
+    near.retain { y => y.status == 'R' || y.status == 'C' }
+    near
+}
+/// What the commit with `tree` made of the lines `v`: the files with changes there, and what is left to look for in the parent with the tree `old`.
+priv fn handed(mut q: bgit.diff.Patcher, mut s: bgit.rev.Store, f: bgit.Files, v: Vec<Followed>, old: Option<[u8; 20]>, tree: [u8; 20], renames: Option<bgit.diff.RenameOptions>) -> (Vec<Touched>, Vec<Followed>) needs { std.os.Libc } fails { bgit.Fault } {
+    let did: Vec<Touched> = []
+    let left: Vec<Followed> = []
+    let moves: Option<Vec<bgit.diff.Pair>> = .None
+    for x in v {
+        let .Some(e) = s.at_path(f, tree, x.path)? else { continue }
+        let new = bgit.diff.Side { mode: e.0, id: e.1, path: x.path.clone() }
+        let was = bgit.diff.Side { mode: 0, id: bgit.diff.NULL_ID, path: x.path.clone() }
+        if old is .Some(o) {
+            if s.at_path(f, o, x.path)? is .Some(k) { if k.0 != bgit.DIR { was.mode = k.0; was.id = k.1 } }
+            if was.mode == 0 { if renames is .Some(r) {
+                if moves.is_none() { moves = .Some(moves_of(mut s, f, v, o, tree, r)?) }
+                for y in moves ?? [] { if y.new.path.eq(x.path) { was = y.old.clone() } }
+            } }
+        }
+        if was.mode != 0 && was.id == new.id { add(mut left, Followed { path: was.path.clone(), parts: x.parts.clone() }); continue }
+        let spans = q.spans(bgit.diff.side_content(mut s, f, was)?, bgit.diff.side_content(mut s, f, new)?)?
+        let own = owners(spans, x.parts)
+        if was.mode != 0 { add(mut left, Followed { path: was.path.clone(), parts: joined([before(spans, own, r.0, r.1) for r in x.parts]) }) }
+        if own.any({ o => o.is_some() }) { did.push(Touched { old: was, new, parts: x.parts.clone() }) }
+    }
+    (did, left)
+}
+
+/// All commits of the walk in their order, which is that of the history before anything is left out of it, after `trail` from the one tip on.
+fn History.trails(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, tips: [bgit.rev.Tip], t: Trail) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let all: Vec<u32> = []
+    while h.walk.any(mut s, f)? is .Some(n) { all.push(n) }
+    h.from = .List
+    for y in tips { if !y.exclude { let n = s.commit(f, s.peel(f, y.id, bgit.COMMIT)? ?? y.id)?; h.trail(mut s, f, n, t, all)? } }
+    all
+}
+/// Follows the lines from `first` on through the commits `met`, children first, and marks those that changed none of them. A merge that has the lines from one
+/// parent alone leads to that one.
+fn History.trail(mut h: History, mut s: bgit.rev.Store, f: bgit.Files, first: u32, t: Trail, met: [u32]) needs { std.os.Libc } fails { bgit.Fault } {
+    let q = plain_patcher()
+    let wait: Map<u32, Vec<Followed>> = Map.new()
+    wait.insert(first, t.files.clone())
+    for n in met {
+        h.note(n, JUDGED | EQUAL)
+        let .Some(v) = wait.remove(n) else { if s.parents(n).len() > 1 { h.walk.pick(n, 1) }; continue }
+        let tree = s.commits.all[n.to_u64()].tree
+        let all = s.parents(n).to_vec()
+        if all.len() == 0 {
+            let (did, _) = handed(mut q, mut s, f, v, .None, tree, .None)?
+            if did.len() > 0 { h.facts[n.to_u64()] &= 0xff ^ EQUAL; h.touched.insert(n, did) }
+            continue
+        }
+        if h.o.first_parent { all.truncate(1) }
+        let ways: Vec<Vec<Followed>> = []
+        let same: Option<u64> = .None
+        for i in 0..all.len() {
+            load(mut s, f, all[i])?
+            let (did, left) = handed(mut q, mut s, f, v, .Some(s.commits.all[all[i].to_u64()].tree), tree, t.renames.clone())?
+            ways.push(left)
+            if did.len() == 0 { same = .Some(i); break }
+            if s.parents(n).len() == 1 { h.touched.insert(n, did) }
+        }
+        if same is .Some(i) { if s.parents(n).len() > 1 { h.walk.pick(n, i.to_u32() + 1) } } else { h.facts[n.to_u64()] &= 0xff ^ EQUAL }
+        for i in 0..ways.len() {
+            if same is .Some(k) { if k != i { continue } }
+            let known = wait.remove(all[i]) ?? []
+            for x in ways[i] { add(mut known, x) }
+            if known.len() > 0 { wait.insert(all[i], known) }
+        }
+    }
+}
+
+priv fn line_at(d: [u8], v: [u64], i: u64) -> [u8] from { d } { d[v[i]..v[i + 1]] }
+/// Writes one line in its colour. What is said of a missing line end has none.
+priv fn put_in(mut out: std.bytes.Bytes, k: Option<bgit.diff.Colors>, on: str, mark: str, l: [u8]) {
+    let ends = l.len() > 0 && l[l.len() - 1] == '\n'
+    if k.is_some() { out.push_str(on) }
+    out.push_str(mark)
+    out.push_bytes(if ends { l[0..l.len() - 1] } else { l })
+    if k is .Some(c) { out.push_str(c.reset) }
+    out.push_byte('\n')
+    if !ends { out.push_str("\\ No newline at end of file\n") }
+}
+priv fn around(a: str, x: [u8], b: str, y: [u8]) -> Vec<u8> { let v = std.bytes.of_str(a); v.push_bytes(x); v.push_bytes(std.bytes.of_str(b)); v.push_bytes(y); v.push('\n'); v }
+/// `from,count` of a hunk's head. Only what stands before the first line has the number 0.
+priv fn numbers(a: u64, b: u64) -> str { "${if a == 0 && b == 0 { 0u64 } else { a + 1 }},${b - a}" }
+
+/// Writes the followed lines of one file, those parts of them that changed. Names stand there as they are.
+fn Touched.write(x: Touched, mut q: bgit.diff.Patcher, mut s: bgit.rev.Store, f: bgit.Files, paint: Option<bgit.diff.Colors>, mut out: std.bytes.Bytes) needs { std.os.Libc } fails { bgit.Fault } {
+    let old = bgit.diff.side_content(mut s, f, x.old)?
+    let new = bgit.diff.side_content(mut s, f, x.new)?
+    let spans = q.spans(old, new)?
+    let (was, now) = (starts_of(old), starts_of(new))
+    let c = paint.clone() ?? bgit.diff.Colors {}
+    put_in(mut out, paint, c.meta, "", around("diff --git a/", x.old.path, " b/", x.new.path))
+    put_in(mut out, paint, c.meta, "", if x.old.mode == 0 { b"--- /dev/null\n".to_vec() } else { around("--- a/", x.old.path, "", []) })
+    put_in(mut out, paint, c.meta, "", around("+++ b/", x.new.path, "", []))
+    let own = owners(spans, x.parts)
+    for k in 0..x.parts.len() {
+        let r = x.parts[k]
+        let some = [spans[i] for i in 0..spans.len() if own[i] == .Some(k)]
+        if some.len() == 0 { continue }
+        // Here a change that another part has only moves the lines too.
+        let mine: Vec<Option<u64>> = [if x == .Some(k) { x } else { .None } for x in own]
+        let (a, b) = before(spans, mine, r.0, r.1)
+        put_in(mut out, paint, c.frag, "", std.bytes.of_str("@@ -${numbers(a, b)} +${numbers(r.0, r.1)} @@\n"))
+        let at = r.0
+        for y in some {
+            while at < y.y { put_in(mut out, paint, c.context, " ", line_at(new, now, at)); at += 1 }
+            for i in y.x..y.x + y.del { put_in(mut out, paint, c.old, "-", line_at(old, was, i)) }
+            while at < y.y + y.add && at < r.1 { put_in(mut out, paint, c.new, "+", line_at(new, now, at)); at += 1 }
+        }
+        while at < r.1 { put_in(mut out, paint, c.context, " ", line_at(new, now, at)); at += 1 }
+    }
+}

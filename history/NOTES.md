@@ -29,7 +29,7 @@ Kept from git, though odd:
 - The border is in reversed order of discovery, but children before parents.
 - `--children` names the children before lines are joined, `%p` the parents after.
 
-Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
+Refused: `-R` with `--follow`, `-S` and `-G` for files that a program turns into text, `-L` with A...B, `-S`, `-G`, `-R`, `--no-walk`, `--boundary` and the simplifications of merges, `show -L`, `--remerge-diff`, `--perl-regexp`, `-g` with paths or dates, attributes in pathspecs. Of the options in `Choice` some do not go together: see `fits_together` in cli/log.blood; there git's result follows from its way through the commits.
 There is no pager.
 
 Tests: `bin/suite history [--quick]`, on random histories with merges, renames and dates that go back. The group `rules` has a history of a few commits for each rule above, and many random ones of that size.
@@ -45,3 +45,12 @@ lines away at the end, so that 0 becomes 2^64 - 1. Here the line is whole and th
 one byte that `pretty/charset.blood` can write. Others (UTF-16, windows-1255, windows-1258, sets it does not know) are refused, and so is any but UTF-8 in `format-patch` and `blame`.
 The test is `bin/suite history encodings`.
 An excluded tree or file (`TREE..HEAD`) takes away no commits, as in git. The empty tree is known in each repository (`Odb.know_blanks`), and `fsck` still counts it as missing.
+
+## `log -L` (lines.blood)
+Learned by experiments with git 2.43; `bin/suite history lines` compares random histories. What is not in the manual:
+- A change that only borders on the lines does not count; one that reaches out of them gives the parent all lines that it took away.
+- Each change is looked at once, with the first range that ends no earlier than where the change begins. The ranges behind it do not see that change any more, also if the first only touched its border: the commit may then be left out, and
+  the lines are moved by the whole change. Where git dies of an assertion for such ranges (`range_set_append`), bgit goes on; the suite counts these as "git dies".
+- Merges stand without differences. If one parent has the lines unchanged, the first such parent is the only one that is followed.
+- The options about how a patch looks do nothing except the colours; names stand unquoted; copies are never looked for.
+- "\ No newline at end of file" stands without the graph.
