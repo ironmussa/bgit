@@ -10,7 +10,7 @@ except where a section says otherwise.
 | histogram diff of JGit, and of git after it | Eclipse Distribution License 1.0 (BSD, three clauses) | `diff/unique.blood`, function `rarest` |
 | sha1dc 0.1.5 | MIT (or Apache-2.0) | `core/sha.blood`, `gen/` |
 | Unicode character database | Unicode License v3 | `pretty/width_tables.blood` |
-| Rust standard library | MIT (or Apache-2.0) | `blame/blame.blood`, `log/log.blood`; see section 6 |
+| Rust standard library | MIT (or Apache-2.0) | `log/log.blood`; see section 6 |
 | Blood 0.0.24, its skill for agents | MIT | `.claude/skills/blood/`, with its `LICENSE`; not part of the program |
 
 ## 1. gitoxide
@@ -21,7 +21,7 @@ The files translate it, or were written anew after a file of it:
 | Our file | gitoxide |
 |---|---|
 | `core/delta` | gix-pack |
-| `blame/blame`, `blame/git`, `blame/hunks`, `blame/trees`, `blame/attrs` | gix-blame, gix-diff |
+| `blame/git`, `blame/versions`, `blame/hunks`, `blame/trees` | gix-blame, gix-diff |
 | `log/log` | gitoxide-core |
 | `indexpack/main` | gix-pack |
 | `diff/rename` | gix-diff |
@@ -382,4 +382,4 @@ Both are under the Eclipse Distribution License 1.0. The rest of the file is und
 ## 6. Rust standard library
 
 The Rust Project contributors, https://github.com/rust-lang/rust. Used under MIT; the text of the licence is that in section 1.
-The heaps in `blame/blame.blood` and `log/log.blood` take equal elements in the order in which `std::collections::BinaryHeap` does, as the results of gitoxide depend on it.
+The heap in `log/log.blood` takes equal elements in the order in which `std::collections::BinaryHeap` does, as the results of gitoxide depend on it.

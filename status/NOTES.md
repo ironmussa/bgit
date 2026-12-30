@@ -2,13 +2,11 @@
 
 ## Run (all from the worktree W, same job)
 - git: `git --no-optional-locks status --porcelain=v1 -z --no-renames`
-- gix: `/home/claude/src/gitoxide/target/release/gix -c status.renames=false --no-verbose status --no-write`
-  (`--no-write` matters: by default gix rewrites `.git/index` when an entry needs new stat data)
 - Blood: `/home/claude/spike/status/b3 W [THREADS]`, `b4` for AVX-512. Rust: `r3`, `r4`, same arguments.
   THREADS defaults to the CPU count, at most 8. Exit: 0, 1 for an error or refusal, 2 for bad usage.
 - Worktrees here: `big` (copy of wt), `touched` (big with every mtime changed: hashes all content), `edited1..3` (big with ~200
   random edits), `synth` (50,001 files in 4,000 directories), `synth-edited`.
-- `bin/suite status [--quick]` rebuilds and tests (`SEED=`, `COUNT=` change it; it needs GIX, and BIG as below).
+- `bin/suite status [--quick]` rebuilds and tests (`SEED=`, `COUNT=` change it; it needs BIG as below).
 
 ## Design (the same in both languages)
 1. Map the index (Rust) or read it into memory (Blood, see below). One pass builds entries (28 bytes, stat fields stay in the file), the directories they imply, and one hash
@@ -25,7 +23,7 @@
 7. Files to hash go through eight SHA-1 lanes with collision detection (from ../verify). The index checksum is one stream:
    eight consecutive blocks share a vector schedule and filter, the rounds are scalar (`gen/`).
 
-Index checksum: gix verifies it by default, git status does not. Both programs do as gix does (an all-zero checksum or
+Index checksum: git status does not verify it. Here a wrong one is refused, as the index is damaged (an all-zero checksum or
 `index.skipHash` skips it). The index is never written.
 
 pkg/git and pkg/walk were read but not used: pkg/git's status works on UTF-8 text and pkg/walk's matcher follows ripgrep. The
@@ -41,7 +39,7 @@ compiler asks for that line before a package may use `std.os` (descriptor-relati
 
 ## Tests
 - `scenarios`: 85 scripted scenarios (86 worktrees, one is linked); the suite compares byte for byte with git at 1, 2 and 5
-  threads, checks that nothing in the repository changed, and compares gix's set of paths.
+  threads, and checks that nothing in the repository changed.
 - `random`: random repositories with random ignore and attribute files, index versions and edits. It found one real difference
   (a tracked directory replaced by a link to itself), now fixed and a scenario.
 - `refuse`, `damage`: refusals, checksums, and 1,200 damaged indexes with a corrected checksum (no crash, both programs agree).
@@ -63,14 +61,6 @@ submodule's own status (run recursively) is not empty. Linked worktrees and alte
 - `GIT_*` variables; the owner check (`safe.directory`); fsmonitor and the untracked cache are ignored (same output, no speedup)
 - Blood gets the worktree path and HOME as text, so these two must be UTF-8
 - untracked directories nested deeper than the open-file limit are refused
-
-## Where gix differs from git (scenarios)
-- a tracked file replaced by a directory: gix also prints `? dir/`; git hides it
-- `foo/` holding ignored entries (rule `foo/**/bar`) and one untracked file: gix lists `foo/baz`, git `foo/`; a nested repository `par/n3/`: git `par/`
-- a directory that only holds a FIFO: gix prints it, git does not
-- skip-worktree file present on disk with sparse checkout on: git compares it, gix skips it
-- names that are not UTF-8: gix prints U+FFFD instead of the bytes
-- executable bit: gix prints `X`, git `M` (same path)
 
 ## Why gix is slower than git
 Rough numbers on `big` (4,882 files, clean, 2 CPUs), gix's own `--trace` spans as medians of 25; spans overlap in time:

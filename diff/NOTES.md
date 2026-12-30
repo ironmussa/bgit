@@ -1,8 +1,7 @@
 # bgit.diff
 
 - `lines.blood`: the shared line diff. `Lines` interns lines, `Version` is one text, `tokenise` and `tokenise_like` (only hashes lines where a text differs
-  from a similar one), `Differ.new(algorithm, rules)`, `Differ.diff(lines, old, new)`, result in `Differ.changes` as `Change { at, len, del }`.
-  Blame needs `Differ.new(.Myers, .Gix)` (or `.Minimal`) for what `gix blame` prints.
+  from a similar one), `Differ.new(algorithm)`, `Differ.diff(lines, old, new)`, result in `Differ.changes` as `Change { at, len, del }`.
 - `unique.blood`: patience and histogram. `tree.blood`: tree against tree, raw and name-status output, quoted paths. `rename.blood`: renames and copies.
 - `patch.blood`: `Patcher`: `hunks` for two texts, `pair` for a pair of `trees`. `Patcher.with(options, Drivers.of_repo(...))` follows the attributes, `Patcher.new(options)` does not.
 - `driver.blood`: `Drivers`: the attribute `diff`, `diff.<name>.*`, and the drivers that `languages.blood` makes of a language when it is first asked for: rules for headings and an expression for words, put together from lists of signs and
@@ -18,9 +17,9 @@
 - `patch`, `pen`, `stat`, `languages` and `unique` are written from descriptions of the behaviour, the published methods, and tests with the program. But `rarest` in `unique.blood` follows the method of
   the histogram diff of JGit and git, which are under the Eclipse Distribution License 1.0 (BSD): THIRD-PARTY.md, section 5. The numbers of Rust are those of its reference.
 - `lines.blood` follows gix-imara-diff (`myers.rs`, `myers/preprocess.rs`, `myers/middle_snake.rs`, `postprocess.rs`, `slider_heuristic.rs`) and is, alone in this package, under Apache-2.0.
-  What `Rules.Git` does otherwise was written from the list below and from what git prints.
+  What it does otherwise was written from the list below and from what git prints.
 
-## Where git and gix-imara-diff differ in Myers (`Rules`)
+## Where git and gix-imara-diff differ in Myers: here it is as git does
 1. A long snake found by the backward search gets its score from the distance to diagonal 0 in gix, to the diagonal of the end in git; and gix adds the distance
    where git subtracts it, in both directions. So for git a snake counts twice the way in the text where the search has come less far. The cells next to the border that may hold it differ by one
    in the backward search. All that needs texts of more than 65536 lines that both files have (section `snakes` of `bin/suite diff`).
@@ -29,7 +28,7 @@
 4. Sliding: a form feed counts as a blank for gix, not for git.
 5. Sliding: with exactly twenty blank lines up to an end of the file git takes the border for a line without indentation, gix only if one more line follows.
 How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.43.0..HEAD, Myers 0 of 11431, minimal 569 of 11431; random files of the test, Myers 11 and minimal 17 of 3228.
-Patience and histogram always follow git (gix's histogram is another algorithm), with either rule for the sliding.
+Patience and histogram follow git too (gix's histogram is another algorithm).
 
 ## Not supported
 `-B` with `log -L` and `log --follow`.

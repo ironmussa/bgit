@@ -14,7 +14,7 @@ A Git library written in Blood, designed after gitoxide's functions, with git 2.
 | `bgit.listing` | lists of refs, branches and tags: fields, sorting, filters |
 | `bgit.merge` | merge, cherry-pick, revert, rebase, stash, rerere, bisect |
 | `bgit.status`, `bgit.report`, `bgit.editor` | the state of the worktree; its long, short and porcelain forms; the editor and clean-up of messages |
-| `bgit.log`, `bgit.blame` | `gix log`; blame |
+| `bgit.log`, `bgit.blame` | `gix log`; `git blame` |
 | `bgit.sign` | signatures of commits and tags through gpg, gpgsm and ssh-keygen |
 | `bgit.pack`, `bgit.indexpack`, `bgit.verify`, `bgit.gc` | make, index and check packs; gc, repack, prune |
 | `bgit.graph`, `bgit.fsck`, `bgit.archive`, `bgit.notes` | commit-graph; the check of a whole repository; tar and zip; notes |
