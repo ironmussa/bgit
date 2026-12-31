@@ -18,7 +18,7 @@ merge told@4|cleanup|rebases|steps|bisect|random,gitgit,trees|patches@3|patched|
 blame-cli real|files|fuzz,blocks,filters
 gc random|race,kill
 patch random|ways|edit
-serve pairs|push
+serve pairs|push|partial|wire,sieves|hostile,bitmaps
 mv submodules|removing submodules|files
 attr cleaning|encodings,conversions,filters,pathspecs
 worktree sparse|random,content
