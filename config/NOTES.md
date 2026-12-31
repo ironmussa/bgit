@@ -8,6 +8,11 @@ A name with a NUL in its subsection is shown whole (git shows what is before it)
 As git does: `includeIf "hostname:..."` compares with `*` over slashes too. A path that begins with `:(optional)` and names
 nothing counts as not set, also where an earlier value was there; `config --type=path` passes over it instead and shows the earlier one. `include.path` does not know the prefix.
 
+Who opens a file that a setting names takes `Config.file` (or `attributes_file`, `excludes_file`), not `Config.path`: git stands at the top of the worktree, so a relative path counts from there
+and not from the folder of the user. `path` is for what is told or handed on as it is. No path to git at all, so without `~`: `core.worktree` and `format.outputDirectory`, which counts from the folder of the user.
+`core.worktree` and `core.bare` count only in the files of the repository itself (`Config.own_var`): from an include, the user or `-c` git passes over them.
+No checks: git refuses a wrong value of some settings that bgit does not read, and a number that does not fit its 32 bits; bgit does not look.
+
 `--rename-section` goes by the headers that the parser finds: a line of a continued value that looks like a header stays, where git changes it.
 `edit.blood` is written from git-config(1) and compared with the program on random files.
 
