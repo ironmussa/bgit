@@ -16,6 +16,14 @@ Not said: that a log `has gap after` or `unexpectedly ended on` a date, and `ign
 Unsupported: reftable, unknown extensions, the reference-transaction hook in `apply` and `pack_all`, core.sharedRepository, core.preferSymlinkRefs, other date forms in
 GIT_COMMITTER_DATE than `[@]<seconds> <zone>`.
 
+## Together with git
+Two faults of git 2.98.0 lose a change, with git alone as well; `refs races` keeps off both.
+- `git pack-refs` lets go of `packed-refs.lock` and then deletes the file of each ref that still has the id it packed. A ref that was deleted and made again with that id meanwhile is gone then, for its line has left
+  `packed-refs`. Shown with a packer that waits after it has let go of the lock (`strace -e inject=unlink:delay_exit=2000000:when=1`), while another process deletes the ref and creates it with the same id. bgit looks for the line first.
+- `git update-ref` can read `packed-refs` before it has the lock of the ref, and later looks only at size, inode and time in seconds to see whether it is another file. Packed twice in one second the inode comes round
+  again; git then takes the old value for the one of now, finds it as expected and writes over a newer one. Shown with `update-ref --stdin`: `start` and `update`, then another writer and two packings, then `prepare` and `commit`.
+  bgit looks at the file again under the lock, and at nanoseconds.
+
 ## for core
 - `extra.blood`: `Held`, a lock that waits (core.filesRefLockTimeout), keeps no descriptor open and makes its folders again if another process removes them; `committer`; `remove_empty`. `packed.blood`: `hex_id`.
 - `Repo.resolve`: follows six files where git follows five; does not check the names it reads (`ref: ../../x` leaves the repository); refuses ids in
