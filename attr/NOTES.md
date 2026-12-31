@@ -34,7 +34,9 @@ A path gets into a command only through `%f`, quoted for the shell.
 - Encodings: UTF-8, UTF-16 and UTF-32 with their LE, BE and BOM forms, ISO-8859-1. Others are "unsupported:". git takes what iconv knows.
 - The `delay` capability of the filter protocol is not announced, which filters have to accept.
 - A mark (BOM) at the start of an attribute file is skipped also if the file comes from the index or a tree.
-- The variables GIT_*_PATHSPECS and `:(prefix:N)`, which git uses between its own programs, are refused.
+- `:(prefix:N)`, which git uses between its own programs, is refused. The variables GIT_*_PATHSPECS are read by `cli/place.blood`; `Specs` does not know them.
+- Attributes in `submodule.active` and in the pathspecs of `submodule` are "unsupported:".
+- Many stars: git tries every way to spread them, so that `**/a/` 48 times on a deep path does not end. bgit gives the same answer at once.
 - Warnings about negative patterns and bad attribute names in `.gitattributes` are not shown. A line that sets a name beginning with `builtin_` is left out as a whole, as in git.
 - `builtin_objectmode` is known to `check-attr`; in a pathspec it is "unsupported:".
 - A bare repository has attributes only from `info/attributes`, the files of user and system, and the tree that `attr.tree` or `GIT_ATTR_SOURCE` names; not from HEAD. Writing a worktree with `attr.tree` set is "unsupported:".
