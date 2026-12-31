@@ -10,6 +10,9 @@ The caller provides `Wire.Live` (or `Wire.Scripted` in tests), `CaFile` and `htt
 `push_command` in pushing.blood, and `ls_remote_command`, `clone_command` and `fetch_command` in main.blood take the words behind the command's name, append to `out` and give the exit code; the
 options are in their comments. A fault means 128.
 
+Before the pack is read, `Wire.last` closes the input of a server that keeps its connection. If bytes of the pack are missing the server hangs up then, instead of both sides waiting.
+Nothing can be asked on that connection afterwards: tags that did not come along are fetched over a new one.
+
 ## Line ends
 Checkout writes CRLF by git's rules for `text`, `crlf`, `eol`, `core.autocrlf` and `core.eol`. The caller passes the configuration in `CheckoutOptions`,
 with `filters` for the filters that have a command; without `filters` any filter attribute is unsupported (git.git has one).
