@@ -1,0 +1,364 @@
+/// Commit-graph files that are odd, damaged or cut short, alone and in a chain: what `commit-graph verify`, `fsck` and `log` make of them, against git.
+/// The inputs follow the tests of gitoxide, crates gix-commitgraph (`tests/commitgraph/`, `tests/fixtures/`, `src/`) and gix-chunk (`tests/decode.rs`), commit 5fde445, MIT, see THIRD-PARTY.md.
+/// What is right comes from git alone. docs/gitoxide-tests/ says which case stands for which test.
+namespace bgit.suite
+
+const GRAPH_LOG: str = "--format=%H %P %ct"
+const GRAPH_NONE: u32 = 0x70000000
+const GRAPH_MORE: u32 = 0x80000000
+
+fn graph_u32(d: [u8], at: u64) -> u32 { bgit.be32(d, at).to_u32() }
+fn graph_put32(mut d: Vec<u8>, at: u64, x: u32) { for i in 0u64..4 { d[at + i] = ((x >> (24 - i.to_u32() * 8)) & 255).to_u8() } }
+fn graph_put64(mut d: Vec<u8>, at: u64, x: u64) { graph_put32(mut d, at, (x >> 32).to_u32()); graph_put32(mut d, at + 4, (x & 0xffffffff).to_u32()) }
+
+/// Where the entry of a chunk stands in the table of a graph file.
+fn graph_entry(d: [u8], id: str) -> u64 fails { bgit.Fault } {
+    for i in 0..d[6].to_u64() { if d[8 + i * 12..12 + i * 12].eq(bytes(id)) { return 8 + i * 12 } }
+    fail bgit.fault("setup: no chunk $id")
+}
+fn graph_chunk(d: [u8], id: str) -> (u64, u64) fails { bgit.Fault } { let e = graph_entry(d, id)?; (bgit.be64(d, e + 4), bgit.be64(d, e + 16)) }
+
+/// Takes the last `drop` bytes of a chunk out, and moves what follows.
+fn graph_cut(d: [u8], id: str, drop: u64) -> Vec<u8> fails { bgit.Fault } {
+    let (_, end) = graph_chunk(d, id)?
+    let v = d[0..end - drop].to_vec()
+    v.push_bytes(d[end..d.len()])
+    for i in 0..d[6].to_u64() + 1 { let x = bgit.be64(d, 12 + i * 12); if x >= end { graph_put64(mut v, 12 + i * 12, x - drop) } }
+    v
+}
+/// The same file with a checksum that is right.
+fn graph_sealed(s: Suite, d: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let w = s.hash().len()
+    let v = d[0..d.len() - w].to_vec()
+    v.push_bytes(s.hash().sum(v)?.raw())
+    v
+}
+
+/// Where `log` of git is no model: it dies of generations that this walk does not need, or it loses commits. There bgit has to show what is true, which is what git says without the graph.
+const GRAPH_APART: [str; 5] = ["date of commit", "far, ", "chain, other order", "chain, without the", "second file of a chain alone"]
+/// Those where bgit does not use a file that stands on others than those below it, and so `verify` has other words: git takes it and then finds the wrong parents in it.
+const GRAPH_REFUSED: [str; 3] = ["chain, other order", "chain, without the", "second file of a chain alone"]
+
+/// What both say of the repository in `d`: `verify` with its words, and `log`.
+fn graph_ask(mut s: Suite, name: str, d: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let v = cut("commit-graph verify --no-progress")
+    let x = s.theirs(d, v, [], [])?
+    let y = s.ours(d, v, [], [])?
+    let same = if GRAPH_REFUSED.any({ z => name.starts_with(z) }) { x.code != 0 && y.code == 1 && holds(y.err, b"chain does not match") } else { x.code == y.code && std.bytes.eq(x.err, swap(y.err, b"chain './", bytes("chain '$d/./"))) }
+    s.check("$name [verify]", same, "exit ${x.code} ${y.code}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}")
+    let l: Vec<str> = ["log", "--all", GRAPH_LOG]
+    let p = s.theirs(d, l, [], [])?
+    if GRAPH_APART.any({ x => name.starts_with(x) }) { p = s.theirs(d, with(["-c", "core.commitGraph=false"], l), [], [])? }
+    let q = s.ours(d, l, [], [])?
+    s.check("$name [log]", p.code == q.code && std.bytes.eq(p.out, q.out), "exit ${p.code} ${q.code} ${parted(p.out, q.out)}\n  git  ${brief(p.err)}\n  bgit ${brief(q.err)}")
+}
+
+/// A repository of its own with commits as in `git fast-import`, then a commit-graph.
+fn graph_made(mut s: Suite, name: str, text: str, version: u64) -> (str, Vec<u8>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    let _ = s.git(s.work, ["init", "-q", "--bare", d.clone()])?
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--force", "--date-format=raw-permissive"], bytes(text))?
+    let _ = s.git(d, ["-c", "commitGraph.generationVersion=$version", "commit-graph", "write", "--reachable", "--no-progress"])?
+    let g = "$d/$GRAPH"
+    let v = read(bytes(g))?
+    unlink(g)
+    (d, v)
+}
+/// Commit `n` for fast-import, with the parents and the date.
+fn graph_commit(n: u64, date: u64, parents: [u64]) -> str {
+    let t = "commit refs/heads/b$n\nmark :$n\ncommitter a <a> $date +0000\ndata 1\nx\n"
+    for i in 0..parents.len() { t.push("${if i == 0 { "from" } else { "merge" }} :${parents[i]}\n") }
+    t.push("M 100644 inline f\ndata 2\n$n\n\n")
+    t
+}
+
+fn graph_try(mut s: Suite, name: str, d: str, data: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    write("$d/$GRAPH", data)?
+    graph_ask(mut s, name, d)?
+    if s.where == "header" || s.where == "fields" { graph_fsck(mut s, name, d)? }
+}
+
+pub fn graph_damage(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if s.section("header") { graph_header(mut s)? }
+    if s.section("chunks") { graph_chunks(mut s)? }
+    if s.section("fields") { graph_fields(mut s)? }
+    if s.section("parents") { graph_parents(mut s)? }
+    if s.section("dates") { graph_dates(mut s)? }
+    if s.section("chains") { graph_chains(mut s)? }
+    if s.section("levels") { graph_levels(mut s)? }
+}
+
+fn graph_header(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (d, good) = graph_made(mut s, "header", graph_commit(1, 1700000000, []), 2)?
+    graph_try(mut s, "as it is", d, good)?
+    graph_try(mut s, "nothing", d, [])?
+    graph_try(mut s, "only the signature", d, b"CGPH")?
+    graph_try(mut s, "one byte short", d, good[0..good.len() - 1])?
+    let other: u8 = if s.long() { 1 } else { 2 }
+    for (name, at, x) in [("signature", 0u64, 0x42u8), ("version 2", 4, 2), ("version 0", 4, 0), ("hash 255", 5, 255), ("other hash", 5, other), ("no chunks", 6, 0), ("chunks beyond the end", 6, 255), ("a base that is not there", 7, 1)] {
+        let v = good.clone()
+        v[at] = x
+        graph_try(mut s, name, d, graph_sealed(s, v)?)?
+    }
+    let v = good.clone()
+    v[v.len() - 1] = v[v.len() - 1] ^ 1
+    graph_try(mut s, "checksum", d, v)?
+}
+
+fn graph_chunks(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (d, good) = graph_made(mut s, "chunks", graph_commit(1, 1700000000, []), 2)?
+    for id in ["OIDF", "OIDL", "CDAT", "GDA2"] {
+        let e = graph_entry(good, id)?
+        let (from, end) = graph_chunk(good, id)?
+        let v = good.clone()
+        for i in 0u64..4 { v[e + i] = bytes("MISS")[i] }
+        graph_try(mut s, "without $id", d, graph_sealed(s, v)?)?
+        let v = good.clone()
+        for i in 0u64..4 { v[e + i] = 0 }
+        graph_try(mut s, "end instead of $id", d, graph_sealed(s, v)?)?
+        for (name, to) in [("at the end of the file", good.len()), ("past the end of the file", good.len() + 1), ("far away", 0xffffffffffffffffu64), ("at the start", 0), ("not aligned", from + 1), ("empty", end), ("behind the next", end + 4)] {
+            let v = good.clone()
+            graph_put64(mut v, e + 4, to)
+            graph_try(mut s, "$id $name", d, graph_sealed(s, v)?)?
+        }
+        for k in [1u64, 4] { graph_try(mut s, "$id $k bytes short", d, graph_sealed(s, graph_cut(good, id, k)?)?)? }
+    }
+    let last = 8 + good[6].to_u64() * 12
+    let v = good.clone()
+    for i in 0u64..4 { v[8 + 12 + i] = v[8 + i] }
+    graph_try(mut s, "a chunk twice", d, graph_sealed(s, v)?)?
+    let v = good.clone()
+    for i in 0u64..4 { v[last + i] = bytes("MISS")[i] }
+    graph_try(mut s, "no end of the table", d, graph_sealed(s, v)?)?
+    let v = good.clone()
+    graph_put64(mut v, last + 4, good.len() + 1)
+    graph_try(mut s, "end of the table past the file", d, graph_sealed(s, v)?)?
+}
+
+fn graph_fields(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let w = s.hash().len()
+    let (d, good) = graph_made(mut s, "fields", graph_commit(1, 1700000000, []), 2)?
+    let (fan, _) = graph_chunk(good, "OIDF")?
+    let (row, _) = graph_chunk(good, "CDAT")?
+    let v = good.clone()
+    for i in 0u64..1024 { v[fan + i] = 0 }
+    graph_try(mut s, "no commits", d, graph_sealed(s, v)?)?
+    for (name, at, x) in [("counts that fall", fan, 0xffffffffu32), ("more commits than there are", fan + 1020, 2), ("very many commits", fan + 1020, 0xffffffff), ("first parent is an edge", row + w, GRAPH_MORE), ("first parent is itself", row + w, 0), ("first parent out of range", row + w, 1),
+        ("first parent far out of range", row + w, 0x7fffffff), ("second parent out of range", row + w + 4, 1), ("edges that are not there", row + w + 4, GRAPH_MORE)] {
+        let v = good.clone()
+        graph_put32(mut v, at, x)
+        graph_try(mut s, name, d, graph_sealed(s, v)?)?
+    }
+    let v = good.clone()
+    for i in 0..w { v[row + i] = 0 }
+    graph_try(mut s, "tree of zeros", d, graph_sealed(s, v)?)?
+    let bits = graph_u32(good, row + w + 8) & 3
+    for g in [0u32, 1, 2, 0x3ffffffe, 0x3fffffff] {
+        let v = good.clone()
+        graph_put32(mut v, row + w + 8, (g << 2) | bits)
+        graph_try(mut s, "generation $g", d, graph_sealed(s, v)?)?
+        // Without the dates that are the second version of generations.
+        for i in 0u64..4 { v[graph_entry(good, "GDA2")? + i] = 'X' }
+        graph_try(mut s, "generation $g alone", d, graph_sealed(s, v)?)?
+    }
+}
+
+fn graph_parents(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let w = s.hash().len()
+    let t: u64 = 1700000000
+    let pair = "${graph_commit(1, t, [])}${graph_commit(2, t, [1])}"
+    let two = "${graph_commit(1, t, [])}reset refs/heads/b2\n${graph_commit(2, t, [])}${graph_commit(3, t, [1, 2])}"
+    let many = graph_commit(1, t, [])
+    for i in 2u64..6 { many.push(graph_commit(i, t, [1])) }
+    many.push(graph_commit(6, t, [2, 3, 4]))
+    many.push(graph_commit(7, t, [3, 2, 4, 5]))
+    for (name, text) in [("one parent", pair), ("two parents", two), ("many parents", many)] {
+        let (d, good) = graph_made(mut s, name.replace(" ", "-"), text, 2)?
+        graph_try(mut s, name, d, good)?
+        let (ids, end) = graph_chunk(good, "OIDL")?
+        let n = ((end - ids) / w).to_u32()
+        let (row, _) = graph_chunk(good, "CDAT")?
+        let at: Vec<u64> = []
+        for i in 0..n.to_u64() { for k in [0u64, 4] { let p = row + i * (w + 16) + w + k; if graph_u32(good, p) != GRAPH_NONE { at.push(p) } } }
+        if name == "many parents" {
+            let (e, end) = graph_chunk(good, "EDGE")?
+            let p = e
+            while p < end { at.push(p); p += 4 }
+            for k in [1u64, 2, 3, 4] { graph_try(mut s, "$name, edges $k bytes short", d, graph_sealed(s, graph_cut(good, "EDGE", k)?)?)? }
+        }
+        for i in 0..at.len() { for x in [n, 0x7fffffffu32, 0] {
+            let v = good.clone()
+            graph_put32(mut v, at[i], x | (graph_u32(good, at[i]) & GRAPH_MORE))
+            graph_try(mut s, "$name, place $i is $x", d, graph_sealed(s, v)?)?
+        } }
+        if name != "one parent" { continue }
+        // The generation of a parent that was not computed.
+        for child in [1u32, 2] { for v2 in [true, false] {
+            let v = good.clone()
+            for i in 0u64..2 { let p = row + i * (w + 16) + w; graph_put32(mut v, p + 8, if graph_u32(good, p) == GRAPH_NONE { 0 } else { child << 2 }) }
+            if !v2 { v[graph_entry(good, "GDA2")?] = 'X' }
+            graph_try(mut s, "parent without generation, child $child, dates $v2", d, graph_sealed(s, v)?)?
+        } }
+        let (gen, _) = graph_chunk(good, "GDA2")?
+        for i in 0u64..2 { for x in [0u32, 5, 0x7fffffff, 0x80000000, 0xffffffff] {
+            let v = good.clone()
+            graph_put32(mut v, gen + i * 4, x)
+            graph_try(mut s, "date of commit $i moved by $x", d, graph_sealed(s, v)?)?
+        } }
+    }
+}
+
+/// Dates that a graph cannot hold, and those whose correction needs the chunk for great ones.
+fn graph_dates(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let w = s.hash().len()
+    for (i, date) in [(0u64, 68719476737u64), (1, 17147483646), (2, 17179869183), (3, 17179869184), (4, 0)] { for version in [1u64, 2] {
+        let (d, good) = graph_made(mut s, "date$i-$version", graph_commit(1, date, []), version)?
+        graph_try(mut s, "date $date version $version", d, good)?
+    } }
+    let far: u64 = 4147483646
+    let text = "${graph_commit(1, far, [])}${graph_commit(2, 0, [1])}${graph_commit(3, far, [2])}${graph_commit(4, 1, [3])}"
+    let (d, good) = graph_made(mut s, "far", text, 2)?
+    graph_try(mut s, "far", d, good)?
+    for id in ["GDA2", "GDO2"] { for k in [1u64, 4, 8] { graph_try(mut s, "far, $id $k bytes short", d, graph_sealed(s, graph_cut(good, id, k)?)?)? } }
+    let (gen, _) = graph_chunk(good, "GDA2")?
+    let (over, _) = graph_chunk(good, "GDO2")?
+    let v = good.clone()
+    v[graph_entry(good, "GDO2")?] = 'X'
+    graph_try(mut s, "far, without GDO2", d, graph_sealed(s, v)?)?
+    for i in 0u64..4 { for x in [0x80000000u32, 0xffffffff, 0] {
+        let v = good.clone()
+        graph_put32(mut v, gen + i * 4, x)
+        graph_try(mut s, "far, date $i is $x", d, graph_sealed(s, v)?)?
+    } }
+    for x in [0xffffffffffffffffu64, 0, 0xffffffffffffffff - far] {
+        let v = good.clone()
+        graph_put64(mut v, over, x)
+        graph_try(mut s, "far, great date is $x", d, graph_sealed(s, v)?)?
+    }
+}
+
+/// A repository whose graph is a chain of `n` files with a commit each, and the names of the files. `versions`: that of the generations in each.
+fn graph_chain(mut s: Suite, name: str, dates: [u64], versions: [u64]) -> (str, Vec<str>) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    let _ = s.git(s.work, ["init", "-q", "--bare", d.clone()])?
+    let text = ""
+    let none: Vec<u64> = []
+    for i in 0..dates.len() { text.push(graph_commit(i + 1, dates[i], if i == 0 { none.clone() } else { let v: Vec<u64> = [i]; v })) }
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--force"], bytes(text))?
+    for i in 0..dates.len() {
+        let id = s.git(d, ["rev-parse", "b${i + 1}"])?
+        let _ = s.git_with(d, ["-c", "commitGraph.generationVersion=${versions[i]}", "commit-graph", "write", "--no-progress", "--split=no-merge", "--stdin-commits"], bytes("$id\n"))?
+    }
+    // git makes the files so that nobody can write them.
+    let _ = s.at(d, "chmod", ["u+w", "$GRAPHS/commit-graph-chain"])?
+    let names: Vec<str> = []
+    for x in bgit.text(read(bytes("$d/$GRAPHS/commit-graph-chain"))?).split("\n") { if x.len() > 0 { names.push(x.clone()); let _ = s.at(d, "chmod", ["u+w", "$GRAPHS/graph-$x.graph"])? } }
+    (d, names)
+}
+const GRAPHS: str = "objects/info/commit-graphs"
+priv fn Suite.at(s: Suite, d: str, prog: str, args: [str]) needs { std.sys.Process } fails { bgit.Fault } { if spawn(prog, args, d, s.env, [])?.code != 0 { fail bgit.fault("setup: $prog") } }
+
+/// The list of the files and the files themselves.
+fn graph_chains(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let w = s.hash().len()
+    let t: u64 = 1700000000
+    let (d, h) = graph_chain(mut s, "chain", [t, t, t, t], [2, 2, 2, 2])?
+    let list = "$d/$GRAPHS/commit-graph-chain"
+    graph_ask(mut s, "chain", d)?
+    let zero = many("0", s.digits())
+    let other = many("0", if s.long() { 40 } else { 64 })
+    for (name, text) in [("one file", "${h[0]}\n"), ("empty", ""), ("a name that is none", "../invalid\n"), ("long name", many("a", 4096)), ("the same many times", many("${h[0]}\n", 257)), ("name of the other hash", "${h[0]}\n$other\n"),
+        ("CR LF", "${h[0]}\r\n"), ("no line end", h[0].clone()), ("no line end behind the last", "${h[0]}\n${h[1]}"), ("other order", "${h[3]}\n${h[2]}\n${h[1]}\n${h[0]}\n"), ("one digit short", h[0][1..h[0].len()].clone()),
+        ("empty line first", "\n${h[0]}\n${h[1]}\n"), ("a word between", "${h[0]}\n${h[1]}\nzz\n${h[2]}\n${h[3]}\n"), ("more behind the name", "${h[0]}\n${h[1]}x\n"), ("capitals", "${h[0].upper()}\n"), ("a file that is not there", "${h[0]}\n$zero\n${h[1]}\n"),
+        ("without the first", "${h[1]}\n${h[2]}\n"), ("without the second", "${h[0]}\n${h[2]}\n")] {
+        write(list, bytes(text))?
+        graph_ask(mut s, "chain, $name", d)?
+        graph_fsck(mut s, "chain, $name", d)?
+    }
+    let whole = ""
+    for x in h { whole.push("$x\n") }
+    write(list, bytes(whole))?
+    // Each file damaged in turn.
+    for i in 0..h.len() {
+        let p = "$d/$GRAPHS/graph-${h[i]}.graph"
+        let good = read(bytes(p))?
+        let (row, _) = graph_chunk(good, "CDAT")?
+        let v = good.clone()
+        v[v.len() - 1] = v[v.len() - 1] ^ 1
+        graph_link(mut s, "checksum of file $i", d, p, v)?
+        let v = good.clone()
+        v[5] = 3 - v[5]
+        graph_link(mut s, "hash of file $i", d, p, v)?
+        let v = good.clone()
+        v[row] = v[row] ^ 1
+        graph_link(mut s, "tree in file $i", d, p, v)?
+        graph_link(mut s, "tree in file $i, sealed", d, p, graph_sealed(s, v)?)?
+        let v = good.clone()
+        graph_put32(mut v, row + w, (i + 1).to_u32())
+        graph_link(mut s, "parent in the file behind $i", d, p, v)?
+        let v = good.clone()
+        v[7] = 9
+        graph_link(mut s, "number of files below $i", d, p, v)?
+        if i > 0 {
+            let (b, _) = graph_chunk(good, "BASE")?
+            let v = good.clone()
+            v[b] = v[b] ^ 1
+            graph_link(mut s, "file below $i", d, p, v)?
+            graph_link(mut s, "files below $i one short", d, p, graph_sealed(s, graph_cut(good, "BASE", w)?)?)?
+        }
+        unlink(p)
+        graph_ask(mut s, "file $i gone", d)?
+        write(p, good)?
+    }
+    graph_ask(mut s, "chain as before", d)?
+    // A bad file that stands alone hides the chain, and a good one does too.
+    let first = read(bytes("$d/$GRAPHS/graph-${h[0]}.graph"))?
+    graph_try(mut s, "a bad file beside the chain", d, b"CGPH")?
+    graph_try(mut s, "a file beside the chain", d, first)?
+    graph_try(mut s, "second file of a chain alone", d, read(bytes("$d/$GRAPHS/graph-${h[1]}.graph"))?)?
+    // Generations of both versions in one chain, and dates that are too great for theirs.
+    for (name, dates, versions) in [("mixed", [t, t, t], [2u64, 2, 1]), ("mixed first", [t, t, t], [1u64, 2, 2]), ("levels", [t, t, t], [1u64, 1, 1]), ("great dates", [4147483646u64, 0, 4147483646], [2u64, 2, 2])] {
+        let (d, _) = graph_chain(mut s, "chain-${name.replace(" ", "-")}", dates, versions)?
+        graph_ask(mut s, "chain, $name", d)?
+        graph_fsck(mut s, "chain, $name", d)?
+    }
+}
+/// Asks with other bytes in a file of the chain, and puts the old ones back.
+fn graph_link(mut s: Suite, name: str, d: str, p: str, data: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let old = read(bytes(p))?
+    write(p, data)?
+    graph_ask(mut s, name, d)?
+    write(p, old)?
+}
+/// `fsck` looks at the graph too.
+fn graph_fsck(mut s: Suite, name: str, d: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let v = cut("fsck --no-progress")
+    let x = s.theirs(d, v, [], [])?
+    let y = s.ours(d, v, [], [])?
+    s.check("$name [fsck]", x.code == y.code, "exit ${x.code} ${y.code}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}")
+}
+
+/// Walks that look at generations, with levels that are right, were not computed, or reached the greatest number that there is room for.
+fn graph_levels(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let w = s.hash().len()
+    let text = ""
+    // Dates that go up and down, and a merge now and then.
+    for i in 1u64..25 {
+        let ps: Vec<u64> = []
+        if i > 1 { ps.push(if i % 5 == 0 { i / 2 } else { i - 1 }) }
+        if i > 6 && i % 4 == 0 { ps.push(i - 5) }
+        text.push(graph_commit(i, 1700000000 + i * 7919 % 1000, ps))
+    }
+    for version in [1u64, 2] {
+        let (d, good) = graph_made(mut s, "levels$version", text, version)?
+        let (row, end) = graph_chunk(good, "CDAT")?
+        for (name, level) in [("as they are", 1u32), ("not computed", 0), ("greatest", 0x3fffffff)] {
+            let v = good.clone()
+            if level != 1 { let at = row + w + 8; while at < end { graph_put32(mut v, at, (level << 2) | (graph_u32(good, at) & 3)); at += w + 16 } }
+            graph_try(mut s, "levels $name, version $version", d, graph_sealed(s, v)?)?
+            for line in ["log --topo-order --format=%H b24 b23", "log --topo-order --format=%H b24 b22 ^b19", "rev-list --topo-order --all", "rev-list --count b24...b21", "merge-base --all b24 b23", "merge-base --all b17 b9", "merge-base --is-ancestor b3 b24", "merge-base --is-ancestor b24 b3",
+                "for-each-ref --contains b8 --format=%(refname)", "for-each-ref --merged b14 --format=%(refname)", "describe --all --candidates=30 b24", "log --graph --format=%H b20"] { let _ = s.both("levels $name, version $version", d, cut(line), [], [])? }
+        }
+    }
+}
+

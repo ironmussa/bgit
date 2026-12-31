@@ -105,7 +105,7 @@ pub fn build(common: [u8], mut o: bgit.Odb, mut f: bgit.Files, tips: [bgit.Id]) 
 
 /// Builds the graph and puts it in place; false if there is nothing to write. Like git, refuses nothing but skips a shallow history.
 pub fn write(common: [u8], mut o: bgit.Odb, mut f: bgit.Files, tips: [bgit.Id]) -> bool needs { std.os.Libc } fails { bgit.Fault } {
-    if bgit.exists(bgit.join(common, "shallow")) { return false }
+    if bgit.exists(bgit.join(common, "shallow")) { let _ = bgit.shallow_ids(o.hash, common)?; return false }
     let .Some(v) = build(common, mut o, mut f, tips)? else { return false }
     let to = bgit.join(o.dirs[0], "info/commit-graph")
     bgit.make_dirs(bgit.parent(to))?
@@ -116,60 +116,164 @@ pub fn write(common: [u8], mut o: bgit.Odb, mut f: bgit.Files, tips: [bgit.Id]) 
     true
 }
 
-/// What is wrong with the graph file `d`, compared with the objects: one line each, as `git commit-graph verify` words them.
-pub fn verify(d: [u8], common: [u8], mut o: bgit.Odb, mut f: bgit.Files) -> Vec<str> needs { std.os.Libc } fails { bgit.Fault } {
-    let bad: Vec<str> = []
-    // How long an id is, and what is known of a commit.
-    let w = o.hash.len()
-    let row = w + 16
-    let l = bgit.graph_layer(o.hash, d)?
-    if !o.hash.to_id(d, d.len() - w).eq(o.hash.sum(d[0..d.len() - w])?) { bad.push("the commit-graph file has incorrect checksum and is likely corrupt") }
-    for i in 1..l.n { if !(std.bytes.cmp(d[l.ids + i * w - w..l.ids + i * w], d[l.ids + i * w..l.ids + i * w + w]) is .Less) { bad.push("commit-graph has incorrect OID order: ${bgit.hex(d[l.ids + i * w - w..l.ids + i * w])} then ${bgit.hex(d[l.ids + i * w..l.ids + i * w + w])}") } }
-    if bad.len() > 0 { return bad }
-    let cs = bgit.Commits.open(common, o, mut f, false)?
-    let shift = l.data
+/// What a check tells: the lines for standard error, and git's exit code. 2 is a wrong checksum and nothing else, 128 what git dies of.
+pub struct Verdict { pub lines: Vec<str>, pub code: u8 }
+
+/// Checks the commit-graph of `o`, one file or a chain, against the objects, as `git commit-graph verify` does. `top`: only the last file of a chain. `f` must have no graph open yet.
+pub fn verify(common: [u8], mut o: bgit.Odb, mut f: bgit.Files, top: bool) -> Verdict needs { std.os.Libc } {
+    let g = bgit.open_graphs(o.hash, o.dirs[0], mut f)
+    let v = Verdict { lines: g.said.clone(), code: if g.whole { 0 } else { 1 } }
+    if g.layers.len() == 0 {
+        if g.said.contains("warning: commit-graph chain file too small") {
+            v.lines.push("fatal: could not open commit-graph chain '${bgit.text(bgit.join(o.dirs[0], "info/commit-graphs/commit-graph-chain"))}': Invalid argument")
+            v.code = 128
+        }
+        return v
+    }
+    let r = try {
+        let cs = bgit.Commits.open(common, o, mut f, false)?
+        let k = g.layers.len()
+        while k > 0 {
+            k -= 1
+            v.code |= verify_layer(o.hash, g.layers, k, mut cs, mut o, f, mut v.lines)?
+            if top { break }
+        }
+    }
+    if r is .Err(e) { v.lines.push("fatal: ${e.msg}"); v.code = 128; return v }
+    if g.chain && !g.whole { v.lines.push("error: one or more commit-graph chain files could not be loaded") }
+    v
+}
+
+/// Whether the generations are dates: only if every file has them.
+priv fn dated(ls: [bgit.Layer]) -> bool { for l in ls { if l.gens == 0 { return false } }; true }
+/// Which file has the commit at place `p` of the whole chain, and its place there; only files up to `k` count.
+priv fn place(ls: [bgit.Layer], k: u64, p: u64) -> (u64, u64) fails { bgit.Fault } {
+    for i in 0..k + 1 { if p < ls[i].start + ls[i].n { return (i, p - ls[i].start) } }
+    fail bgit.fault("invalid parent position $p")
+}
+priv fn generation(w: u64, d: [u8], l: bgit.Layer, i: u64, dates: bool) -> u64 fails { bgit.Fault } {
+    let at = l.data + i * (w + 16) + w + 8
+    if !dates { return bgit.be32(d, at) >> 2 }
+    let x = bgit.be32(d, l.gens + i * 4)
+    if x & 0x80000000 != 0 {
+        let from = l.over + (x & 0x7fffffff) * 8
+        if l.over == 0 { fail bgit.fault("commit-graph requires overflow generation data but has none") }
+        if from + 8 > l.over_end { fail bgit.fault("commit-graph overflow generation data is too small") }
+        x = bgit.be64(d, from)
+    }
+    (bgit.be64(d, at) & 0x3ffffffff).wrapping_add(x)
+}
+
+/// The order of the ids, the counts, and whether each row can be read. Gives how many faults it told.
+priv fn verify_rows(hash: bgit.Hash, ls: [bgit.Layer], k: u64, f: bgit.Files, mut bad: Vec<str>) -> u64 fails { bgit.Fault } {
+    let w = hash.len()
+    let d = f.graph_of(k)
+    let l = ls[k]
+    let before = bad.len()
+    let b: u64 = 0
+    for i in 0..l.n {
+        let at = l.ids + i * w
+        if i > 0 { if !(std.bytes.cmp(d[at - w..at], d[at..at + w]) is .Less) { bad.push("commit-graph has incorrect OID order: ${bgit.hex(d[at - w..at])} then ${bgit.hex(d[at..at + w])}") } }
+        while b < d[at].to_u64() { count(d, l, b, i, mut bad); b += 1 }
+        if !(found(hash, d, l, d[at..at + w]) && readable(ls, k, i, w, f, mut bad)?) { bad.push("failed to parse commit ${bgit.hex(d[at..at + w])} from commit-graph") }
+    }
+    while b < 256 { count(d, l, b, l.n, mut bad); b += 1 }
+    bad.len() - before
+}
+/// Whether a search by halves among the ids with the same first byte meets `id`; it need not if they are out of order.
+priv fn found(hash: bgit.Hash, d: [u8], l: bgit.Layer, id: [u8]) -> bool {
+    let b = id[0].to_u64()
+    let lo: u64 = if b == 0 { 0 } else { bgit.be32(d, l.fan + b * 4 - 4) }
+    let hi = bgit.be32(d, l.fan + b * 4)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = l.ids + mid * hash.len()
+        match std.bytes.cmp(id, d[at..at + hash.len()]) { .Equal => return true, .Less => hi = mid, .Greater => lo = mid + 1 }
+    }
+    false
+}
+/// Whether row `i` of file `k` names its parents; fails where git gives up.
+priv fn readable(ls: [bgit.Layer], k: u64, i: u64, w: u64, f: bgit.Files, mut bad: Vec<str>) -> bool fails { bgit.Fault } {
+    let d = f.graph_of(k)
+    let _ = generation(w, d, ls[k], i, dated(ls))?
+    // What stands before the place where the list ends is looked at too.
+    let (ps, whole) = parents_in(w, d, ls[k], i)
+    for p in ps { let _ = place(ls, k, p.to_u64())? }
+    if !whole { bad.push("error: commit-graph extra-edges pointer out of bounds") }
+    whole
+}
+priv fn count(d: [u8], l: bgit.Layer, b: u64, want: u64, mut bad: Vec<str>) { let have = bgit.be32(d, l.fan + b * 4); if have != want { bad.push("commit-graph has incorrect fanout value: fanout[$b] = $have != $want") } }
+
+/// One file of the chain `ls`.
+priv fn verify_layer(hash: bgit.Hash, ls: [bgit.Layer], k: u64, mut cs: bgit.Commits, mut o: bgit.Odb, f: bgit.Files, mut bad: Vec<str>) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    let w = hash.len()
+    let d = f.graph_of(k)
+    let l = ls[k]
+    let code: u8 = 0
+    if !hash.to_id(d, d.len() - w).eq(hash.sum(d[0..d.len() - w])?) { bad.push("the commit-graph file has incorrect checksum and is likely corrupt"); code = 2 }
+    if verify_rows(hash, ls, k, f, mut bad)? > 0 { return 1 }
+    let before = bad.len()
+    // The last commits without and with a generation.
+    let without: Option<u64> = .None
+    let with: Option<u64> = .None
     for i in 0..l.n {
         let at = l.ids + i * w
         let name = bgit.hex(d[at..at + w])
+        if o.find(f, d, at).is_none() { bad.push("error: Could not read $name") }
         let got = try { let c = cs.find(mut o, f, d, at)?; cs.load(mut o, f, c)?; cs.all[c.to_u64()] }
         let .Ok(x) = got else { bad.push("failed to parse commit $name from object database for commit-graph"); continue }
-        let e = shift + i * row
+        let e = l.data + i * (w + 16)
         if !d[e..e + w].eq(x.tree.raw()) { bad.push("root tree OID for commit $name in commit-graph is ${bgit.hex(d[e..e + w])} != ${x.tree.hex()}") }
-        let ps = parents_in(w, d, l, i)?
-        let same = ps.len() == x.nparents.to_u64()
-        if ps.len() > x.nparents.to_u64() { bad.push("commit-graph parent list for commit $name is too long") } else if ps.len() < x.nparents.to_u64() { bad.push("commit-graph parent list for commit $name terminates early") }
-        let level: u64 = 0
-        for k in 0..ps.len() {
-            let q = ps[k].to_u64()
-            if q >= l.n { fail bgit.fault("bad commit-graph") }
-            level = std.num.max<u64>(level, bgit.be32(d, shift + q * row + w + 8) >> 2)
-            if same {
-                let want = cs.all[cs.pool[x.parents.to_u64() + k].to_u64()].id
-                let have = d[l.ids + q * w..l.ids + q * w + w]
-                if !have.eq(want.raw()) { bad.push("commit-graph parent for $name is ${bgit.hex(have)} != ${want.hex()}") }
-            }
+        let most = verify_parents(ls, k, i, cs, x, f, mut bad)?
+        let mine = generation(w, d, l, i, dated(ls))?
+        if mine == 0 { without = .Some(i) } else {
+            with = .Some(i)
+            let want = if dated(ls) { most.wrapping_add(1) } else { std.num.min<u64>(most + 1, LEVEL_MAX) }
+            if mine < want { bad.push("commit-graph generation for commit $name is $mine < $want") }
         }
-        let mine = bgit.be32(d, e + w + 8) >> 2
-        if mine < std.num.min<u64>(level + 1, LEVEL_MAX) { bad.push("commit-graph generation for commit $name is $mine < ${level + 1}") }
-        let date = ((bgit.be32(d, e + w + 8) & 3) << 32) | bgit.be32(d, e + w + 12)
+        let date = bgit.be64(d, e + w + 8) & 0x3ffffffff
         if date != date_of(x) { bad.push("commit date for commit $name in commit-graph is $date != ${date_of(x)}") }
     }
-    bad
+    if without is .Some(a) { if with is .Some(b) { bad.push("commit-graph has both zero and non-zero generations (e.g., commits '${bgit.hex(d[l.ids + a * w..l.ids + a * w + w])}' and '${bgit.hex(d[l.ids + b * w..l.ids + b * w + w])}')") } }
+    if bad.len() > before { 1 } else { code }
+}
+/// Compares the parents of commit `i` with those of the object `x`, and gives the greatest generation among them.
+priv fn verify_parents(ls: [bgit.Layer], k: u64, i: u64, cs: bgit.Commits, x: bgit.Commit, f: bgit.Files, mut bad: Vec<str>) -> u64 fails { bgit.Fault } {
+    let w = cs.hash.len()
+    let d = f.graph_of(k)
+    let name = bgit.hex(d[ls[k].ids + i * w..ls[k].ids + i * w + w])
+    let (ps, _) = parents_in(w, d, ls[k], i)
+    let most: u64 = 0
+    for j in 0..ps.len() {
+        if j >= x.nparents.to_u64() { bad.push("commit-graph parent list for commit $name is too long"); return most }
+        let (m, q) = place(ls, k, ps[j].to_u64())?
+        let g = f.graph_of(m)
+        if m < k { let _ = readable(ls, m, q, w, f, mut bad)? }
+        let have = g[ls[m].ids + q * w..ls[m].ids + q * w + w]
+        let want = cs.all[cs.pool[x.parents.to_u64() + j].to_u64()].id
+        if !have.eq(want.raw()) { bad.push("commit-graph parent for $name is ${bgit.hex(have)} != ${want.hex()}") }
+        most = std.num.max<u64>(most, generation(w, g, ls[m], q, dated(ls))?)
+    }
+    if ps.len() < x.nparents.to_u64() { bad.push("commit-graph parent list for commit $name terminates early") }
+    most
 }
 
-priv fn parents_in(w: u64, d: [u8], l: bgit.Layer, i: u64) -> Vec<u32> fails { bgit.Fault } {
+/// The places of the parents in row `i`, and whether the list of the further ones ends within the file.
+priv fn parents_in(w: u64, d: [u8], l: bgit.Layer, i: u64) -> (Vec<u32>, bool) {
     let v: Vec<u32> = []
     let e = l.data + i * (w + 16)
     let p = bgit.be32(d, e + w).to_u32()
     let q = bgit.be32(d, e + w + 4).to_u32()
-    if p != NO_PARENT { v.push(p) }
-    if q & FAR == 0 { if q != NO_PARENT { v.push(q) }; return v }
+    // Without a first parent git does not look at the second.
+    if p == NO_PARENT { return (v, true) }
+    v.push(p)
+    if q & FAR == 0 { if q != NO_PARENT { v.push(q) }; return (v, true) }
     let at = l.edges + (q & 0x7fffffff).to_u64() * 4
     loop {
-        if l.edges == 0 || at + 4 > l.edges_end { fail bgit.fault("bad commit-graph") }
+        if l.edges == 0 || at + 4 > l.edges_end { return (v, false) }
         let x = bgit.be32(d, at).to_u32()
         v.push(x & 0x7fffffff)
-        if x & FAR != 0 { return v }
+        if x & FAR != 0 { return (v, true) }
         at += 4
     }
 }

@@ -1,50 +1,138 @@
 /// Commit facts, read when needed, from the commit-graph if there is one or else from the objects.
 namespace bgit
 
+/// The parts of one commit-graph file, as places in it: 0 for one that is not there. `gens` are the corrected dates and `over` those too great for that part; `bases` names the
+/// files below it in the chain. `odd_gens`: the part with the dates has a wrong size, and counts for nothing.
 @derive(Copy)
-pub struct Layer { n: u64, start: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64 }
+pub struct Layer { n: u64, start: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64, gens: u64, odd_gens: bool, over: u64, over_end: u64, bases: u64, bases_end: u64 }
 
-/// Whether `d` starts like a commit-graph, with room for the list of its chunks.
-priv fn graph_like(h: Hash, d: [u8]) -> bool { d.len() >= 1100 && be32(d, 0) == 0x43475048 && d[4] == 1 && d[5] == h.version() && 8 + (d[6].to_u64() + 1) * 12 <= d.len() }
-fn open_layer(h: Hash, d: [u8], start: u64) -> Layer fails { Fault } {
-    if !graph_like(h, d) { fail Fault { msg: "bad commit-graph" } }
-    let l = Layer { n: 0, start, fan: 0, ids: 0, data: 0, edges: 0, edges_end: 0 }
-    for i in 0..d[6].to_u64() {
+/// `x` in hexadecimal, without zeros before it.
+priv fn short_hex(x: u64) -> str {
+    let s = ""
+    let at: u64 = 64
+    while at > 4 && x >> (at - 4) == 0 { at -= 4 }
+    while at > 0 { at -= 4; let d = ((x >> at) & 15); s.push("0123456789abcdef"[d..d + 1]) }
+    s
+}
+/// Whether the table of chunks of a commit-graph file is sound: each lies behind the one before it and ahead of the checksum, and there is none twice.
+priv fn check_chunks(h: Hash, d: [u8]) fails { Fault } {
+    let k = d[6].to_u64()
+    if 8 + (k + 1) * 12 + 1024 + h.len() > d.len() { fail Fault { msg: "commit-graph file is too small to hold $k chunks" } }
+    for i in 0..k {
         let at = 8 + i * 12
         let id = be32(d, at)
         let from = be64(d, at + 4)
-        if from >= d.len() || be64(d, at + 16) < from { fail Fault { msg: "bad commit-graph" } }
-        if id == 0x4f494446 { l.fan = from } else if id == 0x4f49444c { l.ids = from } else if id == 0x43444154 { l.data = from } else if id == 0x45444745 { l.edges = from; l.edges_end = be64(d, at + 16) }
+        let to = be64(d, at + 16)
+        if id == 0 { fail Fault { msg: "terminating chunk id appears earlier than expected" } }
+        if to < from || to > d.len() - h.len() { fail Fault { msg: "improper chunk offset(s) ${short_hex(from)} and ${short_hex(to)}" } }
+        for j in 0..i { if be32(d, 8 + j * 12) == id { fail Fault { msg: "duplicate chunk ID ${short_hex(id)} found" } } }
     }
-    if l.fan == 0 || l.ids == 0 || l.data == 0 || l.fan + 1024 > d.len() { fail Fault { msg: "bad commit-graph" } }
-    l.n = be32(d, l.fan + 1020)
-    if l.ids + l.n * h.len() > d.len() || l.data + l.n * (h.len() + 16) > d.len() || l.edges_end > d.len() || !good_counts(d, l.fan, l.n) { fail Fault { msg: "bad commit-graph" } }
-    l
+    if be32(d, 8 + k * 12) != 0 { fail Fault { msg: "final chunk has non-zero id ${short_hex(be32(d, 8 + k * 12))}" } }
 }
-/// The parts of one commit-graph file, checked to lie inside it.
-pub fn graph_layer(h: Hash, d: [u8]) -> Layer fails { Fault } { open_layer(h, d, 0)? }
-priv fn open_graph(h: Hash, objects: [u8], mut f: Files) -> Vec<Layer> needs { std.os.Libc } fails { Fault } {
-    let info = join(objects, "info")
-    let paths: Vec<Vec<u8>> = []
-    let single = join(info, "commit-graph")
-    if exists(single) { paths.push(single) } else if read_optional(join(info, "commit-graphs/commit-graph-chain"))? is .Some(chain) {
-        let at: u64 = 0
-        while at < chain.len() {
-            let from = at
-            let end = std.bytes.next_line(chain, mut at)
-            if end > from { paths.push(join(info, "commit-graphs/graph-${text(chain[from..end])}.graph")) }
+/// Where the chunks are, how long that with the counts is, and those with one row for each commit: ids, commits and dates.
+priv fn find_chunks(d: [u8], start: u64) -> (Layer, u64, [u64; 3]) {
+    let l = Layer { n: 0, start, fan: 0, ids: 0, data: 0, edges: 0, edges_end: 0, gens: 0, odd_gens: false, over: 0, over_end: 0, bases: 0, bases_end: 0 }
+    let sizes: [u64; 3] = [0, 0, 0]
+    let fan: u64 = 0
+    for i in 0..d[6].to_u64() {
+        let at = 8 + i * 12
+        let from = be64(d, at + 4)
+        let to = be64(d, at + 16)
+        match be32(d, at) {
+            0x4f494446 => { l.fan = from; fan = to - from },
+            0x4f49444c => { l.ids = from; sizes[0] = to - from },
+            0x43444154 => { l.data = from; sizes[1] = to - from },
+            0x47444132 => { l.gens = from; sizes[2] = to - from },
+            0x45444745 => { l.edges = from; l.edges_end = to },
+            0x47444f32 => { l.over = from; l.over_end = to },
+            0x42415345 => { l.bases = from; l.bases_end = to },
+            _ => {},
         }
     }
-    let out: Vec<Layer> = []
-    let start: u64 = 0
-    for p in paths {
-        f.graph.push_linear(std.os.mmap_ro_bytes(p) catch { e => fail fault_io("cannot map", p, e) })
-        // A file that is damaged counts for nothing: all that it says is also in the commits.
-        let .Ok(l) = (try open_layer(h, f.graph_of(out.len()), start)) else { return [] }
-        start += l.n
-        out.push(l)
+    (l, fan, sizes)
+}
+/// The parts of one commit-graph file, checked to lie inside it and to have the size that they need; like git, less than a row too much does not count. The messages are git's; one of two lines says first what is wrong.
+pub fn graph_layer(h: Hash, d: [u8], start: u64) -> Layer fails { Fault } {
+    let w = h.len()
+    if d.len() < 1080 + w { fail Fault { msg: "commit-graph file is too small" } }
+    if be32(d, 0) != 0x43475048 { fail Fault { msg: "commit-graph signature ${short_hex(be32(d, 0)).upper()} does not match signature 43475048" } }
+    if d[4] != 1 { fail Fault { msg: "commit-graph version ${short_hex(d[4].to_u64()).upper()} does not match version 1" } }
+    if d[5] != h.version() { fail Fault { msg: "commit-graph hash version ${short_hex(d[5].to_u64()).upper()} does not match version ${h.version()}" } }
+    check_chunks(h, d)?
+    let (l, fan, sizes) = find_chunks(d, start)
+    let lacks = "\ncommit-graph required OID fanout chunk missing or corrupted"
+    if l.fan == 0 && fan == 0 { fail Fault { msg: lacks[1..lacks.len()].clone() } }
+    if fan != 1024 { fail Fault { msg: "commit-graph oid fanout chunk is wrong size$lacks" } }
+    l.n = be32(d, l.fan + 1020)
+    if !good_counts(d, l.fan, l.n) { fail Fault { msg: "commit-graph fanout values out of order$lacks" } }
+    if l.ids == 0 { fail Fault { msg: "commit-graph required OID lookup chunk missing or corrupted" } }
+    if sizes[0] / w != l.n { fail Fault { msg: "commit-graph OID lookup chunk is the wrong size\ncommit-graph required OID lookup chunk missing or corrupted" } }
+    if l.data == 0 { fail Fault { msg: "commit-graph required commit data chunk missing or corrupted" } }
+    if sizes[1] / (w + 16) != l.n { fail Fault { msg: "commit-graph commit data chunk is wrong size\ncommit-graph required commit data chunk missing or corrupted" } }
+    if l.gens != 0 && sizes[2] / 4 != l.n { l.gens = 0; l.odd_gens = true }
+    l
+}
+
+/// The commit-graph files of a repository, mapped in `Files.graph`, the first of a chain first. After one that is damaged none is taken: all that they say is also in the commits.
+/// `chain` is whether they are of a chain, and `whole` whether nothing is missing of what there should be. `said` has what git tells about the rest, in its words.
+pub struct Graphs { layers: Vec<Layer>, chain: bool, whole: bool, said: Vec<str> }
+
+/// Maps a file and finds its parts; false if it is not there.
+priv fn take_graph(h: Hash, p: [u8], mut f: Files, mut g: Graphs) -> bool needs { std.os.Libc } {
+    let m = std.os.mmap_ro_bytes(p) catch { _ => return false }
+    let k = g.layers.len()
+    f.graph.push_linear(move m)
+    let start: u64 = if k == 0 { 0 } else { g.layers[k - 1].start + g.layers[k - 1].n }
+    match (try graph_layer(h, f.graph_of(k), start)) {
+        .Ok(l) => { if l.odd_gens { g.said.push("error: commit-graph generations chunk is wrong size") }; g.layers.push(l); true },
+        .Err(e) => { for x in e.msg.split("\n") { g.said.push("error: $x") }; false },
     }
-    out
+}
+/// Whether the last of the files says that it stands on the others. git takes one that stands on more or fewer files, and then finds wrong parents.
+priv fn on_others(h: Hash, f: Files, mut g: Graphs) -> bool {
+    let w = h.len()
+    let k = g.layers.len() - 1
+    let l = g.layers[k]
+    if k > 0 && l.bases == 0 { g.said.push("warning: commit-graph has no base graphs chunk"); return false }
+    if l.bases_end - l.bases < k * w { g.said.push("warning: commit-graph base graphs chunk is too small"); return false }
+    let d = f.graph_of(k)
+    let same = l.bases_end - l.bases == k * w
+    for i in 0..k { let b = f.graph_of(i); if !d[l.bases + i * w..l.bases + i * w + w].eq(b[b.len() - w..b.len()]) { same = false } }
+    if !same { g.said.push("warning: commit-graph chain does not match") }
+    same
+}
+/// Opens the commit-graph below the folder `objects`: the one file, or else the chain. `f` must have none yet.
+pub fn open_graphs(h: Hash, objects: [u8], mut f: Files) -> Graphs needs { std.os.Libc } {
+    let info = join(objects, "info")
+    let g = Graphs { layers: [], chain: false, whole: true, said: [] }
+    let single = join(info, "commit-graph")
+    if exists(single) {
+        g.whole = take_graph(h, single, mut f, mut g)
+        if g.whole { if !on_others(h, f, mut g) { g.whole = false; g.layers.clear() } }
+        return g
+    }
+    let list = join(info, "commit-graphs/commit-graph-chain")
+    if !exists(list) { return g }
+    g.chain = true
+    let chain = read_file(list) catch { _ => { g.whole = false; return g } }
+    if chain.len() == 0 { return g }
+    if chain.len() < h.digits() { g.whole = false; g.said.push("warning: commit-graph chain file too small"); return g }
+    // Like git, by the size alone: a line without its end does not count.
+    let n = chain.len() / (h.digits() + 1)
+    if n == 0 { g.whole = false }
+    let at: u64 = 0
+    for _ in 0..n {
+        let from = at
+        at = std.bytes.find_byte(chain, from, chain.len(), '\n') + 1
+        let line = chain[from..at - 1]
+        let named = line.len() >= h.digits()
+        if named { let _ = h.parse_id(line, 0) catch { _ => { named = false; h.null() } } }
+        if !named { g.whole = false; g.said.push("warning: invalid commit-graph chain: line '${text(line)}' not a hash"); break }
+        let ok = take_graph(h, join(info, "commit-graphs/graph-${text(line)}.graph"), mut f, mut g)
+        if ok { if !on_others(h, f, mut g) { ok = false; g.layers.truncate(g.layers.len() - 1) } }
+        if !ok { g.whole = false; g.said.push("warning: unable to find all commit-graph files"); break }
+    }
+    g
 }
 
 /// `at` is an object number, or a commit-graph position with the top bit set.
@@ -54,14 +142,26 @@ const IN_GRAPH: u32 = 0x80000000
 
 pub struct Commits { hash: Hash, all: Vec<Commit>, pool: Vec<u32>, by_object: Vec<u32>, by_graph: Vec<u32>, layers: Vec<Layer>, shallow: Vec<Id>, cache: Cache }
 
+/// The commits at the border of a shallow history, as the file in the common directory `dir` has them; none without it. Like git it reads the file in pieces: each ends with its line, or
+/// after 1023 bytes. A piece begins with an id, and what is behind that does not count.
+pub fn shallow_ids(h: Hash, dir: [u8]) -> Vec<Id> needs { std.os.Libc } fails { Fault } {
+    let d = read_optional(join(dir, "shallow"))? ?? return []
+    let v: Vec<Id> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, std.num.min<u64>(at + 1023, d.len()))
+        let piece = d[at..end]
+        if piece.len() < h.digits() { fail Fault { msg: "bad shallow line: ${text(piece).trim()}" } }
+        v.push(h.parse_id(piece, 0) catch { _ => fail Fault { msg: "bad shallow line: ${text(piece).trim()}" } })
+        at = end
+    }
+    v
+}
+
 /// `dir` is the common directory. The commit-graph knows nothing of replacements, so with some it is not read.
 pub fn Commits.open(dir: [u8], o: Odb, mut f: Files, use_graph: bool) -> Commits needs { std.os.Libc } fails { Fault } {
-    let shallow: Vec<Id> = []
-    if read_optional(join(dir, "shallow"))? is .Some(d) {
-        let at: u64 = 0
-        while at < d.len() { shallow.push(o.hash.parse_id(d, at)?); at += o.hash.digits() + 1 }
-    }
-    let layers: Vec<Layer> = if use_graph && shallow.is_empty() && o.replace.len() == 0 { open_graph(o.hash, o.dirs[0], mut f)? } else { [] }
+    let shallow = shallow_ids(o.hash, dir)?
+    let layers: Vec<Layer> = if use_graph && shallow.is_empty() && o.replace.len() == 0 { open_graphs(o.hash, o.dirs[0], mut f).layers } else { [] }
     let g: u64 = 0
     for l in layers { g += l.n }
     Commits { hash: o.hash, all: [], pool: [], by_object: Vec.filled<u32>(o.total, 0), by_graph: Vec.filled<u32>(g, 0), layers, shallow, cache: Cache.new(12, 33554432) }
@@ -91,8 +191,9 @@ pub fn Commits.find(mut c: Commits, mut o: Odb, f: Files, ids: [u8], at: u64) ->
     let h = o.need(f, ids, at)?
     number(mut c, h, ids, at)
 }
-priv fn graph_parent(mut c: Commits, f: Files, p: u64) fails { Fault } {
-    for k in 0..c.layers.len() {
+/// Adds the commit at place `p` of the chain as a parent; it can only stand in the files up to `last`.
+priv fn graph_parent(mut c: Commits, f: Files, last: u64, p: u64) fails { Fault } {
+    for k in 0..last + 1 {
         let l = c.layers[k]
         if p < l.start + l.n {
             let n = number(mut c, p.to_u32() | IN_GRAPH, f.graph_of(k), l.ids + (p - l.start) * c.hash.len())
@@ -100,10 +201,11 @@ priv fn graph_parent(mut c: Commits, f: Files, p: u64) fails { Fault } {
             return
         }
     }
-    fail Fault { msg: "bad commit-graph" }
+    fail Fault { msg: "invalid parent position $p" }
 }
 const NO: u64 = 0x70000000
-priv fn load_graph(mut c: Commits, f: Files, n: u64) fails { Fault } {
+/// False if the list of its further parents does not end within the file: then the commit itself has to tell.
+priv fn load_graph(mut c: Commits, f: Files, n: u64) -> bool fails { Fault } {
     let p = (c.all[n].at & 0x7fffffff).to_u64()
     let k: u64 = 0
     while k < c.layers.len() && p >= c.layers[k].start + c.layers[k].n { k += 1 }
@@ -116,17 +218,19 @@ priv fn load_graph(mut c: Commits, f: Files, n: u64) fails { Fault } {
     c.all[n].time = (be64(g, d + w + 8) & 0x3ffffffff).to_i64()
     let p1 = be32(g, d + w)
     let p2 = be32(g, d + w + 4)
-    if p1 != NO { graph_parent(mut c, f, p1)? }
+    if p1 == NO { return true }
+    graph_parent(mut c, f, k, p1)?
     if p2 & 0x80000000 != 0 {
         let x = l.edges + (p2 & 0x7fffffff) * 4
         loop {
-            if l.edges == 0 || x + 4 > l.edges_end { fail Fault { msg: "bad commit-graph" } }
+            if l.edges == 0 || x + 4 > l.edges_end { return false }
             let v = be32(g, x)
-            graph_parent(mut c, f, v & 0x7fffffff)?
+            graph_parent(mut c, f, k, v & 0x7fffffff)?
             if v & 0x80000000 != 0 { break }
             x += 4
         }
-    } else if p2 != NO { graph_parent(mut c, f, p2)? }
+    } else if p2 != NO { graph_parent(mut c, f, k, p2)? }
+    true
 }
 
 pub fn Commits.load(mut c: Commits, mut o: Odb, f: Files, n32: u32) needs { std.os.Libc } fails { Fault } {
@@ -134,7 +238,9 @@ pub fn Commits.load(mut c: Commits, mut o: Odb, f: Files, n32: u32) needs { std.
     if c.all[n].loaded { return }
     let first = c.pool.len()
     let at = c.all[n].at
-    if at & IN_GRAPH != 0 { load_graph(mut c, f, n)? } else {
+    let known = at & IN_GRAPH != 0
+    if known { known = load_graph(mut c, f, n)?; if !known { c.pool.truncate(first); at = o.need(f, c.all[n].id.raw(), 0)? } }
+    if !known {
         let s = o.load(f, mut c.cache, at, COMMIT, NOPIN)?
         // Finding parents does not touch the cache.
         let d = std.mem.take(mut c.cache.vals[s])
