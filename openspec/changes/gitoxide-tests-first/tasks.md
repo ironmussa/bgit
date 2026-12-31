@@ -24,7 +24,7 @@
 - [x] 3.3 Do `gix-odb` (165)
 - [x] 3.4 Do `gix-commitgraph` (40), `gix-chunk` (1), `gix-shallow` (2) and `gix-fsck` (6)
 - [ ] 3.5 Do `gix-index` (131)
-- [ ] 3.6 Do `gix-ref` (218) and `gix-lock` (19)
+- [x] 3.6 Do `gix-ref` (226, of which macros make 10) and `gix-lock` (19)
 
 ## 4. Text that is interpreted
 
