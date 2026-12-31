@@ -84,7 +84,7 @@ pub fn Walk.run_plain(mut w: Worktree, ix: Index, o: WalkOptions, rules: bgit.at
 priv struct DirTask { idx: u64, path: Vec<u8>, kind: u8, from: u64, to: u64 }
 priv struct WalkPart { idx: u64, found: Vec<Vec<u8>>, ignored: Vec<Vec<u8>>, notes: Vec<str> }
 priv struct WalkPlan {
-    top: Vec<u8>, ix: Index, o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs,
+    top: Vec<u8>, git_dir: Vec<u8>, ix: Index, o: WalkOptions, rules: bgit.attr.Rules, specs: bgit.attr.Specs,
     tasks: Vec<DirTask>, turn: std.sync.Atomic<u64>,
 }
 
@@ -92,7 +92,7 @@ priv fn walk_worker(p: WalkPlan) -> Vec<WalkPart> needs { std.os.Libc } fails { 
     let root_r: Result<std.os.DirFd, std.os.Errno> = try { .Ok(std.os.DirFd.open_dir_bytes(p.top)?) } catch { e => .Err(e) }
     let root = match move root_r { .Ok(fd) => fd, .Err(_) => return [] }
     defer std.os.DirFd.close_quiet(move root)
-    let w = Worktree.new(p.top.clone(), bgit.Repo { git_dir: [], common: [], workdir: .None, hash: p.ix.hash }, Settings {})
+    let w = Worktree.new(p.top.clone(), bgit.Repo { git_dir: p.git_dir.clone(), common: [], workdir: .None, hash: p.ix.hash }, Settings {})
     let v = Walk { o: p.o.clone(), rules: p.rules.clone(), specs: p.specs.clone(), home: [], names: .None, room: std.bytes.Bytes.zeroed(32768), found: [], ignored: [] }
     let out: Vec<WalkPart> = []
     let n = p.tasks.len()
@@ -147,6 +147,7 @@ priv fn Walk.collect_dir_tasks(mut v: Walk, mut w: Worktree, ix: Index, dir_fd: 
             kind = match m { .Some(x) => x.mode & bgit.FMT, .None => 0 }
         }
         let place = v.place_from(ix, span, cur, path, name)
+        place = ix.beneath(span, path, name, place, kind)
         if kind == bgit.DIR {
             match place {
                 .Repository => {},
@@ -246,7 +247,7 @@ pub fn Walk.run_parallel(mut w: Worktree, ix: Index, o: WalkOptions, rules: bgit
     tasks.sort_by { (a: DirTask, b: DirTask) -> Ordering => (b.to - b.from).cmp(a.to - a.from) }
     let workers = std.num.min<u64>(nth, tasks.len())
     let plan = std.sync.Shared.new(move WalkPlan {
-        top: w.top.clone(), ix: ix.clone(), o: v.o.clone(), rules: v.rules.clone(), specs: v.specs.clone(),
+        top: w.top.clone(), git_dir: w.git_dir.clone(), ix: ix.clone(), o: v.o.clone(), rules: v.rules.clone(), specs: v.specs.clone(),
         tasks, turn: std.sync.Atomic.new(0u64),
     })
     let hs = Vec.new_linear<std.sys.Thread<Result<Vec<WalkPart>, bgit.Fault>>>()
@@ -299,7 +300,12 @@ priv fn Walk.opens(v: Walk, path: [u8]) -> bool { v.specs.opens(path, v.o.listin
 /// The names in `dir`. On the way to the shared folder that is the next part of the way only, as nothing else can be meant.
 /// A folder that cannot be read counts as empty, with a warning.
 priv fn Walk.listing(mut v: Walk, mut w: Worktree, dir: [u8]) -> Listing needs { std.os.Libc } fails { bgit.Fault } {
-    if v.ahead(dir) is .Some(n) { let t = n.to_vec(); return Listing { names: [(0, t.len().to_u32(), 0)], text: t } }
+    if v.ahead(dir) is .Some(n) {
+        let l = Listing { names: [(0, n.len().to_u32(), 0)], text: n.to_vec() }
+        // What makes the folder another repository is still to be seen.
+        if bgit.lstat(full(w, bgit.join(dir, ".git"))).is_some() { l.names.push((n.len().to_u32(), 4, 0)); l.text.push_bytes(b".git") }
+        return l
+    }
     let l = Listing { text: [], names: [] }
     l.fill(full(w, dir), mut v.room) catch { e => w.notes.push(unreadable(dir, bgit.reason(e.code))) }
     l
@@ -330,9 +336,14 @@ priv fn Listing.sort(mut l: Listing) {
 priv fn Listing.name(l: Listing, i: u64) -> [u8] from { l } { let x = l.names[i]; l.text[x.0.to_u64()..(x.0 + x.1).to_u64()] }
 /// Whether the folder `path` with these names is the worktree of a repository.
 priv fn Listing.repository(l: Listing, w: Worktree, path: [u8]) -> bool needs { std.os.Libc } {
-    for i in 0..l.names.len() { if std.bytes.eq(l.name(i), ".git") { return bgit.git_dir_of(full(w, path)).is_some() } }
+    for i in 0..l.names.len() {
+        if !std.bytes.eq(l.name(i), ".git") { continue }
+        return is_other_repository(w, full(w, path))
+    }
     false
 }
+/// Whether the folder `at` has a git dir, and not the one of this worktree: by `core.worktree` that can be in a folder of it.
+fn is_other_repository(w: Worktree, at: [u8]) -> bool needs { std.os.Libc } { match bgit.git_dir_of(at) { .Some(g) => w.git_dir.len() == 0 || !bgit.same_place(g, w.git_dir), .None => false } }
 
 // ---- what the index has ----
 
@@ -388,6 +399,13 @@ priv fn Walk.place_from(v: Walk, ix: Index, s: Span, cur: u64, path: [u8], name:
     }
     .Folder { span: Span { from, to: ix.tail(Span { from, to: s.to }, skip, name, '0') } }
 }
+/// `place`, or if that is a file and the worktree has a folder there what the index has below it: after a merge with conflicts it can have both.
+priv fn Index.beneath(ix: Index, s: Span, path: [u8], name: [u8], place: Place, kind: u32) -> Place {
+    if kind != bgit.DIR || !(place is .File) { return place }
+    let i = ix.first_below(path)
+    if !ix.below(i, path) { return .File }
+    .Folder { span: Span { from: i, to: ix.tail(Span { from: i, to: s.to }, path.len() - name.len(), name, '0') } }
+}
 /// What is known at `path`, which ends in `name`, in a folder with the span `s`.
 priv fn Walk.place(v: Walk, ix: Index, s: Span, path: [u8], name: [u8]) -> Place {
     if v.names.is_some() {
@@ -426,6 +444,7 @@ priv fn Walk.visit(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgi
                 w.notes.push(unreadable(v.home, bgit.reason(if bgit.lstat(full(w, v.home)).is_none() && m.is_none() { std.os.ENOENT } else { std.os.ENOTDIR })))
             }
         }
+        place = ix.beneath(span, path, name, place, kind)
         let new = Met {}
         if kind == bgit.DIR { new = v.folder(mut w, ix, mut s, f, path, place, shut, quick)?; if !new.open && !new.shut { met.passed = true } } else if kind == bgit.REG || kind == bgit.LNK {
             if place is .File | .Repository { continue }
@@ -470,7 +489,7 @@ priv fn Walk.folder(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bg
         .Repository => return Met {},
         .Folder { span } => {
             // `add` is told of an excluded folder also if the index has files in it.
-            if v.o.named && !shut && v.rules.excluded(path, true) { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+            if v.o.named && !shut && v.rules.excluded(path, true) { v.tell_shut(ix, path); return Met {} }
             if !v.enters(mut w, ix, mut s, f, path) && !v.near_shut(path) { return Met {} }
             let l = v.listing(mut w, path)?
             return v.visit(mut w, ix, mut s, f, path, l, span, shut, quick)?
@@ -507,7 +526,7 @@ priv fn Walk.folder(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bg
     if v.o.contents && !met.open && (met.strayed || (met.passed && v.specs.by_pattern(path))) { return Met { strayed: true } }
     if met.open || !v.o.hide_empty {
         if !v.o.contents { v.found.truncate(n) }
-        if v.tells(span) { v.found.push(slashed(path)) }
+        if v.tells(ix, path, span) { v.found.push(slashed(path)) }
         return Met { open: true, shut: met.shut }
     }
     if met.shut && v.o.ignored && !v.o.matching { v.ignored.truncate(m); v.ignored.push(slashed(path)) }
@@ -525,23 +544,22 @@ priv fn Walk.reach(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgi
 }
 
 /// Whether a folder may be told as one. In place of a file of the index it is a change to that file, and only `clean` and the search for what is in the
-/// way want to know of it.
-priv fn Walk.tells(v: Walk, s: Span) -> bool { !s.held || v.o.killed || v.o.contents }
+/// way want to know of it. A file in other letters is not at that place.
+priv fn Walk.tells(v: Walk, ix: Index, path: [u8], s: Span) -> bool { !s.held || v.o.killed || v.o.contents || (v.names.is_some() && ix.any_stage(path).is_none()) }
+/// Tells `add` of an excluded folder that a pathspec names, but not where the index has a file, also in one stage of a conflict.
+priv fn Walk.tell_shut(mut v: Walk, ix: Index, path: [u8]) { if v.specs.name(path) && !v.known_file(ix, path) { v.ignored.push(path.to_vec()) } }
 
 /// Whether excluded folders are to be looked for in `path`, a folder of the index, although no pathspec means it. git does so, too.
 priv fn Walk.near_shut(v: Walk, path: [u8]) -> bool { v.wants_shut() && !v.o.named && v.specs.near(path) }
 
-/// A folder that a rule excludes.
+/// A folder that a rule excludes. Another repository in it stands for itself only where a pathspec means all of it, never one of its files.
 priv fn Walk.shut_folder(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, path: [u8], span: Span) -> Met needs { std.os.Libc } fails { bgit.Fault } {
     if !v.wants_shut() || !v.specs.near(path) { return Met {} }
-    if v.o.named {
-        if v.specs.name(path) { v.ignored.push(path.to_vec()) }
-        return Met {}
-    }
+    if v.o.named { v.tell_shut(ix, path); return Met {} }
     let l = v.listing(mut w, path)?
     if l.repository(w, path) {
-        if v.o.skip_nested { return Met {} }
-        if v.tells(span) { v.put_shut(slashed(path)) }
+        if v.o.skip_nested || v.reach(mut w, ix, mut s, f, path) != .Yes { return Met {} }
+        if v.tells(ix, path, span) { v.put_shut(slashed(path)) }
         return Met { shut: true }
     }
     if !v.o.folders && !v.o.matching { return v.visit(mut w, ix, mut s, f, path, l, span, true, false)? }
@@ -552,7 +570,7 @@ priv fn Walk.shut_folder(mut v: Walk, mut w: Worktree, ix: Index, mut s: Store, 
         v.ignored.truncate(m)
         if !met.shut { return met }
     }
-    if v.tells(span) { v.put_shut(slashed(path)) }
+    if v.tells(ix, path, span) { v.put_shut(slashed(path)) }
     Met { shut: true }
 }
 /// The attributes for `path`, if a pathspec asks for them.
@@ -635,6 +653,7 @@ priv fn Walk.visit_fast(mut v: Walk, mut w: Worktree, ix: Index, dir_fd: std.os.
             let m = bgit.lstat(full(w, path))
             kind = match m { .Some(x) => x.mode & bgit.FMT, .None => 0 }
         }
+        place = ix.beneath(span, path, name, place, kind)
         let new = Met {}
         if kind == bgit.DIR {
             new = v.folder_fast(mut w, ix, dir_fd, path, name, place, shut, quick, depth)?
@@ -656,7 +675,7 @@ priv fn Walk.folder_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd: std
     match place {
         .Repository => return Met {},
         .Folder { span } => {
-            if v.o.named && !shut && v.rules.excluded(path, true) { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+            if v.o.named && !shut && v.rules.excluded(path, true) { v.tell_shut(ix, path); return Met {} }
             if !v.specs.enters(path, .None) && !v.near_shut(path) { return Met {} }
             return v.enter_fast(mut w, ix, parent_fd, path, name, span, shut, quick, depth)?
         },
@@ -698,7 +717,7 @@ priv fn Walk.folder_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd: std
             let (n, m) = (v.found.len(), v.ignored.len())
             let all = v.o.contents || v.wants_shut()
             let met = if all || v.o.hide_empty { v.visit_fast(mut w, ix, child, path, mut l, span, false, !all, depth + 1)? } else { Met { open: true } }
-            return v.finish_untracked_dir(path, span, n, m, met)
+            return v.finish_untracked_dir(ix, path, span, n, m, met)
         },
     }
 }
@@ -722,7 +741,7 @@ priv fn Walk.enter_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd: std.
 
 priv fn Walk.shut_folder_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd: std.os.DirFd, path: [u8], name: [u8], span: Span, depth: u64) -> Met needs { std.os.Libc } fails { bgit.Fault } {
     if !v.wants_shut() || !v.specs.near(path) { return Met {} }
-    if v.o.named { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+    if v.o.named { v.tell_shut(ix, path); return Met {} }
     if depth >= 64 {
         let l = v.listing(mut w, path)?
         return v.shut_folder_body_plain(mut w, ix, path, l, span)?
@@ -738,8 +757,8 @@ priv fn Walk.shut_folder_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd
             let l = Listing { text: [], names: [] }
             l.fill_fd(child, mut v.room) catch { e => w.notes.push(unreadable(path, bgit.reason(e.code))) }
             if l.repository(w, path) {
-                if v.o.skip_nested { return Met {} }
-                if v.tells(span) { v.put_shut(slashed(path)) }
+                if v.o.skip_nested || v.reach_plain(path) != .Yes { return Met {} }
+                if v.tells(ix, path, span) { v.put_shut(slashed(path)) }
                 return Met { shut: true }
             }
             if !v.o.folders && !v.o.matching { return v.visit_fast(mut w, ix, child, path, mut l, span, true, false, depth + 1)? }
@@ -750,13 +769,13 @@ priv fn Walk.shut_folder_fast(mut v: Walk, mut w: Worktree, ix: Index, parent_fd
                 v.ignored.truncate(m)
                 if !met.shut { return met }
             }
-            if v.tells(span) { v.put_shut(slashed(path)) }
+            if v.tells(ix, path, span) { v.put_shut(slashed(path)) }
             Met { shut: true }
         },
     }
 }
 
-priv fn Walk.finish_untracked_dir(mut v: Walk, path: [u8], span: Span, n: u64, m: u64, met: Met) -> Met {
+priv fn Walk.finish_untracked_dir(mut v: Walk, ix: Index, path: [u8], span: Span, n: u64, m: u64, met: Met) -> Met {
     if v.o.only_ignored {
         if v.o.hide_empty { v.found.truncate(n) }
         if met.shut && !met.open { v.found.push(slashed(path)) }
@@ -765,7 +784,7 @@ priv fn Walk.finish_untracked_dir(mut v: Walk, path: [u8], span: Span, n: u64, m
     if v.o.contents && !met.open && (met.strayed || (met.passed && v.specs.by_pattern(path))) { return Met { strayed: true } }
     if met.open || !v.o.hide_empty {
         if !v.o.contents { v.found.truncate(n) }
-        if v.tells(span) { v.found.push(slashed(path)) }
+        if v.tells(ix, path, span) { v.found.push(slashed(path)) }
         return Met { open: true, shut: met.shut }
     }
     if met.shut && v.o.ignored && !v.o.matching { v.ignored.truncate(m); v.ignored.push(slashed(path)) }
@@ -781,13 +800,13 @@ priv fn Walk.untracked_dir_plain(mut v: Walk, mut w: Worktree, ix: Index, path: 
     let (n, m) = (v.found.len(), v.ignored.len())
     let all = v.o.contents || v.wants_shut()
     let met = if all || v.o.hide_empty { v.visit_plain_full(mut w, ix, path, l, span, false, !all)? } else { Met { open: true } }
-    v.finish_untracked_dir(path, span, n, m, met)
+    v.finish_untracked_dir(ix, path, span, n, m, met)
 }
 
 priv fn Walk.shut_folder_body_plain(mut v: Walk, mut w: Worktree, ix: Index, path: [u8], l: Listing, span: Span) -> Met needs { std.os.Libc } fails { bgit.Fault } {
     if l.repository(w, path) {
-        if v.o.skip_nested { return Met {} }
-        if v.tells(span) { v.put_shut(slashed(path)) }
+        if v.o.skip_nested || v.reach_plain(path) != .Yes { return Met {} }
+        if v.tells(ix, path, span) { v.put_shut(slashed(path)) }
         return Met { shut: true }
     }
     if !v.o.folders && !v.o.matching { return v.visit_plain_full(mut w, ix, path, l, span, true, false)? }
@@ -798,7 +817,7 @@ priv fn Walk.shut_folder_body_plain(mut v: Walk, mut w: Worktree, ix: Index, pat
         v.ignored.truncate(m)
         if !met.shut { return met }
     }
-    if v.tells(span) { v.put_shut(slashed(path)) }
+    if v.tells(ix, path, span) { v.put_shut(slashed(path)) }
     Met { shut: true }
 }
 
@@ -822,6 +841,7 @@ priv fn Walk.visit_plain_full(mut v: Walk, mut w: Worktree, ix: Index, dir: [u8]
                 w.notes.push(unreadable(v.home, bgit.reason(if bgit.lstat(full(w, v.home)).is_none() && m.is_none() { std.os.ENOENT } else { std.os.ENOTDIR })))
             }
         }
+        place = ix.beneath(span, path, name, place, kind)
         let new = Met {}
         if kind == bgit.DIR {
             new = v.folder_plain_full(mut w, ix, path, place, shut, quick)?
@@ -843,7 +863,7 @@ priv fn Walk.folder_plain_full(mut v: Walk, mut w: Worktree, ix: Index, path: [u
     match place {
         .Repository => return Met {},
         .Folder { span } => {
-            if v.o.named && !shut && v.rules.excluded(path, true) { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+            if v.o.named && !shut && v.rules.excluded(path, true) { v.tell_shut(ix, path); return Met {} }
             if !v.specs.enters(path, .None) && !v.near_shut(path) { return Met {} }
             let l = v.listing(mut w, path)?
             return v.visit_plain_full(mut w, ix, path, l, span, shut, quick)?
@@ -853,7 +873,7 @@ priv fn Walk.folder_plain_full(mut v: Walk, mut w: Worktree, ix: Index, path: [u
     }
     if shut || v.rules.excluded(path, true) {
         if !v.wants_shut() || !v.specs.near(path) { return Met {} }
-        if v.o.named { if v.specs.name(path) { v.ignored.push(path.to_vec()) }; return Met {} }
+        if v.o.named { v.tell_shut(ix, path); return Met {} }
         let l = v.listing(mut w, path)?
         return v.shut_folder_body_plain(mut w, ix, path, l, span)?
     }

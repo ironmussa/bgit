@@ -33,8 +33,8 @@ pub fn Cx.id_line(mut c: Cx, id: bgit.Id) { c.line(id.hex()) }
 /// The path `p` of the command line, seen from the folder of the process.
 pub fn Cx.path(c: Cx, p: [u8]) -> Vec<u8> { if c.dir.eq(b".") || (p.len() > 0 && p[0] == '/') { p.to_vec() } else { bgit.join(c.dir, p) } }
 
-/// `prefix` is the folder the user is in, from the top of the worktree, without a slash at its end.
-pub struct Place { repo: bgit.Repo, cfg: bgit.config.Config, prefix: Vec<u8> }
+/// `prefix` is the folder the user is in, from the top of the worktree, without a slash at its end. `gone` is where the worktree would be, if it is not there.
+pub struct Place { repo: bgit.Repo, cfg: bgit.config.Config, prefix: Vec<u8>, gone: Option<Vec<u8>> = .None }
 
 /// How many folders up GIT_CEILING_DIRECTORIES lets us go from `dir`: a ceiling above it is not looked into, `dir` itself always is.
 priv fn climb(dir: [u8]) -> u64 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
@@ -56,30 +56,48 @@ priv fn climb(dir: [u8]) -> u64 needs { std.os.Libc, std.sys.Env } fails { bgit.
     }
     most
 }
-/// The git dir that `q` is, or that it names if it is a `.git` file.
-priv fn git_dir_at(q: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
-    if bgit.is_git_dir(q) { return .Some(q.to_vec()) }
-    let d = bgit.write.plain_file(q) catch { _ => return .None }
-    if !bgit.starts(d, 0, b"gitdir: ") { return .None }
-    let n = d.len()
-    while n > 8 && d[n - 1] <= ' ' { n -= 1 }
-    let g = if n > 8 && d[8] == '/' { d[8..n].to_vec() } else { bgit.join(bgit.parent(q), d[8..n]) }
-    if bgit.is_git_dir(g) { .Some(g) } else { .None }
+/// The git dir that the word `w` of the user is, or that it leads to if it is a `.git` file.
+fn Cx.git_dir_at(c: Cx, w: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let q = c.path(w)
+    if bgit.is_git_dir(q) { return .Some(q) }
+    let .Some(m) = bgit.stat(q) else { return .None }
+    if m.mode & bgit.FMT == bgit.REG { .Some(bgit.git_file(q, w)?) } else { .None }
+}
+/// Fails as the search for a repository from this folder does if it ends at a `.git` that leads nowhere, with the whole path of that.
+priv fn Cx.check_leads(c: Cx) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let at = bgit.config.real_path(c.dir)?
+    loop {
+        bgit.check_lead(at)?
+        if at.eq(b"/") { return }
+        at = bgit.parent(at)
+    }
 }
 /// The repository by GIT_DIR or `--git-dir`, or the one that the folder is in. What the configuration says about its worktree is up to `Place.open`.
 pub fn Cx.repo(c: Cx) -> bgit.Repo needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     if c.git_dir is .Some(g) {
-        let found: Option<Vec<u8>> = if g.len() == 0 { .None } else { git_dir_at(c.path(g)) }
+        let found: Option<Vec<u8>> = if g.len() == 0 { .None } else { c.git_dir_at(g)? }
         let .Some(q) = found else { fail bgit.fault("not a git repository: '${t(g)}'") }
         return bgit.Repo.at(q, .Some(c.dir.clone()))?
     }
     let across = bgit.config.parse_bool(env("GIT_DISCOVERY_ACROSS_FILESYSTEM")) == .Some(true)
-    bgit.Repo.discover_within(c.dir, climb(c.dir)?, across) catch { e => fail bgit.fault(if e.msg.starts_with("not a git repository") { "not a git repository (or any of the parent directories): .git" } else { e.msg.clone() }) }
+    bgit.Repo.discover_within(c.dir, climb(c.dir)?, across) catch { e => {
+        if e.msg.starts_with("not a git repository") { fail bgit.fault("not a git repository (or any of the parent directories): .git") }
+        if !e.msg.starts_with("unsupported:") { c.check_leads()? }
+        fail e
+    } }
+}
+/// The same, or `None` if there is none. One that is there and can't be used is not passed over.
+fn Cx.repo_if_any(c: Cx) -> Option<bgit.Repo> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    match (try c.repo()) { .Ok(r) => .Some(r), .Err(e) => if e.msg.starts_with("not a git repository") { .None } else { fail e } }
+}
+/// The settings of the repository or, outside of one, those of the user.
+fn Cx.settings(c: Cx) -> bgit.config.Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    match c.repo_if_any()? { .Some(r) => bgit.config.Config.load(r)?, .None => bgit.config.Config.load_global()? }
 }
 /// The settings of the repository that the folder is in, or outside of one those of the user, for commands that need no repository but deal with ids. A repository
 /// of a kind that is not supported is refused.
 fn Cx.id_settings(c: Cx) -> bgit.config.Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let .Ok(r) = (try c.repo()) else { return bgit.config.Config.load_global()? }
+    let .Some(r) = c.repo_if_any()? else { return bgit.config.Config.load_global()? }
     let cfg = bgit.config.Config.load(r)?
     cfg.check_format()?
     cfg
@@ -108,10 +126,10 @@ priv fn apply_object_env(c: Cx, mut repo: bgit.Repo) needs { std.os.Libc, std.sy
 pub fn Place.open(c: Cx) -> Place needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     Place.open_repo(c, c.repo()?)?
 }
-/// The same for commands that also work without a repository. One that is not supported is refused, not passed over.
+/// The same for commands that also work without a repository. One that can't be used is refused, not passed over.
 fn Place.if_any(c: Cx) -> Option<Place> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let r = try Place.open(c)
-    if r is .Err(e) { if e.msg.starts_with("unsupported:") || e.msg.starts_with("repo version is") { fail e.clone() } }
+    if r is .Err(e) { if !e.msg.starts_with("not a git repository") { fail e.clone() } }
     r.ok()
 }
 pub fn Place.open_repo(c: Cx, move repo: bgit.Repo) -> Place needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
@@ -125,14 +143,15 @@ pub fn Place.open_repo(c: Cx, move repo: bgit.Repo) -> Place needs { std.os.Libc
     let given = c.git_dir.is_some()
     // A linked worktree has the configuration of the main one, whose place is not its own.
     let own = std.bytes.eq(repo.git_dir, repo.common) || cfg.format.worktree_config
+    let gone: Option<Vec<u8>> = .None
     if c.work_tree is .Some(w) {
         if w.len() == 0 { fail bgit.fault("The empty string is not a valid path") }
         repo.workdir = .Some(c.path(w))
         given = true
     } else if c.bare { repo.workdir = .None } else if own && cfg.own_var(b"core.worktree").is_some() {
-        let q = named_worktree(c, repo, cfg)?
+        let (q, there) = named_worktree(c, repo, cfg)?
         let same = if repo.workdir is .Some(top) { bgit.exists(q) && std.bytes.eq(bgit.config.real_path(q)?, bgit.config.real_path(top)?) } else { false }
-        if !same { repo.workdir = .Some(q) }
+        if !there { repo.workdir = .None; gone = .Some(q) } else if !same { repo.workdir = .Some(q) }
         given = true
     } else if own && bare == .Some(true) { repo.workdir = .None }
     let prefix: Vec<u8> = []
@@ -147,7 +166,7 @@ pub fn Place.open_repo(c: Cx, move repo: bgit.Repo) -> Place needs { std.os.Libc
     }
     objects_from_top(prefix)?
     cfg.base = repo.workdir.clone() ?? repo.git_dir.clone()
-    Place { repo, cfg, prefix }
+    Place { repo, cfg, prefix, gone }
 }
 /// `core.bare` of the files of the repository. Elsewhere it does not count, but has to be a boolean all the same.
 priv fn own_bare(cfg: bgit.config.Config) -> Option<bool> fails { bgit.Fault } {
@@ -155,14 +174,22 @@ priv fn own_bare(cfg: bgit.config.Config) -> Option<bool> fails { bgit.Fault } {
     match cfg.own_var(b"core.bare") { .Some(v) => .Some(v.bool()?), .None => .None }
 }
 /// The folder that `core.worktree` names, which is taken as written, without `~`. Submodules have it, and there it is the folder where the repository was found.
-/// Fails if it is not there, but for a repository that was named and not found.
-priv fn named_worktree(c: Cx, repo: bgit.Repo, cfg: bgit.config.Config) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+/// Also tells whether to use it. For a repository that was found and not named it has to be there, but of an absolute path only the folder around it:
+/// what needs no files works then.
+priv fn named_worktree(c: Cx, repo: bgit.Repo, cfg: bgit.config.Config) -> (Vec<u8>, bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let w: Vec<u8> = if cfg.own_var(b"core.worktree") is .Some(v) { v.string()? } else { [] }
     let q = if w.len() > 0 && w[0] == '/' { w.clone() } else { bgit.join(repo.git_dir, w) }
-    if c.git_dir.is_some() { return q }
+    if c.git_dir.is_some() { return (q, true) }
     let m = if w.len() > 0 { bgit.stat(q) } else { Option<bgit.Meta>.None }
-    let why = match m { .Some(x) => if x.mode & bgit.FMT == bgit.DIR { return q } else { "Not a directory" }, .None => "No such file or directory" }
-    fail bgit.fault("cannot chdir to '${t(w)}': $why")
+    let why = match m { .Some(x) => if x.mode & bgit.FMT == bgit.DIR { return (q, true) } else { "Not a directory" }, .None => "No such file or directory" }
+    if w.len() == 0 || w[0] != '/' { fail bgit.fault("cannot chdir to '${t(w)}': $why") }
+    // The first part of the way that is not there is told, and for one that is no folder what follows it.
+    for k in 1..w.len() {
+        if w[k] != '/' || w[k - 1] == '/' { continue }
+        let .Some(x) = bgit.stat(w[0..k]) else { fail bgit.fault("Invalid path '${t(w[0..k])}': No such file or directory") }
+        if x.mode & bgit.FMT != bgit.DIR { fail bgit.fault("Invalid path '${t(w[0..std.bytes.find_byte(w, k + 1, w.len(), '/')])}': Not a directory") }
+    }
+    (bgit.config.real_path(w)?, false)
 }
 /// Git goes to the top of the worktree before it reads these, so below it a path that is not whole would lead elsewhere.
 priv fn objects_from_top(prefix: [u8]) needs { std.sys.Env } fails { bgit.Fault } {
@@ -175,6 +202,7 @@ priv fn objects_from_top(prefix: [u8]) needs { std.sys.Env } fails { bgit.Fault 
 pub fn Place.spec(p: Place, w: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let i = bgit.rev.colon_in(w)
     if i >= w.len() || !(bgit.starts(w, i + 1, b"./") || bgit.starts(w, i + 1, b"../")) { return w.to_vec() }
+    if p.repo.workdir.is_none() { fail bgit.fault("relative path syntax can't be used outside working tree") }
     let v = w[0..i + 1].to_vec()
     v.push_bytes(p.lexical(w[i + 1..w.len()])?)
     v
@@ -186,25 +214,9 @@ pub fn Place.top(p: Place) -> Vec<u8> fails { bgit.Fault } {
 pub fn Place.refs(p: Place) -> bgit.refs.Refs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } { bgit.refs.Refs.open(p.repo, p.cfg)? }
 pub fn Place.objects(p: Place) -> Vec<u8> { p.repo.objects.clone() }
 
-/// An absolute path without `.`, `..` and more slashes than it needs. A slash at the end stays.
-priv fn tidied(w: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = []
-    let from: u64 = 0
-    while from < w.len() {
-        let e = std.bytes.find_byte(w, from, w.len(), '/')
-        let x = w[from..e]
-        from = e + 1
-        if x.len() == 0 || std.bytes.eq(x, ".") { continue }
-        if std.bytes.eq(x, "..") { v = if v.len() > 0 { bgit.parent(v) } else { [] }; if v.eq(b"/") { v = [] }; continue }
-        v.push('/')
-        v.push_bytes(x)
-    }
-    if v.len() == 0 || w[w.len() - 1] == '/' { v.push('/') }
-    v
-}
 /// The way from the folder `top`, a real path, to the absolute path `w`, if that is below it: by its name, or because a folder on the way is `top` by another name.
 priv fn way_from(w: [u8], top: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } {
-    let a = tidied(w)
+    let a = bgit.config.tidied(w)
     if std.bytes.eq(top, "/") { return .Some(a[1..a.len()].to_vec()) }
     if bgit.starts(a, 0, top) && (a.len() == top.len() || a[top.len()] == '/') { return .Some(a[std.num.min<u64>(top.len() + 1, a.len())..a.len()].to_vec()) }
     let k: u64 = 1

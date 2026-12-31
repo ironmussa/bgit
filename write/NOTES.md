@@ -33,6 +33,12 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
   tracked files is entered only if `Specs.opens` allows it; one that the index knows also where an exclusion of wildcards alone covers it (`Specs.enters`).
 - `clean` with a pattern that is for a folder but for nothing in it (`:(glob)*/`) leaves the folder if there is another in it, as git. The same goes for one of which only a
   part could be meant and nothing was. With `-X` and exclusions bgit now and then removes only a part of what git does; never more.
+- Where the index has both a file `f` and `f/bar` in conflict, a rule excludes `f/`, and the worktree has the folder, `git add f` removes `f` and leaves `f/bar` in conflict, although `git add .` and `git add f/bar` settle it. bgit settles it in all three.
+- `git -C DIR clean -d` may remove `DIR`, as only the folder where git was started is kept; bgit keeps `DIR`, too.
+- A folder that can be listed but not entered is told by `clean` as "failed to remove", where git says "could not lstat"; what is done and the exit code are the same.
+- `walk`: `ls-files -o -i --directory` with a pathspec into an excluded folder ends in git with "internal error"; bgit tells the folder. With `-X` or `-i` and a pattern such as `*/`, git takes a folder that is not excluded whole
+  for one if a part of it is, and `clean -X` removes the rest too; bgit only the part.
+- `status` ends in git with an error where a symbolic link stands in place of a submodule, though `diff` tells it as a change of kind; bgit's `status` tells the same.
 - `walk`: `ls-files -o` below a missing folder warns also where the folder above holds an empty `.git`; `add -A -- dir/ ':!x'` finds files in a folder with an empty `.git`, git does not.
 - `update-index --refresh` and `status` write the index only if an entry changed; git also writes it when entries were as young as the index, which saves it a look at their content next time.
 

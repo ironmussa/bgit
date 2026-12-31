@@ -46,6 +46,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/revisions`, whose inputs follow their tests | gix-revision (`tests/revision/`, `tests/fixtures/`), gix-traverse (`tests/traverse/`, `tests/fixtures/`, and the tests in `src/`) |
 | `suite/patterns`, whose inputs follow their tests | gix-glob, gix-ignore, gix-attributes, gix-pathspec (`tests/` with their fixtures), gix-quote (`tests/quote.rs`) |
 | `suite/people`, `suite/modules`, `suite/note_trees`, whose inputs follow their tests | gix-mailmap (`tests/`), gix-submodule (`tests/file/`), gix-note (`tests/note.rs`), with their fixtures |
+| `suite/places`, `suite/walks`, whose inputs follow their tests | gix-discover (`tests/discover/`, `tests/isolated.rs`, `src/upwards/types.rs`), gix-dir (`tests/dir/`, `tests/dir_cwd.rs`), with their fixtures |
 | `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
 | `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
 
