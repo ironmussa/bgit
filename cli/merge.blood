@@ -135,12 +135,55 @@ fn merge_file(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.F
     std.num.min<u64>(n, 127).to_u8()
 }
 
-/// merge-tree [--write-tree] [-z] [--name-only] [--[no-]messages] [--allow-unrelated-histories] [--merge-base=COMMIT] [-X OPTION] (ONE TWO | --stdin)
+/// A line that merge-tree reads: `ONE TWO` or `BASE -- ONE TWO`; the base comes last in the result. More than one space may stand before a word, but none at the end.
+priv fn merge_line(d: [u8]) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    let first = d.len()
+    loop {
+        while i < d.len() && d[i] == ' ' { i += 1 }
+        let k = std.bytes.find_byte(d, i, d.len(), ' ')
+        if v.len() == 0 { first = k }
+        v.push(d[i..k].to_vec())
+        if k == d.len() { break }
+        i = k + 1
+    }
+    if v.len() == 4 && v[1].eq(b"--") { return [v[2].clone(), v[3].clone(), v[0].clone()] }
+    if v.len() != 2 || v[1].len() == 0 || v[1].eq(b"--") { fail bgit.fault("malformed input line: '${t(d[0..first])}'.") }
+    v
+}
+/// The tree that a word means. Where the base is given, the ends of the merge need not be commits.
+priv fn merge_tree_of(mut s: bgit.rev.Store, f: bgit.Files, word: [u8]) -> bgit.Id needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let id = s.resolve(f, word) catch { _ => fail bgit.fault("could not parse as tree '${t(word)}'") }
+    let .Some(tree) = s.peel(f, id, bgit.TREE)? else { fail bgit.fault("unable to read tree (${id.hex()})") }
+    tree
+}
+/// The commit that a word means; if there is none, that is told.
+priv fn merge_commit_of(mut s: bgit.rev.Store, f: bgit.Files, word: [u8], mut err: std.bytes.Bytes) -> Option<u32> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let id = s.resolve(f, word) catch { _ => { err.push_str("merge-tree: ${t(word)} - not something we can merge\n"); return .None } }
+    if s.peel(f, id, bgit.COMMIT)? is .Some(x) { return .Some(s.commit(f, x)?) }
+    let .Some(x) = s.peel(f, id, 0)? else { fail bgit.fault("bad object ${id.hex()}") }
+    err.push_str("error: ${t(word)}: expected commit type, but the object dereferences to ${t(bgit.kind_name(s.kind(f, x)?))} type\nmerge-tree: ${t(word)} - not something we can merge\n")
+    .None
+}
+
+/// A merge that a driver of the user has made impossible: merge-tree does not say which file it was. What the drivers have said is shown in any case.
+priv fn merge_done(mut c: Cx, mut m: bgit.merge.Merger, move r: Result<bgit.merge.Merged, bgit.Fault>) -> bgit.merge.Merged fails { bgit.Fault } {
+    for x in std.mem.take(mut m.said) { if x.0 { c.err.push_bytes(x.1) } else { c.out.push_bytes(x.1) } }
+    if r is .Err(e) { if e.msg.starts_with(bgit.merge.NO_MERGE) { fail bgit.fault("failure to merge") } }
+    r?
+}
+
+/// merge-tree [--write-tree] [--quiet] [-z] [--name-only] [--[no-]messages] [--allow-unrelated-histories] [--merge-base=TREE] [-X OPTION] (ONE TWO | --stdin)
 fn merge_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "--write-tree --trivial-merge --messages --no-messages -z --name-only --allow-unrelated-histories --stdin --merge-base: -X|--strategy-option:")?
+    let o = Opts.parse(c.args, "--write-tree --trivial-merge --quiet --messages --no-messages -z --name-only --allow-unrelated-histories --stdin --merge-base: --no-merge-base -X|--strategy-option:")?
+    let given: Option<Vec<u8>> = .None
+    for g in o.got { if g.0 == "--merge-base" { given = .Some(g.1.clone()) } else if g.0 == "--no-merge-base" { given = .None } }
     let input = o.has("--stdin")
     if o.has("--trivial-merge") || (o.words.len() == 3 && !input && !o.has("--write-tree")) { fail unsupported("merge-tree --trivial-merge") }
-    if input && o.has("--merge-base") { fail bgit.fault("--merge-base is incompatible with --stdin") }
+    let quiet = o.has("--quiet")
+    for x in ["--messages", "--name-only", "-z", "--stdin"] { if quiet && (if x == "--messages" { either(o, x, "--no-messages") == .Some(true) } else { o.has(x) }) { fail bgit.fault("options '--quiet' and '$x' cannot be used together") } }
+    if input && given.is_some() { fail bgit.fault("options '--merge-base' and '--stdin' cannot be used together") }
     if !input { o.count(2, 2)? }
     let p = Place.open(c)?
     p.writable()?
@@ -150,49 +193,55 @@ fn merge_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, 
     let how = bgit.merge.TreeOptions.of_repo(p.repo, p.cfg, p.attribute_tree()?)?
     for x in o.all("-X") { if !how.strategy_option(x)? { fail bgit.fault("unknown strategy option: -X${t(x)}") } }
     how.vet()?
-    let show = bgit.merge.ListOptions { nul: input || o.has("-z"), name_only: o.has("--name-only"), stream: input, prefix: p.prefix.clone() }
-    for g in o.got { if g.0 == "--messages" { show.messages = .Some(true) } else if g.0 == "--no-messages" { show.messages = .Some(false) } }
+    let show = bgit.merge.ListOptions { nul: input || o.has("-z"), name_only: o.has("--name-only"), messages: either(o, "--messages", "--no-messages"), stream: input, prefix: p.prefix.clone() }
     let w = bgit.merge.Writer.open(p.repo, p.level()?)?
     defer bgit.merge.Writer.close(move w)
+    w.light = quiet
     let jobs: Vec<Vec<Vec<u8>>> = []
+    let bad: Option<bgit.Fault> = .None
     if input {
         let d = stdin()?
         let at: u64 = 0
         while at < d.len() {
             let e = std.bytes.find_byte(d, at, d.len(), '\n')
-            let v: Vec<Vec<u8>> = []
-            let i = at
-            while i < e { let k = std.num.min<u64>(std.bytes.find_byte(d, i, e, ' '), e); v.push(d[i..k].to_vec()); i = k + 1 }
-            if v.len() == 4 && v[1].eq(b"--") { jobs.push([v[2].clone(), v[3].clone(), v[0].clone()]) } else if v.len() == 2 && !v[1].eq(b"--") { jobs.push(v) } else { fail bgit.fault("malformed input line: '${t(d[at..e])}'.") }
+            // What comes before a bad line is done all the same.
+            let v = try merge_line(d[at..e])
+            if v is .Err(x) { bad = .Some(x.clone()); break }
+            jobs.push(v?)
             at = e + 1
         }
     } else {
         let v = o.words.clone()
-        if o.get("--merge-base") is .Some(b) { v.push(b) }
+        if given is .Some(b) { v.push(b) }
         jobs.push(v)
     }
     let code: u8 = 0
     for j in jobs {
-        let ends: Vec<u32> = []
-        for i in 0..2 { ends.push(s.resolve_commit(f, j[i]) catch { _ => { c.err.push_str("merge-tree: ${t(j[i])} - not something we can merge\n"); return 1 } }) }
         let m = bgit.merge.Merger.new(how.clone(), p.repo)
         let bases: Vec<u32> = []
         let r = if j.len() == 3 {
-            let b = s.resolve_commit(f, j[2]) catch { _ => fail bgit.fault("could not lookup commit '${t(j[2])}'") }
-            let ts: Vec<bgit.Id> = []
-            for n in [b, ends[0], ends[1]] { let id = s.id_of(n); let .Some(x) = s.peel(f, id, bgit.TREE)? else { fail bgit.fault("no tree") }; ts.push(x) }
-            m.merge_trees(mut s, f, mut w, ts[0], ts[1], ts[2], [j[0].clone(), j[2].clone(), j[1].clone()])?
+            let ts = [merge_tree_of(mut s, f, j[2])?, merge_tree_of(mut s, f, j[0])?, merge_tree_of(mut s, f, j[1])?]
+            let r = try m.merge_trees(mut s, f, mut w, ts[0], ts[1], ts[2], [j[0].clone(), j[2].clone(), j[1].clone()])
+            merge_done(mut c, mut m, move r)?
         } else {
+            let ends: Vec<u32> = []
+            for i in 0..2 { let .Some(n) = merge_commit_of(mut s, f, j[i], mut c.err)? else { return 1 }; ends.push(n) }
             bases = s.merge_bases(f, ends[0], [ends[1]])?
             if bases.len() == 0 && !o.has("--allow-unrelated-histories") { fail bgit.fault("refusing to merge unrelated histories") }
             bases.reverse()
-            m.merge_on(mut s, f, mut w, bases, ends[0], ends[1], j[0], j[1])?
+            let r = try m.merge_on(mut s, f, mut w, bases, ends[0], ends[1], j[0], j[1])
+            merge_done(mut c, mut m, move r)?
         }
-        for x in std.mem.take(mut m.said) { if x.0 { c.err.push_bytes(x.1) } else { c.out.push_bytes(x.1) } }
-        c.out.push_bytes(r.listing(show).view_of())
-        if show.messages ?? !r.clean { if r.warning() is .Some(x) { c.err.push_str(x) } }
+        if !quiet {
+            c.out.push_bytes(r.listing(show).view_of())
+            if show.messages ?? !r.clean {
+                if r.submodules.len() > 0 { c.err.push_str(p.cfg.advice("submoduleMergeConflict", r.advice())?) }
+                if r.warning() is .Some(x) { c.err.push_str(x) }
+            }
+        }
         if !input && !r.clean { code = 1 }
     }
+    if bad is .Some(x) { fail x.clone() }
     code
 }
 

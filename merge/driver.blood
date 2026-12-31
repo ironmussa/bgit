@@ -2,7 +2,7 @@
 /// The programs come from the configuration only; attributes can just name one.
 namespace bgit.merge
 
-const NO_MERGE: str = "failed to execute internal merge"
+pub const NO_MERGE: str = "failed to execute internal merge"
 
 priv fn shell_word(mut v: Vec<u8>, d: [u8]) { v.push('\''); for c in d { if c == '\'' || c == '!' { v.push_bytes(b"'\\"); v.push(c); v.push('\'') } else { v.push(c) } }; v.push('\'') }
 priv fn make_file(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
@@ -12,40 +12,82 @@ priv fn make_file(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
     if r is .Err(e) { fail bgit.fault_io("unable to write temp-file", p, e) }
 }
 
-/// Runs the driver `line` on three versions. The result is what it left in the file of our side, and whether that is without conflicts.
-/// What it prints is kept in `said`.
-pub fn Merger.run_driver(mut m: Merger, line: [u8], path: [u8], d: [Vec<u8>; 3], marker: u64) -> (Vec<u8>, bool) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    if line.len() == 0 { m.said.push((true, b"error: cannot run : No such file or directory\n".to_vec())); return (d[1].clone(), false) }
-    let top = m.workdir.clone() ?? m.common.clone()
-    if !std.bytes.is_valid_utf8(top) || !std.bytes.is_valid_utf8(line) || !std.bytes.is_valid_utf8(path) { fail bgit.fault("unsupported: a merge driver with a command or path that is not UTF-8") }
+/// Names in folder `top` for three files that are not there yet.
+priv fn free_names(top: [u8], turn: u64) -> Vec<Vec<u8>> needs { std.os.Libc } {
     let names: Vec<Vec<u8>> = []
     for i in 0u64..3 {
         let n: u64 = 0
         loop {
-            let q = std.bytes.of_str(".merge_file_${m.programs}_${i}_$n")
+            let q = std.bytes.of_str(".merge_file_${turn}_${i}_$n")
             if bgit.lstat(bgit.join(top, q)).is_none() { names.push(q); break }
             n += 1
         }
     }
-    m.programs += 1
+    names
+}
+/// The exit code of `cmd`. git says nothing of the signals that a user or a closed pipe sends.
+priv fn Merger.driver_code(mut m: Merger, cmd: [u8], end: std.sys.Exit) -> i32 {
+    match end {
+        .Code(n) => n.to_i32(),
+        .Signal(n) => { if n != 2 && n != 3 && n != 13 { m.said.push((true, say("error: ").b(cmd).t(" died of signal $n\n").v.clone())) }; 128 + n.to_i32() },
+        .Unknown => 255,
+    }
+}
+
+/// The command line of a driver, with the names of its files, the path and the labels of base, ours and theirs in their places.
+priv fn driver_command(line: [u8], names: Vec<Vec<u8>>, path: [u8], labels: [Vec<u8>; 3], marker: u64) -> Vec<u8> {
     let cmd: Vec<u8> = []
     let i: u64 = 0
     while i < line.len() {
         if line[i] != '%' { cmd.push(line[i]); i += 1; continue }
         let c = if i + 1 < line.len() { line[i + 1] } else { 0 }
         i += 2
-        if c == '%' { cmd.push('%') } else if c == 'O' { cmd.push_bytes(names[0]) } else if c == 'A' { cmd.push_bytes(names[1]) } else if c == 'B' { cmd.push_bytes(names[2]) } else if c == 'L' { cmd.push_bytes(std.bytes.of_str("$marker")) } else if c == 'P' { shell_word(mut cmd, path) } else { cmd.push('%'); i -= 1 }
+        match c {
+            '%' => { cmd.push('%') },
+            'O' => { cmd.push_bytes(names[0]) },
+            'A' => { cmd.push_bytes(names[1]) },
+            'B' => { cmd.push_bytes(names[2]) },
+            'L' => { cmd.push_bytes(std.bytes.of_str("$marker")) },
+            'P' => { shell_word(mut cmd, path) },
+            'S' => { shell_word(mut cmd, labels[0]) },
+            'X' => { shell_word(mut cmd, labels[1]) },
+            'Y' => { shell_word(mut cmd, labels[2]) },
+            _ => { cmd.push('%'); i -= 1 },
+        }
     }
+    cmd
+}
+
+/// Runs the driver `line` on three versions with these labels. The result is what it left in the file of our side, and whether that is without conflicts.
+/// What it prints is kept in `said`.
+pub fn Merger.run_driver(mut m: Merger, line: [u8], path: [u8], d: [Vec<u8>; 3], labels: [Vec<u8>; 3], marker: u64) -> (Vec<u8>, bool) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if line.len() == 0 { m.said.push((true, b"error: cannot run : No such file or directory\n".to_vec())); return (d[1].clone(), false) }
+    let top = m.repo.workdir.clone() ?? m.repo.common.clone()
+    if !std.bytes.is_valid_utf8(top) || !std.bytes.is_valid_utf8(line) || !std.bytes.is_valid_utf8(path) { fail bgit.fault("unsupported: a merge driver with a command or path that is not UTF-8") }
+    let names = free_names(top, m.programs)
+    m.programs += 1
+    let cmd = driver_command(line, names, path, labels, marker)
+    if !std.bytes.is_valid_utf8(cmd) { fail bgit.fault("unsupported: a merge driver with a label that is not UTF-8") }
     let r: Result<(Vec<u8>, i32), bgit.Fault> = try {
         for i in 0u64..3 { make_file(bgit.join(top, names[i]), d[i])? }
         let x = bgit.config.command("sh")
         x.args.push("-c")
         x.args.push(bgit.text(cmd))
+        // The name under which the shell complains.
+        x.args.push(bgit.text(cmd))
         x.cwd = bgit.text(top)
         let v = std.sys.run_capture_batch([x], 1) catch { _ => fail bgit.fault("cannot run the merge driver '${bgit.text(line)}'") }
         let code: i32 = 255
-        for y in v { m.said.push((false, y.stdout.view_of().to_vec())); m.said.push((true, y.stderr.view_of().to_vec())); if y.status is .Code(n) { code = n.to_i32() } }
-        (bgit.read_optional(bgit.join(top, names[1]))? ?? (fail bgit.fault("$NO_MERGE for ${bgit.text(path)}")), code)
+        for y in v {
+            m.said.push((false, y.stdout.view_of().to_vec()))
+            m.said.push((true, y.stderr.view_of().to_vec()))
+            code = m.driver_code(cmd, y.status)
+        }
+        let .Some(out) = bgit.read_optional(bgit.join(top, names[1]))? else {
+            m.said.push((true, say("error: Could not stat ").b(names[1]).t(": No such file or directory\n").v.clone()))
+            fail bgit.fault("$NO_MERGE for ${bgit.text(path)}")
+        }
+        (out, code)
     }
     for n in names { std.os.unlink_bytes_quiet(bgit.join(top, n)) }
     if r is .Err(e) { fail e.clone() }

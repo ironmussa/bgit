@@ -1,0 +1,789 @@
+/// Small merges written down as trees, each merged both ways round by git and by bgit, with several settings: renames, folders, types, links, submodules, several merge bases;
+/// also the texts of `merge-file`, and merge drivers. Part of `merge`; it tests bgit itself.
+/// The inputs follow the tests of gitoxide, crate gix-merge (`tests/merge/` with its fixtures, and `src/tree/function/`), commit 5fde445, MIT or Apache-2.0, see THIRD-PARTY.md.
+/// What is right comes from git alone. docs/gitoxide-tests/gix-merge.md says which case stands for which test.
+namespace bgit.suite
+
+// ---- how a tree is written ----
+
+// A case is one line: its name, then the trees of the base, of ours and of theirs, with "|" between them. A line may go on after a "\".
+// With five trees, the last two are the tips, and each of them is a merge of ours and theirs: they have two merge bases.
+// A tree is a list of PATH=TEXT. "~A" and "~B" at the end of a path stand for the names of our branch and of theirs. The text begins with
+//   "!" for a program, "@" for a symbolic link, "%" for a submodule with that id, "^" for a long binary file with that name in front, "#" for a NUL;
+// then come its lines, with "," between them and "_" for a space: 1-5 are five lines, x*3 is three times the same, x~ is x and seven lines more, x$ ends with a carriage return.
+// A "\" at the end is for no end of line there, and "." is an empty file.
+
+const SHAPE_MORE: [str; 7] = ["two", "three", "four", "five", "six", "seven", "eight"]
+
+/// The number at the end of `x` after the last `c`, and where that is.
+priv fn shape_number(x: str, c: str) -> Option<(u64, u64)> {
+    let k = x.rfind(c) catch { _ => return .None }
+    if k + 1 == x.len() { return .None }
+    let n = std.num.parse_u64(x[k + 1..x.len()]) catch { _ => return .None }
+    .Some((k, n))
+}
+/// The lines for one part of a text.
+priv fn shape_lines(x: str) -> Vec<str> {
+    if x.ends_with("~") { return with([x[0..x.len() - 1].clone()], SHAPE_MORE) }
+    if shape_number(x, "*") is .Some(m) {
+        let v: Vec<str> = []
+        for _ in 0..m.1 { v.push(x[0..m.0].clone()) }
+        return v
+    }
+    if shape_number(x, "-") is .Some(m) {
+        let from = m.0
+        let b = bytes(x)
+        while from > 0 && b[from - 1] >= '0' && b[from - 1] <= '9' { from -= 1 }
+        if from < m.0 {
+            let first = std.num.parse_u64(x[from..m.0]) catch { _ => return [x.clone()] }
+            let v: Vec<str> = []
+            for i in first..m.1 + 1 {
+                let n = "$i"
+                v.push("${x[0..from]}${many("0", if n.len() < m.0 - from { m.0 - from - n.len() } else { 0 })}$n")
+            }
+            return v
+        }
+    }
+    [x.clone()]
+}
+/// A text; `sep` parts its lines.
+priv fn shape_text(t: str, sep: str) -> Vec<u8> {
+    if t == "." { return [] }
+    let out: Vec<u8> = []
+    if t.starts_with("^") {
+        let n = t[1..t.len()].clone()
+        out.push_bytes(bytes("$n\0${many("0", 63 - n.len())}"))
+        for i in 1..8u64 { out.push_bytes(bytes("${many("0", 63)}$i")) }
+        return out
+    }
+    let open = t.ends_with("\\")
+    let x = if open { t[0..t.len() - 1].clone() } else { t.clone() }
+    if x.starts_with("#") { out.push(0); x = x[1..x.len()].clone() }
+    let first = true
+    for p in x.split(sep) {
+        for l in shape_lines(p) {
+            if !first { out.push('\n') }
+            first = false
+            out.push_bytes(bytes(l.replace("_", " ")))
+            if l.ends_with("$") { out.truncate(out.len() - 1); out.push('\r') }
+        }
+    }
+    if !open { out.push('\n') }
+    out
+}
+
+// ---- one repository for many cases ----
+
+/// The cases as commits of one repository: `o1` is the base of the first one, `x1` and `y1` are its sides, and `p1` and `q1` the merges of these.
+pub struct Board { d: str, out: Vec<u8> = [], marks: u64 = 0, pairs: Vec<(str, str)> = [], attrs: str = "" }
+
+pub fn shape_board(s: Suite, name: str) -> Board needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let b = Board { d: merge_fresh(s, name)? }
+    let _ = s.git(s.work, ["init", "-q", "-b", "main", b.d.clone()])?
+    b
+}
+/// A commit on a branch of its own, whose name is the message too; its mark.
+pub fn Board.commit(mut b: Board, s: Suite, name: str, parents: [u64], tree: str) -> u64 { let at = 1700000001 + b.marks; b.commit_at(s, name, at, parents, tree) }
+priv fn Board.commit_at(mut b: Board, s: Suite, name: str, date: u64, parents: [u64], tree: str) -> u64 {
+    b.marks += 1
+    b.out.push_bytes(bytes("commit refs/heads/$name\nmark :${b.marks}\ncommitter a <a@x> $date +0000\ndata ${name.len()}\n$name\n"))
+    for i in 0..parents.len() { b.out.push_bytes(bytes("${if i == 0 { "from" } else { "merge" }} :${parents[i]}\n")) }
+    b.out.push_bytes(b"deleteall\n")
+    for w in cut(tree) {
+        let k = w.find("=") catch { _ => continue }
+        let p = w[0..k].clone()
+        let t = w[k + 1..w.len()].clone()
+        if t.starts_with("%") {
+            let id = t[1..t.len()].clone()
+            b.out.push_bytes(bytes("M 160000 ${many("0", s.digits() - id.len())}$id $p\n"))
+            continue
+        }
+        let mode = if t.starts_with("!") { "100755" } else if t.starts_with("@") { "120000" } else { "100644" }
+        if mode != "100644" { t = t[1..t.len()].clone() }
+        let data = shape_text(if mode == "120000" { "$t\\" } else { t }, ",")
+        b.out.push_bytes(bytes("M $mode inline $p\ndata ${data.len()}\n"))
+        b.out.push_bytes(data)
+        b.out.push('\n')
+    }
+    b.marks
+}
+/// The paths of case `n` with the names of its branches.
+priv fn shape_sided(t: str, n: u64) -> str { t.replace("~A=", "~x$n=").replace("~B=", "~y$n=") }
+/// One more case; the name and its trees.
+pub fn Board.add(mut b: Board, s: Suite, line: str) {
+    let f = line.split("|")
+    let n = b.pairs.len() + 1
+    let o = b.commit(s, "o$n", [], f[1])
+    let x = b.commit(s, "x$n", [o], shape_sided(f[2], n))
+    let y = b.commit(s, "y$n", [o], shape_sided(f[3], n))
+    if f.len() > 4 {
+        let _ = b.commit(s, "p$n", [x, y], shape_sided(f[4], n))
+        let _ = b.commit(s, "q$n", [y, x], shape_sided(f[5], n))
+    }
+    b.pairs.push((if f.len() > 4 { "p$n q$n" } else { "x$n y$n" }, f[0].trim().clone()))
+}
+/// All cases of a table.
+pub fn Board.table(mut b: Board, s: Suite, text: str) {
+    for l in text.replace("\\\n", " ").lines() { if l.trim().len() > 0 { b.add(s, l) } }
+}
+
+const SHAPE_WAYS: [str; 6] = ["merge-tree", "-c merge.directoryRenames=true merge-tree", "-c merge.directoryRenames=false merge-tree", "-c merge.conflictStyle=diff3 merge-tree -Xours", "-c merge.conflictStyle=zdiff3 merge-tree -Xtheirs", "-c merge.renames=false merge-tree"]
+
+/// Whether both said the same, or bgit refused where git died of an assertion.
+priv fn MergeRun.agree(mut m: MergeRun, g: Ran, b: Ran) -> bool {
+    if merge_died(g) {
+        m.crashed += 1
+        if b.code == 0 { m.answered += 1 }
+        return b.code == 0 || b.code == 128 && merge_has(b.err, b"unsupported: ")
+    }
+    m.alike(g, b) && std.bytes.eq(g.err, b.err)
+}
+/// Merges the sides of each case both ways round, in each of the ways, with both programs: all in one run, and those that differ again by themselves.
+pub fn MergeRun.board(mut m: MergeRun, mut s: Suite, b: Board, ways: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let _ = s.git_with(b.d, ["fast-import", "--quiet", "--force"], b.out)?
+    if b.attrs.len() > 0 { write("${b.d}/.git/info/attributes", bytes(b.attrs))? }
+    m.sides(mut s, b, ways)?
+}
+/// The same for a repository that has the commits.
+pub fn MergeRun.sides(mut m: MergeRun, mut s: Suite, b: Board, ways: [str]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all: Vec<(str, str)> = []
+    let input = ""
+    for (p, n) in b.pairs {
+        let w = cut(p)
+        for x in ["${w[0]} ${w[1]}", "${w[1]} ${w[0]}"] { input.push("$x\n"); all.push((x.clone(), n.clone())) }
+    }
+    for way in ways {
+        let args = with(cut(way), ["--stdin"])
+        let x = s.theirs(b.d, args, [], bytes(input))?
+        let y = merge_ours_with(s, b.d, args, bytes(input))?
+        if merge_same(x, y) && std.bytes.eq(x.err, y.err) && x.code == 0 {
+            for _ in all { s.check("", true, "") }
+            continue
+        }
+        for (p, n) in all {
+            let args = with(cut(way), with(["--messages"], cut(p)))
+            let x = s.theirs(b.d, args, [], [])?
+            let y = merge_ours(s, b.d, args, [])?
+            let ok = m.agree(x, y)
+            s.check("$n [${words(args)}]", ok, if ok { "" } else { "${merge_tell(x, y)} ${parted(x.err, y.err)}" })
+        }
+    }
+}
+/// bgit in a repository, with this on its standard input.
+priv fn merge_ours_with(s: Suite, d: str, args: [str], input: [u8]) -> Ran needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !has("$d/.git") && !has("$d/HEAD") { fail bgit.fault("no repository in $d") }
+    s.ours(d, args, [], input)?
+}
+
+// ---- trees ----
+
+/// The small histories of its fixtures.
+const SHAPE_TREES: str = r#"
+added-file-changed-content-and-mode | a/x.f=original,1-5 | a/x.f=original,1-5 new=1-5 | a/x.f=original,1-5 new=!original,1-6
+added-file-vs-added-directory | | e=file | e/e=nested
+added-symlink-blocks-gitlink-directory | | d=@target | d/a/d=%a8064b
+big-file-merge | a/x.f=original,1-5 | a/x.f=1-37 | a/x.f=1-6
+both-modify-binary | a/x.f=#_binary\ | a/x.f=#_A\ | a/x.f=#_B\
+both-modify-file-with-binary-attr | a/x.f=not_binary | a/x.f=A_binary | a/x.f=B_binary
+change-and-delete | a/x.f=original,1-5 link=@a/x.f | a/x.f=1-6 link=not-link |
+conflicting-rename-2 | a/sub/y.f=original,1-5 a/sub/z=. a/w=. a/x.f=original,1-5 | a/sub-renamed/y.f=1-5 a/sub-renamed/z=. a/w=. a/x.f=1-5 | a/sub-different/y.f=original,1-6 a/sub-different/z=. a/w=. \
+    a/x.f=original,1-6
+conflicting-rename-complex | a/sub/y.f=original,1-5 a/sub/z=. a/w=. a/x.f=original,1-5 | a-renamed/sub/y.f=1-5 a-renamed/sub/z=. a-renamed/w=. a-renamed/x.f=1-5 | a/y.f=original,1-6 a/z=.
+conflicting-rename | a/sub/y.f=original,1-5 a/sub/z=. a/w=. a/x.f=original,1-5 | a-renamed/sub/y.f=1-5 a-renamed/sub/z=. a-renamed/w=. a-renamed/x.f=1-5 | a-different/sub/y.f=original,1-6 \
+    a-different/sub/z=. a-different/w=. a-different/x.f=original,1-6
+deleted-file-added-dir | to-be-deleted=original | | to-be-deleted/a=.
+deleted-file-added-dir-with-rename | x=base | | renamed=base x/a=added
+deleted-file-added-gitlink-directory | a=original | | a/a=%9472e2
+deleted-file-replaced-by-renamed-dir | a/b=original d/g=1-10 d/h=11-20 u=21-30 | a/b/g=1-10 a/b/h=11-20 u=21-30 | a/b=original d/g=1-10 d/h=11-20 u=21-31
+directory-rename-existing-majority | existing/kept=retained old/one=one old/three=three old/two=two | existing/kept=retained existing/three=three existing/two=two new/one=one | existing/kept=retained \
+    old/fresh=added old/one=one old/three=three old/two=two
+directory-rename-nested | a/sub/edited=original,1-5 a/sub/kept=unchanged | b/renamed/edited=original,1-6 b/renamed/kept=unchanged | a/new=added a/sub/deep/new=deeply-added a/sub/edited=original,1-5 \
+    a/sub/kept=unchanged
+directory-rename-new-majority | existing/kept=retained old/one=one old/three=three old/two=two | existing/kept=retained existing/two=two new/one=one new/three=three | existing/kept=retained \
+    old/fresh=added old/one=one old/three=three old/two=two
+directory-rename-paths | old/existing=retained outside=incoming | new/existing=retained outside=incoming | old/added=added old/existing=retained,modified old/incoming=incoming
+directory-rename-plurality | old/four=four old/one=one old/three=three old/two=two | a-first/one=one b-second/two=two z-last/four=four z-last/three=three | old/four=four old/new=added old/one=one \
+    old/three=three old/two=two
+directory-renames-combine | old-a/file-a=first old-b/file-b=second | joined/file-a=first joined/file-b=second | old-a/file-a=first old-a/new-a=added-a old-b/file-b=second old-b/new-b=added-b
+directory-rename-tie-existing | existing/kept=retained old/one=one old/two=two | existing/kept=retained existing/two=two new/one=one | existing/kept=retained old/fresh=added old/one=one old/two=two
+directory-rename-tie | old/four=four old/one=one old/three=three old/two=two | a-first/one=one a-first/two=two z-last/four=four z-last/three=three | old/four=four old/new=added old/one=one \
+    old/three=three old/two=two
+directory-rename-vs-directory-to-file | a/a=same | e/a=same | a=same
+directory-rename-vs-renamed-file-replacement | a=outside h/h/a=nested | a=outside f/a=nested | h/h=outside
+directory-replaced-partly-deleted-c | d/c=c d/f=f | d=x | d/f=f
+directory-replaced-partly-deleted-f | d/c=c d/f=f | d=x | d/c=c
+distinct-types-add-blob-commit | | a=2 | a=%eb557b
+distinct-types-add-blob-link | | a=2 | a=@target
+distinct-types-add-link-commit | | a=@target | a=%eb557b
+distinct-types-modify-blob-commit | a=1 | a=2 | a=%67c8bd
+distinct-types-modify-blob-link | a=1 | a=2 | a=@target
+distinct-types-modify-link-commit | a=1 | a=@target | a=%67c8bd
+distinct-types-occupied-opposite-A | a=base | a=edited | a=@target a~A=unrelated
+distinct-types-occupied-opposite-B | a=base | a=@target a~B=unrelated | a=edited
+distinct-types-occupied-unchanged-A | a=base a~A=untouched | a=edited a~A=untouched | a=@target a~A=untouched
+distinct-types-occupied-unchanged-B | a=base a~B=untouched | a=@target a~B=untouched | a=edited a~B=untouched
+file-to-symlinks-one-keeps-ancestor-bytes | a=target1\ | a=@target1 | a=@target2
+forced-content-add-add | old/a=anchor-a\ old/b=anchor-b\ | new/a=anchor-a\ new/b=anchor-b\ new/incoming=ONE~ | old/a=anchor-a\ old/b=anchor-b\ old/incoming=OTHER~
+forced-content-converging-renames | old/a=anchor-a\ old/b=anchor-b\ outside=one~ | new/a=anchor-a\ new/b=anchor-b\ new/incoming=ONE~ | old/a=anchor-a\ old/b=anchor-b\ old/incoming=OTHER~
+forced-content-divergent-renames | outside=one~ | ours=ONE~ | theirs=OTHER~
+forced-content-modify-rename | old/a=anchor-a\ old/b=anchor-b\ outside=one~ | new/a=anchor-a\ new/b=anchor-b\ outside=ONE~ | old/a=anchor-a\ old/b=anchor-b\ old/incoming=OTHER~
+forced-content-rename-add | old/a=anchor-a\ old/b=anchor-b\ outside=one~ | new/a=anchor-a\ new/b=anchor-b\ new/incoming=ONE~ outside=one~ | old/a=anchor-a\ old/b=anchor-b\ old/incoming=OTHER~
+gitlink-replaced-by-files | item=%33b8f8 | item=changed-by-A | item=changed-by-B
+gitlink-vs-renamed-symlink-directory-with-siblings | a/a/a=@target h=%afb9f0 | a/b=changed h=%afb9f0 | h/a=@target h/b/a=sibling
+identical-additions-after-directory-rename | a/h/a=retained | d/a=shared d/h/a=retained | a/a=shared a/h/a=retained
+identical-additions-with-different-relations | a-shift/file=shift | b-target/file=shared-addition | a-shift/file=shift b-target/file=shared-addition
+identical-deletions-with-different-relations | a-shift/file=shift b-target/file=shared-deletion | | a-shift/file=shift
+identical-renames-to-same-destination | one=same two=same | target=same two=same | one=same target=same
+identical-renames-to-same-destination-with-mode-change | one=same two=same | target=!same two=same | one=same target=same
+identical-rewrites-with-different-relations | a-shift/file=shift b-source=shared-rewrite | b-source/A-only=from-A c-target/file=shared-rewrite | a-shift/file=shift b-source/B-only=from-B \
+    c-target/file=shared-rewrite
+mode-conflict-add-add-conflicting | | b=!ONE~ | b=OTHER~
+mode-conflict-add-add-identical | | b=!one~ | b=one~
+mode-conflict-rename-add-conflicting | a=one~ | b=!ONE~ | a=one~ b=OTHER~
+mode-conflict-rename-add-identical | a=one~ | b=!one~ | a=one~ b=one~
+mode-conflict-rename-rename-conflicting | a=one~ c=uno,dos,tres,cuatro,cinco,seis,siete,ocho | b=!ONE~ c=uno,dos,tres,cuatro,cinco,seis,siete,ocho | a=one~ b=uno,dos,tres,cuatro,cinco,seis,siete,ocho
+mode-conflict-rename-rename-identical | a=one~ c=one~ | b=!one~ c=one~ | a=one~ b=one~
+modified-file-vs-gitlink-directory | a=@target | a=!modified | a/h=%07f4d0
+nested-rename-blocks-relocated-addition | a/a=base | a=base | a/a/a=base
+non-tree-to-tree | a=original,1-5 | a=1-6 | a/d=. a/e=. a/sub/b=. a/sub/c=.
+non-tree-to-tree-with-rename | a=original,1-5 | a=1-6 | a/d=. a/e=. a/sub/b=original,1-5 a/sub/c=.
+recursive-rename-collision-100644 | a=left\ c=right\ | b=left\ c=right\ | a=left\ b=right\ | b=left\ c=right\ | a=left\ b=right\
+recursive-rename-collision-120000 | a=@left c=@right | b=@left c=@right | a=@left b=@right | b=@left c=@right | a=@left b=@right
+recursive-rename-collision-binary | a=#left\ c=#right\ | b=#left\ c=#right\ | a=#left\ b=#right\ | b=#left\ c=#right\ | a=#left\ b=#right\
+recursive-rename-collision-distinct-types | a=@left c=right\ | b=@left c=right\ | a=@left b=right\ | b=@left c=right\ | a=@left b=right\
+recursive-rename-delete-addition | a=one~ | b=LEFT~ | b=RIGHT~ | a=one~ b=LEFT~ | b=RIGHT~
+recursive-rename-delete-binary | a=^BASE | b=^LEFT | | a=^BASE b=^LEFT |
+recursive-rename-delete-clean | a=one~ | b=one~ | | a=one~ b=one~ |
+recursive-rename-delete-executable | a=one~ | b=!one~ | | a=one~ b=!one~ |
+recursive-rename-delete-link | a=@target | b=@target | | a=@target b=@target |
+recursive-rename-delete-text | a=one~ | b=LEFT~ | | a=one~ b=LEFT~ |
+recursive-rename-typechange-edited | a=one~ | b=LEFT~ | a=@target | a=one~ b=LEFT~ | a=@target
+recursive-rename-typechange-executable | a=one~ | b=!one~ | a=@target | a=one~ b=!one~ | a=@target
+recursive-rename-typechange-file | a=@target | b=@target | a=RIGHT~ | a=@target b=@target | a=RIGHT~
+recursive-rename-typechange-link | a=one~ | b=one~ | a=@target | a=one~ b=one~ | a=@target
+recursive-shared-source-different-binary | a=^BASE | b=^LEFT | c=^RIGHT | a=^BASE b=^LEFT | c=^RIGHT
+recursive-shared-source-different-binary-mode-change | a=^BASE | b=^LEFT | c=!^RIGHT | a=^BASE b=^LEFT | c=!^RIGHT
+recursive-shared-source-different-clean | a=one~ | b=one~ | c=RIGHT~ | a=one~ b=one~ | c=RIGHT~
+recursive-shared-source-different-conflicting | a=one~ | b=LEFT~ | c=RIGHT~ | a=one~ b=LEFT~ | c=RIGHT~
+recursive-shared-source-same-binary | a=^BASE | b=^LEFT | b=^RIGHT | a=^BASE b=^LEFT | b=^RIGHT
+recursive-shared-source-same-binary-mode-change | a=^BASE | b=^LEFT | b=!^RIGHT | a=^BASE b=^LEFT | b=!^RIGHT
+recursive-shared-source-same-clean | a=one~ | b=one~ | b=RIGHT~ | a=one~ b=one~ | b=RIGHT~
+recursive-shared-source-same-conflicting | a=one~ | b=LEFT~ | b=RIGHT~ | a=one~ b=LEFT~ | b=RIGHT~
+relocated-addition-blocked-by-rename | c/c=base | a/a=base | c/a/c=added c/c=base
+relocated-merged-content | old/a=a old/b=b outside=one~ | new/a=a new/b=b outside=ONE~ | old/a=a old/b=b old/incoming=one,two,three,four,five,six,seven,EIGHT
+relocated-rename-failures | x/d=incoming z/a=a z/b=b | y/a=a y/b=b | z/a=a z/b=b z/d=incoming
+relocated-rewrite-add | old/a=a old/b=b outside=incoming | new/a=a new/b=b new/incoming=incoming outside=incoming | old/a=a old/b=b old/incoming=incoming
+remove-executable-mode | w=!. | w=. | w=!1-5
+rename-add-delete | foo=original_file | bar=different_file | bar=original_file
+rename-add-exe-bit-conflict | a=!. b=. | a=. b=. | a=!.
+rename-add | foo=original,1-5 | bar=different_file foo=1-5 | bar=original,1-6
+rename-add-same-symlink | link=@target target=. | link-new=@target target=. | link=@target link-new=@target target=.
+rename-add-symlink | foo=original,1-5 | bar=@foo foo=1-5 | bar=original,1-6
+rename-and-identical-modification | a=1-5 | c=1-6 | a=1-6
+rename-and-modification | a/x.f=original,1-5 | x.f=original,1-5 | a/x.f=1-6
+renamed-blob-vs-modified-directory | a=payload d/f=1 | a=payload d/f=2 | d=payload
+rename-delete-after-consumed-path | a/a=!shared b=four e/f/a=!seven f/a=shared h/d/a=shared | a/a/a=four a/d/a=shared b=four d=five e=shared f=shared | b/a/a=shared e=four f=four
+rename-delete | foo=1-5 olddir/a=a olddir/b=b olddir/c=c | foo=1-6 newdir/a=a newdir/b=b newdir/c=c | olddir/a=a olddir/b=b olddir/bar=1-5,six olddir/c=c
+renamed-file-inside-renamed-directory | a/a/a=first h/b/a=second | a/a/a=first c/b/a=second | a/a=second h/h=first
+renamed-file-replaced-by-renamed-dir | a/b=1-10 d/g=11-20 | a/b/g=11-20 c=1-10 | a/b=1-11 d/g=11-20
+renamed-file-vs-file-to-directory-with-siblings | a=base | h=base | a/a=first a/c=second
+renamed-subdirectory-e | d/e/f=1 | y/e/f=1 y/extra=extra | d/c=x d/e/f=1
+renamed-subdirectory-e-with-renamed-file | d/e/f=1 | y/e/g=1 y/extra=extra | d/c=x d/e/f=1
+renamed-subdirectory-z | d/e/f=1 | y/extra=extra y/z/f=1 | d/c=x d/e/f=1
+renamed-symlink-vs-modified-directory | a=@payload d/f=1 | a=@payload d/f=2 | d=@payload
+renamed-symlink-with-conflict | a/x.f=original,1-5 link=@a/x.f | a/x.f=1-5 link-renamed=@a/x.f | a/x.f=original,1-6 link-different=@a/x.f
+rename-removes-exe-bit-vs-modification | a=!1-5 | b=1-5 | a=!1-6
+rename-rename-delete-delete | bar=bar foo=foo | baz=foo | baz=bar
+rename-rename-plus-content | foo=1-5 | bar=1-5,six | baz=1-6
+renames-to-same-destination | one=one*5 two=two*5 | target=one*5 two=two*5 | one=one*5 target=two*5
+rename-tracker-global-best | old-a=shared01,shared02,shared03,shared04,shared05,shared06,shared07,shared08,shared09,shared10 \
+    old-b=!shared01,shared02,shared03,shared04,shared05,shared06,other01,other02,other03,other04 | new-a=shared01,shared02,shared03,shared04,shared05,shared06,shared07,shared08,extra01,extra02 \
+    new-b=shared01,shared02,shared03,shared04,shared05,shared06,shared07,shared08,shared09,third01 | old-a=!shared01,shared02,shared03,shared04,shared05,shared06,shared07,shared08,shared09,shared10 \
+    old-b=shared01,shared02,shared03,shared04,shared05,shared06,other01,other02,other03,other04
+rename-tracker-reordered-text | source=01-20 | renamed=20,19,18,17,16,15,14,13,12,11,10,09,08,07,06,05,04,03,02,01 | source=!01-20
+rename-within-rename-2 | a/sub/y.f=original,1-5 a/sub/z=. a/w=. a/x.f=original,1-5 | a-renamed/sub-renamed/y.f=1-5 a-renamed/sub-renamed/z=. a-renamed/w=. a-renamed/x.f=1-5 | \
+    a/sub-renamed/y.f=original,1-6 a/sub-renamed/z=. a/w=. a/x.f=original,1-6
+rename-within-rename | a/sub/y.f=original,1-5 a/sub/z=. a/w=. a/x.f=original,1-5 | a-renamed/sub/y.f=1-5 a-renamed/sub/z=. a-renamed/w=. a-renamed/x.f=1-5 | a/sub-renamed/y.f=original,1-6 \
+    a/sub-renamed/z=. a/w=. a/x.f=original,1-6
+same-content-different-modes-add | anchor=anchor | anchor=anchor file=!new | anchor=anchor file=new
+same-content-different-modes-disable | anchor=anchor file=!old | anchor=anchor file=!new | anchor=anchor file=new
+same-content-different-modes-enable | anchor=anchor file=old | anchor=anchor file=!new | anchor=anchor file=new
+same-rename-and-file-to-directory | source=source*5 | moved=source*5 source/child=changed-by-A | moved=source*5 source/child=changed-by-B
+same-rename-different-mode | a/w=. a/x.f=original,1-5 | a-renamed/w=!. a-renamed/x.f=!1-5 | a-renamed/w=. a-renamed/x.f=original,1-6
+same-rename-with-content | file=foxtrot*5 | target=foxtrot*5,changed-by-A | target=foxtrot*5,changed-by-B
+same-source-rewrites-after-consumed-path | a/a/a=payload\ b=payload\ | b=payload\ e/a/g=@payload g/e/a=payload\ | a/a/a=payload\ a/e/a=!payload\ b/b/f=payload\ h/e/a=payload\
+shared-distinct-types-add-add-A | | dst=regular_payload | dst=@target dst~A=unrelated_payload
+shared-distinct-types-add-add-B | | dst=@target dst~B=unrelated_payload | dst=regular_payload
+shared-distinct-types-relocated-add-add-A | old/a=anchor-a\ old/b=anchor-b\ | new/a=anchor-a\ new/b=anchor-b\ new/dst=regular_payload | new/dst~A=unrelated_payload old/a=anchor-a\ old/b=anchor-b\ \
+    old/dst=@target
+shared-distinct-types-relocated-add-add-B | old/a=anchor-a\ old/b=anchor-b\ | new/a=anchor-a\ new/b=anchor-b\ new/dst=@target new/dst~B=unrelated_payload | old/a=anchor-a\ old/b=anchor-b\ \
+    old/dst=regular_payload
+shared-distinct-types-rename-add-A | a=regular_payload | dst=regular_payload | a=regular_payload dst=@target dst~A=unrelated_payload
+shared-distinct-types-rename-add-B | a=@target | dst=@target dst~B=unrelated_payload | a=@target dst=regular_payload
+shared-distinct-types-rename-rename-A | a=regular_payload c=@target | c=@target dst=regular_payload | a=regular_payload dst=@target dst~A=unrelated_payload
+shared-distinct-types-rename-rename-B | a=@target c=regular_payload | c=regular_payload dst=@target dst~B=unrelated_payload | a=@target dst=regular_payload
+structural-path-add-dir-directory-A | | d=file_payload | d/f=child_payload d~A=unrelated_payload
+structural-path-add-dir-directory-B | | d/f=child_payload d~B=unrelated_payload | d=file_payload
+structural-path-add-dir-file-A | | d=file_payload d~A=unrelated_payload | d/f=child_payload
+structural-path-add-dir-file-B | | d/f=child_payload | d=file_payload d~B=unrelated_payload
+structural-path-add-dir-none-A | | d=file_payload | d/f=child_payload
+structural-path-add-dir-none-B | | d/f=child_payload | d=file_payload
+structural-path-modify-dir-directory-A | d=base_payload | d=file_payload | d/f=child_payload d~A=unrelated_payload
+structural-path-modify-dir-directory-B | d=base_payload | d/f=child_payload d~B=unrelated_payload | d=file_payload
+structural-path-modify-dir-file-A | d=base_payload | d=file_payload d~A=unrelated_payload | d/f=child_payload
+structural-path-modify-dir-file-B | d=base_payload | d/f=child_payload | d=file_payload d~B=unrelated_payload
+structural-path-modify-dir-none-A | d=base_payload | d=file_payload | d/f=child_payload
+structural-path-modify-dir-none-B | d=base_payload | d/f=child_payload | d=file_payload
+structural-path-rename-dir-directory-A | x=file_payload | d=file_payload | d/f=child_payload d~A=unrelated_payload x=file_payload
+structural-path-rename-dir-directory-B | x=file_payload | d/f=child_payload d~B=unrelated_payload x=file_payload | d=file_payload
+structural-path-rename-dir-file-A | x=file_payload | d=file_payload d~A=unrelated_payload | d/f=child_payload x=file_payload
+structural-path-rename-dir-file-B | x=file_payload | d/f=child_payload x=file_payload | d=file_payload d~B=unrelated_payload
+structural-path-rename-dir-none-A | x=file_payload | d=file_payload | d/f=child_payload x=file_payload
+structural-path-rename-dir-none-B | x=file_payload | d/f=child_payload x=file_payload | d=file_payload
+structural-path-rename-rename-dir-directory-A | old/f=child_payload x=file_payload | d=file_payload old/f=child_payload | d/f=child_payload d~A=unrelated_payload x=file_payload
+structural-path-rename-rename-dir-directory-B | old/f=child_payload x=file_payload | d/f=child_payload d~B=unrelated_payload x=file_payload | d=file_payload old/f=child_payload
+structural-path-rename-rename-dir-file-A | old/f=child_payload x=file_payload | d=file_payload d~A=unrelated_payload old/f=child_payload | d/f=child_payload x=file_payload
+structural-path-rename-rename-dir-file-B | old/f=child_payload x=file_payload | d/f=child_payload x=file_payload | d=file_payload d~B=unrelated_payload old/f=child_payload
+structural-path-rename-rename-dir-none-A | old/f=child_payload x=file_payload | d=file_payload old/f=child_payload | d/f=child_payload x=file_payload
+structural-path-rename-rename-dir-none-B | old/f=child_payload x=file_payload | d/f=child_payload x=file_payload | d=file_payload old/f=child_payload
+submodule-both-modify | sub=%f065bf | sub=%c89e0d | sub=%51cb4f
+super-1 | five=51-59 one=11-19 three=31-39 | four=31-40 six=51-59 two=10-19 | four=51-60 six=11-20 two=31-39,forty
+super-2 | foo=1-5 olddir/a=a olddir/b=b olddir/c=c | newdir/a=a newdir/b=b newdir/bar/file=. newdir/c=c | olddir/a=a olddir/b=b olddir/bar=1-6 olddir/c=c
+symlink-addition | a=. b=. | a=. b=. link=@a | a=. b=. link=@b
+symlink-modification | a=. b=. link=@o o=. | a=. b=. link=@a o=. | a=. b=. link=@b o=.
+symlink-to-files-one-keeps-ancestor-bytes | a=@content | a=content\ | a=other
+tree-to-non-tree | a/d=. a/e=. a/sub/b=original,1-5 a/sub/c=. | a/d=. a/e=. a/sub/b=1-6 a/sub/c=. | a=new_file
+tree-to-non-tree-with-rename | a/d=. a/e=. a/sub/b=original,1-5 a/sub/c=. | a/d=. a/e=. a/sub/b=1-6 a/sub/c=. | a=.
+type-change-and-renamed | a/x.f=. link=@a/x.f | a/x.f=. link=not-link | a/x.f=. link-renamed=@a/x.f
+type-change-to-symlink | a=. b=. link=. | a=. b=. link=@a | a=. b=. link=@b
+unrelated-renames-overlapping-destinations | a/a/a=first h/b/a=second | a/a/a=first c/b/a=second | a/a=second c=first
+unrelated-renames-to-same-path-with-type-mismatch | file-source=payload link-source=@payload | file-source=payload target=@payload | link-source=@payload target=payload
+rename-tracker-edited-binary | source=#00000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000003 | \
+    renamed=#00000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000004 |
+relocated-addition | old/existing=left,payload | old/existing=left,payload old/new=right,payload | newdir/existing=left,payload newdir/new=@unrelated
+renamed-source-under-file | dir/foo=left,payload | dir=right,payload ours=left,payload | theirs=left,payload
+source-directory | source=!left,payload | left=left,payload source/child=right,payload | right=left,payload
+add-add | | module=%dedbab | module=%ac9d54
+directory | dst=%ac9d54 src/one=%dedbab | new/one=%ac9d54 new/two=%dedbab | src/two=%ac9d54
+modify | module=%dedbab | module=%ac9d54 | module=%3f06fc
+nested-directory | a=%dedbab h/h=%ac9d54 | h/a=%dedbab h/h/h=%ac9d54 | a/c/a=%ac9d54
+type-link | module=@old | module=%dedbab | module=%ac9d54
+type-regular | module=old | module=%dedbab | module=%ac9d54
+blocked-file | old/a=first target/occupied=occupied | target/a=first target/occupied=occupied | old/a=first old/occupied=added target/occupied=occupied
+blocked-parent | old/a=first target/block=occupied | target/a=first target/block=occupied | old/a=first old/block/new=added old/fresh=first target/block=occupied
+both-removed-child-split | a/b/f1=first a/b/f2=second a/f0=third | target/b/f1=first target/b/f2=second target/f0=third | a/f0=third a/new=added left/f1=first right/f2=second
+collision | one/a=first two/b=second | target/a=first target/b=second | one/a=first one/new=added two/b=second two/new=occupied
+nested-root | old/sub/a=first | sub/a=first | old/new=added old/sub/a=first
+removed-ancestor-basename-similarity | a/b/c/f1=first a/b/d/f2=second a/b/edited=original,1-5 | other/edited=original,1-6 target/b/c/f1=first target/b/d/f2=second | a/b/c/f1=first a/b/d/f2=second \
+    a/b/edited=original,1-5 a/b/newdir/nested=occupied a/new=added
+removed-ancestor-duplicate-basename | a/b/anchor=first a/b/c/anchor=second a/b/f=original,1-5 | else/f=original,1-6 target/b/anchor=first target/b/c/anchor=second target/b/f=original,1-8 | \
+    a/b/anchor=first a/b/c/anchor=second a/b/f=updated,1-5 a/b/newdir/nested=occupied a/new=added
+removed-ancestor-duplicate-basename-below-threshold | a/b/anchor=first a/b/c/anchor=second a/b/f=original,1-5 | else/f=original,1-6 target/b/anchor=first target/b/c/anchor=second \
+    target/b/f=original,1-10 | a/b/anchor=first a/b/c/anchor=second a/b/f=updated,1-5 a/b/newdir/nested=occupied a/new=added
+removed-ancestor-duplicate-basename-tied-hint | a/b/anchor=first a/b/c/anchor=second a/b/f=original,1-5 a/b/other-anchor=third | else/f=original,1-8 else/other-anchor=third target/b/anchor=first \
+    target/b/c/anchor=second target/b/f=original,1-6 | a/b/anchor=first a/b/c/anchor=second a/b/f=updated,1-5 a/b/newdir/nested=occupied a/b/other-anchor=third a/new=added
+removed-ancestor-indirect-relocation | a/b/c/f1=first a/b/d/f2=second a/f0=third | other/c/f1=first other/d/f2=second target/f0=third | a/b/c/f1=first a/b/d/f2=second a/b/newdir/nested=occupied \
+    a/f0=third a/new=added
+removed-ancestor-indirect-split | a/b/c/f1=first a/b/d/f2=second a/f0=third | left/c/f1=first right/d/f2=second target/f0=third | a/b/c/f1=first a/b/d/f2=second a/f0=third a/new=added
+removed-ancestor-modified-similarity | a/b/c/f1=first a/b/d/f2=second a/b/edited=original,1-5 | other/renamed=original,1-6 target/b/c/f1=first target/b/d/f2=second | a/b/c/f1=first a/b/d/f2=second \
+    a/b/edited=updated,1-5 a/b/newdir/nested=occupied a/new=added
+removed-ancestor-pruned-similarity | a/b/c/f1=first a/b/d/f2=second a/b/edited=original,1-5 | other/renamed=original,1-6 target/b/c/f1=first target/b/d/f2=second | a/b/c/f1=first a/b/d/f2=second \
+    a/b/edited=original,1-5 a/b/newdir/nested=occupied a/new=added
+removed-ancestor-split | a/b/f1=first a/b/f2=second a/f0=third | left/f1=first right/f2=second target/f0=third | a/b/f1=first a/b/f2=second a/f0=third a/new=added
+removed-ancestor-unsettled-similarity | a/b/c/f1=first a/b/d/f2=second a/b/edited=original,1-5 a/b/unmatched=third | other/renamed=original,1-6 target/b/c/f1=first target/b/d/f2=second | a/b/c/f1=first \
+    a/b/d/f2=second a/b/edited=original,1-5 a/b/newdir/nested=occupied a/b/unmatched=third a/new=added
+root | old/a=first | a=first | old/a=first old/new=added
+surviving-ancestor-new-subdir | a/b/f1=first a/b/f2=second a/stay=third | a/stay=third target/f1=first target/f2=second | a/b/f1=first a/b/f2=second a/b/newdir/nested=occupied a/new=added a/stay=third
+surviving-ancestor-split | a/b/f1=first a/b/f2=second a/stay=third | a/stay=third left/f1=first right/f2=second | a/b/f1=first a/b/f2=second a/new=added a/stay=third
+tie | old/a=first old/b=second | left/a=first right/b=second | old/a=first old/b=second old/new=added
+"#
+/// Several files with one text, or with two, in folders that come and go: which of them is taken for the renamed one. <c> is the second text and <m> a mode.
+const SHAPE_ORDER: str = r#"
+common-blocked-front | a$/anchor=extra a-/anchor=anchor one/name=<m>payload two/name=<c> | a-/anchor=anchor a/anchor=anchor result/name=payload | a$=payload a-/anchor=anchor a/name=<c>
+new | one/name=<m>payload two/name=<c> | dst/name=<c> flat=payload | result/name=payload
+no-deferred-front | a$=anchor one/name=<m>payload two/name=<c> | a$/name=payload a/name=<c> | a/anchor=anchor result/name=payload
+relevant | dst/anchor=anchor one/name=<m>payload two/name=<c> | dst/anchor=anchor dst/extra=extra dst/nested/name=<c> flat=payload | result/name=payload
+shared | one/name=<m>payload two/name=<c> | dst/name=<c> flat=payload | dst/anchor=anchor result/name=payload
+two-colliding | one/name=<m>payload two/name=<c> | dir30/name=payload dir9/name=<c> | result/name=payload
+two-front-common | a/anchor=anchor one/name=<m>payload two/name=<c> | a-/name=<c> a/anchor=anchor b0/name=payload | a/anchor=anchor result/name=payload
+two-front-file | a=anchor one/name=<m>payload two/name=<c> | a$/name=payload a/name=<c> | a=anchor result/name=payload
+two-front-parent-file | a=anchor one/name=<m>payload two/name=<c> | a$/name=payload a/d38/name=<c> | a=extra result/name=payload
+two-front-tree | a/anchor=anchor one/name=<m>payload two/name=<c> | a$/name=payload a/anchor=anchor a/name=<c> | a/anchor=anchor result/name=payload
+two-new | one/name=<m>payload two/name=<c> | a/name=<c> b/name=payload | result/name=payload
+two-punctuation | one/name=<m>payload two/name=<c> | a-/name=payload a/name=<c> | result/name=payload
+unchanged | dst/anchor=anchor one/name=<m>payload two/name=<c> | dst/anchor=anchor dst/name=<c> flat=payload | dst/anchor=anchor result/name=payload
+"#
+
+/// Trees from tests of single functions of gitoxide.
+const SHAPE_SINGLE: str = r#"
+crossing-into-folder | b/a/a=@#binary_4 c/a/c=@#binary_0 | b/a/a=@#binary_4 b/a/c=@#binary_0 | b=@#binary_0 c=@#binary_4
+absent-both | keep/a=kept keep/b=kept keep/conflict=base old/file=removed | keep/a=kept keep/b=kept new/file=added | keep/a=kept keep/b=kept keep/conflict=modified old/file=removed
+link-for-folder | d/a=@#binary_2 | d=@#binary_7 | d=@#binary_2
+siblings | a-=original a/child=original dir/a=original dir/b=original gone/last=original old-file=original | a-=original a/child=original dir/a=ours dir/b=original old-file/ours=ours | \
+    a=theirs a-=original dir/a=original dir/b=!theirs gone/last=original new/nested/theirs=theirs old-file=original
+copied | a/file=original z/source=original | a/file=original copy/file=original | a/file=original z/source=modified
+file-back-for-folder | a/b=#added a/h/a=%5a g/e/e=#unrelated h=!#changed | a=!#base g/e/e=#unrelated h=!#changed | a=!#changed e/e/e=#added g/e/e=#unrelated h/a/a=@#base
+gitlink-for-file | c/a=original_file\ b/a/f=%5a a/c/c=@target | b=new_file\ a/a=%5a c/a=original_file\ a/c/c=@target | c/a=%5b b/a/f=%5a c/c/c=@target
+early-collision | e/e/e=#moved h=#relocated | e/e/e=#moved e/e/h=#relocated | e/h/h=#moved h=#relocated
+folder-replaced | folder/file=original | moved=original | folder=replacement
+folder-replaced-within | folder/file=original | folder/moved=original | folder=replacement
+content-against-none | a=base | a=modified |
+type-against-text | a=base | a=@target | a=modified
+links-over-submodule | a=%5a | a=@ours | a=@theirs
+links-over-file | a=target\ | a=@ours | a=@theirs
+links-over-link | a=@target | a=@ours | a=@theirs
+links-over-nothing | | a=@ours | a=@theirs
+program-and-file-over-link | a=@target | a=!ours | a=theirs
+two-conflicts | a=base_a,1-9 b=base_b,1-9 | a=ours_a,1-9 b=ours_b,1-9 | a=theirs_a,1-9 b=theirs_b,1-9
+two-conflicts-renamed | a=base_a,1-9 b=base_b,1-9 | a-ours=ours_a,1-9 b-ours=ours_b,1-9 | a-theirs=theirs_a,1-9 b-theirs=theirs_b,1-9
+two-conflicts-rename-add | a=base_a,1-9 b=base_b,1-9 | a-ours=ours_a,1-9 b-ours=ours_b,1-9 | a=theirs_a,1-9 b=theirs_b,1-9 a-ours=added_a b-ours=added_b
+follows-to-link | old/existing=anchor | old/existing=anchor old/new=added_file | newdir/existing=anchor newdir/new=@target
+rename-to-link | foo=base,1-9 | bar=OURS,1-9 | bar=@ADDED foo=THEIRS,1-9
+rename-to-program | foo=base,1-9 | bar=OURS,1-9 | bar=!ADDED foo=THEIRS,1-9
+crossing-direct | h/b/a=!#original | h/b/a=!#original a/a=@target | a=!#original h=!#replacement
+crossing-chained | b/b/b=#original h=%5a | b/b/b=#original h=%5a a/a=@target | a=!#original b=%5a
+folders-replaced | a=!#b7 c/a=#b0 e/e/e=#b7 e/e/f=#b4 | a/a=#b4 c/a=#b0 e/e=#b1 | a=#b0 e/b/e=#b4 e/e/a=#b0 e/e/e=#b0
+folder-given-up | h/b/a=!#original s=base,1-9 | h/b/a=!#original s=ours,1-9 a/a=@target | a=!#original h=theirs,1-9
+link-over-moved-folder | a/a/a=!#p0 b=!#p7 e/d=@#p6 | a=@#p7 e/a/a=!#p0 e/d=@#p6 e/h=!#p7 | a=@#p6 e=!#p7
+relocated-onto-changed | old/anchor=anchor\ existing/block=base\ existing/collision=base-collision\ | \
+    old/anchor=anchor\ existing/block=base\ existing/collision=base-collision\ old/block/fresh=nested\ old/fresh=direct\ old/collision=new-collision\ | \
+    existing/anchor=anchor\ existing/block=changed\ existing/collision=changed-collision\
+relocated-same | old/anchor=anchor\ existing/block=base\ existing/collision=base-collision\ | \
+    old/anchor=anchor\ existing/block=changed\ existing/collision=base-collision\ old/block/fresh=nested\ old/fresh=direct\ old/collision=new-collision\ | \
+    existing/anchor=anchor\ existing/block=base\ existing/collision=changed-collision\
+relocated-both | old/anchor=anchor\ existing/block=base\ existing/collision=base-collision\ | \
+    old/anchor=anchor\ existing/block=changed\ existing/collision=base-collision\ old/block/fresh=nested\ old/fresh=direct\ old/collision=new-collision\ | \
+    existing/anchor=anchor\ existing/block=changed\ existing/collision=changed-collision\
+relocated-different | old/anchor=anchor\ existing/block=base\ existing/collision=base-collision\ | \
+    old/anchor=anchor\ existing/block=changed\ existing/collision=base-collision\ old/block/fresh=nested\ old/fresh=direct\ old/collision=new-collision\ | \
+    existing/anchor=anchor\ existing/block=other-change\ existing/collision=changed-collision\
+destination-taken | a/g=anchor\ b=file\ d/d/d=nested\ | a/a=anchor\ a/d/d=nested\ a/g=anchor\ b=file\ d=anchor\ | a=file\ b/a/f=!fresh\ d/a=!anchor\ d/d/d=nested\
+add-taken | a/a/h=%5a c/h=#binary_7 h/h/a=%5a | a/h=%5b c/h/h=%5a h/h/a=%5a | c/a/h=%5a h/h=#binary_7
+returned | f/c/h=!identical h/a=!identical | f/a=!identical f/c/h=!identical | a=!identical h/c/h=!identical
+returned-distinct | f/c/h=!moved h/a=!original | f/a=!original f/c/h=!moved | a=!original h/c/h=!moved
+returned-for-folder | f/c/h=#p0 h/a=!#p0 | f/c/h=#p0 f/a=#p0 a/a/a=#p4 | a=!#p0 h/c/h=#p0
+returned-single | new/file=file new/keep=keep old/anchor=anchor | new/keep=keep old/anchor=anchor old/file=file | new/anchor=anchor new/keep=keep
+order-of-buckets | dir30/a=thirty dir9/a=nine dir9/b=nine,b old/x=x,y,z old/y=y,z,q | dir30/a=thirty new30/x=x,y,z new9/y=y,z,q dir9/a=nine dir9/b=nine,b | dir30/a=thirty dir9/a=nine dir9/b=nine,b old/x=x,y,z old/y=y,z,q old/n=n
+suffixes | a/b/c/x=x a/b/d/y=y | z/c/x=x z/d/y=y | a/b/c/x=x a/b/d/y=y a/b/n=n a/b/c/n=n
+punctuation | a/x=1-5 a-/x=2-6 a.b=3-7 a0=4-8 | a/x=1-6 a-/x=2-6 a.b=3-7 a0=4-8 | a/x=0-5 a-=2-6 a.b/y=3-7 a0=4-9
+common-front | a=one a-b=two a.c=three | a=one,2 a-b=two a.c=three a0=n | a=one a-b=two,2 a.c=three a0/x=x
+"#
+
+/// Two renames at once, to places that meet, or whose sources do; <l> and <r> are the two files.
+const SHAPE_MEET: str = r#"
+crossed-sources | a=<l>left,payload b=<r>right,payload | b=<l>left,payload<A> | a=<r>right,payload<B>
+directory-destination | a=<l>left,payload old/child=<r>right,payload | dst=<l>left,payload old/child=<r>right,payload<A> | a=<l>left,payload dst/child=<r>right,payload<B>
+nested-destinations | a=<l>left,payload b=<r>right,payload | b=<r>right,payload dst=<l>left,payload<A> | a=<l>left,payload dst/child=<r>right,payload<B>
+replaced-source | a=<l>left,payload b=<r>right,payload | b=<r>right,payload dst=<l>left,payload<A> | a/child=<r>right,payload<B>
+same-destination | a=<l>left,payload b=<r>right,payload | b=<r>right,payload dst=<l>left,payload<A> | a=<l>left,payload dst=<r>right,payload<B>
+"#
+/// A file of one type that is renamed, while the other side has one of another type.
+const SHAPE_KINDS: str = r#"
+rename-deleted | c=<l> | dst/y=<r> | dst/y=<l>
+rename-replaced | c=<l> | c=<r> | dst/y=<l>
+"#
+/// What one side does with two files.
+const SHAPE_DEEDS: [str; 14] = ["occupied=<o> source=<s>", "occupied=<o> source=<s> free-a=<p>", "occupied=<o> source=<s> free-b=<p>", "source=<s>", "occupied=<o>", "occupied=<o> source/child=<p>", "occupied=<O> source=<s>", "occupied=<o> source=<S>",
+    "moved=<s> occupied=<o> source/child=<p>", "free-a=<s> occupied=<o>", "free-b=<s> occupied=<o>", "free-a=<S> occupied=<o>", "occupied=<S>", "occupied=<s>"]
+
+/// One of the deeds, by the side `who`; for files or for submodules.
+priv fn shape_deed(i: u64, who: str, links: bool) -> str {
+    let (o, more, moved) = if links { ("%d4b6d2", "%5${who}2$i", "%5${who}3$i") } else { ("occupied*5", "occupied*5,payload-$who-$i.", "source*5,payload-$who-$i.") }
+    SHAPE_DEEDS[i].replace("<o>", o).replace("<s>", if links { "%bfd38a" } else { "source*5" }).replace("<O>", more).replace("<S>", moved).replace("<p>", "payload-$who-$i.")
+}
+
+priv fn MergeRun.shape_tables(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let b = shape_board(s, "tables")?
+    b.table(s, SHAPE_TREES)
+    b.table(s, SHAPE_SINGLE)
+    for (l, r) in [("", "!"), ("", ""), ("@", ""), ("", "@")] {
+        for who in ["", "<A>", "<B>"] {
+            let t = SHAPE_MEET.replace("<l>", l).replace("<r>", r)
+            for x in ["<A>", "<B>"] { t = t.replace(x, if x == who { " dst~A=unrelated dst~B=unrelated" } else { "" }) }
+            b.table(s, t)
+        }
+    }
+    let kinds: [(str, str); 4] = [("left,payload", "right,payload"), ("!left,payload", "!right,payload"), ("@left,payload", "@right,payload"), ("%5a", "%5b")]
+    for i in 0..4u64 { for j in 0..4u64 { b.table(s, SHAPE_KINDS.replace("<l>", kinds[i].0).replace("<r>", kinds[j].1)) } }
+    for x in ["@unrelated", "%5a", "!unrelated"] { b.add(s, "premerged | foo=base,one~ | bar=ours,one~ | bar=$x foo=theirs,one~") }
+    b.add(s, "under-file | dir/foo=left,payload | dir=right,payload ours=left,payload | theirs=left,payload")
+    for c in ["payload", "different"] { for x in ["", "!"] { b.table(s, SHAPE_ORDER.replace("<c>", c).replace("<m>", x)) } }
+    // So many folders that the table of git with their names grows; and one more that stays.
+    for (n, stays) in [(51u64, ""), (52, ""), (53, ""), (51, " unmoved/name=anchor")] {
+        let from = ""
+        let to = ""
+        for i in 0..n { let k = if i < 10 { "0$i" } else { "$i" }; from.push(" source$k/name=${if i == 0 { "!" } else { "" }}payload"); to.push(" destination$k/name=payload") }
+        b.add(s, "growth $n$stays | $from$stays | $to | result/name=payload$stays")
+    }
+    // A file that comes back with its folder to where the other side renamed it from.
+    for x in ["1-9", "1-10"] {
+        for y in ["new/file=1-9", "new/file=1-10", "new/file=0-9", "", "top=1-9", "top=0-9", "new/sub=1-9", "new/file=@1-9"] {
+            b.add(s, "returned $x $y | old/anchor=x new/file=1-9 new/keep=k | old/anchor=x new/keep=k old/file=$x | new/anchor=x new/keep=k $y")
+        }
+    }
+    m.board(mut s, b, SHAPE_WAYS)?
+}
+/// Everything one side can do with two files, against everything the other can do.
+priv fn MergeRun.shape_deeds(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for links in [false, true] {
+        let b = shape_board(s, "deeds")?
+        for i in 0..14u64 { for j in 0..14u64 { b.add(s, "deeds $i $j | ${shape_deed(0, "a", links)} | ${shape_deed(i, "a", links)} | ${shape_deed(j, "b", links)}") } }
+        m.board(mut s, b, SHAPE_WAYS)?
+    }
+}
+
+/// Attributes that a merge follows, and texts that differ only in their ends of line where one side deletes the file.
+priv fn MergeRun.shape_attrs(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for a in ["merge=union", "-merge", "binary", "merge=text", "merge=binary", "merge=none", "conflict-marker-size=10", "conflict-marker-size=0", "text eol=crlf"] {
+        let b = shape_board(s, "attributes")?
+        b.attrs = "* $a\n"
+        b.add(s, "[$a] both | a/x.f=original,1-5 | a/x.f=A,1-6 | a/x.f=B,1-5,7")
+        b.add(s, "[$a] clean | a/x.f=original,1-5 | a/x.f=A,1-5 | a/x.f=original,1-6")
+        b.add(s, "[$a] all changed | a/x.f=not_binary | a/x.f=A_binary | a/x.f=B_binary")
+        b.add(s, "[$a] renamed | golf=golf*5 | ours=golf*5,changed-by-A | theirs=golf*5,changed-by-B")
+        b.add(s, "[$a] renamed and added | c=c*5 | t=c*5 | c=c*5 t=added-by-B")
+        b.add(s, "[$a] binary | a=#a | a=#b | a=#c")
+        m.board(mut s, b, with(SHAPE_WAYS, ["-c merge.default=union merge-tree", "-c merge.default=binary merge-tree", "-c core.bigFileThreshold=8 merge-tree"]))?
+    }
+    let b = shape_board(s, "renormalized")?
+    b.attrs = "file* text\nrenamed text\nspecific text\n"
+    for n in ["file", "specific"] {
+        for (what, ours) in [("newline", "$n=one,two,three,four,five"), ("mode", "$n=!one,two,three,four,five"), ("content", "$n=changed,two,three,four,five"), ("rename", "renamed=one,two,three,four,five")] {
+            for t in ["", "$n/child=independent"] { b.add(s, "$what $t | $n=one$,two$,three$,four$,five$ | $ours | $t") }
+        }
+    }
+    m.board(mut s, b, ["merge-tree", "-c merge.renormalize=true merge-tree", "-c merge.renormalize=false merge-tree -Xrenormalize", "-c merge.renormalize=true merge-tree -Xno-renormalize"])?
+}
+
+// ---- several merge bases ----
+
+/// Three merge bases, that a commit-graph may give in another order: by the depth of the commits, or by corrected dates.
+priv fn MergeRun.shape_bases(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // The dates of the commits before y and before z, and those of y and of z themselves.
+    let some: Vec<(str, Vec<u64>, Vec<u64>, u64, u64)> = [("same depth", [], [], 20, 40), ("skewed", [1, 2], [3], 20, 40), ("equal dates", [], [], 60, 60), ("skewed, equal dates", [1, 2], [3], 60, 60), ("newer parents", [80, 81], [70], 60, 60)]
+    for (name, ys, zs, y, z) in some {
+        let t = shape_board(s, "bases")?
+        let d = t.d.clone()
+        let base: u64 = 1300000000
+        let root = t.commit_at(s, "root", base, [], "file=root")
+        let py = root
+        for n in ys { py = t.commit_at(s, "y$n", base + n, [py], "file=root") }
+        let pz = root
+        for n in zs { pz = t.commit_at(s, "z$n", base + n, [pz], "file=root") }
+        let cx = t.commit_at(s, "x", base + 60, [root], "file=x")
+        let cy = t.commit_at(s, "y", base + y, [py], "file=y")
+        let cz = t.commit_at(s, "z", base + z, [pz], "file=z")
+        let _ = t.commit_at(s, "a", base + 100, [cx, cy, cz], "file=ours")
+        let _ = t.commit_at(s, "b", base + 120, [cz, cy, cx], "file=theirs")
+        let _ = s.git_with(d, ["fast-import", "--quiet"], t.out)?
+        let three = s.git(d, ["rev-parse", "x", "y", "z"])?
+        for graph in ["none", "v1", "v2", "part", "mixed"] {
+            remove("$d/.git/objects/info")?
+            folder("$d/.git/objects/info")?
+            let v1 = "commitGraph.generationVersion=1"
+            let v2 = "commitGraph.generationVersion=2"
+            if graph == "v1" { let _ = s.git(d, ["-c", v1.clone(), "commit-graph", "write", "--reachable"])? }
+            if graph == "v2" { let _ = s.git(d, ["-c", v2.clone(), "commit-graph", "write", "--reachable"])? }
+            if graph == "part" { let _ = s.git_with(d, ["-c", v2.clone(), "commit-graph", "write", "--stdin-commits"], bytes("$three\n"))? }
+            if graph == "mixed" {
+                let _ = s.git_with(d, ["-c", v1.clone(), "commit-graph", "write", "--stdin-commits"], bytes("$three\n"))?
+                let _ = s.git(d, ["-c", v2.clone(), "commit-graph", "write", "--reachable", "--split=no-merge"])?
+            }
+            for p in ["a b", "b a"] {
+                for c in ["-c merge.conflictStyle=diff3 merge-tree $p", "merge-base --all $p", "merge-base $p"] {
+                    let x = s.theirs(d, cut(c), [], [])?
+                    let y = merge_ours(s, d, cut(c), [])?
+                    let ok = merge_same(x, y) && std.bytes.eq(x.err, y.err)
+                    s.check("$name, $graph [$c]", ok, if ok { "" } else { merge_tell(x, y) })
+                }
+            }
+        }
+    }
+    // No base at all: only with the option.
+    let b = shape_board(s, "unrelated")?
+    let _ = b.commit(s, "x1", [], "content=A")
+    let _ = b.commit(s, "y1", [], "content=B other=b")
+    b.pairs.push(("x1 y1", "unrelated"))
+    m.board(mut s, b, ["merge-tree", "merge-tree --allow-unrelated-histories"])?
+}
+
+// ---- texts ----
+
+/// Base, ours and theirs; here "/" is between the lines.
+const SHAPE_TEXTS: str = r#"
+simple | line1-to-be/line2-to-be | line1-changed/line2-to-be | line1-changed/line2-changed
+multi-change | 0-9 | 0/1/X/X/4/5/Y/Y/8/Z | T*10
+clear-ours | 0-5 | . | T*5
+clear-theirs | 0-5 | O*5 | .
+two-lines-one-line | 0-5 | 0/1/X/X/4/5 | 0/1/Y/3/4/5
+partial-match | 0-5 | 0/X1/X2/X3/X4/5 | 0/X1/2/X3/X4/5
+insertion | 1-5 | 1-5/7\ | 1-5/six\
+zdiff3-basic | 1-9 | 1-4/A/B/C/D/E/7-9 | 1-4/A/X/C/Y/E/7-9
+zdiff3-middlecommon | 1-3/AA/4/5/BB/6-8 | 1-3/CC/4/5/DD/6-8 | 1-3/EE/4/5/FF/6-8
+zdiff3-interesting | 1-9 | 1-4/A/B/C/D/E/F/G/H/I/J/7-9 | 1-4/A/B/C/5/6/G/H/I/J/7-9
+zdiff3-evil | 1-9 | 1-4/X/A/B/C/7-9 | 1-4/Y/A/B/C/B/C/7-9
+same-add | __line_1//__line_2 | __line_1//__between//__line_2//__between//__line_3 | __line_1//__between//__line_2//__between//__line_3
+same-remove | __line_1//__between//__line_2//__between//__line_3 | __line_1//__line_2 | __line_1//__line_2
+conflict-1 | . | a/c | a/b/c
+conflict-2 | . | a/b/c/d | a/b/c
+conflict-3 | . | b/c | a/b/c
+line-ending | a/ | a$/ | a/
+eof-append | a///b | a///b//b | a///b/c
+gap-short | first-base/one/two/three/last-base | first-ours/one/two/three/last-ours | first-theirs/one/two/three/last-theirs
+gap-long | first-base/one/two/three/four/last-base | first-ours/one/two/three/four/last-ours | first-theirs/one/two/three/four/last-theirs
+gap-punctuation | first-base/{/}//;/last-base | first-ours/{/}//;/last-ours | first-theirs/{/}//;/last-theirs
+literal-marker | first/<<<<<<<_literal/last | changed_first/<<<<<<<_literal/last | first/<<<<<<<_literal/changed_last
+no-change | a,/b./c,/d;/e,/f,/g. | a,/b./c,/d;/e,/f,/g. | a,/b./c,/d;/e,/f,/g.
+first-lines-joined | a,/b./c,/d;/e,/f,/g. | a,/b./c,/d;/e,/f,/g./h,/i:/k. | a,_b./c,/d;/e,/f,/g.
+first-lines-joined-alone | a,/b./c,/d;/e,/f,/g. | a,/b./c,/d;/e,/f,/g. | a,_b./c,/d;/e,/f,/g.
+only-theirs | . | . | a,_b./c,/d;/e,/f,/g.
+no-lf | a,/b./c,/d;/e,/f,/g. | a,/b./c,/d;/e,/f,/g./h,/i:/k. | a,_b./c,/d;/e,/f,/g.\
+no-lf-base | a,_b./c,/d;/e,/f,/g. | a,_b./c,/d;/e,/f,/g.\ | A,/b./c,/d;/e,/f,/g.
+first-line | a,/b./c,/d;/e,/f,/g. | a,/b./c,/d;/e,/f,/g./h,/i:/k. | A,/b./c,/d;/e,/f,/g.
+removed-tail | a,/b./c,/d;/e,/f,/g./h,/i:/k. | a,/b./c,/d;/e,/f,/g. | a,/b./c,/d;/e,/f,/g./h,/I:/k.
+simplified | a,/b./c,/d;/e,/f,/g./h,/i:/k. | a,/b;/c,/d./e,/f,/g./h,/i:/k. | a,/b,/c,/d,/e,/f,/g./h,/i:/k.
+simplified-2 | a,/b./c,/d;/e,/f,/g./h,/i:/k. | a,/b;/////c;/d./e,/f,/g./h,/i:/k. | a,/b,/////c_--/d,/e,/f,/g./h,/i:/k.
+no-lf-conflict | line1/line2/line3\ | line1/line2/line3x\ | line1/line2/line3y\
+crlf | 1$/2$/3\ | 1$/2$/4\ | 1$/2$/5\
+crlf-and-lf | 1$/2/3\ | 1$/2/4\ | 1$/2/5\
+crlf-and-lf-2 | 1$/2$/3\ | 1$/2/4\ | 1$/2/5\
+functions | int_f(x,_y)/{/__if_(x_==_0)/__{/____return_y;/__}/__return_x;/}//int_g(u)/{/__while_(u_<_30)/__{/____u++;/__}/__return_u;/} | \
+    int_g(u)/{/__while_(u_<_30)/__{/____u++;/__}/__return_u;/}//int_h(x,_y,_z)/{/__if_(z_==_0)/__{/____return_x;/__}/__return_y;/} | \
+    int_f(x,_y)/{/__if_(x_==_0)/__{/____return_y;/__}/__return_x;/}//int_g(u)/{/__while_(u_>_34)/__{/____u--;/__}/__return_u;/}
+equal-1 | a*4/b/d/d/b/b/d/b/b | a*4/d/b/d/d/b/b\ | b/a/a/b/d/d/b/b/d/a/b/b\
+equal-2 | a*4/d/a*5/d/a*4/b\ | a*4/d/a*5/d/a*4/b | a*4/d/a/a/b/a*8/b
+equal-3 | c/a*8/c/b/a/a/b | c/a*8/c/b/a/a/b\ | c/a*10/b\
+equal-4 | a*11/d/b/b/b\ | a*8/b/d/c/b/d/b/b/b | a*11/d/c/b/b\
+equal-5 | a*6/c/a/a/b*3/c/c/a*3/c/a/a/b/b/a\ | a*6/c/a/a/c/b/b/c/c/a/c/a/a/c/a/a/a\ | a*6/c/a/a/b/b/c/c/a*3/c/a/a/b/b/a\
+blank-line-ambiguity | alpha//bravo/charlie/ | //bravo/charlie | alpha//charlie/
+binary | #a | #b | #c
+binary-and-text | a | #b | c
+blank-lines | a///b///c | a///x///b///c | a///b///y///c
+"#
+
+/// What `merge-file` makes of them, both ways round and with each of its options.
+priv fn MergeRun.shape_texts(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = merge_fresh(s, "texts")?
+    let _ = s.git(s.work, ["init", "-q", "-b", "main", d.clone()])?
+    let all: Vec<(str, Vec<Vec<u8>>)> = []
+    for l in SHAPE_TEXTS.replace("\\\n", " ").lines() {
+        let f = l.split("|")
+        if f.len() >= 4 { all.push((f[0].trim().clone(), [shape_text(f[i].trim(), "/") for i in 1..4u64])) }
+    }
+    // What a fuzzer found: bytes that are no text, and thousands of empty lines.
+    all.push(("bytes", [[0, 10, 10, 13, 10, 193, 0, 51, 8, 33], [255, 10, 10, 255], [10, 255, 10, 10, 10, 0, 10]]))
+    all.push(("bytes without NUL", [[193, 10, 10, 13, 10, 193, 51, 8, 33], [255, 10, 10, 255], [10, 255, 10, 10, 10, 10]]))
+    all.push(("bytes against nothing", [[10, 255, 255, 255], [], [255, 10, 255, 10, 10, 255, 40]]))
+    let empty: Vec<Vec<u8>> = []
+    let r = std.rand.seeded(1)
+    for _ in 0..3u64 {
+        let t: Vec<u8> = []
+        for _ in 0..12000u64 { if r.below(40) == 0 { t.push_bytes(bytes(pick(mut r, ["a", "b", "}"]))) }; t.push('\n') }
+        empty.push(t)
+    }
+    all.push(("empty lines", empty))
+    for (name, texts) in all {
+        for i in 1..4u64 { write("$d/$i", texts[i - 1])? }
+        for o in ["", "--diff3", "--zdiff3", "--ours", "--theirs", "--union", "--diff3 --diff-algorithm=histogram", "--zdiff3 --diff-algorithm=histogram"] {
+            for (x, y) in [("2", "3"), ("3", "2")] {
+                let args = with(["merge-file", "-p"], with(cut(o), [x.clone(), "1", y.clone()]))
+                let g = s.theirs(d, args, [], [])?
+                let b = merge_ours(s, d, args, [])?
+                let ok = merge_same(g, b) && std.bytes.eq(g.err, b.err)
+                s.check("$name [${words(args)}]", ok, if ok { "" } else { merge_tell(g, b) })
+            }
+        }
+    }
+}
+
+// ---- merge drivers ----
+
+const SHAPE_DRIVERS: str = r#"
+true
+false
+cat %A %O %B >x; mv x %A
+cat %A %O %B >x; mv x %A; exit 1
+echo half >%A; exit 2
+echo died >%A; exit 128
+echo died >%A; exit 129
+exit 255
+kill -9 $$
+kill -2 $$
+kill -13 $$
+kill -15 $$ # %P
+echo '%L [%P] %% %q' >>%A
+echo %S %X %Y >>%A
+test -f %O && test -f %A && test -f %B && echo there >%A
+rm %A
+: >%A
+printf 'a\0b' >%A
+/nowhere/driver %O %A %B
+"#
+
+/// What a driver of the user does to texts, to binary files and to files that are not on both sides, by how it ends and what it is told.
+priv fn MergeRun.shape_drivers(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let b = shape_board(s, "drivers")?
+    b.attrs = "* merge=mine\nother* merge=nowhere\ntext* merge=text\n"
+    for f in ["f", "other", "text", "a'_b", "d/f"] {
+        let n = f.replace("_", "")
+        b.add(s, "conflict | $n=x,1-5 | $n=y,1-5 | $n=z,1-5")
+        b.add(s, "clean | $n=x,1-5 | $n=y,1-5 | $n=x,1-6")
+        b.add(s, "binary | $n=#x | $n=#y | $n=#z")
+        b.add(s, "same | $n=x | $n=y | $n=y")
+        b.add(s, "one | $n=x | $n=y | $n=x")
+        b.add(s, "added | | $n=y | $n=z")
+        b.add(s, "deleted | $n=x | | $n=z")
+        b.add(s, "links | $n=@x | $n=@y | $n=@z")
+        b.add(s, "renamed | $n=x,1-5 | to=y,1-5 | $n=z,1-5")
+    }
+    b.table(s, "two bases | f=x,1-5 | f=y,1-5 | f=z,1-5 | f=y,1-6 | f=z,1-7")
+    let _ = s.git_with(b.d, ["fast-import", "--quiet", "--force"], b.out)?
+    write("${b.d}/.git/info/attributes", bytes(b.attrs))?
+    let config = read(bytes("${b.d}/.git/config"))?
+    for line in SHAPE_DRIVERS.lines() {
+        if line.len() == 0 { continue }
+        write("${b.d}/.git/config", config)?
+        let _ = s.git(b.d, ["config", "merge.mine.driver", line.clone()])?
+        let _ = s.git(b.d, ["config", "merge.mine.name", "my own"])?
+        for x in ["", "merge.mine.recursive=binary", "merge.default=mine"] {
+            if x.len() > 0 { let _ = s.git(b.d, with(["config"], x.split("=")))? }
+            if x.len() > 0 && line != "true" && !line.contains("exit 1") { continue }
+            for way in ["merge-tree", "merge-tree -Xours"] {
+                for (p, n) in b.pairs {
+                    let w = cut(p)
+                    let args = with(cut(way), ["--messages", w[0].clone(), w[1].clone()])
+                    let g = s.theirs(b.d, args, [], [])?
+                    let y = merge_ours(s, b.d, args, [])?
+                    let ok = merge_same(g, y) && std.bytes.eq(shape_unnamed(g.err), shape_unnamed(y.err))
+                    s.check("$n [$line] $x [${words(args)}]", ok, if ok { "" } else { "${merge_tell(g, y)} ${parted(g.err, y.err)}" })
+                }
+            }
+        }
+    }
+}
+
+/// Without the names of the files that a program gets, which are chosen at random.
+fn shape_unnamed(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let mark = b".merge_file_"
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find(d, at, d.len(), mark)
+        out.push_bytes(d[at..e])
+        if e == d.len() { break }
+        out.push_bytes(mark)
+        at = e + mark.len()
+        while at < d.len() && (bgit.net.is_alnum(d[at]) || d[at] == '_') { at += 1 }
+    }
+    out
+}
+
+/// These sections of `merge`.
+pub fn MergeRun.all_shapes(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if s.section("tables") { m.shape_tables(mut s)?; m.shape_deeds(mut s)?; m.shape_attrs(mut s)? }
+    if s.section("bases") { m.shape_bases(mut s)? }
+    if s.section("texts") { m.shape_texts(mut s)? }
+    if s.section("programs") { m.shape_drivers(mut s)? }
+    if s.section("links") { m.links(mut s)? }
+    if s.section("raw") { m.raw_trees(mut s)?; m.tree_options(mut s)? }
+}

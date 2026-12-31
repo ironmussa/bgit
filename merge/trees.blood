@@ -75,18 +75,56 @@ priv fn Merger.three(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w:
         base = shifted(mut s, f, mut w, p, ours, base)?
         theirs = shifted(mut s, f, mut w, p, ours, theirs)?
     }
-    if ours == theirs || base == theirs { return ours }
-    if base == ours { return theirs }
+    m.roots = [Ver { mode: bgit.DIR, id: base }, Ver { mode: bgit.DIR, id: ours }, Ver { mode: bgit.DIR, id: theirs }]
+    if ours == theirs && base != ours { return m.same(mut s, f, mut w, TOP, m.roots[0], m.roots[1])?.id }
+    if base == theirs { return m.whole(mut s, f, mut w, ours)? }
+    if base == ours { return m.whole(mut s, f, mut w, theirs)? }
     m.o.vet()?
     m.file.by(m.o.algorithm)
-    m.roots = [Ver { mode: bgit.DIR, id: base }, Ver { mode: bgit.DIR, id: ours }, Ver { mode: bgit.DIR, id: theirs }]
     m.walk_folder(mut s, f, TOP, m.roots, true)?
     if m.o.renormalize.is_some() { m.o.rules.merged = m.attributes(mut s, f)? }
     let votes = m.find_moves(mut s, f)?
     m.follow_folders(mut s, f, votes)?
     m.join_moves(mut s, f, mut w)?
     m.settle(mut s, f, mut w)?
-    m.write_folders(mut s, f, mut w)?
+    let r = m.write_folders(mut s, f, mut w)?
+    if r == ours { m.whole(mut s, f, mut w, r)? } else { r }
+}
+/// The tree `id` as it is; one that no git has written may have to be refused, or written with other modes.
+priv fn Merger.whole(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, id: bgit.Id) -> bgit.Id needs { std.os.Libc } fails { bgit.Fault } {
+    let d = load_tree(mut s, f, Ver { mode: bgit.DIR, id })?
+    let found: Vec<Row> = []
+    let twice: Option<Vec<u8>> = .None
+    let _ = rows(s.odb.hash, [d.clone(), d.clone(), d.clone()], mut found, mut twice)?
+    if twice is .Some(n) { fail m.doubled(m.names.child(TOP, n)) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let at: u64 = 0
+    while at < d.len() { at = copy_entry(mut out, s.odb.hash, d, at)? }
+    if std.bytes.eq(out, d) { id } else { w.put(mut s, bgit.TREE, out)? }
+}
+
+/// A folder that both sides have alike and the base not: git goes through it down to where the base is the same, and writes it again.
+priv fn Merger.same(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, dir: u32, base: Ver, v: Ver) -> Ver needs { std.os.Libc } fails { bgit.Fault } {
+    let d = load_tree(mut s, f, v)?
+    let found: Vec<Row> = []
+    let twice: Option<Vec<u8>> = .None
+    let _ = rows(s.odb.hash, [load_tree(mut s, f, base)?, d.clone(), d.clone()], mut found, mut twice)?
+    if twice is .Some(n) { fail m.doubled(m.names.child(dir, n)) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let e = entry_at(s.odb.hash, d, at)?
+        let name: [u8] = d[e.name..e.end]
+        let x = e.ver(s.odb.hash, d)
+        let was = if is_dir(x) { entry_of(mut s, f, base, name)? } else { x }
+        if was != x {
+            let y = m.same(mut s, f, mut w, m.names.child(dir, name), if is_dir(was) { was } else { NOTHING }, x)?
+            if y.mode != 0 { put_entry(mut out, y.mode, name, y.id) }
+            at = e.next
+        } else { at = copy_entry(mut out, s.odb.hash, d, at)? }
+    }
+    if out.len() == 0 && dir != TOP { return NOTHING }
+    if std.bytes.eq(out, d) { v } else { Ver { mode: bgit.DIR, id: w.put(mut s, bgit.TREE, out)? } }
 }
 
 /// The `.gitattributes` at the top that tell how to normalise if the worktree has none. Which version git takes was found by trying: that of the side that
@@ -102,6 +140,8 @@ priv fn Merger.attributes(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files) -
 
 /// Writes the folders with edits, those within others first, and returns the top one.
 priv fn Merger.write_folders(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer) -> bgit.Id needs { std.os.Libc } fails { bgit.Fault } {
+    // A folder that was looked at gets the usual modes, though nothing else changed in it.
+    for (dir, path, v) in std.mem.take(mut m.odd) { if dir.to_u64() >= m.last_edit.len() || m.last_edit[dir.to_u64()] == 0 { m.edit(path, v) } }
     let i = m.last_edit.len()
     while i > 0 {
         i -= 1
@@ -132,6 +172,20 @@ priv fn Merger.basis(m: Merger, mut s: bgit.rev.Store, f: bgit.Files, dir: u32) 
     while p != TOP { if m.find(p) is .Some(i) { if m.recs[i].basis == 2 { side = 2; break } }; p = m.names.folder(p) }
     m.at(mut s, f, dir, side)?
 }
+/// Takes over the entry at `at`, with its mode as git writes it: where the next one is.
+priv fn copy_entry(mut out: Vec<u8>, hash: bgit.Hash, d: [u8], at: u64) -> u64 fails { bgit.Fault } {
+    let e = entry_at(hash, d, at)?
+    let id = hash.to_id(d, e.end + 1)
+    check_entry(d[e.name..e.end], id)?
+    // Almost always the mode has the usual digits.
+    if usual_mode(d[at..e.name - 1]) { out.push_bytes(d[at..e.next]) } else { put_entry(mut out, e.mode, d[e.name..e.end], id) }
+    e.next
+}
+/// Refuses what cannot be in a tree. git fails an assertion on it.
+priv fn check_entry(name: [u8], id: bgit.Id) fails { bgit.Fault } {
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { fail bgit.fault("bad tree: the name '${bgit.text(name)}' has a slash") }
+    if id.is_null() { fail no_object(name) }
+}
 priv fn put_entry(mut out: Vec<u8>, mode: u32, name: [u8], id: bgit.Id) {
     if mode == GHOST { out.push('0') } else if mode == bgit.DIR { out.push_bytes(b"40000") } else { out.push_bytes(std.bytes.of_str(bgit.write.show_mode(mode))) }
     out.push(' ')
@@ -139,10 +193,8 @@ priv fn put_entry(mut out: Vec<u8>, mode: u32, name: [u8], id: bgit.Id) {
     out.push(0)
     out.push_bytes(id.raw())
 }
-priv fn Merger.write_folder(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, dir: u32) -> Ver needs { std.os.Libc } fails { bgit.Fault } {
-    let v = m.basis(mut s, f, dir)?
-    let d = load_tree(mut s, f, v)?
-    // For each name the last edit counts, but one with something before one with nothing.
+/// What the edits of a folder come to, by path. For each name the last edit counts, but one with something before one with nothing.
+priv fn Merger.latest(m: Merger, dir: u32) -> Map<u32, Ver> {
     let last: Map<u32, Ver> = Map.new()
     let k = m.last_edit[dir.to_u64()]
     while k != 0 {
@@ -151,18 +203,29 @@ priv fn Merger.write_folder(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files,
         if old.mode == 0 { last.insert(e.path, e.v) }
         k = e.next
     }
+    last
+}
+priv fn Merger.write_folder(mut m: Merger, mut s: bgit.rev.Store, f: bgit.Files, mut w: Writer, dir: u32) -> Ver needs { std.os.Libc } fails { bgit.Fault } {
+    let v = m.basis(mut s, f, dir)?
+    let d = load_tree(mut s, f, v)?
+    let last = m.latest(dir)
     let new: Vec<(u32, Ver)> = []
     for p in last.keys_view() { if last.lookup(p) is .Some(x) { if x.mode != 0 { new.push((p, x)) } } }
     new.sort_by({ a, b => tree_order(m.names.name(a.0), is_dir(a.1), m.names.name(b.0), is_dir(b.1)) })
     let out: Vec<u8> = Vec.with_capacity<u8>(d.len() + 64)
+    for x in new { if x.1.mode != GHOST { check_entry(m.names.name(x.0), x.1.id)? } }
+    let (before, before_dir): ((u64, u64), bool) = ((0, 0), false)
     let j: u64 = 0
     let at: u64 = 0
     while at < d.len() {
         let e = entry_at(s.odb.hash, d, at)?
         let name: [u8] = d[e.name..e.end]
         while j < new.len() && tree_order(m.names.name(new[j].0), is_dir(new[j].1), name, e.mode == bgit.DIR) != .Greater { put_entry(mut out, new[j].1.mode, m.names.name(new[j].0), new[j].1.id); j += 1 }
-        if !last.contains(m.names.child(dir, name)) { out.push_bytes(d[at..e.next]) }
-        at = e.next
+        // Taken over in the order they have, so that has to be right.
+        if before.1 > 0 && tree_order(d[before.0..before.1], before_dir, name, e.mode == bgit.DIR) != .Less { fail bgit.fault("unsupported: the entries of tree ${v.id.hex()} are not in order") }
+        before = (e.name, e.end)
+        before_dir = e.mode == bgit.DIR
+        at = if last.contains(m.names.child(dir, name)) { e.next } else { copy_entry(mut out, s.odb.hash, d, at)? }
     }
     while j < new.len() { put_entry(mut out, new[j].1.mode, m.names.name(new[j].0), new[j].1.id); j += 1 }
     if out.len() == 0 { return if dir == TOP { Ver { mode: bgit.DIR, id: w.put(mut s, bgit.TREE, out)? } } else { NOTHING } }

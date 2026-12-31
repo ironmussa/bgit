@@ -20,12 +20,12 @@ A path is a number (names.blood: folder and name). `Rec` (state.blood) is a path
 4. `settle` (entries.blood, after `pipeline.rs` and `entry.rs`) decides the paths from the last to the first, so that a file knows whether anything is left of a folder in its place.
 5. `write_folders` (trees.blood) applies the edits to the trees of our side, or to theirs for folders taken whole, deepest first.
 
-Where gitoxide and git differ, git was asked by running it; section `shapes` of `bin/suite merge` has a small merge for each such rule. A `Merger` may be used for many merges, but knows nothing of the one before: setting
+Where gitoxide and git differ, git was asked by running it; section `shapes` of `bin/suite merge` has a small merge for each such rule, `tables` those of gitoxide's tests, and `links` and `raw` submodules and damaged trees. A `Merger` may be used for many merges, but knows nothing of the one before: setting
 `trees` to `.None`, as picks and rebases do, has no effect any more.
 
 These results of git look like defects but are kept, as trees and exit codes have to be the same. All but the last need files that follow a renamed folder:
-- A file that one side renamed, and that comes back to its old path with a folder which the other side renamed, is gone from the result, with `directoryRenames=true` without a conflict. So is another file
-  that comes to the old path of a renamed one (both at the end of `one_moved`).
+- Another file that comes to the old path of a renamed one, with a folder which the other side renamed, is gone from the result, with `directoryRenames=true` without a conflict (at the end of `one_moved`).
+  A file that comes back to its own old path is gone only if the other side has renamed it too; else it stays (`move_file`).
 - Files that would get below a path which was a file in one of the trees and a folder in none are not in the tree (`decide`, `is_no_folder`); as a conflict they are in the index.
 - A file of our side that took the place of a folder and then follows another folder becomes an entry without mode and id (`GHOST`). If something of another type is there, the index has such an entry for the base too. Commands refuse to go on with it before they change files.
 - If one side renames a file to a path that both sides have with the same content, the version of our side there is taken without looking at the other one (`settled`). The same holds when that path is one of the two targets of a rename/rename conflict: it stays in conflict, but the two versions are not merged and nothing is said about them.
@@ -124,6 +124,11 @@ bisect in a bare repository, `bisect start PATHS` with a bad commit and no good 
 - The editor's file has the usual comments without the list of changes. Output comes when the command is through; programs of `rebase --exec` get no input, and what they print stands in its place among it.
 - `reset --merge` of git (for `--abort` and `--skip`) gives up in some cases where a file of HEAD has to come back in place of a folder with conflicts; bgit goes back.
 - Staged files whose folder is a file in HEAD or in the target: git deletes them silently; bgit keeps them, or refuses if a file has to stand there.
+- `merge-tree --quiet` with several merge bases: git 2.98.0 dies of a segmentation fault, bgit answers.
+- Trees that no git writes: git fails an assertion on a name with a slash and on an entry without an object, bgit refuses both with "bad tree". Where the entries of a folder that has to be written again are out of
+  order, bgit refuses ("unsupported: the entries of tree ... are not in order"). Modes such as 100664 are written as git does. The words for a missing file and for an entry without a name are other ones, with the same exit status.
+- If a commit of a submodule is there but one of its parents is missing, git says "Could not read" and "could not parse commit" before it stops, bgit "object ... not found"; if the other side's commit is missing too,
+  both go on and git has one more line.
 - For a submodule in place of a file, git's merge-ort now and then makes an entry with a null id; git then dies after it has changed files, bgit before.
 
 - `stash apply --index` with other changes staged refuses before it touches the index; git loses them.

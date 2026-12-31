@@ -48,6 +48,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/people`, `suite/modules`, `suite/note_trees`, whose inputs follow their tests | gix-mailmap (`tests/`), gix-submodule (`tests/file/`), gix-note (`tests/note.rs`), with their fixtures |
 | `suite/places`, `suite/walks`, whose inputs follow their tests | gix-discover (`tests/discover/`, `tests/isolated.rs`, `src/upwards/types.rs`), gix-dir (`tests/dir/`, `tests/dir_cwd.rs`), with their fixtures |
 | `suite/origins`, `suite/contents`, `suite/hunks`, whose inputs follow their tests | gix-diff (`tests/diff/`, `tests/fixtures/`, and the tests in `src/`), gix-imara-diff (`tests/integration/`, `tests/fixtures/`, and the tests in `src/`) |
+| `suite/merge_shapes`, `suite/merge_objects`, whose inputs follow its tests; the histories of its fixtures are written down there in a shorter form | gix-merge (`tests/merge/` with its fixtures, `src/tree/function/`) |
 | `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
 | `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
 

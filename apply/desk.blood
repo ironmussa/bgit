@@ -34,6 +34,8 @@ pub struct Desk {
     pub w: bgit.write.Worktree, pub s: bgit.write.Store, pub ix: bgit.write.Index, pub o: Options, cfg: bgit.config.Config, repo: bgit.Repo
     source: str, outside: bool, now: Map<Vec<u8>, After>, out: Map<Vec<u8>, After>, doomed: Set<Vec<u8>>, links: Map<Vec<u8>, bool>, stuck: Vec<Stuck>, left: Vec<Left>, rule: bgit.diff.Spaces
     pub said: std.bytes.Bytes, errors: u64, mended: u64, pub quiet: bool, pub conflicts: bool
+    /// What merge drivers print, for the output.
+    pub printed: Vec<u8>
 }
 /// How it went: `Failed` is what makes `git apply` end with 1, `Broken` with 128. After `Stuck` the index has to be saved, after the others not.
 @derive(Copy, Eq)
@@ -43,7 +45,7 @@ pub fn Desk.new(mut f: bgit.Files, w: bgit.write.Worktree, move s: bgit.write.St
     let k = Desk {
         g: if outside { .None } else { .Some(bgit.rev.Store.of(repo.clone(), mut f, false)?) }
         w: w.clone(), s: move s, ix: ix.clone(), o: o.clone(), cfg: cfg.clone(), repo: repo.clone(), source: "", outside, now: Map.new(), out: Map.new(), doomed: Set.new(), links: Map.new(), stuck: [], left: []
-        rule: bgit.diff.Spaces.parse(cfg.string(b"core.whitespace")? ?? []), said: std.bytes.Bytes.new(), errors: 0, mended: 0, quiet: false, conflicts: false
+        rule: bgit.diff.Spaces.parse(cfg.string(b"core.whitespace")? ?? []), said: std.bytes.Bytes.new(), errors: 0, mended: 0, quiet: false, conflicts: false, printed: []
     }
     if k.o.three_way { k.o.index = true }
     if k.o.cached { k.o.index = true }
@@ -377,14 +379,19 @@ priv fn Shape.mergeable(s: Shape, q: Patch, clash: bool) -> bool {
     if q.deletes is .Yes || s.before & bgit.FMT == 0o160000 || s.after & bgit.FMT == 0o160000 { return false }
     if s.makes { clash } else { !q.renames || q.added + q.removed > 0 }
 }
+/// The old side of a patch as the repository has it; tells if it has not.
+priv fn Desk.old_side(mut k: Desk, q: Patch, f: bgit.Files, mut notes: Vec<str>) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } {
+    let blob: Option<Vec<u8>> = match k.blob_named(f, q.old_id) { .Some(id) => (try k.s.read(f, id, bgit.BLOB)).ok(), .None => .None }
+    if blob.is_none() { notes.push("error: repository lacks the necessary blob to perform 3-way merge.") }
+    blob
+}
 /// The content after a merge of the patch with what is there. `None` if that is not possible; then the patch may still fit as it is.
 priv fn Desk.merge(mut k: Desk, q: Patch, s: Shape, text: [u8], d: [u8], f: bgit.Files, mut v: bgit.attr.Converter, name: str, clash: bool, mut notes: Vec<str>) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     if !s.mergeable(q, clash) { return .None }
     let creates = s.makes
     let base: Vec<u8> = []
     if !creates {
-        let blob: Option<Vec<u8>> = match k.blob_named(f, q.old_id) { .Some(id) => (try k.s.read(f, id, bgit.BLOB)).ok(), .None => .None }
-        let .Some(b) = blob else { notes.push("error: repository lacks the necessary blob to perform 3-way merge."); return .None }
+        let .Some(b) = k.old_side(q, f, mut notes) else { return .None }
         base = b.clone()
     }
     if clash { notes.push("Performing three-way merge...") }
@@ -401,7 +408,9 @@ priv fn Desk.merge(mut k: Desk, q: Patch, s: Shape, text: [u8], d: [u8], f: bgit
     let c = k.s.write(f, bgit.BLOB, theirs)?
     if a == b { notes.push("Applied patch to '${bgit.text(to)}' cleanly."); return .Some(theirs) }
     if a == c || b == c { notes.push("Applied patch to '${bgit.text(to)}' cleanly."); return .Some(ours) }
-    let (out, whole) = k.join(f, to, base, ours, theirs, mut notes)?
+    let joined = try k.join(f, to, base, ours, theirs, mut notes)
+    if joined is .Err(e) { if e.msg.starts_with(bgit.merge.NO_MERGE) { notes.push("Failed to perform three-way merge..."); return .None } }
+    let (out, whole) = joined?
     if whole { notes.push("Applied patch to '${bgit.text(to)}' cleanly.") } else {
         k.stuck.push(Stuck { path: to.clone(), mode: if s.after & 0o100 != 0 { 0o100755 } else { 0o100644 }, base: if creates { .None } else { .Some(a) }, ours: b, theirs: c })
         notes.push("Applied patch to '${bgit.text(to)}' with conflicts.")
@@ -426,9 +435,11 @@ priv fn Desk.join(mut k: Desk, f: bgit.Files, path: [u8], base: Vec<u8>, ours: V
     let (how, size) = got?
     if how is .Own(i) {
         let line = m.o.rules.line(i)?
-        let r = m.run_driver(line, path, [base.clone(), ours.clone(), theirs.clone()], size)?
-        for x in std.mem.take(mut m.said) { if x.1.len() > 0 { notes.push(bgit.text(if x.1[x.1.len() - 1] == '\n' { x.1[0..x.1.len() - 1] } else { x.1[0..x.1.len()] })) } }
-        return r
+        let r = try m.run_driver(line, path, [base.clone(), ours.clone(), theirs.clone()], [b"base".to_vec(), b"ours".to_vec(), b"theirs".to_vec()], size)
+        for x in std.mem.take(mut m.said) {
+            if !x.0 { k.printed.push_bytes(x.1) } else if x.1.len() > 0 { notes.push(bgit.text(if x.1[x.1.len() - 1] == '\n' { x.1[0..x.1.len() - 1] } else { x.1[0..x.1.len()] })) }
+        }
+        return r?
     }
     if how == .Binary || bgit.diff.is_binary(base) || bgit.diff.is_binary(ours) || bgit.diff.is_binary(theirs) {
         notes.push("warning: Cannot merge binary files: ${bgit.text(path)} (ours vs. theirs)")

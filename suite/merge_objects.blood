@@ -1,0 +1,258 @@
+/// Merges of submodules, by what the submodule knows of its commits and by where its repository is; of trees that no git writes; and the options of merge-tree. Part of `merge`; it tests bgit itself.
+/// The inputs follow the tests of gitoxide, crate gix-merge (`tests/merge/tree/submodule_history.rs` with its fixture, `tests/merge/tree/synthetic_trees.rs`, `src/tree/function/path.rs`),
+/// commit 5fde445, MIT or Apache-2.0, see THIRD-PARTY.md. What is right comes from git alone. docs/gitoxide-tests/gix-merge.md says which case stands for which test.
+namespace bgit.suite
+
+// ---- submodules ----
+
+/// The commits of the submodule: their names, and their ids.
+priv struct Links { ids: Vec<(str, str)> = [] }
+priv fn Links.id(l: Links, name: str) -> str { for (n, id) in l.ids { if n == name { return id.clone() } }; "" }
+priv fn Links.link(l: Links, name: str) -> str { "%${l.id(name)}" }
+/// `sub=%ID`, or nothing for "none".
+priv fn Links.at(l: Links, name: str) -> str { if name == "none" { "" } else { "sub=%${l.id(name)}" } }
+
+const LINK_KNOWN: [str; 8] = ["root", "base", "ahead", "further", "other", "merge", "unrelated", "missing"]
+
+/// A repository with a submodule at `sub`, whose own repository is in `.git/modules/sub`.
+priv fn links_make(mut s: Suite) -> (str, Links) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let lib = "${s.work}/links-lib"
+    let d = merge_fresh(s, "links")?
+    remove(lib)?
+    for x in [lib.clone(), d.clone()] { let _ = s.git(s.work, ["init", "-q", "-b", "main", x.clone()])? }
+    let tree = s.empty_tree()
+    let _ = s.git_with(lib, ["hash-object", "-t", "tree", "-w", "--stdin"], [])?
+    let l = Links {}
+    let some: Vec<(str, Vec<str>)> = [("root", []), ("base", ["root"]), ("ahead", ["base"]), ("further", ["ahead"]), ("other", ["base"]), ("merge", ["further", "other"]), ("unrelated", [])]
+    for (name, parents) in some {
+        let args: Vec<str> = ["commit-tree", tree.clone(), "-m", name.clone()]
+        for p in parents { args.push("-p"); args.push(l.id(p)) }
+        l.ids.push((name.clone(), s.git(lib, args)?))
+    }
+    for b in ["merge", "unrelated"] { let _ = s.git(lib, ["update-ref", "refs/heads/$b", l.id(b)])? }
+    let _ = s.git(lib, ["symbolic-ref", "HEAD", "refs/heads/merge"])?
+    l.ids.push(("missing", many("7", s.digits())))
+    let _ = s.git(d, ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib.clone(), "sub"])?
+    let sub = "$d/.git/modules/sub"
+    l.ids.push(("blob", s.git_with(sub, ["hash-object", "-w", "--stdin"], b"no commit\n")?))
+    l.ids.push(("tag", s.git_with(sub, ["mktag"], bytes("object ${l.id("ahead")}\ntype commit\ntag t\ntagger a <a@x> 1 +0000\n\nt\n"))?))
+    l.ids.push(("orphan", s.git_with(sub, ["hash-object", "-t", "commit", "-w", "--literally", "--stdin"], bytes("tree $tree\nparent ${l.id("missing")}\nauthor a <a@x> 1 +0000\ncommitter a <a@x> 1 +0000\n\no\n"))?))
+    (d, l)
+}
+
+/// Where the repository of the submodule is, and what tells of it: each line goes on from where the last one left things.
+const LINK_STATES: str = r#"
+checked out | true
+no .gitmodules in the working tree | mv .gitmodules x
+nor in the index | git rm -q --cached .gitmodules
+only in the working tree | mv x .gitmodules
+no file .git | mv sub/.git x
+a bad file .git | echo 'gitdir: /nowhere' >sub/.git
+an empty folder | rm -r sub; mkdir sub; rm x
+no folder | rmdir sub
+a file there | echo f >sub
+another name | rm sub; printf '[submodule "other"]\n\tpath = sub\n\turl = x\n' >.gitmodules
+another name that is there | mv .git/modules/sub .git/modules/other
+a bad name | printf '[submodule "../modules/other"]\n\tpath = sub\n\turl = x\n' >.gitmodules
+a name twice | printf '[submodule "a/../b"]\n\tpath = q\n[submodule "other"]\n\tpath = sub\n' >.gitmodules
+a url like an option | printf '[submodule "other"]\n\tpath = sub\n\turl = --x\n' >.gitmodules
+a path like an option | printf '[submodule "other"]\n\tpath = -sub\n' >.gitmodules
+a path without a value | printf '[submodule "other"]\n\tpath\n' >.gitmodules
+a bad value | printf '[submodule "other"]\n\tpath = sub\n\tshallow = maybe\n' >.gitmodules
+a program for update | printf '[submodule "other"]\n\tpath = sub\n\tupdate = !x\n' >.gitmodules
+an unknown ignore | printf '[submodule "other"]\n\tpath = sub\n\tignore = zz\n' >.gitmodules
+no lines of a configuration | echo 'no such lines' >.gitmodules
+no file | rm .gitmodules
+in the old form | mv .git/modules/other sub; git config --file sub/config --unset core.worktree; mkdir x; mv sub x/.git; mv x sub
+"#
+
+/// Merges of the commits in `ids`, each with each, from the base `from`; and of a few other shapes, if `more`.
+priv fn links_board(s: Suite, d: str, l: Links, from: [str], ids: [str], more: bool) -> Board {
+    let b = Board { d: d.clone() }
+    for o in from { for i in 0..ids.len() { for j in i..ids.len() { b.add(s, "$o: ${ids[i]} ${ids[j]} | ${l.at(o)} | ${l.at(ids[i])} | ${l.at(ids[j])}") } } }
+    if more {
+        for x in ["further", "other"] {
+            b.add(s, "renamed $x | sub=${l.link("base")} | new=${l.link("base")} | sub=${l.link(x)}")
+            b.add(s, "to where it is | old=${l.link("base")} | sub=${l.link("ahead")} | old=${l.link(x)}")
+            b.add(s, "file before $x | sub=old | sub=${l.link("ahead")} | sub=${l.link(x)}")
+            b.add(s, "link before $x | sub=@old | sub=${l.link("ahead")} | sub=${l.link(x)}")
+            b.add(s, "file beside $x | sub=${l.link("base")} | sub=file | sub=${l.link(x)}")
+            // Two merge bases, whose own merge goes forward or not.
+            b.add(s, "two bases $x | sub=${l.link("base")} | sub=${l.link("ahead")} | sub=${l.link(x)} | sub=${l.link("ahead")} | sub=${l.link("base")}")
+            b.add(s, "two bases $x, merged | sub=${l.link("base")} | sub=${l.link("ahead")} | sub=${l.link(x)} | sub=${l.link("merge")} | sub=${l.link("further")}")
+        }
+    }
+    b
+}
+/// Submodules that both sides moved. The trees of the outer repository have no `.gitmodules`: git reads that of the working tree.
+pub fn MergeRun.links(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (d, l) = links_make(mut s)?
+    let all = with(LINK_KNOWN, ["none"])
+    let b = links_board(s, d, l, all, all, true)
+    m.board(mut s, b, ["merge-tree", "merge-tree -Xours", "-c advice.submoduleMergeConflict=false merge-tree", "merge-tree -z"])?
+    // Objects that are no commit, and a commit whose parent is missing. git tells of the latter in three lines.
+    let b = links_board(s, d, l, ["base", "blob", "tag", "orphan", "missing"], ["ahead", "missing", "blob", "tag", "orphan"], false)
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--force"], b.out)?
+    for (p, n) in b.pairs {
+        let w = cut(p)
+        for (x, y) in [(w[0].clone(), w[1].clone()), (w[1].clone(), w[0].clone())] {
+            for o in ["--messages", "--no-messages", "--name-only", "--quiet"] {
+                let args: Vec<str> = ["merge-tree", o.clone(), x.clone(), y.clone()]
+                let g = s.theirs(d, args, [], [])?
+                let b = merge_ours(s, d, args, [])?
+                let ok = merge_same(g, b) && (n.contains("orphan") || std.bytes.eq(g.err, b.err))
+                s.check("$n [${words(args)}]", ok, if ok { "" } else { merge_tell(g, b) })
+            }
+        }
+    }
+    // The first cases again, wherever the submodule is.
+    let known = links_board(s, d, l, ["base"], LINK_KNOWN, true)
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--force"], known.out)?
+    for t in LINK_STATES.lines() {
+        let k = t.find(" | ") catch { _ => continue }
+        merge_sh(s, d, t[k + 3..t.len()].clone())?
+        let names: Vec<(str, str)> = []
+        for (p, n) in known.pairs { names.push((p.clone(), "${t[0..k]}: $n")) }
+        m.sides(mut s, Board { d: d.clone(), pairs: names }, ["merge-tree"])?
+    }
+    // A bare repository, first without the submodules and then with them; and a folder below the top.
+    let bare = "${s.work}/links-bare"
+    remove(bare)?
+    let _ = s.git(s.work, ["clone", "-q", "--bare", d.clone(), bare.clone()])?
+    let _ = s.git(bare, ["fetch", "-q", d.clone(), "+refs/heads/*:refs/heads/*"])?
+    for round in 0..2u64 {
+        if round == 1 { folder("$bare/modules")?; merge_sh(s, d, "cp -R sub/.git '$bare/modules/sub'")? }
+        m.sides(mut s, Board { d: bare.clone(), pairs: known.pairs.clone() }, ["merge-tree"])?
+    }
+    remove(bare)?
+}
+
+// ---- trees that no git writes ----
+
+/// A tree with these entries as they are; its id. An id is that of `ids` with this name, or as it stands.
+priv fn raw_tree(s: Suite, d: str, mut ids: Vec<(str, str)>, name: str, entries: str) needs { std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<u8> = []
+    for e in cut(entries) {
+        let f = e.split(":")
+        out.push_bytes(bytes("${f[0]} ${f[1]}\0"))
+        let id = f[2].clone()
+        for (n, x) in ids { if n == f[2] { id = x.clone() } }
+        out.push_bytes(std.text.from_hex(id) catch { _ => fail bgit.fault("no id: $id") })
+    }
+    ids.push((name.clone(), s.git_with(d, ["hash-object", "-t", "tree", "-w", "--literally", "--stdin"], out)?))
+}
+
+/// The name, then the trees of the base, of ours and of theirs: MODE:NAME:ID. The ids are those of the texts and trees below.
+const RAW_TREES: str = r#"
+775 renamed | 100755:a:five | 100775:b:five | 100755:a:six
+775 changed | 100755:a:five | 100775:a:zero | 100755:a:six
+664 changed | 100644:a:five | 100664:a:zero | 100644:a:six
+664 alone | 100644:a:five | 100664:a:five | 100644:a:six
+664 both | 100644:a:five | 100664:a:five | 100664:a:five
+664 beside | 100644:a:five | 100664:a:five | 100644:a:five 100644:b:five
+664 everywhere | 100664:a:five | 100664:a:five | 100664:a:five
+775 added | | 100775:a:five | 100755:a:six
+link 777 | 100644:a:five | 120000:a:five | 120777:a:five
+link 777 another | 100644:a:five | 120000:a:five | 120777:a:six
+folder 755 | 40000:d:tree-five | 40755:d:tree-five | 40000:d:tree-six
+submodule 755 | 160000:a:five | 160755:a:five | 160000:a:six
+664 below, both | 40000:d:tree-five 100644:k:five | 40000:d:tree-664 100644:k:five | 40000:d:tree-664 100644:k:five
+664 below, merged | 40000:d:tree-five 100644:k:five | 40000:d:tree-664 100644:k:five | 40000:d:tree-two 100644:k:six
+664 below, new in both | 100644:k:five | 40000:d:tree-664 100644:k:five | 40000:d:tree-664 100644:k:five
+twice below, in both | 40000:d:tree-five 100644:k:five | 40000:d:tree-twice 100644:k:five | 40000:d:tree-twice 100644:k:five
+an empty folder in both | 100644:k:five | 40000:d:tree-empty 100644:k:five | 40000:d:tree-empty 100644:k:five
+nothing left in both | 40000:d:tree-five | 40000:d:tree-empty | 40000:d:tree-empty
+twice changed | 100644:x:five | 100644:x:five 100644:x:six | 100644:x:six 100644:y:six
+twice, the last as before | 100644:x:five | 100644:x:six 100644:x:five | 100644:x:five 100644:y:six
+twice alone | 100644:x:five | 100644:x:five 100644:x:six | 100644:x:five
+twice in both | 100644:x:five | 100644:x:five 100644:x:six | 100644:x:five 100644:x:six
+twice everywhere | 100644:x:five 100644:x:six | 100644:x:five 100644:x:six | 100644:x:five 100644:x:six
+file and folder | 100644:x:five | 100644:x:five 100644:x-:six 40000:x:tree-six | 100644:x-:six 40000:x:tree-six 100644:y:six
+file and folder, apart | 100644:a:five | 100644:a:five 100644:a.:five 40000:a:tree-five | 100644:a:six
+twice below, untouched | 40000:d:tree-twice 100644:k:five | 40000:d:tree-twice 100644:k:six | 40000:d:tree-twice 100644:j:five 100644:k:five
+twice below, one side | 40000:d:tree-five 100644:k:five | 40000:d:tree-twice 100644:k:five | 40000:d:tree-five 100644:k:six
+twice below, looked at | 40000:d:tree-five 100644:k:five | 40000:d:tree-twice 100644:k:five | 40000:d:tree-two 100644:k:six
+slash | 100644:prefix:five | 100644:prefix:six | 100644:prefix:five 100644:prefix/child:five
+slash alone | 100644:k:five | 100644:k:six | 100644:a/b:five 100644:k:five
+slash of a folder | 100644:k:five | 100644:k:six | 40000:a/b:tree-five 100644:k:five
+slash below, untouched | 40000:d:tree-five 100644:k:five | 40000:d:tree-slash 100644:k:five | 40000:d:tree-five 100644:k:six
+no name | 100644:k:five | 100644:k:six | 40000::tree-five 100644:k:five
+no id | 100644:k:five | 100644:k:six | 100644:a:null 100644:k:five
+no id of a folder | 100644:k:five | 40000:a:null 100644:k:six | 100644:k:five 100644:z:five
+no id of a submodule | 100644:k:five | 160000:a:null 100644:k:six | 100644:k:five 100644:z:five
+no id in the base | 100644:a:null 100644:k:five | 100644:k:six | 100644:k:five 100644:z:five
+an empty folder | 100644:k:five | 40000:d:tree-empty 100644:k:five | 100644:k:six
+an empty folder against files | 40000:d:tree-five 100644:k:five | 40000:d:tree-empty 100644:k:five | 40000:d:tree-two 100644:k:six
+missing on one side | 100644:a:five | 100644:a:gone | 100644:a:five 100644:b:six
+missing on both sides | 100644:a:five | 100644:a:gone | 100644:a:lost
+missing, the same | 100644:a:five | 100644:a:gone | 100644:a:gone 100644:b:six
+missing, renamed | 100644:a:gone | 100644:b:gone | 100644:a:five
+missing link, renamed | 120000:a:gone | 120000:b:gone | 120000:a:five
+missing folder, the same | 40000:d:gone 100644:k:five | 40000:d:gone 100644:k:six | 40000:d:gone 100644:j:five 100644:k:five
+missing folder, looked at | 40000:d:tree-five 100644:k:five | 40000:d:gone 100644:k:six | 40000:d:tree-two 100644:k:five
+link .gitmodules | 100644:k:five | 120000:.gitmodules:five 100644:k:five | 100644:k:six
+link nested/.gitmodules | 100644:k:five | 40000:d:tree-link 100644:k:five | 100644:k:six
+link .gitmodules in all but one | 120000:.gitmodules:five | 100644:.gitmodules:five | 120000:.gitmodules:five 100644:u:five
+folder .git | 100644:k:five | 40000:.git:tree-five 100644:k:five | 100644:k:six
+missing base | 100644:a:gone | 100644:a:five | 100644:a:six
+"#
+
+/// Damaged trees, and trees with modes that git does not write: bgit writes the same as git, or refuses where git dies of an assertion.
+pub fn MergeRun.raw_trees(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = merge_fresh(s, "raw")?
+    let _ = s.git(s.work, ["init", "-q", "-b", "main", d.clone()])?
+    let ids: Vec<(str, str)> = [("null", many("0", s.digits())), ("gone", many("6", s.digits())), ("lost", many("7", s.digits()))]
+    for (n, t) in [("five", "1-5"), ("six", "1-6"), ("zero", "0-5")] { ids.push((n.clone(), s.git_with(d, ["hash-object", "-w", "--stdin"], shape_text(t, ","))?)) }
+    for (n, t) in [("tree-empty", ""), ("tree-five", "100644:x:five"), ("tree-six", "100644:x:six"), ("tree-664", "100664:x:five"), ("tree-two", "100644:x:five 100644:y:six"), ("tree-twice", "100644:x:five 100644:x:six"), ("tree-slash", "100644:a/b:five"), ("tree-link", "120000:.gitmodules:five")] {
+        raw_tree(s, d, mut ids, n, t)?
+    }
+    for l in RAW_TREES.lines() {
+        let f = l.split("|")
+        if f.len() < 4 { continue }
+        let name = f[0].trim().clone()
+        for i in 1..4u64 { raw_tree(s, d, mut ids, "$name $i", f[i])? }
+        let k = ids.len() - 3
+        for (x, y) in [(k + 1, k + 2), (k + 2, k + 1)] {
+            for o in ["--messages", "-Xours", "-Xno-renames", "--quiet"] {
+                let args: Vec<str> = ["merge-tree", o.clone(), "--merge-base=${ids[k].1}", ids[x].1.clone(), ids[y].1.clone()]
+                let g = s.theirs(d, args, [], [])?
+                let b = merge_ours(s, d, args, [])?
+                // The words differ for a missing object and for an entry without a name.
+                let ok = if merge_died(g) { b.code == 128 && b.out.len() == 0 && b.err.len() > 0 } else { merge_same(g, b) && (std.bytes.eq(g.err, b.err) || g.code == 128 && (name.starts_with("missing") || name == "no name") && b.err.len() > 0) }
+                let same = ok && (g.code != 0 || o == "--quiet" || std.bytes.eq(s.theirs(d, ["cat-file", "tree", bgit.text(g.out).lines()[0].clone()], [], [])?.out, s.ours(d, ["cat-file", "tree", bgit.text(b.out).lines()[0].clone()], [], [])?.out))
+                s.check("$name [$o] $x", same, if same { "" } else { merge_tell(g, b) })
+            }
+        }
+    }
+}
+
+// ---- options ----
+
+/// What merge-tree takes for its three trees, on the command line and on standard input, and options that do not go together.
+pub fn MergeRun.tree_options(mut m: MergeRun, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let b = shape_board(s, "options")?
+    b.add(s, "one | a=1-9 b=y | a=1-10 b=y | a=0-9 c=y")
+    b.add(s, "conflict | a=1-9 | a=1-10 | a=1-9,x")
+    let _ = b.commit(s, "alone", [], "z=k")
+    let _ = s.git_with(b.d, ["fast-import", "--quiet", "--force"], b.out)?
+    for (n, x) in [("tag", "x1"), ("treetag", "x1^{tree}"), ("filetag", "x1:a")] { let _ = s.git(b.d, ["tag", "-a", "-m", "t", n.clone(), x.clone()])? }
+    let _ = s.git(b.d, ["update-ref", "refs/tags/tree", s.git(b.d, ["rev-parse", "x1^{tree}"])?])?
+    let sides: [str; 12] = ["x1 y1", "x2 y2", "x1^{tree} y1^{tree}", "tag y1", "tree y1", "treetag y1", "filetag y1", "x1 alone", "x1:a y1", "nope y1", "x1 nope", "x1 y1^{tree}"]
+    let tries: Vec<(str, str)> = []
+    for x in sides {
+        for o in ["", "--merge-base=o1", "--merge-base=o1^{tree}", "--merge-base=tag", "--merge-base=tree", "--merge-base=o1:a", "--merge-base=nope", "--merge-base=", "--allow-unrelated-histories", "--quiet"] { tries.push(("$o $x", "")) }
+        for o in ["o1", "o1^{tree}", "tree", "nope", "o1:a"] { tries.push(("--stdin", "$o -- $x\n")) }
+    }
+    for x in ["--quiet --messages x2 y2", "--messages --quiet x2 y2", "--quiet -z x2 y2", "--quiet --name-only x2 y2", "--quiet --stdin", "--quiet -z --name-only x2 y2", "--quiet --messages -z x2 y2", "--stdin --merge-base=x1", "--quiet x1 x1", "--quiet --name-only --stdin",
+        "--no-messages --quiet x2 y2", "--messages --no-messages --quiet x2 y2", "--merge-base=o1 --merge-base=x1 x1 y1", "--merge-base=o1 --no-merge-base x1 y1", "--merge-base o1 x1 y1", "--write-tree --quiet x2 y2", "--stdin x1 y1"] { tries.push((x.clone(), "x1 y1\n")) }
+    for x in ["x1 y1", "x1 y1\nx2 y2", " x1 y1", "x1  y1", "x1 y1 ", "o1 --  x1 y1", "o1 -- x1", "o1 --", "", "x1", "x1 y1 x2", "o1 -- x1 y1 x2", "x1 y1\n\nx2 y2", "x1\tb1", "o1  -- x1 y1"] {
+        for o in ["--stdin", "--stdin --name-only --no-messages"] { tries.push((o.clone(), "$x\n")); tries.push((o.clone(), x.clone())) }
+    }
+    for (line, input) in tries {
+        let args = with(["merge-tree"], cut(line))
+        let g = s.theirs(b.d, args, [], bytes(input))?
+        let y = s.ours(b.d, args, [], bytes(input))?
+        let ok = merge_same(g, y) && std.bytes.eq(g.err, y.err)
+        s.check("[${words(args)}] <${input.replace("\n", "|")}", ok, if ok { "" } else { "${merge_tell(g, y)} ${parted(g.err, y.err)}" })
+    }
+}
