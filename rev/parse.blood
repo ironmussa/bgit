@@ -199,17 +199,27 @@ priv fn Store.base(mut s: Store, f: bgit.Files, name: [u8], hint: Hint) -> Optio
     let n = name.len()
     if n == s.odb.hash.digits() { if hex_id(s.odb.hash, name) is .Some(id) { return .Some(id) } }
     if s.named(name)? is .Some(id) { return .Some(id) }
-    let i = n
-    while i > 2 {
-        i -= 1
-        if name[i] == 'g' && name[i - 1] == '-' {
-            let short = name[i + 1..n]
-            let x: Option<bgit.Id> = s.expand_short(f, short, .Commit) catch { _ => .None }
-            if x is .Some(id) { return .Some(id) }
-            break
-        }
+    if described(name) is .Some(i) {
+        let x: Option<bgit.Id> = s.expand_short(f, whole_id(s.odb.hash, name[i..n]), .Commit) catch { _ => .None }
+        if x is .Some(id) { return .Some(id) }
     }
-    s.expand_short(f, name, hint)?
+    s.expand_short(f, whole_id(s.odb.hash, name), hint)?
+}
+/// Where the id begins in what `describe` prints: a name that a ref could have, a number and the id, as in `v1.0-12-gabcdef`.
+priv fn described(name: [u8]) -> Option<u64> {
+    let i = name.len()
+    while i > 0 && name[i - 1] != 'g' { i -= 1 }
+    if i < 5 || name[i - 2] != '-' { return .None }
+    let d = i - 2
+    while d > 0 && name[d - 1] >= '0' && name[d - 1] <= '9' { d -= 1 }
+    if d == i - 2 || d < 2 || name[d - 1] != '-' || !name_ok(name[0..d - 1]) { return .None }
+    .Some(i)
+}
+/// The id at the beginning of `name` if only zeros follow it, up to the length of the longest ids. git takes those too.
+priv fn whole_id(h: bgit.Hash, name: [u8]) -> [u8] {
+    if name.len() <= h.digits() || name.len() > 64 { return name }
+    for c in name[h.digits()..name.len()] { if c != '0' { return name } }
+    name[0..h.digits()]
 }
 /// Git takes capital letters too.
 priv fn hex_id(hash: bgit.Hash, name: [u8]) -> Option<bgit.Id> {
@@ -241,6 +251,8 @@ priv fn places(name: [u8]) -> Vec<Vec<u8>> {
 priv fn Store.named(mut s: Store, given: [u8]) -> Option<bgit.Id> needs { std.os.Libc } fails { bgit.Fault } {
     let n = given.len()
     let log: Option<(u64, u64)> = .None
+    // The ref that `@{upstream}` before `@{...}` means.
+    let there: Option<Vec<u8>> = .None
     if n >= 4 && given[n - 1] == '}' {
         let i = n - 3
         while i > 0 {
@@ -248,10 +260,15 @@ priv fn Store.named(mut s: Store, given: [u8]) -> Option<bgit.Id> needs { std.os
             if given[i] != '@' || given[i + 1] != '{' { continue }
             if given[i + 2] == '-' { if i != 0 { return .None }; continue }
             let mark = given[i..n]
-            if upstream_mark(mark).is_some() { return s.repo.resolve(upstream_of(s.repo, given[0..i])?)? }
-            if same_letters(mark, b"@{push}") { fail bgit.fault("unsupported: ${bgit.text(mark)}") }
+            // What it means is no branch, so nothing can follow it.
+            let twice = upstream_mark(given[0..i])
+            let follows = upstream_mark(mark).is_some()
+            if twice.is_some() && (follows || pushed(mark)) { return .None }
+            if follows { return s.repo.resolve(upstream_of(s.repo, given[0..i])?)? }
+            no_push(given[0..i], mark)?
             log = .Some((i + 2, n - 1))
             n = i
+            if twice is .Some(k) { there = .Some(upstream_of(s.repo, given[0..k])?) }
             break
         }
     }
@@ -265,6 +282,8 @@ priv fn Store.named(mut s: Store, given: [u8]) -> Option<bgit.Id> needs { std.os
         x.push_bytes(name[end + 1..n])
         name = x
     } else if name.eq(b"@") { name = b"HEAD".to_vec() }
+    let asked = name.clone()
+    if there is .Some(x) { name = x.clone(); asked = given[0..n].to_vec() }
     let .Some((a, b)) = log else { return match find_ref(s.repo, name) { .Some(x) => .Some(x.1), .None => .None } }
     let from = ""
     let id = s.odb.hash.null()
@@ -275,17 +294,30 @@ priv fn Store.named(mut s: Store, given: [u8]) -> Option<bgit.Id> needs { std.os
         moves = reflog(s.repo, full)? ?? []
         from = "HEAD"
     } else {
-        for p in places(name) {
-            let .Some((full, x)) = follow(s.repo, p) else { continue }
-            let m = reflog(s.repo, p)?
-            if m.is_none() { m = reflog(s.repo, full)? }
-            if m is .Some(v) { id = x; moves = v.clone(); from = bgit.text(p); break }
-        }
-        if from.is_empty() { return .None }
+        let .Some(x) = logged(s.repo, name)? else { return .None }
+        id = x.0
+        moves = x.1.clone()
+        from = x.2.clone()
     }
-    .Some(at_move(moves, id, given[a..b], from, if name.len() > 0 { bgit.text(name) } else { from })?)
+    .Some(at_move(moves, id, given[a..b], from, if asked.len() > 0 { bgit.text(asked) } else { from })?)
 }
+/// Refuses `@{push}`, alone or before a place in the reflog.
+priv fn no_push(before: [u8], mark: [u8]) fails { bgit.Fault } {
+    let n = before.len()
+    if pushed(mark) || (n >= 4 && pushed(before[n - 4..n])) || (n >= 7 && pushed(before[n - 7..n])) { fail bgit.fault("unsupported: @{push}") }
+}
+priv fn pushed(mark: [u8]) -> bool { same_letters(mark, b"@{push}") || same_letters(mark, b"@{p}") }
 
+/// The first ref of this short name that has a reflog: what it is now, the entries, and its full name.
+priv fn logged(r: bgit.Repo, name: [u8]) -> Option<(bgit.Id, Vec<Move>, str)> needs { std.os.Libc } fails { bgit.Fault } {
+    for p in places(name) {
+        let .Some((full, x)) = follow(r, p) else { continue }
+        let m = reflog(r, p)?
+        if m.is_none() { m = reflog(r, full)? }
+        if m is .Some(v) { return .Some((x, v.clone(), bgit.text(p))) }
+    }
+    .None
+}
 /// The entry that `what` (a number or a date) selects. `now` is the value of the ref `from`, for which `asked` was given.
 fn at_move(moves: Vec<Move>, now: bgit.Id, what: [u8], from: str, asked: str) -> bgit.Id fails { bgit.Fault } {
     let (v, end) = number(what, 0, what.len())

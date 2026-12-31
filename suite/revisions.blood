@@ -1,0 +1,592 @@
+/// Revisions in all their forms, merge bases, walks with excluded ends and `describe`, on small histories made by hand, with commit-graphs of each kind. Part of `rev`; it tests bgit itself.
+/// The inputs follow the tests of gitoxide, crates gix-revision (`tests/revision/`) and gix-traverse (`tests/traverse/`) with their fixtures, commit 5fde445, MIT or Apache-2.0, see THIRD-PARTY.md.
+/// What is right comes from git alone. docs/gitoxide-tests/ says which case stands for which test.
+namespace bgit.suite
+
+pub fn revisions(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if s.section("spelled") { revisions_spelled(mut s)? }
+    if s.section("described") { revisions_described(mut s)? }
+    if s.section("bases") { revisions_bases(mut s)? }
+    if s.section("ancestors") { revisions_ancestors(mut s)? }
+    if s.section("hidden") { revisions_hidden(mut s)? }
+    if s.section("ordered") { revisions_ordered(mut s)? }
+    if s.section("unread") { revisions_unread(mut s)? }
+    if s.section("unlevelled") { revisions_unlevelled(mut s)? }
+    if s.section("tree walks") { revisions_trees(mut s)? }
+}
+
+/// A bare repository with a commit for each line `NAME SECONDS PARENT...`, and the tag NAME on it. All have the empty tree.
+priv fn revisions_made(mut s: Suite, name: str, lines: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/$name"
+    let _ = s.git(s.work, ["init", "-q", "--bare", d.clone()])?
+    revisions_more(mut s, d, lines)?
+    d
+}
+/// More commits of that kind; parents are named by their tags.
+priv fn revisions_more(mut s: Suite, d: str, lines: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let marks: Map<str, u64> = Map.new()
+    let n: u64 = 0
+    let out = ""
+    for l in lines.split("\n") {
+        let w = cut(l)
+        if w.len() < 2 { continue }
+        n += 1
+        out.push("commit refs/tags/${w[0]}\nmark :$n\ncommitter C <c@example.com> ${w[1]} +0000\ndata ${w[0].len()}\n${w[0]}\n")
+        for i in 2..w.len() {
+            let from = match marks.lookup(w[i]) { .Some(m) => ":$m", .None => "refs/tags/${w[i]}^0" }
+            out.push("${if i == 2 { "from" } else { "merge" }} $from\n")
+        }
+        out.push("\n")
+        marks.insert(w[0].clone(), n)
+    }
+    let _ = s.git_with(d, ["fast-import", "--quiet", "--date-format=raw-permissive"], bytes(out))?
+}
+/// Lines for a chain of commits PRE0, PRE1..., `step` seconds apart, the first with the parent `from` unless that is empty.
+priv fn revisions_line(pre: str, n: u64, start: u64, step: u64, from: str) -> str {
+    let out = ""
+    for i in 0..n { out.push("$pre$i ${start + i * step} ${if i == 0 { from.clone() } else { "$pre${i - 1}" }}\n") }
+    out
+}
+
+/// Writes a commit-graph of this kind, or none. `low` is the commit whose history is the lower file of a chain.
+priv fn revisions_graph(mut s: Suite, d: str, kind: str, low: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    remove("$d/$GRAPHS")?
+    unlink("$d/$GRAPH")
+    let all = cut("commit-graph write --reachable --no-progress")
+    match kind {
+        "v1" => { let _ = s.git(d, with(["-c", "commitGraph.generationVersion=1"], all))? },
+        "v2" => { let _ = s.git(d, with(["-c", "commitGraph.generationVersion=2"], all))? },
+        "partial" => { let id = s.git(d, ["rev-parse", low.clone()])?; let _ = s.git_with(d, cut("commit-graph write --stdin-commits --no-progress"), bytes("$id\n"))? },
+        "split" | "mixed" | "uncomputed" => {
+            let id = s.git(d, ["rev-parse", low.clone()])?
+            let _ = s.git_with(d, cut("-c commitGraph.generationVersion=2 commit-graph write --stdin-commits --split=no-merge --no-progress"), bytes("$id\n"))?
+            let _ = s.git(d, with(with(["-c", "commitGraph.generationVersion=${if kind == "split" { "2" } else { "1" }}"], all), ["--split=no-merge"]))?
+            if kind == "uncomputed" { revisions_layers(s, d, [REVISIONS_KEEP, 0])? }
+        },
+        _ => {},
+    }
+}
+const REVISIONS_KEEP: u32 = 0xffffffff
+/// Gives all commits of each file of a chain this level, and makes sums and names right again.
+priv fn revisions_layers(s: Suite, d: str, levels: [u32]) needs { std.os.Libc } fails { bgit.Fault } {
+    let w = s.hash().len()
+    let list = "$d/$GRAPHS/commit-graph-chain"
+    let names = cut(bgit.text(read(bytes(list))?).replace("\n", " "))
+    if names.len() != levels.len() { fail bgit.fault("setup: a chain of ${names.len()} files") }
+    let made: Vec<Vec<u8>> = []
+    let text = ""
+    for k in 0..names.len() {
+        let old = "$d/$GRAPHS/graph-${names[k]}.graph"
+        let v = read(bytes(old))?
+        if levels[k] != REVISIONS_KEEP {
+            let (row, end) = graph_chunk(v, "CDAT")?
+            let at = row + w + 8
+            while at < end { graph_put32(mut v, at, (levels[k] << 2) | (graph_u32(v, at) & 3)); at += w + 16 }
+        }
+        if k > 0 { let (b, _) = graph_chunk(v, "BASE")?; for i in 0..k { for j in 0..w { v[b + i * w + j] = made[i][j] } } }
+        let sealed = graph_sealed(s, v)?
+        let sum = sealed[sealed.len() - w..sealed.len()].to_vec()
+        unlink(old)
+        write("$d/$GRAPHS/graph-${bgit.hex(sum)}.graph", sealed)?
+        text.push("${bgit.hex(sum)}\n")
+        made.push(sum)
+    }
+    unlink(list)
+    write(list, bytes(text))?
+}
+
+const REVISIONS_ORDERS: [str; 8] = ["", "--first-parent", "--topo-order", "--topo-order --first-parent", "--date-order", "--date-order --first-parent", "--author-date-order", "--reverse"]
+/// The same ends in each order.
+priv fn revisions_walk(mut s: Suite, name: str, d: str, ends: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for o in REVISIONS_ORDERS { let _ = s.both(name, d, cut("rev-list $o --parents $ends"), [], [])? }
+    let _ = s.both(name, d, cut("log --graph --format=%s $ends"), [], [])?
+}
+
+// ---- how revisions are written ----
+
+/// {C} is the beginning of the id of a commit, {F} its whole id, {B} the beginning of that of a blob.
+const REVISIONS_SPECS: [str; 237] = [
+    // An @ and what is in its braces.
+    "@{something", "@{", "@{..@", "@{-9223372036854775808}", "@{0}", "@{42}", "@{00100}", "@{130}", "@{131}", "@{42 +0030}", "@{100000000}", "@{99999999}", "@{foo}", "1234@{42 +0030}", "abcd-dirty@{42 +0030}", "v1.2.3-0-g1234@{42 +0030}",
+    "main@{42 +0030}", "refs/heads/other@{42 +0030}", "refs/worktree/feature/a@{42 +0030}", "main@{0}", "refs/heads/other@{42}", "refs/worktree/feature/a@{00100}", "1234@{0}", "abcd-dirty@{1}", "v1.2.3-0-g1234@{2}", "@{u}", "@{UPSTREAM}", "@{UpStreaM}",
+    "r1@{U}", "refs/heads/main@{u}", "refs/worktree/private@{UpStreaM}", "main@{u}@{1}", "main@{upstream}@{1}", "main@{u}@{2000-01-01 00:00:00 +0000}", "main@{upstream}@{2000-01-01 00:00:00 +0000}", "@{u}@{-1}", "@{u}@{u}", "@{u}@{upstream}", "@{upstream}@{u}",
+    "1234@{u}", "abcd-dirty@{u}", "v1.2.3-0-g1234@{upstream}", "r1@{-1}", "@{-1}", "@{-42}", "@{-00100}", "@{-0}", "@{+0}", "@{+1}", "@{ 1}", "@{1 }", "main@{-0}", "@{u}~2", "@{u}^{tree}", "@{u}@{push}", "main@{u}@{1}~1", "@{-1}@{u}", "@{-1}@{1}", "main@{1}@{1}",
+    // Output of describe.
+    "cargo-smart-release-679-g{C}", "v1.0-0-g{C}", "foo--bar-12-g{C}", "cargo-smart-release-679-gabcdef1", "foo--bar-g{C}", "-g{C}", "g{C}", "cargo-smart-release-679-g{C}-dirty", "{C}-dirty", "{C}-dirty-laundry", "v1-g{C}^{commit}", "v1-g{B}", "v1-{C}", "v1-1-g{F}", "v1-1-g{F}0", "v-1x-g{C}", "a..b-1-g{C}", ".a-1-g{C}", "a-1-gzz-1-g{C}", "a-1-gzz-g{C}", "1-1-g{C}", "@-1-g{C}",
+    // Ids and names that look like ids.
+    "{C}", "g{C}", "gabcd123", "abCD", "abcd", "abcd123456789abcd123456789abcd123456789abcd123456789abcd123456789abcd123456789abcd123456789", "{F}", "{F}0", "{F}a", "{F}g", "1234", "abcd-dirty", "v1.2.3-0-g1234",
+    // Names.
+    "@", "a@b", "@branch", "branch@", "@@", "@inner@", "@@@", "@@@..", "@@...@@", ".@.", "HEAD", "v1.2.3.4-beta.1", "HEADfake", "refs/heads/main", "@.", "@x{0}", "", " ", "\n\t", "  HEAD \n", "HEAD ", " HEAD",
+    // Ranges and the marks that stand for several.
+    "^HEAD..", "^HEAD...", "HEAD^@", "{C}^@", "r1^@", "octo^@", "c1^@", "r1^@~1", "^!", "HEAD^!", "{C}^!", "r1^!", "octo^!", "c1^!", "r1^!~1", "^", "^HEAD", "^{C}", "^r1", "^hello-0-g{C}", "^hello-0-g{C}-dirty", "r1^-", "@^-", "{C}^-", "r1^-42", "octo^-11", "octo^-12", "octo^-13",
+    "@^-42", "r1^-^", "r1^-42^", "r1^-42..", "r1^-..", "..", "r1..", "..r2", "@..r2", "r1..r2", "{C}..{F}", "r1..{C}", "{C}-dirty..v1.2-42-g{C}", "v1.2-42-g{C}..{C}", "v1.2.4@{1}~~^1..r1@{2}~10", "...", "HEAD...", "...r2", "HEAD...@", "@...HEAD", "r1...{C}", "r1...r2",
+    "r1@{1}~~...@{2}~10", "v1.2.4@{1}~~^10..r1@{2}~10^2",
+    // The index and all commits.
+    ":/a..b", ":/a...b", ":a..b", ":a...b", ":/simple", ":/!-negated", ":/^from start", ":/!!leading exclamation mark", ":/with count{1}", ":/all-consuming makes navigation impossible^5~10", ":/{", ":/\\{\\}", ":/\\\\\\\\\\}", ":/", ":/!hello", ":/!-", ":",
+    ":path", ":dir/path", ":./relative-to.cwd", ":../relative-to-cwd-too", ":navigation/is/ignored~10^^^", ":0:path", ":1:dir/path", ":1:dir/staged", ":2:dir/path@{part-of-path}", ":0:dir/path@{part-of-path}", ":3:dir/staged", ":dir/staged", ":4:file", ":5:file", ":01:file", ":10:file", ":6:file",
+    // Steps behind a name.
+    "@^", "@^^^10^0^{tag}^020", "octo^10^0", "octo^010", "@^0", "@^+1", "HEAD^1", "{C}^10", "v1.2.4^{blob}", "ann^{tag}", "ann^{}", "HEAD^{commit}", "{C}^{tree}", "v1.3.4-12-g{C}^{object}", "@^{/with count{1}}", "@^{/with count\\{1\\}}", "@^{/1\\}}", "@^{/a\\b\\c}",
+    "@^{/a\\\\b\\\\c\\\\}", "HEAD^{/simple}", "{C}^{/!-negated}", "HEAD^{/^from start}", "HEAD^{/!!leading exclamation mark}", "@^{invalid}", "@^{Commit}", "^^", "^^^HEAD", "^^HEAD", "@^{/a\\{1}}", "@^{/!hello}", "@^{\\}", "@^{{\\}}", "@^{/}", "@^{/!-}", "ann^{/}",
+]
+/// More of them, by the rules that they show: paths, steps along first parents, and what a fuzzer found.
+const REVISIONS_SPECS_MORE: [str; 32] = [
+    "@:../relative/path...@^^~~", "@:relative/path...@^^~~", "@:absolute/path^{object}", "@:absolute/path^{tree}", "@:absolute", "@:", "@:/", "HEAD@{1}~10^{commit}:README.md", "@:./relative-to.cwd", "@:dir/", "@:path/x", "~", "@~", "@~0", "@~~~10~0~020",
+    "@~010", "@~99", "@~+1", "@~-1", "@{6255520 day ago}: ", "|^--", "^^-^", "^^-", "A6a^-09223372036854775808", "^^^^^^-(", "@~4294967296", "@^4294967296", "@~18446744073709551617", "@^{/3{\\{}}", "@^{/2\\{}", "@^{/4{\\}}}", "@^{/5\\\\{}}",
+]
+const REVISIONS_PATHS: [str; 13] = ["README.md", "path", "dir/path", "dir/path@{part-of-path}", "4:file", "5:file", "01:file", "10:file", "a..b", "a...b", "dir/relative-to.cwd", "relative/path...@^^~~", "absolute/path^{object}"]
+
+/// A reflog of 131 entries, a million seconds apart, that ends at `last`.
+priv fn revisions_log(ids: Vec<str>, last: str, digits: u64) -> str {
+    let out = ""
+    let old = many("0", digits)
+    for i in 0..131u64 {
+        let new = if i == 130 { last.clone() } else { ids[i * 7 % ids.len()].clone() }
+        out.push("$old $new C <c@example.com> ${i * 1000000} +0000\tcheckout: moving from ${if i % 2 == 0 { "r1" } else { "main" }} to ${if i % 2 == 0 { "main" } else { "r1" }}\n")
+        old = new
+    }
+    out
+}
+
+/// The repository for the expressions: 30 commits in a line, a merge of twelve, names that look like ids, long reflogs and an index with stages.
+priv fn revisions_named(mut s: Suite) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/spelled"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    let titles: Vec<str> = ["simple", "negated", "from start of it", "!leading exclamation mark", "with count{1}", "with count1", "a..b", "a...b", "axxb", "1}", "2{", "3{{}", "4{}}", "a\\b\\c", "a\\b\\c\\", "5\\{}", "!hello", "a{1}", "aa", "{"]
+    let out = ""
+    for i in 1u64..31 {
+        let t = if i <= titles.len() { titles[i - 1].clone() } else { "line $i" }
+        out.push("commit refs/heads/main\nmark :$i\ncommitter C <c@example.com> ${1000000000 + i * 60} +0000\ndata ${t.len()}\n$t\n")
+        if i == 1 { for p in with(REVISIONS_PATHS, ["absolute/path^{tree}", "navigation/is/ignored~10^^^", "relative-to-cwd-too"]) { out.push("M 100644 inline $p\ndata ${p.len()}\n$p\n") } }
+        out.push("\n")
+        if i == 29 {
+            for k in 1u64..12 { out.push("commit refs/tags/s$k\nmark :${100 + k}\ncommitter C <c@example.com> ${1000000000 + k * 61} +0000\ndata 4\nside\nfrom :${k + 3}\n\n") }
+            out.push("commit refs/heads/main\nmark :200\ncommitter C <c@example.com> 1000001770 +0000\ndata 4\nocto\nfrom :29\n")
+            for k in 1u64..12 { out.push("merge :${100 + k}\n") }
+            out.push("\n")
+        }
+    }
+    for (name, at) in [("tags/c1", 1u64), ("tags/octo", 200), ("heads/r1", 25), ("heads/r2", 109), ("heads/other", 9), ("heads/1234", 3), ("heads/abcd-dirty", 4), ("heads/v1.2.3-0-g1234", 5), ("tags/v1.2.4", 28), ("worktree/feature/a", 6), ("worktree/private", 7), ("remotes/origin/main", 20),
+        ("remotes/origin/r2", 21), ("heads/a@b", 10), ("heads/@branch", 11), ("heads/branch@", 12), ("heads/@@", 13), ("heads/@inner@", 14), ("heads/@@@", 15), ("tags/v1.2.3.4-beta.1", 16), ("heads/HEADfake", 17), ("heads/gabcd123", 18)] { out.push("reset refs/$name\nfrom :$at\n\n") }
+    out.push("tag ann\nfrom :22\ntagger T <t@example.com> 1000009999 +0000\ndata 2\nx\n")
+    let _ = s.git_with(d, ["fast-import", "--quiet"], bytes(out))?
+    let _ = s.git(d, ["reset", "-q", "--hard"])?
+    let blob = s.git(d, ["rev-parse", "HEAD:path"])?
+    let _ = s.git_with(d, ["update-index", "--index-info"], bytes("100644 $blob 1\tdir/staged\n100644 ${s.git(d, ["rev-parse", "HEAD:README.md"])?} 3\tdir/staged\n"))?
+    let config: Vec<(str, str)> = [("remote.origin.url", "nowhere"), ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")]
+    for (b, to) in [("main", "main"), ("r1", "r2"), ("1234", "r2"), ("abcd-dirty", "main"), ("v1.2.3-0-g1234", "r2")] { config.push(("branch.$b.remote", "origin")); config.push(("branch.$b.merge", "refs/heads/$to")) }
+    for (k, v) in config { let _ = s.git(d, ["config", k.clone(), v.clone()])? }
+    let ids = s.git(d, ["rev-list", "--first-parent", "main"])?.split("\n")
+    for r in ["HEAD", "refs/heads/main", "refs/heads/other", "refs/heads/1234", "refs/heads/abcd-dirty", "refs/heads/v1.2.3-0-g1234", "refs/heads/r1", "refs/tags/v1.2.4", "refs/worktree/feature/a", "refs/remotes/origin/main"] {
+        write("$d/.git/logs/$r", bytes(revisions_log(ids, s.git(d, ["rev-parse", r.clone()])?, s.digits())))?
+    }
+    d
+}
+
+priv fn revisions_spelled(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = revisions_named(mut s)?
+    let id = s.git(d, ["rev-parse", "main~8"])?
+    let blob = s.git(d, ["rev-parse", "main:path"])?
+    for x in with(REVISIONS_SPECS, REVISIONS_SPECS_MORE) {
+        let y = x.replace("{C}", id[0..9]).replace("{F}", id).replace("{B}", blob[0..9])
+        for a in ["rev-parse", "rev-parse --verify", "rev-parse --verify -q"] { let _ = s.both("in the top folder", d, with(cut(a), [y.clone()]), [], [])? }
+        // The commits that it stands for, where the word can be no option.
+        if !y.starts_with("-") { let _ = s.both("in the top folder", d, ["rev-list", "--no-walk", "--count", y.clone(), "--"], [], [])? }
+        if y.contains("./") { let _ = s.both("in a folder", "$d/dir", ["rev-parse", "--verify", y.clone()], [], [])? }
+    }
+    // Where a branch is pushed to is not known to `rev`: refused, never taken for the upstream.
+    for x in ["@{push}", "refs/heads/main@{Push}", "abcd-dirty@{push}", "main@{push}@{1}", "@{p}", "r1@{P}", "main@{p}@{1}"] {
+        let y = s.ours(d, ["rev-parse", "--verify", x.clone()], [], [])?
+        let ok = if y.code == 0 { std.bytes.eq(s.theirs(d, ["rev-parse", "--verify", x.clone()], [], [])?.out, y.out) } else { y.code == 128 && holds(y.err, b"unsupported:") }
+        s.check("refused or right [$x]", ok, "exit ${y.code} ${brief(y.out)} ${brief(y.err)}")
+    }
+    // Where a suffix leads nowhere, git takes all between the outer braces for a date, and gives a commit that has nothing to do with it.
+    for x in ["HEAD@{1}~10^2^{commit}:README.md", "main@{1}^{tag}", "main@{1}^7^{commit}"] {
+        let y = s.ours(d, ["rev-parse", "--verify", x.clone()], [], [])?
+        s.check("no date [$x]", y.code == 128 && y.out.len() == 0 && y.err.len() > 0, "exit ${y.code} ${brief(y.out)} ${brief(y.err)}")
+    }
+}
+
+// ---- describe ----
+
+priv fn revisions_described(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/described"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    // The dates of all commits are the same.
+    let text = "commit refs/heads/main\nmark :1\ncommitter C <c@example.com> 946771200 +0000\ndata 2\nc1\nM 100644 inline f\ndata 2\nf\n\n"
+    for (n, m, from) in [(2u64, "c2", 1u64), (3, "c3", 2), (4, "c4", 3), (5, "b1c1", 4), (6, "b1c2", 5), (7, "c5", 4)] { text.push("commit refs/heads/${if n == 5 || n == 6 { "branch1" } else { "main" }}\nmark :$n\ncommitter C <c@example.com> 946771200 +0000\ndata ${m.len()}\n$m\nfrom :$from\n\n") }
+    text.push("commit refs/heads/main\nmark :8\ncommitter C <c@example.com> 946771200 +0000\ndata 4\nm1b1\nfrom :7\nmerge :6\n\n")
+    let _ = s.git_with(d, ["fast-import", "--quiet"], bytes(text))?
+    let _ = s.git(d, ["reset", "-q", "--hard"])?
+    let ways = ["", "--tags", "--always", "--tags --always", "--tags --candidates=0", "--candidates=0 --always", "--tags --candidates=1", "--tags --first-parent", "--tags --long", "--all", "--all --long", "--tags --dirty", "--tags --long --dirty", "--always --dirty=-x", "--always --long --dirty", "--tags --exact-match", "--tags --abbrev=0"]
+    let tags: Vec<(str, str)> = [("", ""), ("at-b1c1", "branch1~1"), ("at-c5", "main^1"), ("at-c1", "main~4"), ("top", "main")]
+    for (tag, at) in tags {
+        if tag.len() > 0 { let _ = s.git(d, ["tag", tag.clone(), at.clone()])? }
+        for graph in ["none", "v2"] {
+            revisions_graph(mut s, "$d/.git", graph, "")?
+            for dirty in [false, true] {
+                write("$d/f", bytes(if dirty { "other\n" } else { "f\n" }))?
+                for w in ways { let _ = s.both("up to tag '$tag', graph $graph, dirty $dirty", d, cut("describe $w"), [], [])?; if !w.contains("dirty") && !dirty { let _ = s.both("up to tag '$tag', graph $graph", d, cut("describe $w main^1 branch1"), [], [])? } }
+            }
+        }
+        write("$d/f", b"f\n")?
+        if tag != "at-c5" { continue }
+        // Where history ends before the tag, and where it does not.
+        for depth in ["1", "2", "3"] {
+            let c = "${s.work}/depth$depth"
+            let _ = s.git(s.work, ["clone", "-q", "--depth", depth.clone(), "file://$d", c.clone()])?
+            for w in ways { let _ = s.both("depth $depth", c, cut("describe $w"), [], [])? }
+        }
+    }
+}
+
+// ---- merge bases ----
+
+/// The history of gitoxide's `make_merge_base_repos.sh`: dates that go back, chains of three beside each other, and merges of merges.
+const REVISIONS_BASES: str = """
+DA 400403349
+DB 400403449
+E 400403354
+D 400403353 E
+F 400403355 E
+C 400403352 D
+B 400403351 C
+A 400403350 B
+G 400403356 B E
+H 400403357 A F
+S 400403349
+C0 400403346 S
+C1 400403347 C0
+C2 400403348 C1
+L0 400403350 S
+L1 400403351 L0
+L2 400403352 L1
+R0 400403350 S
+R1 400403351 R0
+R2 400403352 R1
+PL 400403353 L2 C2
+PR 400403353 C2 R2
+MMR 1112912053
+MM1 1112912113 MMR
+MMo 1112912173 MM1
+MMp 1112912233 MMo
+MMq 1112912293 MMp
+MMA 1112912353 MMq
+MMr 1112912413 MM1
+MMs 1112912473 MMr
+MMt 1112912533 MMs
+MMB 1112912593 MMt
+MMu 1112912653 MMR
+MMv 1112912713 MMu
+MMw 1112912773 MMv
+MMx 1112912833 MMw
+MMC 1112912893 MMx
+J 1112912953 MMC
+JB 1112913013 J
+JC 1112913073 J
+JTEMP1 1112913133 J
+JA 1112913193 JTEMP1 JB
+JAA 1112913253 JA JC
+JTEMP2 1112913313 J
+JD 1112913373 JTEMP2 JB
+JDD 1112913433 JD JC
+JTEMP3 1112913493 J
+JE 1112913553 JTEMP3 JC
+"""
+/// That of `make_merge_base_repo_with_corrected_dates.sh`: a long old line m0 to m19, and a short new one beside it.
+priv fn revisions_corrected() -> str {
+    "${revisions_line("m", 20, 1000000000, 1, "")}${revisions_line("s", 4, 1000001000, 1, "m0")}alt 1000001010 s1\nm20 1000000020 m19\nmerge1 1000001500 m19 s1\nmerge 1000002000 m19 s3\ntop 1000002001 merge\nmergem20 1000002002 m20 s3\nA 1000002010 m19 s3\nB 1000002011 s3 m19\nfuture 4000000000 s3\npast 999999500 future\n"
+}
+const REVISIONS_KINDS: [str; 6] = ["none", "v1", "v2", "split", "mixed", "uncomputed"]
+
+/// Bases of two commits, which of them comes from the other, and how many each has alone.
+priv fn revisions_pair(mut s: Suite, name: str, d: str, a: str, b: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in ["merge-base --all $a $b", "merge-base --is-ancestor $a $b", "rev-list --left-right --count $a...$b"] { let _ = s.both(name, d, cut(x), [], [])? }
+}
+/// The same for all pairs of tags at once, as the lists of refs ask for it.
+priv fn revisions_all_pairs(mut s: Suite, name: str, d: str, of: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for x in ["for-each-ref --contains $of", "for-each-ref --no-contains $of", "for-each-ref --merged $of", "for-each-ref --no-merged $of", "tag --contains $of", "for-each-ref --contains $of --no-contains DA --merged JE"] { if !x.contains("DA") || d.contains("bases") { let _ = s.both(name, d, cut(x), [], [])? } }
+    let _ = s.both(name, d, ["for-each-ref", "--format=%(refname) %(ahead-behind:$of)"], [], [])?
+}
+
+priv fn revisions_bases(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = revisions_made(mut s, "bases", REVISIONS_BASES)?
+    let tags = s.git(d, ["tag"])?.split("\n")
+    for kind in ["none", "v2", "v1", "partial"] {
+        revisions_graph(mut s, d, kind, "PL")?
+        // A commit that the graph does not have, on top of one that it has.
+        if kind == "none" { } else if !has("$d/refs/tags/NEW") { revisions_more(mut s, d, "NEW 400403358 A\n")? }
+        let name = "bases, graph $kind"
+        for x in with(tags, ["NEW"]) { if kind != "none" || x != "NEW" { revisions_all_pairs(mut s, name, d, x)? } }
+        for (a, b) in [("G", "H"), ("PL", "PR"), ("PL", "C2"), ("R2", "PL"), ("DA", "DB"), ("DA", "DA"), ("A", "B"), ("E", "H"), ("D", "F"), ("JAA", "JDD"), ("MMA", "MMB")] { revisions_pair(mut s, name, d, a, b)?; revisions_pair(mut s, name, d, b, a)? }
+        if kind != "none" { revisions_pair(mut s, name, d, "NEW", "A")?; revisions_pair(mut s, name, d, "A", "NEW")? }
+        for i in 0..s.few(60, 1200) { let a = pick(mut s.rng, tags); let b = pick(mut s.rng, tags); revisions_pair(mut s, "$name, $i", d, a, b)? }
+        for x in ["DA DA DB", "MMA MMB MMC", "MMC MMB MMA", "JAA JDD JE", "JE JAA JDD", "PL C2 C2", "G H H", "G H DA"] { for o in ["--all", "--octopus", "--octopus --all", "--independent"] { let _ = s.both(name, d, cut("merge-base $o $x"), [], [])? } }
+        // What is no commit, also when both ends are the same.
+        for x in [many("0", s.digits()), s.empty_tree(), "nope"] { for (a, b) in [(x.clone(), x.clone()), ("PL", x.clone()), (x.clone(), "PL")] { revisions_pair(mut s, name, d, a, b)? } }
+    }
+    revisions_mended_dates(mut s)?
+    revisions_three(mut s)?
+    revisions_redundant(mut s)?
+}
+priv fn revisions_mended_dates(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = revisions_made(mut s, "corrected", revisions_corrected())?
+    let some = cut("m0 m19 m20 s1 s3 alt merge1 merge mergem20 top A B past")
+    for kind in REVISIONS_KINDS {
+        revisions_graph(mut s, d, kind, "m19")?
+        let ends = some.clone()
+        if kind != "none" { if !has("$d/refs/tags/new2") { revisions_more(mut s, d, "new1 1000002020 top\nnew2 1000002021 new1\n")? }; ends.push("new1"); ends.push("new2") }
+        for a in ends { revisions_all_pairs(mut s, "corrected, graph $kind", d, a)?; for b in ends { if !s.quick || chance(mut s.rng, 35) { revisions_pair(mut s, "corrected, graph $kind", d, a, b)? } } }
+        let _ = s.git(d, ["tag", "-d", "new1", "new2"]) catch { _ => "" }
+    }
+}
+
+/// Three in a line, three from one, and a fork of a fork, in each order.
+priv fn revisions_three(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for (name, text) in [("line", "x 1700000000\ny 1700000000 x\nz 1700000000 y\n"), ("beside", "o 1700000000\nx 1700000000 o\ny 1700000000 o\nz 1700000000 o\n"), ("forks", "o 1700000000\nz 1700000000 o\np 1700000000 o\nx 1700000000 p\ny 1700000000 p\n")] {
+        let d = revisions_made(mut s, "octopus-$name", text)?
+        for x in ["x y z", "x z y", "y x z", "y z x", "z x y", "z y x"] { for o in ["--octopus", "--octopus --all", "--all", "--independent"] { let _ = s.both("three, $name", d, cut("merge-base $o $x"), [], [])? } }
+    }
+}
+
+/// Two candidates of which one is reached from the other by a second or third parent, and two that merge each other.
+priv fn revisions_redundant(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t: u64 = 400403349
+    let skewed = "X $t\nE ${t + 5}\nD ${t + 4} X E\nF ${t + 6} E\nC ${t + 3} D\nB ${t + 2} C\nA ${t + 1} B\nG ${t + 7} B E\nH ${t + 8} A F\n"
+    let equal = "X $t\nE $t\nY $t\nD $t X Y E\nF $t E\nC $t D\nB $t C\nA $t B\nG $t B E\nH $t A F\n"
+    let crossed = "MAIN $t\nROOT $t\nSIDE ${t + 1} ROOT\nSHARED ${t + 2} MAIN SIDE\nA ${t + 3} SHARED\nB ${t + 4} SHARED\nG ${t + 5} A B\nH ${t + 6} B A\n"
+    for (name, text, low) in [("skewed", skewed, "D"), ("equal", equal, "D"), ("crossed", crossed, "SHARED")] {
+        let d = revisions_made(mut s, "redundant-$name", text)?
+        for kind in ["none", "partial", "v1", "v2"] {
+            revisions_graph(mut s, d, kind, low)?
+            for (a, b) in [("G", "H"), ("H", "G"), ("A", "F"), ("B", "E"), ("A", "B")] { if name != "crossed" || (b != "F" && b != "E") { revisions_pair(mut s, "$name, graph $kind", d, a, b)? } }
+            revisions_walk(mut s, "$name, graph $kind", d, "G ^H")?
+            revisions_walk(mut s, "$name, graph $kind", d, "G...H")?
+        }
+    }
+}
+
+/// Takes the file of an object away.
+priv fn revisions_lose(mut s: Suite, d: str, name: str) -> str needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let id = s.git(d, ["rev-parse", name.clone()])?
+    let p = "$d/objects/${id[0..2]}/${id[2..id.len()]}"
+    if !has(p) { fail bgit.fault("setup: no loose object $name") }
+    unlink(p)
+    id
+}
+/// Makes all objects loose.
+priv fn revisions_loose(mut s: Suite, d: str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for x in names_in(bytes("$d/objects/pack"))? {
+        let n = bgit.text(x)
+        if !n.ends_with(".pack") { continue }
+        let data = read(bytes("$d/objects/pack/$n"))?
+        for e in [".pack", ".idx", ".rev"] { unlink("$d/objects/pack/${n[0..n.len() - 5]}$e") }
+        let _ = s.git_with(d, ["unpack-objects", "-q"], data)?
+    }
+}
+
+/// A question that git answers although it did not find the commit `gone`, behind which the answer may be another. bgit must answer the same if it did not need that commit, or else name it.
+priv fn revisions_refused(mut s: Suite, name: str, d: str, x: str, gone: str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let p = s.theirs(d, cut(x), [], [])?
+    let q = s.ours(d, cut(x), [], [])?
+    s.check("$name [$x] same or refused", if q.code == 0 { std.bytes.eq(p.out, q.out) } else { q.code == 128 && q.out.len() == 0 && holds(q.err, bytes(gone)) }, "exit ${p.code} ${q.code} ${parted(p.out, q.out)} ${brief(q.err)}")
+}
+/// A parent that is not there, with and without a border of a shallow history above it.
+priv fn revisions_ancestors(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = revisions_made(mut s, "gap", "base 1700000000\nparent 1700000001 base\ntip 1700000002 parent\nmerge 1700000003 base parent\n")?
+    revisions_loose(mut s, d)?
+    let gone = revisions_lose(mut s, d, "parent")?
+    let tip = s.git(d, ["rev-parse", "tip"])?
+    for border in [false, true] {
+        if border { write("$d/shallow", bytes("$tip\n"))? }
+        let name = "parent gone, border $border"
+        for (a, b) in [("base", "tip"), ("tip", "base"), ("base", "merge"), ("merge", "tip"), ("tip", "tip")] {
+            for x in ["merge-base --is-ancestor $a $b", "merge-base --all $a $b", "rev-list --count $a..$b", "rev-list --left-right --count $a...$b", "rev-list $b"] {
+                if x.starts_with("rev-list --count") && s.theirs(d, cut(x), [], [])?.code == 0 { revisions_refused(mut s, name, d, x, gone)?; continue }
+                let (p, q) = s.both(name, d, cut(x), [], [])?
+                if p.code != 0 && holds(p.err, bytes(gone)) { s.check("$name [$x] names what is missing", holds(q.err, bytes(gone)), brief(q.err)) }
+            }
+        }
+        for x in ["for-each-ref --contains base refs/tags/tip", "for-each-ref --contains base refs/tags/base", "merge-base --is-ancestor $gone tip", "merge-base --is-ancestor tip $gone", "for-each-ref --contains $gone refs/tags/tip"] { let _ = s.both(name, d, cut(x), [], [])? }
+        if !border { revisions_refused(mut s, name, d, "for-each-ref --merged tip refs/tags/base", gone)? }
+    }
+}
+
+// ---- walks with excluded ends ----
+
+/// Histories where the dates mislead a walk that looks for what is excluded: a name, the commits, and the ends, one try after each |.
+const REVISIONS_HIDDEN: [(str, str, str); 13] = [
+    ("disjoint", "a1 1112912053\na2 1112912113 a1\na3 1112912173 a2\nb1 1112912233\nb2 1112912293 b1\nb3 1112912353 b2\n", "b3 ^a3|b3 a3 ^b3 ^a3|a3 b3"),
+    ("simple", "c1 1112912053\nc2 1112912113 c1\nc3 1112912173 c2\nc4 1112912233 c3\nb2c1 1112912293 c4\nb2c2 1112912353 b2c1\nb1c1 1112912413 c4\nb1c2 1112912473 b1c1\nc5 1112912533 c4\nmerge 1112912533 c5 b1c2 b2c2\n", "merge|c2 ^c5|c2 c3 ^c5|merge ^b2c2 ^b1c2|b1c1 ^merge|merge merge"),
+    ("intermixed", "c1 1112912053\nc2 1112912113 c1\nb2c1 1112912173 c2\nb1c1 1112912233 c2\nb2c2 1112912293 b2c1\nb1c2 1112912353 b1c1\nc3 1112912413 c2\nmerge 1112912413 c3 b1c2 b2c2\n", "merge|merge ^b1c1|merge ^c3|b1c2 b2c2 c3"),
+    ("same-date", "c1 946771200\nc2 946771200 c1\nc3 946771200 c2\nc4 946771200 c3\nb1c1 946771200 c4\nb1c2 946771200 b1c1\nc5 946771200 c4\nm1b1 946771200 c5 b1c2\n", "c4|m1b1|m1b1 c4|c4 m1b1|m1b1 ^b1c1|m1b1 ^c4"),
+    ("years", "c1 946771200\nb1c1 978393600 c1\nc2 946771200 c1\nm1b1 1009929600 c2 b1c1\n", "m1b1|--max-age=978393600 m1b1|--max-age=878393600 m1b1|--max-age=978393600 c2|--min-age=978393600 m1b1|--max-age=978393600 --min-age=978393600 m1b1"),
+    ("skewed", "root 1700000002\nskewed 1700000000 root\nvisible 1700000003 skewed\nhidden 1700000004 visible\n", "visible root ^hidden|visible root hidden ^hidden ^hidden|hidden ^hidden"),
+    ("lookahead", "root 1700000080\ngap 1700000020 root\nh1 1700000010 gap\nh2 1700000020 h1\nh3 1700000030 h2\nh4 1700000040 h3\nhidden 1700000050 h4\nvisible 1700000100 root\n", "visible ^hidden|hidden ^visible|visible hidden"),
+    ("skewed-merge", "root 1700000002\nskewed 1700000000 root\nshared 1700000003 skewed\nhidden 1700000004 shared\nvisible 1700000005 shared root\n", "visible ^hidden|visible ^shared"),
+    ("crossed-borders", "root 1700000002\nbase 1700000004 root\nmiddle 1700000003 base\nskewed 1700000000 middle\ntop 1700000005 skewed\ntip 1700000006 top\n", "tip middle ^base ^top|tip middle ^base|tip ^top"),
+    ("long-paths", "D 1000000000\nY 1000000100 D\nX 1000000200 Y\nH 1000000300 X\nA 1000000400 D\nC 1000000200 D\nB 1000000300 C\nZ 1000000400 B\n", "A ^H|Z ^H|H ^Z|Z A ^H"),
+    ("criss-cross", "root 1700000000\na1 1700000060 root\nb1 1700000120 root\na2 1700000180 a1 b1\nb2 1700000240 b1 a1\na3 1700000300 a2\nb3 1700000360 b2\nboth 1700000420 a3 b3\n", "a3 ^b3|b3 ^a3|both ^a2|a3 b3 ^a2 ^b2|a3...b3"),
+    ("late-marks", "base 1000000100\nfirst 1000000200 base\nside 1000000800 base\nmerge 1000000700 first side\nshared 1000000801 merge\nfork 1000000850 shared\nparent 1000000400 fork\nhidden 1000000500 parent\nvisible 1000000900 fork\n", "visible side ^hidden|visible|hidden ^visible"),
+    ("hidden-ends", "base 1112912053\nside1 1112912113 base\nside2 1112912173 side1\nside3 1112912233 side2\nmain 1112912293 base\nmerge 1112912293 main side3\nvisible 1112912353 merge\n", "merge ^merge|side3 ^merge|side2 ^merge|side1 ^merge|visible ^merge|visible ^side3|visible side3|merge --parents"),
+]
+
+/// A merge of an old and unrelated history: 8 commits, then 40 with the merge at the 36th, a fork at the 29th.
+priv fn revisions_unrelated(step: u64) -> str {
+    let t: u64 = 1700000000
+    let out = revisions_line("u", 8, t, step, "")
+    for i in 0..40u64 {
+        if i == 36 { out.push("joint ${t + step * 81} n35 u7\n") }
+        out.push("n$i ${t + step * (10 + 2 * i)} ${if i == 0 { "" } else if i == 36 { "joint" } else { "n${i - 1}" }}\n")
+    }
+    out.push("t0 ${t + step * 100} n29\nt1 ${t + step * 101} t0\ncombined ${t + step * 102} n29 u7\n")
+    out
+}
+const REVISIONS_UNRELATED: str = "t1 ^n39|n39 ^t1|combined ^n39|combined ^n29"
+
+/// Two sides of 16 diamonds on one line of 128 commits, an excluded merge of both, and what is above them.
+priv fn revisions_diamonds() -> str {
+    let out = revisions_line("o", 128, 1700000100, 1, "")
+    for (side, from) in [("l", 1700001000u64), ("r", 1700002000)] {
+        for i in 0..16u64 {
+            let low = if i == 0 { "o127" } else { "${side}m${i - 1}" }
+            out.push("${side}a$i ${from + 3 * i} $low\n${side}b$i ${from + 3 * i + 1} $low\n${side}m$i ${from + 3 * i + 2} ${side}a$i ${side}b$i\n")
+        }
+    }
+    out.push("hidden 1700003000 lm15 rm15\nleft 1700003001 lm15\nright 1700003002 rm15\nvisible 1700003003 left right\n")
+    out.push(revisions_line("wl", 39, 1700004002, 2, "left"))
+    out.push(revisions_line("wr", 39, 1700004003, 2, "right"))
+    out.push("wide 1700005000 wl38 wr38\n")
+    out
+}
+
+priv fn revisions_hidden(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all: Vec<(str, str, str)> = REVISIONS_HIDDEN.to_vec()
+    all.push(("short", "${revisions_line("o", 64, 1700000100, 1, "")}visible 1700000200 o63\n", "visible ^o63|o63 ^visible|visible ^o0|o63 ^o63"))
+    all.push(("diamonds", revisions_diamonds(), "visible ^hidden|wide ^hidden|hidden ^visible"))
+    all.push(("unrelated", revisions_unrelated(60), REVISIONS_UNRELATED))
+    all.push(("unrelated-same-date", revisions_unrelated(0), REVISIONS_UNRELATED))
+    for (name, text, ends) in all {
+        let d = revisions_made(mut s, "hidden-$name", text)?
+        for kind in ["none", "v1", "v2"] {
+            revisions_graph(mut s, d, kind, "")?
+            for e in ends.split("|") { revisions_walk(mut s, "$name, graph $kind", d, e)? }
+        }
+    }
+    // Only the first commit is in the graph.
+    let d = revisions_made(mut s, "hidden-partial", "base 1700000000\nmiddle 1700000200 base\nskewed 1700000100 middle\nhidden 1700000400 skewed\nvisible 1700000300 middle\n")?
+    revisions_graph(mut s, d, "partial", "base")?
+    for e in ["visible ^hidden ^base", "visible ^hidden", "hidden ^visible"] { revisions_walk(mut s, "partial graph", d, e)? }
+}
+
+/// Orders in histories with merges, long lines and octopuses, some of them only partly in the graph.
+priv fn revisions_ordered(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t: u64 = 1112911993
+    let topo = revisions_line("c", 9, t, 60, "")
+    // b1 leaves after c5, and comes back twice.
+    topo.push("x1 ${t + 600} c5\nc9 ${t + 660} c8\nm1 ${t + 660} c9 x1\nc10 ${t + 720} x1\nc11 ${t + 780} c10\nx2 ${t + 840} c11\nm2 ${t + 840} m1 x2\nc12 ${t + 900} m2\n")
+    let d = revisions_made(mut s, "topo", topo)?
+    for kind in ["none", "v1", "v2"] {
+        revisions_graph(mut s, d, kind, "")?
+        for e in ["c12", "c12 c12", "c12 ^c5", "c5 ^c8", "c9 m1 ^c6 ^x1", "c9 ^c6", "c12 ^x2", "c12 ^m1"] { revisions_walk(mut s, "topo, graph $kind", d, e)? }
+    }
+    // The upper commits are in no graph.
+    let n: u64 = 1700000000
+    let low = "r0 $n\na1 ${n + 300} r0\nb1 ${n + 100} r0\nc1 ${n + 500} r0\nd1 ${n + 200} r0\nocto3 ${n + 600} a1 b1 c1\nm1 ${n + 450} b1 d1\ne1 ${n + 550} c1\nleft ${n + 1500} octo3\nmid ${n + 1300} d1\nright ${n + 1400} mid\n"
+    let high = "ta ${n + 700} octo3\ntb ${n + 900} m1\ntc ${n + 750} d1\ntd ${n + 850} e1\nocto4 ${n + 950} ta tb tc td\ntip1 ${n + 1000} octo4\ntip2 ${n + 1200} tc\n"
+    let d = revisions_made(mut s, "octopuses", low)?
+    revisions_graph(mut s, d, "v2", "")?
+    let graph = read(bytes("$d/$GRAPH"))?
+    revisions_more(mut s, d, high)?
+    // The same parent twice, which no command of git writes.
+    let id = s.git(d, ["rev-parse", "tip1"])?
+    let twice = s.git_with(d, ["hash-object", "-w", "--literally", "-t", "commit", "--stdin"], bytes("tree ${s.empty_tree()}\nparent $id\nparent $id\nauthor a <a@example.com> ${n + 1300} +0000\ncommitter c <c@example.com> ${n + 1300} +0000\n\ntwice\n"))?
+    let _ = s.git(d, ["update-ref", "refs/tags/twice", twice])?
+    let ends: Vec<str> = ["octo3", "tip1", "tip1 tip2", "tip1 tip2 ^octo3", "tip1 tb ^tb", "twice", "left right"]
+    for e in ends { revisions_walk(mut s, "octopuses, lower half in the graph", d, e)? }
+    // An edge of the merge that leads nowhere, and another date than the commit has: the graph is no witness then, and git's answer without it counts.
+    let v = graph.clone()
+    let (edge, _) = graph_chunk(v, "EDGE")?
+    graph_put32(mut v, edge, 0x80ffffff)
+    unlink("$d/$GRAPH")
+    write("$d/$GRAPH", graph_sealed(s, v)?)?
+    for e in ends { for o in REVISIONS_ORDERS {
+        let a = cut("rev-list $o $e")
+        let x = s.theirs(d, a, [], [])?
+        let y = s.ours(d, a, [], [])?
+        let truth = s.theirs(d, with(["-c", "core.commitGraph=false"], a), [], [])?
+        s.check("bad edge [${words(a)}]", if y.code == 0 { std.bytes.eq(y.out, truth.out) } else { y.code == 128 && y.err.len() > 0 && x.code != 0 }, "exit ${x.code} ${y.code} ${parted(truth.out, y.out)}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}")
+    } }
+    // A long old line and a short new one.
+    let text = "${revisions_line("m", 20, 1000000000, 1, "")}${revisions_line("s", 3, 1000001000, 1, "m0")}alt 1000001010 s0\nmerge 1000002000 m19 s2\ntop 1000002001 merge\nfuture 4000000000 s2\npast 999999500 future\nskewed 1000002002 top past\n"
+    for kind in REVISIONS_KINDS {
+        let d = revisions_made(mut s, "lines-$kind", text)?
+        revisions_graph(mut s, d, kind, "m19")?
+        revisions_more(mut s, d, "new 1000002003 skewed\n")?
+        for e in ["new", "new alt", "top ^m10", "new ^s1", "skewed alt ^merge", "past ^future ^m19", "-n3 new", "-n3 --skip=2 new"] { revisions_walk(mut s, "long line, graph $kind", d, e)? }
+    }
+}
+
+/// Commits that are not there, but only behind the border where git no longer looks, or in the graph.
+priv fn revisions_unread(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = revisions_made(mut s, "unread-short", "${revisions_line("o", 200, 1700000100, 1, "")}visible 1700000900 o199\n")?
+    revisions_loose(mut s, d)?
+    let _ = revisions_lose(mut s, d, "o0")?
+    let _ = revisions_lose(mut s, d, "o60")?
+    for e in ["visible ^o199", "o199 ^o199", "visible ^o190", "o199 ^visible", "-n5 visible", "visible"] { revisions_walk(mut s, "short range", d, e)? }
+    let d = revisions_made(mut s, "unread-unrelated", revisions_unrelated(60))?
+    revisions_loose(mut s, d)?
+    revisions_graph(mut s, d, "v2", "")?
+    let _ = revisions_lose(mut s, d, "u7")?
+    for e in ["t1 ^n39", "n39 ^t1", "n39 ^n30", "t1"] {
+        for o in REVISIONS_ORDERS { if o != "--author-date-order" { let _ = s.both("only the graph has it", d, cut("rev-list $o --parents $e"), [], [])? } }
+        // Where the commit itself is needed, both have to fail, but not with the same line as the last.
+        for x in ["rev-list --author-date-order --parents $e", "log --graph --format=%s $e"] {
+            let p = s.theirs(d, cut(x), [], [])?
+            let q = s.ours(d, cut(x), [], [])?
+            let begun = q.out.len() <= p.out.len() && std.bytes.eq(p.out[0..std.num.min<u64>(p.out.len(), q.out.len())], q.out)
+            s.check("only the graph has it [$x]", p.code == q.code && if p.code == 0 { std.bytes.eq(p.out, q.out) } else { begun && q.err.len() > 0 }, "exit ${p.code} ${q.code} ${parted(p.out, q.out)}")
+        }
+    }
+}
+
+/// Files of a chain whose levels were never computed, between others that have them.
+priv fn revisions_unlevelled(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for (name, parts_, ends) in [("short", ["A 1700000300\n", "Z 1700000100 A\n", "H 1700000200 Z\n"], "A ^H|A H|H"), ("long", ["A 1700000300\n", "Z2 1700000050 A\nZ1 1700000100 Z2\n", "H 1700000200 Z1\n"], "A ^H|A H|H")] {
+        let d = "${s.work}/unlevelled-$name"
+        let _ = s.git(s.work, ["init", "-q", "--bare", d.clone()])?
+        for p in parts_ { revisions_more(mut s, d, p)?; let _ = s.git(d, cut("-c commitGraph.generationVersion=1 commit-graph write --reachable --split=no-merge --no-progress"))? }
+        revisions_layers(s, d, [REVISIONS_KEEP, 0, 1])?
+        for e in ends.split("|") { revisions_walk(mut s, "$name chain", d, e)? }
+        // git goes by the levels here, and finds no base. What is right is what it says without the graph.
+        for (a, b) in [("A", "H"), ("H", "A")] { for x in ["merge-base --all $a $b", "merge-base --is-ancestor $a $b", "rev-list --left-right --count $a...$b"] {
+            let truth = s.theirs(d, with(["-c", "core.commitGraph=false"], cut(x)), [], [])?
+            let y = s.ours(d, cut(x), [], [])?
+            s.check("$name chain [$x]", y.code == truth.code && std.bytes.eq(y.out, truth.out), "exit ${truth.code} ${y.code} ${parted(truth.out, y.out)}")
+        } }
+    }
+    // One commit without a level, which sorts it below all others.
+    let d = revisions_made(mut s, "unlevelled-one", "root 1700000100\nmiddle 1700000200 root\nvisible 1700000300 middle\nhidden 1700000400 middle\nchild 1700000500 hidden\nother 1700000000\n")?
+    revisions_graph(mut s, d, "v2", "")?
+    let v = read(bytes("$d/$GRAPH"))?
+    let w = s.hash().len()
+    let id = s.git(d, ["rev-parse", "hidden"])?
+    let (ids, end) = graph_chunk(v, "OIDL")?
+    let (row, _) = graph_chunk(v, "CDAT")?
+    for i in 0..(end - ids) / w { if bgit.hex(v[ids + i * w..ids + i * w + w]) == id { let at = row + i * (w + 16) + w + 8; let x = graph_u32(v, at) & 3; graph_put32(mut v, at, x) } }
+    unlink("$d/$GRAPH")
+    write("$d/$GRAPH", graph_sealed(s, v)?)?
+    for e in ["visible ^hidden ^other", "visible ^child ^other", "visible ^hidden", "child visible"] { revisions_walk(mut s, "one without a level", d, e)? }
+}
+
+/// Trees in trees, by their paths and in the order of a walk.
+priv fn revisions_trees(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/tree-walks"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    for p in ["a", "b", "c", "d/a", "e/b", "f/c", "f/z", "f/d/x", "f/ISSUE_TEMPLATE/x", "f/FUNDING.yml", "f/dependabot.yml"] { write("$d/$p", [])? }
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "c1"])?
+    for x in ["ls-tree HEAD", "ls-tree -r HEAD", "ls-tree -t HEAD", "ls-tree -r -t HEAD", "ls-tree -d HEAD", "ls-tree -r -d HEAD", "ls-tree -r -t --name-only HEAD", "ls-tree -r -t HEAD f/", "ls-tree -r HEAD f/d", "rev-list --objects HEAD", "rev-list --objects --no-object-names HEAD", "rev-list --objects HEAD:f", "diff-tree -r -t --root HEAD", "ls-files -s"] { let _ = s.both("trees in trees", d, cut(x), [], [])? }
+}

@@ -19,7 +19,7 @@ Every function is a method of `Store`, except the walk. Results and their order 
 `promise.blood` knows what is promised: an object in a pack with a `.promisor` file, and all that such objects refer to. `Store.must` and `Store.fill` ask the `Odb` for what is missing, which asks the helper (`Odb.ask`). `promisors` names the remotes that keep objects, and `kept_by_server` marks what is in their packs, for `Sift.known`.
 
 ## Not supported, with an error that starts with "unsupported:"
-`@{u}`, `@{upstream}`, `@{push}`; dates in `@{...}` other than a number of seconds or `YYYY-MM-DD HH:MM:SS` with a zone; paths with `./` or `../`;
+`@{push}`, `@{p}`; dates in `@{...}` other than a number of seconds or `YYYY-MM-DD HH:MM:SS` with a zone; paths with `./` or `../`;
 `info/grafts`, reftable, sparse index; back references and collating elements in expressions.
 
 ## Differences
@@ -31,6 +31,12 @@ Every function is a method of `Store`, except the walk. Results and their order 
   2^63-1, and beyond that all are equal. `bgit.commit_date` has the exact number, for `rev-list --timestamp`.
 - A tag whose `type` is not what its object is cannot be followed, as in git. A parent that is no commit is noticed only when it is read; git notices it when it has seen that object before.
 - Expressions work on bytes: `.` is one byte, also in UTF-8 text. git in a UTF-8 locale takes a character.
+- Levels in a commit-graph: a file of a chain whose levels were not computed makes those of the files above it wrong too, so bgit then goes without any. git looks at the newest file alone, and with such a chain finds no merge base where there is one.
+- `NAME@{1}` with a suffix that leads nowhere, as in `main@{1}^{tag}`: git takes all between the outer braces for a date and gives a commit that has nothing to do with it. Here it is an unknown revision.
+- `rev-parse --verify -q X@{u}@{1}` for a branch that follows nothing ends with 1; git ends with 128 and says why.
+- A parent that is not there: a commit can be read without it, and only a walk that goes on to it fails, with its id. git passes over it where it lies behind an excluded commit (`rev-list tip..base`) and in `for-each-ref --merged`, and then may answer
+  what is not so; bgit fails there. With `--author-date-order`, and `log --graph` where only the graph has the commit, git gives more lines before it fails.
+- An id with more digits behind it, up to 64 in all: when they are zeros they are left out, as in git. With other digits git finds the object only if it is in a pack, not if it is loose; here that is an unknown revision.
 - Warnings ("refname is ambiguous") are not given. `git rev-parse` prints the name of an existing file; here that is an unknown revision.
 - `^a^@` and other marks after `^` are an error, as in `git rev-parse` (`git rev-list` takes them).
 
