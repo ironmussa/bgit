@@ -32,6 +32,13 @@
 - `index-pack --stdin` refuses a pack without objects (`unsupported:`), and one with something behind it; git installs the first, and hands on what is behind the second.
 - Of a damaged pack `unpack-objects` may store more objects than git before it stops, or fewer.
 
+## Stores that lean on others, and stores that change (`core/odb`, `core/alternates`)
+`bin/suite stores` has them.
+- `info/alternates` is read as git does it: paths in C quotes, `#` for comments, no more than six stores behind one another, each store once by whatever name. What is left out is in `Odb.odd`,
+  which `cat-file --batch` prints; other commands name it only when an object is missing. git always tells.
+- A miss looks for new packs, new alternates and mended packs, if a folder changed since (by ctime) or some pack could not be used. git looks at each miss. A new line in the `info/alternates` of an alternate counts too; a running git does not see it.
+- bgit maps all packs when it opens the store, so it still reads what another process removed. git may miss such an object, and one whose pack comes back below a multi-pack-index.
+
 `bin/suite pack [--quick]` has git read every pack.
 
 ## for core

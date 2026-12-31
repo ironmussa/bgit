@@ -37,6 +37,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/fsck`, function `sieved` | gix-fsck (`tests/connectivity/`, `tests/fixtures/`) |
 | `suite/names`, whose inputs follow their tests; `core/core_tests`, `refs/refs_tests` and `write/write_tests` in part | gix-hash (`tests/hash/`), gix-validate (`tests/validate/`), gix-actor (`tests/actor/`, `src/signature/decode.rs`) |
 | `suite/packs`, `suite/packs_more`, whose inputs follow their tests | gix-pack (`tests/pack/`, and the tests in `src/`), gix-bitmap (`tests/bitmap.rs`) |
+| `suite/stores`, whose inputs follow its tests | gix-odb (`tests/`) |
 
 The `NOTES.md` of a package says which file follows which. Who writes another one adds it here.
 
