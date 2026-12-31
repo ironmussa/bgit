@@ -28,11 +28,11 @@
 
 ## 4. Text that is interpreted
 
-- [ ] 4.1 Do `gix-config` (424) and `gix-config-value` (64), beginning with what the files from 0.62 already cover
-- [ ] 4.2 Do `gix-url` (215)
-- [ ] 4.3 Do `gix-refspec` (83) and `gix-date` (139)
-- [ ] 4.4 Do `gix-revision` (137), `gix-revwalk` (6) and `gix-traverse` (74)
-- [ ] 4.5 Do `gix-pathspec` (68), `gix-glob` (46), `gix-ignore` (13), `gix-attributes` (48) and `gix-quote` (13)
+- [x] 4.1 Do `gix-config` (424) and `gix-config-value` (64), beginning with what the files from 0.62 already cover
+- [x] 4.2 Do `gix-url` (215)
+- [x] 4.3 Do `gix-refspec` (83) and `gix-date` (139)
+- [x] 4.4 Do `gix-revision` (137), `gix-revwalk` (6) and `gix-traverse` (74)
+- [x] 4.5 Do `gix-pathspec` (68), `gix-glob` (46), `gix-ignore` (13), `gix-attributes` (48) and `gix-quote` (13)
 - [ ] 4.6 Do `gix-mailmap` (24), `gix-submodule` (32) and `gix-note` (17)
 
 ## 5. Operations
