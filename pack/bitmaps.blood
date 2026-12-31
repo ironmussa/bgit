@@ -20,19 +20,18 @@ priv fn Drawing.place(d: Drawing, id: bgit.Id) -> u32 fails { bgit.Fault } {
 priv fn on(b: [u64], k: u32) -> bool { b[(k >> 6).to_u64()] >> (k & 63).to_u64() & 1 != 0 }
 priv fn turn_on(mut b: Vec<u64>, k: u32) { b[(k >> 6).to_u64()] |= 1u64 << (k & 63).to_u64() }
 
-/// Reads kinds and commits of the pack.
-priv fn Drawing.of(entries: [Entry], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Drawing needs { std.os.Libc } fails { bgit.Fault } {
-    let n = entries.len()
-    let order: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(n)
-    for i in 0..n { order.push((entries[i].off, i.to_u32())) }
+/// Reads the commits of a pack that has `recs` at `off`.
+priv fn Drawing.of(recs: [Rec], off: [u64], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Drawing needs { std.os.Libc } fails { bgit.Fault } {
+    let order: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(recs.len())
+    for i in 0..recs.len() { if !recs[i].outer { order.push((off[i], i.to_u32())) } }
+    let n = order.len()
     order.sort_by { x, y => x.0.cmp(y.0) }
-    let d = Drawing { ids: [entries[x.1.to_u64()].id for x in order], bit: Map.new(), kinds: Vec.filled<u8>(n, 0), commits: [], trees: Vec.filled<u32>(n, 0), parents: Vec.filled<(u32, u32)>(n, (0, 0)), pool: [], made: [], which: Map.new() }
+    let d = Drawing { ids: [recs[x.1.to_u64()].id for x in order], bit: Map.new(), kinds: [recs[x.1.to_u64()].kind for x in order], commits: [], trees: Vec.filled<u32>(n, 0), parents: Vec.filled<(u32, u32)>(n, (0, 0)), pool: [], made: [], which: Map.new() }
     for k in 0..n { d.bit.insert(d.ids[k], k.to_u32()) }
     let w = o.hash.digits()
     for k in 0..n {
-        let h = o.need(f, d.ids[k].raw(), 0)?
-        d.kinds[k] = o.kind(f, mut c, h)?
         if d.kinds[k] != bgit.COMMIT { continue }
+        let h = o.need(f, d.ids[k].raw(), 0)?
         let slot = o.load_raw(f, mut c, h, bgit.NOPIN)?
         let text = c.bytes(slot)
         if !bgit.starts(text, 0, b"tree ") { fail bgit.fault("bad commit ${d.ids[k].hex()}") }
@@ -78,32 +77,63 @@ priv fn Drawing.chosen(d: Drawing) -> Vec<u32> {
 priv fn Drawing.draw(mut d: Drawing, x: u32, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
     let b: Vec<u64> = Vec.filled<u64>((d.ids.len() + 63) / 64, 0)
     let todo: Vec<u32> = [x]
-    let trees: Vec<u32> = []
+    // Trees to go through, each with one that is probably much the same. With NONE stands the tree of a commit, which is compared with that of the commit before;
+    // one with itself has nothing to be compared with.
+    let trees: Vec<(u32, u32)> = []
+    let last = NONE
     while (try todo.pop()).ok() is .Some(k) {
         if on(b, k) { continue }
-        if d.which.get_cloned(k) is .Some(e) { for i in 0..b.len() { b[i] |= d.made[e.to_u64()][i] }; continue }
+        let tree = d.trees[k.to_u64()]
+        if d.which.get_cloned(k) is .Some(e) { for i in 0..b.len() { b[i] |= d.made[e.to_u64()][i] }; last = tree; continue }
         turn_on(mut b, k)
-        trees.push(d.trees[k.to_u64()])
+        trees.push((tree, NONE))
         let (from, to) = d.parents[k.to_u64()]
         for i in from..to { todo.push(d.pool[i.to_u64()]) }
     }
-    while (try trees.pop()).ok() is .Some(k) {
-        if on(b, k) { continue }
+    while (try trees.pop()).ok() is .Some((k, near)) {
+        if on(b, k) { if near == NONE { last = k }; continue }
+        let base = if near == NONE { last } else { near }
+        if near == NONE { last = k }
+        // What a tree with its bit on holds has its bits on too, or is in `trees`.
+        d.spread(mut b, mut trees, k, if base != NONE && on(b, base) { base } else { NONE }, mut o, f, mut c)?
         turn_on(mut b, k)
-        let h = o.need(f, d.ids[k.to_u64()].raw(), 0)?
-        let slot = o.load_raw(f, mut c, h, bgit.NOPIN)?
-        let text = c.bytes(slot)
-        let at: u64 = 0
-        while at < text.len() {
-            let e = bgit.rev.entry(o.hash, text, at)?
-            at = e.next
-            if e.mode == bgit.rev.GITLINK { continue }
-            let y = d.place(o.hash.to_id(text, e.end + 1))?
-            if d.kinds[y.to_u64()] == bgit.TREE { if !on(b, y) { trees.push(y) } } else { turn_on(mut b, y) }
-        }
     }
     d.which.insert(x, d.made.len().to_u32())
     d.made.push(b)
+}
+/// Turns on what tree `k` holds, and puts its trees into `trees`. What it has in common with tree `base` was done before and is passed over:
+/// most trees differ from the one before in an entry or two, and to look up each entry takes most of the time.
+priv fn Drawing.spread(d: Drawing, mut b: Vec<u64>, mut trees: Vec<(u32, u32)>, k: u32, base: u32, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    let pin = if base == NONE { bgit.NOPIN } else { let h = o.need(f, d.ids[base.to_u64()].raw(), 0)?; o.load_raw(f, mut c, h, bgit.NOPIN)? }
+    let h = o.need(f, d.ids[k.to_u64()].raw(), 0)?
+    let slot = o.load_raw(f, mut c, h, pin)?
+    let text = c.bytes(slot)
+    let old: [u8] = if base == NONE { b"" } else { c.bytes(pin) }
+    let (at, was) = (0u64, 0u64)
+    while at < text.len() {
+        let same = at + std.bytes.common_prefix_len(text[at..text.len()], old[was..old.len()])
+        let e = bgit.rev.entry(o.hash, text, at)?
+        while e.next <= same {
+            was += e.next - at
+            at = e.next
+            if at == text.len() { return }
+            e = bgit.rev.entry(o.hash, text, at)?
+        }
+        // The entry of the same name in `old`, if there is one. To miss it costs time and nothing else.
+        let name = text[e.name..e.end]
+        let near = NONE
+        while was < old.len() {
+            let g = bgit.rev.entry(o.hash, old, was)?
+            let order = std.bytes.cmp(old[g.name..g.end], name)
+            if order == .Greater { break }
+            was = g.next
+            if order == .Equal { if g.mode == bgit.DIR { near = d.place(o.hash.to_id(old, g.end + 1))? }; break }
+        }
+        at = e.next
+        if e.mode == bgit.rev.GITLINK { continue }
+        let y = d.place(o.hash.to_id(text, e.end + 1))?
+        if d.kinds[y.to_u64()] != bgit.TREE { turn_on(mut b, y) } else if !on(b, y) { trees.push((y, if near != NONE && d.kinds[near.to_u64()] == bgit.TREE { near } else { y })) }
+    }
 }
 
 /// Appends `count` bits in the form that `mix` reads: words that are all zeros or all ones are counted, the others stand as they are.
@@ -123,9 +153,9 @@ priv fn put_bits(mut v: Vec<u8>, bits: [u64], count: u64) {
     v.push_u32_be(mark.to_u32())
 }
 
-/// The `.bitmap` file of the pack `pack` with these entries. Fails if the pack lacks something that one of its commits leads to. `o` has to be without replacements.
-fn bitmap_of(entries: [Entry], pack: bgit.Id, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
-    let d = Drawing.of(entries, mut o, f, mut c)?
+/// The `.bitmap` file of the pack `pack`, which has `recs` at `off`. Fails if the pack lacks something that one of its commits leads to. `o` has to be without replacements.
+fn bitmap_of(recs: [Rec], off: [u64], pack: bgit.Id, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let d = Drawing.of(recs, off, mut o, f, mut c)?
     let n = d.ids.len()
     // The place of each object in the index.
     let rank: Vec<u32> = Vec.filled<u32>(n, 0)

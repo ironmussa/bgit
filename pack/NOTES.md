@@ -20,6 +20,8 @@
   history is walked as without. `pack-objects` and `repack` do not use bitmaps.
 - `--filter` and `--missing` go through `bgit.rev.Sift`, as in `rev-list`; `--exclude-promisor-objects` is not there.
 - `Packer.bitmap` lets `save` write a `.bitmap` file (bitmaps.blood). A pack that lacks something that one of its commits leads to fails: the bitmaps would promise what is not there.
+  Trees of commits in a row differ in an entry or two, so a tree is compared with the one before and only what differs is looked up: without that, to write the bitmaps of git's history up to v1.7.3 looked up
+  11.3 million entries of 49 thousand trees, and took a third of the time of a `repack`. Commits spread evenly get a bitmap; which ones is no matter of right or wrong, and git chooses others.
 - Not there: delta islands, splitting by size, objects above 512 MiB (core's limit).
 
 ## Packs of others, and differences from git

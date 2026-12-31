@@ -32,7 +32,7 @@ REPOS=/tmp/bgit-repos bin/bench guard
 - `name-rev` of a recent commit without a commit-graph: it names the whole history before it answers, where git stops early. With a commit-graph it takes about 24 ms against 18; of a commit as old as `v1.0.0~5` bgit is the quicker one without it, 225 ms against 364.
 - `index-pack`, `clone` and the check of a pack against gitoxide: bgit works with at most two threads there and gitoxide with all. On two cores bgit is the quicker one, see below.
 - `cherry-pick`, `am`, `stash` and `tag -a`.
-- `repack` and `gc`, which the guard runs on one thread. bgit has lost speed there: `d3ad691` took 2.4 s for the same `repack` (another program was at work at the end of that run, which can only have made it slower), and `5296b88` and this version take 3.3 to 3.6 s. The cause is not known yet.
+- `repack` and `gc`, which the guard runs on one thread. Since `986eeb7` bgit writes a `.bitmap` in a bare repository, as git does, and that took a third of the time: `d3ad691`, which wrote none, took 2.4 s for the same `repack`, and `5296b88` and the version measured here 3.3 to 3.6 s, for the same pack. The bitmaps have since been made cheaper (see `pack/NOTES.md`); the tables below are from before that.
 - `cat-file --batch-check --batch-all-objects`, `ls-tree -l` and `rev-list --objects --all`.
 - `grep -P`, `check-ignore`, and commands of about a millisecond such as `rev-parse HEAD`.
 
