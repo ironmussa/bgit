@@ -51,6 +51,8 @@ The files translate it, or were written anew after a file of it:
 | `suite/merge_shapes`, `suite/merge_objects`, whose inputs follow its tests; the histories of its fixtures are written down there in a shorter form | gix-merge (`tests/merge/` with its fixtures, `src/tree/function/`) |
 | `suite/blamed`, whose inputs follow its tests | gix-blame (`tests/blame.rs`, `tests/fixtures/`, and the tests in `src/`) |
 | `suite/changed`, `suite/filtered`, whose inputs follow their tests | gix-status (`tests/status/`), gix-filter (`tests/filter/`), with their fixtures, gix-encoding (`tests/encoding/git_baseline.rs`, `tests/fixtures/git-baseline.sh`) |
+| `suite/worktree_trees`, `suite/worktree_state`, `suite/worktree_rules`, whose inputs follow their tests; what the fixtures do is written down there in a shorter form | gix-worktree (`tests/worktree/` with its fixtures), gix-worktree-state (`tests/worktree-state/`) |
+| `suite/archive_filters`, whose inputs follow their tests | gix-worktree-stream (`tests/stream.rs`), gix-archive (`tests/archive.rs`), with their fixtures |
 | `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
 | `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
 

@@ -1,0 +1,78 @@
+/// archive with filters, files from outside, and objects that are not there.
+/// The cases follow the tests of gitoxide (https://github.com/GitoxideLabs/gitoxide, MIT OR Apache-2.0), commit 5fde445, crates `gix-worktree-stream` (tests/stream.rs) and
+/// `gix-archive` (tests/archive.rs) with their fixtures. What is right comes from git.
+namespace bgit.suite
+
+/// The history of both fixtures, and the files beside it that go in with --add-file.
+const PACKED: str = "mkdir -p dir-ignored dir/subdir; touch dir-ignored/file file-ignored dir/subdir/exe; echo hi >a; echo ho >dir/b; echo 'subdir/streamed filter=arrow' >dir/.gitattributes
+echo streamed-by-driver >dir/subdir/streamed; chmod +x dir/subdir/exe; ln -s a symlink-to-a; printf '/dir-ignored/ export-ignore\\n/file-ignored export-ignore\\n' >.gitattributes
+dd if=/dev/zero of=bigfile bs=1024 count=156 2>/dev/null; git add .; git commit -qm init; echo extra >extra-file; touch extra-exe; chmod +x extra-exe; mkdir extra-empty extra-dir; ln -s ../extra-file extra-dir/link; "
+
+fn archive_filters(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let extra = "--add-file=extra-file --add-file=bigfile --add-file=extra-exe --add-file=extra-dir/link --add-virtual-file=v/w:text"
+    let when = "--mtime=@1234567890"
+    let list = [
+        ("no filter", ""), ("line ends", "git config core.autocrlf true"), ("a filter", "git config filter.arrow.smudge 'sed s/^/x/'"),
+        ("its path", "git config filter.arrow.smudge 'echo %f; cat'"), ("only the way in", "git config filter.arrow.clean 'sed s/^/x/'"),
+        ("a filter and line ends", "git config core.autocrlf true; git config filter.arrow.smudge 'sed s/^/x/'"),
+
+    ]
+    for (name, setup) in list {
+        scene(mut s, name, "$PACKED$setup", ["archive $when HEAD", "archive $when $extra HEAD", "archive $when --prefix=p/ $extra HEAD^{tree}", "archive $when HEAD dir", "(dir) archive $when HEAD", "archive $when HEAD:dir",
+            "archive $when --worktree-attributes HEAD", "archive $when --add-file=extra-empty HEAD", "archive $when --add-file=nope HEAD"])?
+    }
+    // A filter that fails and need not run leaves the content as it is; what is told of it is another's business.
+    for bad in ["false", "/nope", "cat; exit 1"] {
+        scene(mut s, "a filter that fails", "${PACKED}git config filter.arrow.smudge '$bad'", ["~ archive $when HEAD", "~ archive $when --prefix=p/ HEAD"])?
+    }
+    archive_server(mut s)?
+    archive_lacks(mut s)?
+    archive_modes(mut s)?
+    let t = Twin.new(mut s, .Plain)?
+    t.shell(s, "${PACKED}git config filter.arrow.smudge 'sed s/^/x/'")?
+    every_form(mut s, "filtered", t.g, "HEAD")?
+    zips(mut s, "files from outside", t.g, cut("$when $extra HEAD"))?
+    remove(t.base)?
+}
+
+/// A filter that runs on for all files: a good one, those that refuse, and one that ends in between.
+priv fn archive_server(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for mode in ["good", "error", "abort", "late", "die"] {
+        let t = Twin.new(mut s, .Plain)?
+        t.shell(s, "${PACKED}echo '*.f filter=arrow' >>.gitattributes; echo one >x.f; echo two >y.f; git add .gitattributes x.f y.f; git commit -qm f; : >../log")?
+        for d in t.sides() { let _ = s.git(d, ["config", "filter.arrow.process", "${s.me} tool worktree-filter $mode $d/../log"])? }
+        t.with(mut s, ["archive", "--mtime=@1234567890", "HEAD"], How { err: mode != "die", state: false, tag: "process $mode: " })?
+        worktree_asked(t, mut s, "archive $mode")?
+        remove(t.base)?
+    }
+}
+
+/// What makes an archive fail. git has written a part of it by then, bgit has not: only that both end with a failure is compared, and that bgit tells why.
+priv fn archive_lacks(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let lose = "lose() { rm -f .git/objects/`git rev-parse $$1 | sed 's#..#&/#'`; }; "
+    let list = [
+        ("no file", "lose HEAD:dir/b"), ("no folder", "lose HEAD:dir"), ("no attributes", "lose HEAD:.gitattributes"), ("no attributes below", "lose HEAD:dir/.gitattributes"), ("no root", "lose HEAD^{tree}"),
+        ("required filter fails", "git config filter.arrow.required true; git config filter.arrow.smudge false"), ("required filter is not there", "git config filter.arrow.required true; git config filter.arrow.smudge /nope"),
+        ("no filter, but required", "git config filter.arrow.required true"),
+        ("required filter ends", "git config filter.arrow.required true; git config filter.arrow.process 'exit 3'"),
+    ]
+    for (name, setup) in list { for form in ["tar", "zip"] {
+        let t = Twin.new(mut s, .Plain)?
+        t.shell(s, "$lose$PACKED$setup")?
+        let x = s.theirs(t.g, ["archive", "--format=$form", "HEAD"], [], [])?
+        let y = s.ours(t.b, ["archive", "--format=$form", "HEAD"], [], [])?
+        s.check("$name, $form", x.code == y.code && (x.code == 0 || y.err.len() > 0), "exit ${x.code} ${y.code} git ${brief(x.err)} bgit ${brief(y.err)}")
+        if x.code == 255 { s.check("$name, $form: messages", std.bytes.eq(x.err, y.err), parted(x.err, y.err)) }
+        remove(t.base)?
+    } }
+}
+
+/// Of the mode of a file from outside only counts whether its owner may run it.
+priv fn archive_modes(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.shell(s, "echo a >a; git add .; git commit -qm 1; for m in 700 654 611 677 601 444 555 755 664; do echo x >f$$m; chmod $$m f$$m; done")?
+    let all = cut("--mtime=@1234567890 --add-file=f700 --add-file=f654 --add-file=f611 --add-file=f677 --add-file=f601 --add-file=f444 --add-file=f555 --add-file=f755 --add-file=f664 HEAD")
+    same(mut s, "modes", t.g, all)?
+    zips(mut s, "modes", t.g, all)?
+    remove(t.base)?
+}

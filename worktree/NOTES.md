@@ -35,9 +35,17 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - `diff -U0` of a deleted file with a conflict: git counts 18446744073709551615 lines.
 - `branch -m` and `-C` take all locks (both names, `packed-refs`, the HEADs that go along, the configuration) and ask the hook before anything changes, so a failure leaves all as it was. git has renamed the branch by the time it finds the configuration or the HEAD of another worktree locked, and loses the reflog where the hook refuses. A kill in between can leave both names, never none; what it leaves of the reflog is in `logs/refs/.renamed-log-*`.
   The hook hears of a replaced branch and of the HEADs in changes of their own after the rename, as from git: it can't stop it any more there, the command ends with 128 all the same. The test is `bin/suite stores "branch moves"`.
+- Linked worktrees: one may be named `@` (git makes a part of it and fails). A move that cannot write its links is taken back. An `info/sparse-checkout` that cannot be read stops `worktree add`; git goes on without.
+  Of a reason with a zero byte git shows the part before it.
+- `checkout-index` with a path in the index that no command puts there (`../x`, `.git/hooks/x`, `.`): git writes it, also outside of the worktree, and with `-f` can delete the repository; bgit says "invalid path"
+  and writes nothing (`must_be_inside`). Its messages with `--prefix` show the path with the prefix.
+- A filter that is `required` and has neither `smudge` nor `process` nor `clean`: git's checkout writes the file as it is, here it fails as everywhere else in git.
+- Bad patterns in a sparse checkout are told once; git tells them each time that it reads them, up to three times.
+- No warnings about a `.gitattributes` that cannot be read. No `capability=delay` for filters: they answer at once, with the same files.
+- With `core.logAllRefUpdates=always` the logs of ORIG_HEAD and AUTO_MERGE after merge, rebase and am have other texts.
 
 ## Refused with "unsupported:"
-core.ignoreCase (but for `mv`, `add`, `rm`); sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
+core.ignoreCase (but for `mv`, `add`, `rm`); core.sharedRepository and `repair` for linked worktrees; targets of links to a git dir that are not UTF-8; sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
 `--no-overwrite-ignore`; pathspecs with attributes; `checkout -m` that makes conflicts of links or submodules anew; `branch --sort/--format/--column`;
 `worktree prune --expire` with a date; diff `-R` and `--relative` with conflicts, `-R` with changes inside of submodules,
 `--find-copies-harder` with files.

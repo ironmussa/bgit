@@ -61,7 +61,7 @@ priv fn archive_specs(p: Place, mut f: bgit.Files, tree: bgit.Id, words: Vec<Vec
     }
     .Some(specs)
 }
-fn archive(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+fn archive(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "--format: --prefix: -o|--output: -l|--list -v|--verbose --worktree-attributes --remote: --exec: --add-file: --add-virtual-file: --mtime: -0 -1 -2 -3 -4 -5 -6 -7 -8 -9")?
     if o.has("-l") { c.out.push_str("tar\ntgz\ntar.gz\nzip\n"); return 0 }
     for x in ["--remote", "--exec"] { if o.has(x) { fail unsupported("archive $x") } }
@@ -98,34 +98,47 @@ fn archive(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std
     if at is .Some(x) { a.comment(x) }
     let user = p.cfg.attributes_file()?
     let rules = bgit.attr.Attributes.new(p.repo.common, .Some(b"/etc/gitattributes".to_vec()), user, false)
-    let conv = bgit.attr.Options.of(p.cfg, b"")?
+    let conv = bgit.attr.Options.of(p.cfg, p.repo.workdir ?? p.repo.git_dir)?
     // Each -v turns it round, as in git.
     let told = o.all("-v").len() % 2 == 1
-    let opt = bgit.archive.Options { specs, base, told, files: if o.has("--worktree-attributes") { p.repo.workdir.clone() } else { .None }, prefix: o.get("--prefix") ?? [], ends: conv.ends, drivers: [d.name.clone() for d in conv.drivers], commit: at }
+    let opt = bgit.archive.Options { specs, base, told, files: if o.has("--worktree-attributes") { p.repo.workdir.clone() } else { .None }, prefix: o.get("--prefix") ?? [], ends: conv.ends, from: bgit.attr.Origin { ref_: s.name_of_ref(p.spec(o.words[0])?)? ?? [], treeish: .Some(at ?? tree) }, commit: at }
     let look = bgit.pretty.Look { describes: 1, now: bgit.pretty.now(), map: bgit.pretty.Mailmap.load(p.repo, p.cfg, mut s, f)? }
-    let w = bgit.archive.begin(mut a, mut s, f, move rules, move look, tree, move opt)?
+    let w = bgit.archive.begin(mut a, mut s, f, move rules, move look, tree, move opt) catch { e => return archive_failed(mut c, e)? }
     let zipped: Option<u8> = if form == "tgz" { .Some(level ?? 6) } else { .None }
+    let v = bgit.attr.Converter.new(conv)
+    defer bgit.attr.Converter.close(move v)
     let .Some(x) = to else {
-        while w.next(mut a, mut s, f)? { if a.take(if zipped.is_some() { MEMBER } else { PIECE }) is .Some(d) { put_piece(mut c, .None, zipped, d)?; flush(mut c)? } }
-        for i in 0..extras.len() { w.extra(mut a, mut s, f, extras[i], i + 1)? }
-        for x in w.names { c.err.push_bytes(x); c.err.push_byte('\n') }
+        let r = try all_entries(mut c, .None, zipped, mut w, mut a, mut s, f, mut v, extras)
+        c.tell(mut v.notes)
+        if r is .Err(e) { return archive_failed(mut c, e)? }
         put_piece(mut c, .None, zipped, bgit.archive.Form.finish(move a))?
         return 0
     }
     let q = c.path(x)
     let new = !bgit.exists(q)
     let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(q, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666)?) } catch { e => .Err(e.code) }
-    let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("could not create archive file '${t(x)}': errno $code") }
+    let fd = match move r { .Ok(fd) => fd, .Err(code) => fail bgit.fault("could not open '${t(x)}' for writing: ${bgit.reason(code)}") }
     let done: Result<u8, bgit.Fault> = try {
-        while w.next(mut a, mut s, f)? { if a.take(if zipped.is_some() { MEMBER } else { PIECE }) is .Some(d) { put_piece(mut c, .Some(fd), zipped, d)? } }
-        for i in 0..extras.len() { w.extra(mut a, mut s, f, extras[i], i + 1)? }
-        for x in w.names { c.err.push_bytes(x); c.err.push_byte('\n') }
+        all_entries(mut c, .Some(fd), zipped, mut w, mut a, mut s, f, mut v, extras)?
         put_piece(mut c, .Some(fd), zipped, bgit.archive.Form.finish(move a))?
         0
     }
     std.os.close_quiet(move fd)
-    if done is .Err(e) { if new { std.os.unlink_bytes_quiet(q) }; fail e.clone() }
+    c.tell(mut v.notes)
+    if done is .Err(e) { if new { std.os.unlink_bytes_quiet(q) }; return archive_failed(mut c, e)? }
     0
+}
+/// An object that is not there ends git in another way than the rest.
+priv fn archive_failed(mut c: Cx, e: bgit.Fault) -> u8 fails { bgit.Fault } {
+    if !e.msg.starts_with("invalid object ") { fail e.clone() }
+    c.err.push_str("error: ${e.msg}\n")
+    255
+}
+/// Writes the tree and the files beside it, all but the end of the archive, and tells their names.
+priv fn all_entries(mut c: Cx, to: Option<view std.os.Fd>, zipped: Option<u8>, mut w: bgit.archive.Filling, mut a: bgit.archive.Form, mut s: bgit.rev.Store, f: bgit.Files, mut v: bgit.attr.Converter, extras: Vec<bgit.archive.Extra>) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bgit.Fault } {
+    while w.next(mut a, mut s, f, mut v)? { if a.take(if zipped.is_some() { MEMBER } else { PIECE }) is .Some(d) { put_piece(mut c, to, zipped, d)?; if to.is_none() { flush(mut c)? } } }
+    for i in 0..extras.len() { w.extra(mut a, mut s, f, extras[i], i + 1)? }
+    for x in w.names { c.err.push_bytes(x); c.err.push_byte('\n') }
 }
 /// So much is gathered before it is written. For tgz it is more, as each piece is packed by itself: a gzip file may consist of several members.
 priv const PIECE: u64 = 1048576

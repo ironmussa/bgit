@@ -16,16 +16,66 @@ priv fn remove_tree(p: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
     d.borrow_dir().remove_tree_at_bytes(base_name(p)) catch { e => fail bgit.fault_io("cannot remove", p, e) }
 }
 
-priv fn reason(why: [u8]) -> Vec<u8> { if why.len() == 0 { return [] }; line(why) }
+/// What the system said, at the end of a message.
+priv fn last_words(e: bgit.Fault) -> str { e.msg[(e.msg.rfind(": ") catch { _ => return e.msg.clone() }) + 2..e.msg.len()] }
+priv fn reason(why: [u8]) -> Vec<u8> { if why.len() == 0 || why[why.len() - 1] == '\n' { return why.to_vec() }; line(why) }
 
+/// The path without links as far as it exists.
+pub fn real_place(path: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let p = path.to_vec()
+    while p.len() > 1 && p[p.len() - 1] == '/' { p.truncate(p.len() - 1) }
+    let rest: Vec<Vec<u8>> = []
+    while !bgit.exists(p) { rest.push(base_name(p).to_vec()); let up = bgit.parent(p); if up.len() >= p.len() && !p.eq(b".") && up.eq(p) { break }; p = up }
+    let v = bgit.config.real_path(p)?
+    while rest.len() > 0 { v = bgit.join(v, rest[rest.len() - 1]); rest.truncate(rest.len() - 1) }
+    v
+}
+/// The way from the folder `from` to `to`, both absolute and without links.
+fn way(from: [u8], to: [u8]) -> Vec<u8> {
+    let same: u64 = 0
+    let i: u64 = 0
+    while i <= from.len() && i <= to.len() {
+        let (a, b) = (if i < from.len() { from[i] } else { '/' }, if i < to.len() { to[i] } else { '/' })
+        if a != b { break }
+        if a == '/' { same = i }
+        i += 1
+    }
+    let out: Vec<u8> = []
+    for k in same..from.len() { if from[k] == '/' && k + 1 < from.len() { out.push_bytes(b"../") } }
+    if same + 1 < to.len() { out.push_bytes(to[same + 1..to.len()]) }
+    out
+}
+/// Ties the worktree at `path` and its folder `gd` to each other.
+priv fn tie(path: [u8], gd: [u8], relative: bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let file = bgit.join(path, ".git")
+    small_file(bgit.join(gd, "gitdir"), line(if relative { way(gd, file) } else { file }))?
+    let link = b"gitdir: ".to_vec()
+    link.push_bytes(if relative { way(path, gd) } else { gd.to_vec() })
+    small_file(file, line(link))?
+}
+/// Notes in the configuration that there are relative links, which older programs do not understand.
+priv fn allow_relative(common: [u8], cfg: bgit.config.Config) needs { std.os.Libc } fails { bgit.Fault } {
+    if cfg.bool(b"extensions.relativeworktrees")? ?? false { return }
+    let file = bgit.join(common, "config")
+    bgit.config.set(file, b"core.repositoryformatversion", b"1")?
+    bgit.config.set(file, b"extensions.relativeWorktrees", b"true")?
+}
+
+/// What of a name cannot be in the name of a ref.
+priv fn odd_in_name(d: [u8], i: u64) -> bool {
+    let c = d[i]
+    c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' || (c == '.' && i == 0) || (c == '{' && i > 0 && d[i - 1] == '@')
+}
 /// The name in `worktrees/` for a path: its last part with what refs do not allow turned into `-`, and a number if it is taken.
 priv fn new_id(common: [u8], path: [u8]) -> Vec<u8> needs { std.os.Libc } {
-    let from = base_name(path).to_vec()
+    let n = path.len()
+    while n > 1 && path[n - 1] == '/' { n -= 1 }
+    let from = base_name(path[0..n]).to_vec()
     let name: Vec<u8> = []
     for i in 0..from.len() {
         let c = from[i]
         if c == '.' && i > 0 && from[i - 1] == '.' { continue }
-        name.push(if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' || (c == '.' && i == 0) || (c == '{' && i > 0 && from[i - 1] == '@') { '-' } else { c })
+        name.push(if odd_in_name(from, i) { '-' } else { c })
     }
     if name.eq(b"@") { name = b"-".to_vec() }
     while std.bytes.ends_with(name, ".lock") { name.truncate(name.len() - 5) }
@@ -35,62 +85,97 @@ priv fn new_id(common: [u8], path: [u8]) -> Vec<u8> needs { std.os.Libc } {
     id
 }
 
-pub struct AddOptions { pub checkout: bool = true, pub lock: Option<Vec<u8>> = .None, pub force: u64 = 0 }
+/// `word` is the path as the user wrote it, only for messages and the name: with `-C` it counts from another folder than that of the process. `place` is the same path
+/// from there, links and all. `relative` ties the two folders by relative paths.
+pub struct AddOptions { pub checkout: bool = true, pub lock: Option<Vec<u8>> = .None, pub force: u64 = 0, pub word: Vec<u8> = [], pub place: Vec<u8> = [], pub relative: bool = false }
+
+/// Whether a worktree that is known at `path` but gone lets another take its place; forgets it then.
+pub fn Site.make_room(t: Site, path: [u8], word: [u8], cmd: str, force: u64) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if bgit.lstat(path).is_some() { return }
+    for x in trees(t.repo, t.cfg)? {
+        if x.id.len() == 0 || !std.bytes.eq(x.path, path) { continue }
+        if x.reason()?.is_some() && force < 2 { fail bgit.fault("'${bgit.text(word)}' is a missing but locked worktree;\nuse '$cmd -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear") }
+        if force < 1 { fail bgit.fault("'${bgit.text(word)}' is a missing but already registered worktree;\nuse '$cmd -f' to override, or 'prune' or 'remove' to clear") }
+        remove_tree(x.git_dir)?
+    }
+}
+/// A worktree can only go where there is nothing, or an empty folder.
+pub fn must_be_free(path: [u8], word: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    if bgit.lstat(path).is_none() { return }
+    let names = bgit.list_names(path) catch { _ => fail bgit.fault("'${bgit.text(word)}' already exists") }
+    if names.len() > 0 { fail bgit.fault("'${bgit.text(word)}' already exists") }
+}
 
 /// Makes a worktree at `path` (absolute, without links) on `g.branch`, or detached at `g.commit`. The branch must exist, unless there
 /// is no commit. Nothing stays behind on failure.
 pub fn Site.add_tree(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, path: [u8], g: Goal, o: AddOptions) needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
-    for x in trees(t.repo, t.cfg)? {
-        if !std.bytes.eq(x.path, path) { continue }
-        if bgit.exists(path) { break }
-        if x.locked.is_some() && o.force < 2 { fail bgit.fault("'${bgit.text(path)}' is a missing but locked worktree;\nuse 'add -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear") }
-        if o.force < 1 { fail bgit.fault("'${bgit.text(path)}' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear") }
-        if x.id.len() > 0 { remove_tree(x.git_dir)? }
-    }
-    let there = bgit.exists(path)
-    if there {
-        let names = bgit.list_names(path) catch { _ => fail bgit.fault("'${bgit.text(path)}' already exists") }
-        if names.len() > 0 { fail bgit.fault("'${bgit.text(path)}' already exists") }
-    }
+    must_be_free(path, o.word)?
+    t.make_room(path, o.word, "add", o.force)?
     let common = bgit.config.real_path(t.repo.common)?
-    let gd = bgit.join(bgit.join(common, "worktrees"), new_id(common, path))
+    let gd = bgit.join(bgit.join(common, "worktrees"), new_id(common, o.word))
     let r = try t.fill_tree(mut s, f, path, gd, common, g, o)
     if r is .Err(e) {
         remove_tree(gd) catch { _ => {} }
-        if there { std.os.unlink_bytes_quiet(bgit.join(path, ".git")); for n in bgit.list_names(path) catch { _ => [] } { remove_tree(bgit.join(path, n)) catch { _ => {} } } } else { remove_tree(path) catch { _ => {} } }
-        let _ = try std.os.rmdir_bytes(bgit.join(common, "worktrees"))
+        // As git, even if the empty folder was there before; behind a link it stays.
+        let _ = if o.place.len() > 0 { removed(o.place) } else { removed(path) }
         fail e.clone()
     }
 }
 priv fn Site.fill_tree(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, path: [u8], gd: [u8], common: [u8], g: Goal, o: AddOptions) needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
-    bgit.make_dirs(gd)?
+    bgit.make_dirs(gd) catch { e => fail bgit.fault("could not create leading directories of '${bgit.text(told_path(t.repo, bgit.join(bgit.join(t.repo.common, "worktrees"), base_name(gd))))}': ${last_words(e)}") }
     // Locked while it is being made, so that nobody prunes it.
     small_file(bgit.join(gd, "locked"), b"initializing")?
-    bgit.make_dirs(path)?
-    small_file(bgit.join(gd, "gitdir"), line(bgit.join(path, ".git")))?
-    let link = b"gitdir: ".to_vec()
-    link.push_bytes(gd)
-    small_file(bgit.join(path, ".git"), line(link))?
+    // Behind a link `../..` is another folder.
+    if !std.bytes.eq(bgit.config.real_path(bgit.join(gd, "../.."))?, common) { fail bgit.fault("gitfile does not point to a valid repository: ${bgit.text(bgit.join(o.word, ".git"))}") }
+    bgit.make_dirs(path) catch { e => fail bgit.fault("could not create leading directories of '${bgit.text(bgit.join(o.word, ".git"))}': ${last_words(e)}") }
+    if o.relative { allow_relative(common, t.cfg)? }
+    tie(path, gd, o.relative)?
     small_file(bgit.join(gd, "HEAD"), line(std.bytes.of_str(t.repo.hash.null().hex())))?
     small_file(bgit.join(gd, "commondir"), b"../..\n")?
     bgit.make_dirs(bgit.join(gd, "refs"))?
+    t.own_settings(gd)?
     let repo = bgit.Repo { git_dir: gd.to_vec(), common: common.to_vec(), workdir: .Some(path.to_vec()), hash: t.repo.hash }
     let w = bgit.write.Worktree.new(path, repo, t.w.set.clone())
     let x = Site.open(repo, t.cfg, w, t.who)?
+    // In a bare repository the first place of HEAD goes into no log.
+    let quiet = Site.open(if t.cfg.bool(b"core.bare")? ?? false { bgit.Repo { git_dir: gd.to_vec(), common: common.to_vec(), workdir: .None, hash: t.repo.hash } } else { repo.clone() }, t.cfg, w, t.who)?
     if t.hooks.is_some() { let h = bgit.hooks.Hooks.of(repo, t.cfg, b"")?; h.env.push(("GIT_WORK_TREE", b".".to_vec())); x.hooks = .Some(h) }
     if g.branch is .Some(b) {
         let head = b"ref: ".to_vec()
         head.push_bytes(b)
         if g.commit is .Some(id) {
             // As git: first the commit, then the branch.
-            x.silent([bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id }, expect: .Any, deref: false }], b"", true, mut s, f)?
+            quiet.silent([bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id }, expect: .Any, deref: false }], b"", false, mut s, f)?
         }
         // The hook hears of it as from the repository where the command runs.
         if t.hooks is .Some(h) { let k = h.clone(); k.announce_all(head_to(t.repo.hash, b))? }
         small_file(bgit.join(gd, "HEAD"), line(head))?
-    } else if g.commit is .Some(id) { x.silent([bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id }, expect: .Any, deref: false }], b"", true, mut s, f)? }
-    if o.checkout { if g.commit is .Some(id) { let _ = x.reset(mut s, f, .Some(id), b"HEAD", .Hard)? } else { let _ = x.reset(mut s, f, .None, b"HEAD", .Hard)? } }
+    } else if g.commit is .Some(id) { quiet.silent([bgit.refs.Edit { name: b"HEAD".to_vec(), change: .Set { id }, expect: .Any, deref: false }], b"", false, mut s, f)? }
+    if o.checkout {
+        let r = try x.reset(mut s, f, g.commit, b"HEAD", .Hard)
+        t.w.notes.append_move(std.mem.take(mut x.w.notes))
+        if x.failed > 0 { fail bgit.fault("Could not reset index file to revision 'HEAD'.") }
+        let _ = r?
+    }
     if o.lock is .Some(why) { small_file(bgit.join(gd, "locked"), reason(why))? } else { std.os.unlink_bytes_quiet(bgit.join(gd, "locked")) }
+}
+
+/// A new worktree starts with the sparse patterns and the settings of the one where the command runs.
+priv fn Site.own_settings(t: Site, gd: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if t.cfg.bool(b"core.sparsecheckout")? ?? false {
+        if bgit.read_optional(bgit.join(t.repo.git_dir, "info/sparse-checkout"))? is .Some(d) {
+            bgit.make_dirs(bgit.join(gd, "info"))?
+            small_file(bgit.join(gd, "info/sparse-checkout"), d)?
+        }
+    }
+    if !(t.cfg.bool(b"extensions.worktreeconfig")? ?? false) { return }
+    let .Some(d) = bgit.read_optional(bgit.join(t.repo.git_dir, "config.worktree"))? else { return }
+    let to = bgit.join(gd, "config.worktree")
+    small_file(to, d)?
+    // Where the files are is said of one worktree only.
+    let c = bgit.config.Config.of_file(to, .Worktree)?
+    if c.bool(b"core.bare")? ?? false { let _ = bgit.config.unset(to, b"core.bare", .Equal { value: c.string(b"core.bare")? ?? [] }, true)? }
+    if c.has(b"core.worktree") { let _ = bgit.config.unset(to, b"core.worktree", .Any, true)? }
 }
 
 /// The worktree that the word `name` means: its path, or the only one whose path ends in `name`.
@@ -102,37 +187,137 @@ pub fn find_tree(all: [Tree], name: [u8], full_path: [u8]) -> Option<u64> needs 
         if std.bytes.eq(p, name) || (std.bytes.ends_with(p, name) && p.len() > name.len() && p[p.len() - name.len() - 1] == '/') { if hit.is_some() { many = true }; hit = .Some(i) }
     }
     if hit.is_some() && !many { return hit }
-    for i in 0..all.len() { if std.bytes.eq(all[i].path, full_path) { return .Some(i) } }
+    for i in 0..all.len() { if std.bytes.eq(all[i].path, full_path) || bgit.same_place(all[i].path, full_path) { return .Some(i) } }
     .None
 }
 
-/// Forgets a worktree that is gone or was removed: its folder in `worktrees/`.
-pub fn Site.forget_tree(t: Site, x: Tree) needs { std.os.Libc } fails { bgit.Fault } {
-    remove_tree(x.git_dir)?
+/// Fails unless the worktree `x` is there and belongs to its folder in `worktrees/`, before `cmd` moves or deletes it.
+pub fn Site.validate(t: Site, x: Tree, cmd: str) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let no = "validation failed, cannot $cmd working tree: '${bgit.text(x.path)}"
+    let file = bgit.join(x.path, ".git")
+    if bgit.lstat(file).is_none() { fail bgit.fault("$no/.git' does not exist") }
+    let to = match points_to(file) { .Ok(p) => p, .Err(n) => fail bgit.fault("$no/.git' is not a .git file, error code $n") }
+    if !bgit.same_place(to, x.git_dir) { fail bgit.fault("$no' does not point back to '${bgit.text(x.told)}'") }
+}
+/// The folder that the file `.git` of a worktree names, or git's number for what is wrong with it, as seen by running it.
+priv fn points_to(file: [u8]) -> Result<Vec<u8>, u64> needs { std.os.Libc } {
+    let .Some(m) = bgit.stat(file) else { return .Err(9) }
+    if m.mode & bgit.FMT == bgit.DIR { return .Err(10) }
+    if m.mode & bgit.FMT != bgit.REG { return .Err(2) }
+    let .Ok(.Some(d)) = try bgit.read_optional(file) else { return .Err(3) }
+    if !bgit.starts(d, 0, b"gitdir: ") { return .Err(5) }
+    let n = d.len()
+    while n > 8 && (d[n - 1] == '\n' || d[n - 1] == '\r') { n -= 1 }
+    if n == 8 { return .Err(6) }
+    let p = d[8..n].to_vec()
+    if p[0] != '/' { p = bgit.join(bgit.parent(file), p) }
+    if !bgit.exists(bgit.join(p, "HEAD")) { return .Err(7) }
+    .Ok(p)
+}
+/// How git calls a path in the repository, only for messages: it runs at the top of the worktree, wherever the user is.
+fn told_path(r: bgit.Repo, d: [u8]) -> Vec<u8> {
+    let top = r.workdir.clone() ?? b".".to_vec()
+    let n = top.len()
+    if bgit.starts(d, 0, top) && d.len() > n + 1 && d[n] == '/' { d[n + 1..d.len()].to_vec() } else if bgit.starts(d, 0, b"./") { d[2..d.len()].to_vec() } else { d.to_vec() }
+}
+/// Whether submodules live in the worktree: their links to it would break.
+pub fn has_modules(x: Tree, hash: bgit.Hash) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if (bgit.list_names(bgit.join(x.git_dir, "modules")) catch { _ => [] }).len() > 0 { return true }
+    let ix = bgit.write.read_index(x.git_dir, hash, 2)?
+    for e in ix.entries { if e.mode == bgit.write.GITLINK && bgit.exists(bgit.join(bgit.join(x.path, ix.path(e)), ".git")) { return true } }
+    false
+}
+
+/// Forgets a worktree that is gone: the folder `id` of `worktrees/`, or what else is there; of links git lets go. Gives what could not be deleted.
+pub fn Site.forget_tree(t: Site, id: [u8]) -> Vec<str> needs { std.os.Libc } {
+    let up = bgit.join(t.repo.common, "worktrees")
+    let p = bgit.join(up, id)
+    if bgit.lstat(p) is .Some(m) {
+        if m.mode & bgit.FMT == bgit.REG { std.os.unlink_bytes_quiet(p) } else if m.mode & bgit.FMT == bgit.DIR { if removed(p) is .Some(why) { return ["failed to delete '${bgit.text(told_path(t.repo, p))}': $why"] } }
+    }
+    let _ = try std.os.rmdir_bytes(up)
+    []
+}
+/// Deletes `p`, never through a link; what the system says if it cannot.
+priv fn removed(p: [u8]) -> Option<str> needs { std.os.Libc } {
+    if bgit.stat(p) is .Some(m) { if m.mode & bgit.FMT != bgit.DIR { return .Some(bgit.reason(std.os.ENOTDIR)) } }
+    // What is behind a link goes, too; the link itself stays.
+    match move (try std.os.DirFd.open_dir_bytes(p)) {
+        .Ok(d) => {
+            let r = try emptied(d)
+            std.os.DirFd.close_quiet(move d)
+            if r is .Err(e) { return .Some(bgit.reason(e.code)) }
+        },
+        .Err(_) => {},
+    }
+    if (try std.os.rmdir_bytes(p)) is .Err(e) { .Some(bgit.reason(e.code)) } else { .None }
+}
+/// Removes what is in the folder `d`, never through a link below it. As git, takes the names in the order of the disk and stops at the first that stays; a folder that cannot be
+/// read still goes if it is empty.
+priv fn emptied(d: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    for n in bgit.names_below(d) catch { _ => [] } {
+        match move (try d.borrow_dir().open_dir_at_nofollow_bytes(n)) {
+            .Ok(sub) => {
+                let r = try emptied(sub)
+                std.os.DirFd.close_quiet(move sub)
+                if r is .Err(e) { fail e }
+            },
+            .Err(e) => if e.code != std.os.EACCES { d.unlink_at_bytes(n, 0)?; continue },
+        }
+        d.unlink_at_bytes(n, std.os.AT_REMOVEDIR)?
+    }
+}
+/// Deletes the files of a worktree and forgets it. It is forgotten even if some files stay, as in git. Gives what could not be deleted.
+pub fn Site.remove_tree(t: Site, x: Tree) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    for (p, name) in [(x.path.clone(), x.path.clone()), (x.git_dir.clone(), x.told.clone())] { if p.len() > 0 && bgit.lstat(p).is_some() { if removed(p) is .Some(why) { out.push("failed to delete '${bgit.text(name)}': $why") } } }
     let _ = try std.os.rmdir_bytes(bgit.join(t.repo.common, "worktrees"))
+    out
 }
-/// Deletes the files of a worktree and forgets it.
-pub fn Site.remove_tree(t: Site, x: Tree) needs { std.os.Libc } fails { bgit.Fault } {
-    if bgit.exists(x.path) { remove_tree(x.path)? }
-    t.forget_tree(x)?
+/// Moves a worktree to `to`, where there is nothing or an empty folder. `word` is how the user calls it.
+pub fn Site.move_tree(t: Site, x: Tree, to: [u8], word: [u8], relative: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let common = bgit.config.real_path(t.repo.common)?
+    let gd = bgit.config.real_path(x.git_dir)?
+    bgit.rename(x.path, to) catch { e => fail bgit.fault("failed to move '${bgit.text(x.path)}' to '${bgit.text(word)}': ${bgit.reason(e.code)}") }
+    let r = try { if relative { allow_relative(common, t.cfg)? }; tie(to, gd, relative)? }
+    // Unlike git, which leaves it at its new place, unknown there.
+    if r is .Err(e) { bgit.rename(to, x.path) catch { _ => {} }; let _ = try tie(x.path, gd, relative); fail e.clone() }
 }
-/// Moves a worktree to `to`, which must not exist.
-pub fn Site.move_tree(t: Site, x: Tree, to: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
-    let _ = t
-    bgit.rename(x.path, to) catch { e => fail bgit.fault("failed to move '${bgit.text(x.path)}' to '${bgit.text(to)}': errno ${e.code}") }
-    let r = try small_file(bgit.join(x.git_dir, "gitdir"), line(bgit.join(to, ".git")))
-    if r is .Err(e) { bgit.rename(to, x.path) catch { _ => {} }; fail e.clone() }
+pub fn lock_tree(x: Tree, why: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bgit.join(x.git_dir, "locked")
+    let fd = std.os.open_bytes(p, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666) catch { e => fail bgit.fault("could not open '${bgit.text(x.told)}/locked' for writing: ${bgit.reason(e.code)}") }
+    let r = try bgit.write_fd(fd, reason(why))
+    std.os.close_quiet(move fd)
+    if r is .Err(e) { fail bgit.fault("could not write to '${bgit.text(x.told)}/locked': ${bgit.reason(e.code)}") }
 }
-pub fn lock_tree(x: Tree, why: [u8]) needs { std.os.Libc } fails { bgit.Fault } { small_file(bgit.join(x.git_dir, "locked"), reason(why))? }
-pub fn unlock_tree(x: Tree) needs { std.os.Libc } { std.os.unlink_bytes_quiet(bgit.join(x.git_dir, "locked")) }
+pub fn unlock_tree(x: Tree) needs { std.os.Libc } fails { std.os.Errno } { std.os.unlink_bytes(bgit.join(x.git_dir, "locked"))? }
+
+/// The folders of `worktrees/` that are of no use any more, why, and the time they were last used. Of several that name the same worktree one stays.
+pub fn all_useless(common: [u8]) -> Vec<(Vec<u8>, str, i64)> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let out: Vec<(Vec<u8>, str, i64)> = []
+    // Where the worktrees are, and the names of their folders; the main one has none.
+    let known: Vec<(Vec<u8>, Vec<u8>)> = [(bgit.config.real_path(common)?, [])]
+    for id in bgit.list_names(bgit.join(common, "worktrees")) catch { _ => [] } {
+        let (why, used) = useless(common, id)?
+        if why is .Some(x) { out.push((id.clone(), x.clone(), used)); continue }
+        let g = bgit.join(bgit.join(common, "worktrees"), id)
+        if bgit.lstat(bgit.join(g, "locked")).is_some() { continue }
+        let .Some((at, _)) = tree_lead(g)? else { continue }
+        known.push((at, id.clone()))
+    }
+    known.sort_by { (a: (Vec<u8>, Vec<u8>), b: (Vec<u8>, Vec<u8>)) -> Ordering => if std.bytes.eq(a.0, b.0) { std.bytes.cmp(a.1, b.1) } else { std.bytes.cmp(a.0, b.0) } }
+    for i in 1..known.len() { if std.bytes.eq(known[i - 1].0, known[i].0) { out.push((known[i].1.clone(), "duplicate entry", 0)) } }
+    out
+}
 
 /// Why the folder `id` of `worktrees/` is of no use any more, or `None`. Gives the time it was last used, too.
 pub fn useless(common: [u8], id: [u8]) -> (Option<str>, i64) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let g = bgit.join(bgit.join(common, "worktrees"), id)
-    let .Some(m) = bgit.stat(g) else { return (.None, 0) }
-    if m.mode & bgit.FMT != bgit.DIR { return (.Some("not a valid directory"), 0) }
-    if bgit.exists(bgit.join(g, "locked")) { return (.None, 0) }
-    let .Some(d) = bgit.read_optional(bgit.join(g, "gitdir"))? else { return (.Some("gitdir file does not exist"), 0) }
+    let is_dir = match bgit.stat(g) { .Some(m) => m.mode & bgit.FMT == bgit.DIR, .None => false }
+    if !is_dir { return (.Some("not a valid directory"), 0) }
+    if bgit.lstat(bgit.join(g, "locked")).is_some() { return (.None, 0) }
+    let r = try { bgit.read_file(bgit.join(g, "gitdir"))? }
+    let d: Vec<u8> = match r { .Ok(d) => d, .Err(e) => { return (.Some(if e.code == std.os.ENOENT { "gitdir file does not exist" } else { "unable to read gitdir file (${bgit.reason(e.code)})" }), 0) } }
     if bgit.one_path(d).len() == 0 { return (.Some("invalid gitdir file"), 0) }
     if tree_lead(g)? is .Some(x) { if bgit.exists(x.0) { return (.None, 0) } }
     let used: i64 = if bgit.stat(bgit.join(g, "index")) is .Some(x) { x.mtime } else { 0 }
