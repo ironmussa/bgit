@@ -60,6 +60,7 @@ fn diff_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env,
     let o = stats_too(Opts.parse(words_of(c.args), "$TREE_ONLY$SHOWS$CHANGES$LOOKS$PICKS_OF$STATS")?)
     // `-q` is known only because `log` has it.
     if o.has("-q") { fail bad_usage("diff-tree has no -q; use --quiet") }
+    if o.has("--stdin") && o.has("--merge-base") { fail bgit.fault("options '--stdin' and '--merge-base' cannot be used together") }
     let p = Place.open(c)?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
@@ -122,27 +123,63 @@ fn diff_tree(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env,
     }
     let found = false
     if ids.len() == 1 { found = one_commit(mut c, mut s, f, mut r, ids[0], bare, pretty, zero)?; return outcome(found && status, r) }
-    let input = Records.new('\n', one_by_one()?)
+    let w = Told { bare, pretty, zero }
+    let input = Records.new('\n', try one_by_one())
     while input.next(mut c)? is .Some(l) {
-        let k = l.len()
-        while k > 0 && bgit.write.is_space(l[k - 1]) { k -= 1 }
-        let w = l[0..k]
-        let id = first_id(p.repo.hash, w)
-        let kind: u8 = if id is .Some(x) { s.kind(f, x) catch { _ => 0 } } else { 0 }
-        if kind == bgit.COMMIT { if id is .Some(x) { if k > p.repo.hash.digits() { fail unsupported("diff-tree --stdin with parents behind a commit") }; found = one_commit(mut c, mut s, f, mut r, x, bare, pretty, zero)? || found } }
-        else if kind == bgit.TREE && k == 2 * p.repo.hash.digits() + 1 {
-            let a = p.repo.hash.parse_id(w, 0)?
-            let z = p.repo.hash.parse_id(w, p.repo.hash.digits() + 1)?
-            c.out.push_bytes(w)
-            c.out.push_byte('\n')
-            found = two_trees(mut c, mut s, f, mut r, a, z)? || found
-        } else { c.out.push_bytes(l); c.out.push_byte('\n') }
+        input.asked = false
+        if first_id(p.repo.hash, l) is .Some(id) {
+            // The last line counts only with its end.
+            if !input.whole() { break }
+            let kind = kind_or_none(mut c, mut s, f, id)?
+            // Only behind a commit git looks whether the answer has to go out.
+            input.asked = kind == bgit.COMMIT
+            found = told_one(mut c, mut s, f, mut r, w, l, id, kind)? || found
+        } else { c.out.push_bytes(l); if input.whole() { c.out.push_byte('\n') } }
         if c.out.len() > 1048576 { flush(mut c)? }
     }
     outcome(found && status, r)
 }
+/// How the commits of `diff-tree` are shown.
+priv struct Told { bare: bool, pretty: bool, zero: bool }
+/// The differences that the line `l` of standard input asks for, which begins with `id`. Lines that ask for none that can be had are complained about, and the next one gets its turn.
+priv fn told_one(mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, mut r: bgit.history.Printer, w: Told, l: [u8], id: bgit.Id, kind: u8) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    if kind == bgit.COMMIT {
+        let others = parents_told(mut s, f, l)?
+        if others.len() > 0 { let n = s.commit(f, id)?; s.set_parents(n, others) }
+        return one_commit(mut c, mut s, f, mut r, id, w.bare, w.pretty, w.zero)?
+    }
+    if kind == 0 { return false }
+    if kind != bgit.TREE { c.err.push_str("error: ${id.hex()} is a ${bgit.text(bgit.kind_name(kind))}; only commits and trees can be compared\n"); return false }
+    let n = s.odb.hash.digits()
+    let other: Option<bgit.Id> = if l.len() == 2 * n + 1 && blank(l[n]) { (try s.odb.hash.parse_id(l, n + 1)).ok() } else { .None }
+    let .Some(z) = other else { c.err.push_str("error: behind a tree goes one white space and another tree, and nothing else\n"); return false }
+    let k = kind_or_none(mut c, mut s, f, z)?
+    if k != bgit.TREE { c.err.push_str("error: ${z.hex()} is ${if k == 0 { "missing" } else { "no tree" }}\n"); return false }
+    c.out.push_str("${id.hex()} ${z.hex()}\n")
+    two_trees(mut c, mut s, f, mut r, id, z)?
+}
+/// The parents that a line gives the commit it begins with: the ids behind it, one white space before each, as far as they go. What else follows does not count.
+priv fn parents_told(mut s: bgit.rev.Store, f: bgit.Files, l: [u8]) -> Vec<u32> needs { std.os.Libc } fails { bgit.Fault } {
+    let v: Vec<u32> = []
+    let i = s.odb.hash.digits()
+    while i < l.len() && blank(l[i]) {
+        let .Ok(x) = try s.odb.hash.parse_id(l, i + 1) else { break }
+        if s.kind(f, x)? != bgit.COMMIT { fail bgit.fault("${x.hex()} is no commit, so it can be no parent") }
+        v.push(s.commit(f, x)?)
+        i += 1 + s.odb.hash.digits()
+    }
+    v
+}
+priv fn blank(c: u8) -> bool { bgit.write.is_space(c) || c == 11 || c == 12 }
+/// The kind of the object, or 0 without one; one that cannot be read is complained about.
+priv fn kind_or_none(mut c: Cx, mut s: bgit.rev.Store, f: bgit.Files, id: bgit.Id) -> u8 needs { std.os.Libc } fails { bgit.Fault } {
+    match try s.kind(f, id) {
+        .Ok(k) => k,
+        .Err(e) => { if e.msg.starts_with("unsupported:") { fail e.clone() }; if s.odb.find(f, id.raw(), 0).is_some() { c.err.push_str("error: ${e.msg}\n") }; 0 },
+    }
+}
 /// The id that a line of standard input begins with.
-priv fn first_id(h: bgit.Hash, w: [u8]) -> Option<bgit.Id> { if w.len() == h.digits() || w.len() > h.digits() && w[h.digits()] == ' ' { (try h.parse_id(w, 0)).ok() } else { .None } }
+priv fn first_id(h: bgit.Hash, l: [u8]) -> Option<bgit.Id> { (try h.parse_id(l, 0)).ok() }
 /// The exit code: 1 for differences if `found`, and 2 more for what `--check` has found.
 priv fn outcome(found: bool, r: bgit.history.Printer) -> u8 { (if found { 1u8 } else { 0u8 }) + (if r.faults { 2u8 } else { 0u8 }) }
 priv const FORM_NAMES: [str; 14] = ["--dirstat", "-p", "--check", "--raw", "--name-only", "--name-status", "--numstat", "--shortstat", "--summary", "--patch-with-stat", "--patch-with-raw", "--stat", "-U", "--binary"]
