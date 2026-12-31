@@ -32,6 +32,9 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
     ONLY="merge gc" QUICK=1 sh test-all.sh          # some; logs in work/X.log, seconds of each part in work/times.log
     sh complexity.sh [FILE...]                      # complexity of each function against complexity.txt; `sh scripts/git-hooks/install.sh` makes it run before each commit
 
+In funny (when you have the tool `funny_run_checks`), run the tests with it and not in Bash, so that the user sees each part live: kind `test`, command `FUNNY_TEST_EVENTS=1 sh test-changed.sh`.
+The same for `test-all.sh`, with `background: true` when it runs everything. The scripts tell what runs with `scripts/events.sh`; without that variable they print nothing more.
+
 Finished means: `sh test-changed.sh` passes: it runs `blood check`, and the test blocks and comparisons with git that the change can break. Say what you did not run.
 Do not run all suites unless the user asks: CI does it each night. The smaller the change, the less runs: land each topic by itself. When `test-changed.sh` leaves parts to the night, say how many.
 

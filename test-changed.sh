@@ -5,6 +5,7 @@
 # --list only says what would run. Everything runs short; JOBS, REPOS and BIG are those of test-all.sh.
 # A changed function takes the parts that run it. A changed type or constant takes those that run a function which names it, and so does a function that has no part.
 # What more than LIMIT parts run (12) takes only the quickest LIMIT of them; --wide takes them all. What this leaves out CI runs each night (docs/agents/landing.md).
+# FUNNY_TEST_EVENTS=1 also tells what runs and how it ends, in lines for funny_run_checks (scripts/events.sh).
 # Exit 0 when all pass, 1 when something fails, 2 when it cannot tell.
 cd "$(dirname "$0")" || exit 2
 export LC_ALL=C
@@ -133,10 +134,17 @@ case $behind in ?|[1-3]?) ;; *) echo "The map is $behind commits old. Renew it: 
 
 fail=0
 mkdir -p work
-if [ -n "$units$all" ]; then blood check || exit 1; fi
+. ./scripts/events.sh
+chosen=$(cat "$tmp/chosen"); parts=0
+[ -z "$chosen" ] || parts=$(($(ONLY=$chosen sh test-all.sh --shares | wc -l) + $([ -n "$NO_BUILD" ] && echo 0 || echo 1)))
+started $((parts + $([ -n "$units$all" ] && echo 1 || echo 0) + $([ -n "$units" ] && echo 1 || echo 0)))
+if [ -n "$units$all" ]; then
+  watched "blood check" work/check.log blood check; checked=$?; cat work/check.log
+  [ $checked = 0 ] || exit 1
+fi
 if [ -n "$units" ]; then
   # shellcheck disable=SC2086
-  blood test $units >work/unit.log 2>&1 || { tail -n 20 work/unit.log; echo "FAILED: test blocks, see work/unit.log"; fail=1; }
+  watched "test blocks" work/unit.log blood test $units || { tail -n 20 work/unit.log; echo "FAILED: test blocks, see work/unit.log"; fail=1; }
 fi
-[ ! -s "$tmp/chosen" ] || ONLY=$(cat "$tmp/chosen") QUICK=1 sh test-all.sh || fail=1
+[ -z "$chosen" ] || ONLY=$chosen QUICK=1 FUNNY_TEST_EVENTS=${FUNNY_TEST_EVENTS:+joined} sh test-all.sh || fail=1
 exit $fail

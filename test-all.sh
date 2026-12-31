@@ -5,6 +5,7 @@
 # Programs are built once, unless NO_BUILD is set; BGIT names another bgit. Every part of a suite runs in a folder of its own below TMPDIR, because a disk that many write to
 # at once is slow. The log of suite X is work/X.log, and
 # work/times.log has the seconds of each part; the folder of a part that failed stays in work/X/.
+# FUNNY_TEST_EVENTS=1 also tells what runs and how it ends, in lines for funny_run_checks (scripts/events.sh).
 # A part that takes more than LIMIT seconds (20 minutes in the short form, 4 hours in the long one) stands still: it is ended, fails, and its log says which programs were running.
 
 # How the long suites are split: NAME PART|PART..., where a part is SECTION,SECTION...; with @N at its end it runs as N shares of its cases.
@@ -34,10 +35,16 @@ END
 }
 ALL="apply tools report push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format objects odd"
 
-# The names of all parts, as in ONLY.
+# The names of all parts, as in ONLY; with --shares those of ONLY, each as many times as it has shares.
 if [ "$1" = --parts ]; then
   split | while read -r x line; do echo "$line|rest" | tr '|' '\n' | sed "s/@.*//; s/ /_/g; s#^#$x/#"; done
   printf '%s\n' $ALL
+  exit 0
+fi
+if [ "$1" = --shares ]; then
+  { split | while read -r x line; do echo "$line|rest" | tr '|' '\n' | sed "s/ /_/g; s#^#$x/#"; done; printf '%s\n' $ALL; } |
+    awk -v only="$(echo $ONLY)" 'BEGIN { n = split(only, o, " "); for (i = 1; i <= n; i++) want[o[i]] = 1 }
+      { k = split($0, a, "@") > 1 ? a[2] : 1; x = a[1]; sub("/.*", "", x); if (!n || (a[1] in want) || (x in want)) for (i = 0; i < k; i++) print a[1] }'
   exit 0
 fi
 
@@ -51,6 +58,7 @@ running() {
 
 # One part, called by xargs: test-all.sh --part TMP ID SUITE ARGUMENTS, these with commas between them.
 if [ "$1" = --part ]; then
+  . ./scripts/events.sh
   tmp=$2 id=$3 x=$4 top=$PWD; d=$tmp/run/$id; log=$tmp/log/$x.$id
   if [ "$x" = verify ]; then blood test bgit.verify >"$log" 2>&1; echo $? >"$log.exit"; exit 0; fi
   mkdir -p "$d" && cp workspace.blood "$d" || exit 0
@@ -63,7 +71,8 @@ if [ "$1" = --part ]; then
     export BGIT="$d/bin/bgit"
   else ln -s "$tmp/bin" "$d/bin" || exit 0; fi
   cd "$d" || exit 0
-  args=$5 key=$6; IFS=,; set -f; set -- $args; unset IFS; t=$(date +%s)
+  args=$5 key=$6; share=$(echo "$args" | sed -n 's/^--share,\([0-9/]*\).*/ \1/p'); name=$x${key:+/$key}$share; began "$name"
+  IFS=,; set -f; set -- $args; unset IFS; t=$(date +%s)
   limit=${LIMIT:-$([ -n "$QUICK" ] && echo 1200 || echo 14400)}
   { timeout "$((limit - 3))" tail --pid=$$ -f /dev/null || running "$d" >"$log.running"; } >/dev/null 2>&1 &
   timeout -k 10 "$limit" bin/suite "$x" ${QUICK:+--quick} ${SHA256:+--sha256} "$@" >"$log" 2>&1; r=$?
@@ -78,16 +87,29 @@ if [ "$1" = --part ]; then
     [ -s "$tmp/cover/$id.fns" ] && echo "$id $x${key:+/$key} $r" >>"$tmp/covered"
     rm -rf "$tmp/cover/$id" "$tmp/cover/$id.all"
   fi
-  echo "$(($(date +%s) - t)) $x.$id $args" >>"$tmp/times"
+  t=$(($(date +%s) - t))
+  echo "$t $x.$id $args" >>"$tmp/times"
   echo $r >"$log.exit"
+  if [ -n "$FUNNY_TEST_EVENTS" ]; then
+    n=$(sed -n 's/^\([0-9]*\) checks, [0-9]* failed$/\1/p' "$log" | tail -n 1)
+    if [ $r = 0 ]; then passed "$name" "${n:-0} checks" "$t"
+    elif grep -aq '^FAIL' "$log"; then grep -a '^FAIL' "$log" | head -n 5 | while IFS= read -r line; do failed "$name" "${line#FAIL }" "$t" "see work/$x.log"; done
+    else failed "$name" "exit $r" "$t" "$(tail -n 1 "$log")"; fi
+    ended "$name" "$t"
+  fi
   exit 0
 fi
 
 cd "$(dirname "$0")" || exit 1
+. ./scripts/events.sh
 mkdir -p work bin; fail=0
 # As in CI, also from a desktop: with a terminal or a screen an editor, a merge tool or gpg would open there and wait.
 unset DISPLAY WAYLAND_DISPLAY; export TERM=dumb
-[ -n "$ONLY" ] || { blood check && blood test >work/unit.log 2>&1 || { echo "FAILED: check or test blocks, see work/unit.log"; fail=1; }; }
+started $(($(sh test-all.sh --shares | wc -l) + $([ -n "$NO_BUILD" ] && echo 0 || echo 1) + $([ -n "$ONLY" ] && echo 0 || echo 2)))
+if [ -z "$ONLY" ]; then
+  watched "blood check" work/check.log blood check; checked=$?; cat work/check.log
+  [ $checked = 0 ] && watched "test blocks" work/unit.log blood test || { echo "FAILED: check or test blocks, see work/unit.log"; fail=1; }
+fi
 suites=$(split | cut -d' ' -f1; echo "$ALL")
 [ -z "$ONLY" ] || suites=$(printf '%s\n' $ONLY | cut -d/ -f1 | awk '!seen[$0]++')
 
@@ -110,6 +132,9 @@ if [ -n "$COVER" ]; then
 fi
 
 if [ -z "$NO_BUILD" ]; then
+  build=$(date +%s); began build
+  # broken WHAT LOG: ends everything, since a program is missing.
+  broken() { failed build "build of $1" $(($(date +%s) - build)) "see $2"; echo "FAILED: build of $1, see $2"; exit 1; }
   # The programs of single packages that the suites test.
   progs=
   for x in $suites; do
@@ -121,13 +146,14 @@ if [ -z "$NO_BUILD" ]; then
     esac
     for y in $p; do case " $progs " in *" $y "*) ;; *) progs="$progs $y";; esac; done
   done
-  blood build bgit.suite.main ${cover:---release} -o $bin/suite >work/suite.log 2>&1 || { echo "FAILED: build of the suites, see work/suite.log"; exit 1; }
-  [ -n "$BGIT" ] || blood build bgit.cli.main ${cover:---opt 3 --lto thin} -o $bin/bgit >work/build.log 2>&1 || { echo "FAILED: build of bgit, see work/build.log"; exit 1; }
+  blood build bgit.suite.main ${cover:---release} -o $bin/suite >work/suite.log 2>&1 || broken "the suites" work/suite.log
+  [ -n "$BGIT" ] || blood build bgit.cli.main ${cover:---opt 3 --lto thin} -o $bin/bgit >work/build.log 2>&1 || broken bgit work/build.log
   # At once; one that fails is tried again alone, since they share a database.
   [ -z "$progs" ] || printf '%s\n' $progs | xargs -P "$JOBS" -I @ sh -c 'blood build bgit.@.main '"$cover"' -o '"$bin"'/@ >work/build.@.log 2>&1 || echo again >>work/build.@.log'
   for y in $progs; do
-    [ "$(tail -n 1 "work/build.$y.log")" != again ] || blood build "bgit.$y.main" $cover -o "$bin/$y" >"work/build.$y.log" 2>&1 || { echo "FAILED: build of bgit.$y, see work/build.$y.log"; exit 1; }
+    [ "$(tail -n 1 "work/build.$y.log")" != again ] || blood build "bgit.$y.main" $cover -o "$bin/$y" >"work/build.$y.log" 2>&1 || broken "bgit.$y" "work/build.$y.log"
   done
+  build=$(($(date +%s) - build)); passed build build $build; ended build $build
 fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bgit.XXXXXX") && tmp=$(cd "$tmp" && pwd -P) || exit 1
