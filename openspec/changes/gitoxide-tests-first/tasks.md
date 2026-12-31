@@ -19,10 +19,10 @@
 
 ## 3. Foreign or damaged data
 
-- [ ] 3.1 Do `gix-hash` (71), `gix-validate` (27) and `gix-actor` (18)
+- [x] 3.1 Do `gix-hash` (71), `gix-validate` (330, of which macros make 317) and `gix-actor` (18)
 - [ ] 3.2 Do `gix-pack` (183) and `gix-bitmap` (5)
 - [ ] 3.3 Do `gix-odb` (165)
-- [ ] 3.4 Do `gix-commitgraph` (40), `gix-chunk` (1), `gix-shallow` (2) and `gix-fsck` (6)
+- [x] 3.4 Do `gix-commitgraph` (40), `gix-chunk` (1), `gix-shallow` (2) and `gix-fsck` (6)
 - [ ] 3.5 Do `gix-index` (131)
 - [ ] 3.6 Do `gix-ref` (218) and `gix-lock` (19)
 
