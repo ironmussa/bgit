@@ -98,6 +98,8 @@ pub fn fsck(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } 
     say("== settings and heads")
     missing(mut s)?
     sieved(mut s)?
+    stores(mut s)?
+    hurt_packs(mut s)?
     settings(mut s, b)?
     heads(mut s, b)?
     if !s.quick {
@@ -246,6 +248,119 @@ priv fn holding(mut s: Suite, b: Base, name: str, text: str) needs { std.os.Libc
     let _ = literal(s, c, "tree", en("100644", bytes(name), raw(h)?))?
     fsck_both(mut s, "$name ${brief(bytes(text))}", c, [])?
     remove(c)?
+}
+
+/// The same by both. Where git dies in the middle, bgit has to fail in its own way.
+priv fn fsck_dying(mut s: Suite, name: str, d: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all: Vec<str> = ["fsck"]
+    for a in args { all.push(a.clone()) }
+    let g = s.theirs(d, all, [], [])?
+    let b = s.ours(d, all, [], [])?
+    if g.code < 64 { judge(mut s, name, args, g, b, true) } else { s.check("$name [${words(args)}]", b.code != 0 && b.code != 101 && b.err.len() > 0, "exit ${g.code} ${b.code} ${brief(g.err)} ${brief(b.err)}") }
+}
+
+/// Two packs with what git keeps beside them, whole and damaged: looked at from the repository, and from one that borrows its objects.
+priv fn stores(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/stores"
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    for i in 0..2 {
+        write("$d/f$i", bytes(many("line $i\n", 200)))?
+        let _ = s.git(d, ["add", "."])?
+        let _ = s.git(d, ["commit", "-q", "-m", "c$i"])?
+        let _ = s.git(d, ["repack", "-dq"])?
+    }
+    let _ = s.git(d, ["multi-pack-index", "write"])?
+    let _ = s.git(d, ["commit-graph", "write", "--reachable"])?
+    let to = "${d}2"
+    let _ = s.git(s.work, ["clone", "-q", "-s", d.clone(), to.clone()])?
+    let both: Vec<str> = [d.clone(), to.clone()]
+    for x in both { for a in ["", "--connectivity-only", "--no-dangling"] { fsck_both(mut s, "stores", x, cut(a))? } }
+    let list = "$d/.git/objects/pack/multi-pack-index"
+    let good = read(bytes(list))?
+    let n = good.len()
+    let forms: Vec<(str, Vec<u8>)> = [("empty", []), ("junk", b"junk".to_vec()), ("half", good[0..n / 2].to_vec()), ("cut", good[0..n - 1].to_vec())]
+    // The signature, the version, the kind of ids, how many chunks, packs, the table of chunks, counts, ids, places and the sum.
+    for at in [0u64, 4, 5, 6, 8, 12, 20, n / 3, n / 2, n - s.hash().len() * 3, n - s.hash().len() - 1, n - 1] {
+        let v = good.clone()
+        v[at] = v[at] ^ 0xff
+        forms.push(("byte $at", v))
+    }
+    for (name, v) in forms {
+        put(list, v)?
+        for x in both {
+            // git may die of it, or take a wrong place for true and call refs broken. bgit tells of the file alone, as all objects are there.
+            let g = s.theirs(x, ["fsck"], [], [])?
+            let r = s.ours(x, ["fsck"], [], [])?
+            let only = sorted_lines(r.err).all({ l => std.bytes.starts_with(l, b"error: ") && !bgit.text(l).contains("invalid") })
+            s.check("multi-pack-index, $name", g.code != 0 && r.code == 1 && r.out.len() == 0 && r.err.len() > 0 && only, "exit ${g.code} ${r.code} ${brief(r.out)} ${brief(r.err)}")
+        }
+        // git may die of it even so; the objects are all there, and bgit finds them without it.
+        let r = s.ours(d, ["fsck", "--connectivity-only"], [], [])?
+        s.check("multi-pack-index, $name [--connectivity-only]", r.code == 0 && r.out.len() == 0 && r.err.len() == 0, "exit ${r.code} ${brief(r.err)}")
+        let _ = s.git(d, ["config", "core.multiPackIndex", "false"])?
+        fsck_both(mut s, "multi-pack-index, $name, not used", d, [])?
+        let _ = s.git(d, ["config", "--unset", "core.multiPackIndex"])?
+    }
+    unlink(list)
+    let graph = "$d/.git/objects/info/commit-graph"
+    let v = read(bytes(graph))?
+    v[v.len() - 1] = v[v.len() - 1] ^ 1
+    put(graph, v)?
+    for x in both { for a in ["", "--connectivity-only"] { fsck_both(mut s, "commit-graph, wrong sum", x, cut(a))? } }
+    remove(d)?
+    remove(to)?
+}
+/// A new file in place of one that may be read-only.
+priv fn put(p: str, d: [u8]) needs { std.os.Libc } fails { bgit.Fault } { unlink(p); write(p, d)? }
+
+/// A pack with each of its entries damaged in turn, among them the base of a delta, and one without its pack or its index.
+priv fn hurt_packs(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/hurt"
+    let _ = s.git(s.work, ["init", "-q", d.clone()])?
+    let text = ""
+    for i in 0..1500u64 { text.push("${i * i}\n") }
+    for i in 0..3 {
+        text.push("more\n")
+        write("$d/a", bytes(text))?
+        let _ = s.git(d, ["add", "."])?
+        let _ = s.git(d, ["commit", "-q", "-m", "c$i"])?
+    }
+    let _ = s.git(d, ["repack", "-adfq"])?
+    let to = "${d}2"
+    let _ = s.git(s.work, ["clone", "-q", "-s", d.clone(), to.clone()])?
+    let both: Vec<str> = [d.clone(), to.clone()]
+    let pack = packs(d)?[0].clone()
+    let stem = pack[0..pack.len() - 5].clone()
+    let good = read(bytes(pack))?
+    let bases: u64 = 0
+    let list = s.git(d, ["verify-pack", "-v", "$stem.idx"])?
+    for l in parts(bytes(list), 10) {
+        let w: Vec<str> = [x.clone() for x in cut(bgit.text(l)) if x.len() > 0]
+        if w.len() < 5 || w[0].len() != s.digits() { continue }
+        let at = std.num.parse_u64(w[4]) catch { _ => fail bgit.fault("setup: $w") }
+        let v = good.clone()
+        // Behind the length and the name of a base there is nothing but compressed bytes.
+        let from = at + (if w.len() > 5 { 6 } else { 5 })
+        for k in from..from + 3 { v[k] = v[k] ^ 0x55 }
+        put(pack, v)?
+        // git calls the base of a delta missing, but no other object that is damaged. bgit names each of them on standard error.
+        let base = list.contains(" 1 ${w[0]}")
+        if base { bases += 1 }
+        for x in both {
+            if !base { fsck_dying(mut s, "damaged ${w[1]} at $at", x, [])? }
+            let r = s.ours(x, ["fsck"], [], [])?
+            s.check("damaged ${w[1]} at $at is named", r.code & 1 == 1 && r.code < 64 && bgit.text(r.err).contains("error: ${w[0]}: packed object is corrupt\n"), "exit ${r.code} ${brief(r.err)}")
+        }
+        fsck_dying(mut s, "damaged ${w[1]} at $at", d, ["--connectivity-only"])?
+    }
+    s.check("a pack with a base", bases > 0, "none")
+    unlink(pack)
+    fsck_both(mut s, "index without a pack", d, [])?
+    put(pack, good)?
+    unlink("$stem.idx")
+    fsck_both(mut s, "pack without an index", d, [])?
+    remove(d)?
+    remove(to)?
 }
 
 /// The packs in a repository.
