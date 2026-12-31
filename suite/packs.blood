@@ -1,0 +1,444 @@
+/// Packs, their indexes, multi-pack-index files and bitmaps as others may have written them: odd, damaged or cut short. Each is put into both repositories of a twin; then git and bgit
+/// read them. `indexpack` compares the making of an index with git's, on packs of the same kind.
+/// The inputs follow the tests of gitoxide, crates gix-pack and gix-bitmap (commit 5fde445, MIT, see THIRD-PARTY.md): `gix-pack/tests/pack/`, the tests in `gix-pack/src/` and
+/// `gix-bitmap/tests/bitmap.rs`. What is right comes from git alone.
+/// docs/gitoxide-tests/gix-pack.md and gix-bitmap.md say which case stands for which test.
+namespace bgit.suite
+
+/// One line of an index.
+pub struct PacksLine { id: Vec<u8>, crc: u32, at: u64 }
+
+/// A pack made by hand and what its index says; `ids[i]` is the id of entry `i`, which may be a wrong one.
+pub struct PacksMade { p: IndexpackPack, ids: Vec<Vec<u8>> = [] }
+priv fn packs_new(s: Suite) -> PacksMade { PacksMade { p: IndexpackPack { hash: s.hash() } } }
+
+/// An id of the same byte throughout, for objects that cannot be read.
+priv fn packs_id(h: bgit.Hash, b: u8) -> Vec<u8> { Vec.filled<u8>(h.len(), b) }
+pub fn PacksMade.add(mut m: PacksMade, kind: u8, d: [u8]) -> u64 fails { bgit.Fault } {
+    m.ids.push(m.p.hash.object_id(kind, d)?.raw().to_vec())
+    m.p.add(kind, d)
+}
+/// A delta `d` on the entry at `base`, whose result is the blob `r`.
+pub fn PacksMade.ofs(mut m: PacksMade, d: [u8], base: u64, r: [u8]) -> u64 fails { bgit.Fault } {
+    m.ids.push(m.p.hash.object_id(bgit.BLOB, r)?.raw().to_vec())
+    m.p.ofs(d, base)
+}
+/// A delta on the object `base`.
+pub fn PacksMade.by(mut m: PacksMade, d: [u8], base: [u8], id: [u8]) -> u64 { m.ids.push(id.to_vec()); m.p.by(d, base) }
+/// An entry of ready bytes.
+pub fn PacksMade.put(mut m: PacksMade, id: [u8], head: [u8], z: [u8]) -> u64 { m.ids.push(id.to_vec()); m.p.put(head, z) }
+pub fn PacksMade.lines(m: PacksMade) -> Vec<PacksLine> {
+    let v: Vec<PacksLine> = []
+    for i in 0..m.p.off.len() {
+        let end = if i + 1 < m.p.off.len() { m.p.off[i + 1] } else { 12 + m.p.b.len() }
+        v.push(PacksLine { id: m.ids[i].clone(), crc: std.hash.crc32(m.p.b[m.p.off[i] - 12..end - 12]), at: m.p.off[i] })
+    }
+    v
+}
+priv fn packs_z(d: [u8]) -> Vec<u8> { std.compress.deflate.deflate_zlib_level(d, 6) }
+
+/// How many ids there are up to each first byte.
+priv fn packs_counts(mut v: Vec<u8>, ids: [Vec<u8>]) {
+    for b in 0u64..256 { let n: u64 = 0; for x in ids { if x[0].to_u64() <= b { n += 1 } }; indexpack_be32(mut v, n) }
+}
+priv fn packs_sort(mut l: Vec<PacksLine>) { l.sort_by { (a: PacksLine, b: PacksLine) -> Ordering => std.bytes.cmp(a.id, b.id) } }
+/// The index of version 2 for `pack`, in the order of `l`. Places from `large` on go into the table of 64 bits.
+priv fn packs_index(h: bgit.Hash, l: [PacksLine], pack: [u8], large: u64) -> Vec<u8> fails { bgit.Fault } {
+    let v: Vec<u8> = [0xff, 0x74, 0x4f, 0x63, 0, 0, 0, 2]
+    packs_counts(mut v, [x.id.clone() for x in l])
+    for x in l { v.push_bytes(x.id) }
+    for x in l { indexpack_be32(mut v, x.crc.to_u64()) }
+    let far: Vec<u64> = []
+    for x in l { if x.at < large { indexpack_be32(mut v, x.at) } else { indexpack_be32(mut v, 0x80000000 | far.len()); far.push(x.at) } }
+    for x in far { indexpack_be32(mut v, x >> 32); indexpack_be32(mut v, x & 0xffffffff) }
+    v.push_bytes(pack[pack.len() - h.len()..pack.len()])
+    indexpack_summed(h, v)?
+}
+/// The same of version 1.
+priv fn packs_first(h: bgit.Hash, l: [PacksLine], pack: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    packs_counts(mut v, [x.id.clone() for x in l])
+    for x in l { indexpack_be32(mut v, x.at); v.push_bytes(x.id) }
+    v.push_bytes(pack[pack.len() - h.len()..pack.len()])
+    indexpack_summed(h, v)?
+}
+/// `b` with other bytes at `at` and its sum made right again.
+priv fn packs_patch(h: bgit.Hash, b: [u8], at: u64, x: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let v = b[0..b.len() - h.len()].to_vec()
+    for i in 0..x.len() { v[at + i] = x[i] }
+    indexpack_summed(h, v)?
+}
+
+const PACKS_LIST: str = "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk) %(deltabase)"
+
+/// Where git's answer is no model: the beginning of the name of the case and that of the command, and how bgit ends then. The reasons are in docs/gitoxide-tests/gix-pack.md.
+const PACKS_APART: [(str, str, i32); 27] = [
+    // git tells the size that stands before a delta or an object, though nothing can be made of it; bgit finds the object damaged and says `missing`.
+    ("delta, says", "cat-file --batch", 0), ("delta of one byte", "cat-file --batch", 0), ("empty delta", "cat-file --batch", 0),
+    // git ends in the middle of the list.
+    ("sizes that never end", "cat-file --batch", 0), ("place of the sum", "cat-file --batch", 0), ("place behind the end", "cat-file --batch", 0), ("place far behind", "cat-file --batch", 0), ("place above 4 GB", "cat-file --batch", 0), ("place of 64 bits", "cat-file --batch", 0),
+    ("index: large place out of the table", "cat-file --batch", 0), ("index: version 1 cut short", "show-index", 128),
+    // The ids of a pack that cannot be used: git lists them all as missing, bgit names the pack on standard error.
+    ("one object", "cat-file --batch-all", 0), ("4 billion objects", "cat-file --batch-all", 0), ("version 4", "cat-file --batch-all", 0), ("version 0", "cat-file --batch-all", 0), ("no signature", "cat-file --batch-all", 0), ("pack ", "cat-file --batch-all", 0), ("empty pack file", "cat-file --batch-all", 0),
+    ("index: sum of another pack", "cat-file --batch-all", 0), ("index: junk behind", "cat-file --batch-all", 0), ("index: ids in the wrong order", "cat-file --batch-all", 0), ("index: ids in the wrong order", "fsck", 1),
+    // git looks for a base in the same pack only. What bgit makes with one from another pack is the right object.
+    ("base in another pack", "cat-file -t", 0), ("base in another pack", "cat-file -s", 0), ("base in another pack", "cat-file -p", 0), ("base in another pack", "cat-file --batch", 0),
+    // git makes the index anew and compares the bytes; bgit looks whether what the index says is right.
+    ("from large place that is not used", "verify-pack", 0),
+]
+priv fn packs_apart(name: str, line: str) -> Option<i32> { for (x, command, code) in PACKS_APART { if name.starts_with(x) && line.starts_with(command) { return .Some(code) } }; .None }
+
+priv fn packs_ask(mut t: Twin, mut s: Suite, name: str, args: [str], input: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let line = args[0].clone()
+    for i in 1..args.len() { line.push(" "); line.push(args[i]) }
+    if packs_apart(name, line) is .Some(code) {
+        let r = s.ours(t.b, args, [], input)?
+        return s.check("[$name] $line", r.code == code && (code == 0 || r.out.len() == 0), "exit ${r.code} ${brief(r.out)} ${brief(r.err)}")
+    }
+    // git also tells the size of an object that it cannot give, or what was in its memory. bgit may refuse to.
+    if args.len() == 3 && args[1] == "-s" && s.theirs(t.g, ["cat-file", "-p", args[2].clone()], [], [])?.code != 0 {
+        let r = s.ours(t.b, args, [], [])?
+        if r.code == 128 && r.out.len() == 0 { return s.check("[$name] $line", true, "") }
+    }
+    t.with(mut s, args, How { state: false, tag: "[$name] ", inp: input.to_vec() })?
+}
+priv fn packs_line(mut t: Twin, mut s: Suite, name: str, line: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { packs_ask(mut t, mut s, name, cut(line), [])? }
+
+const PACKS_DIR: str = ".git/objects/pack"
+/// Puts a pack and its index in place of all others.
+priv fn packs_only(t: Twin, s: Suite, pack: [u8], idx: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    t.rm(PACKS_DIR)?
+    packs_more(t, s, "1", pack, idx)?
+}
+priv fn packs_more(t: Twin, s: Suite, digit: str, pack: [u8], idx: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    t.folder(PACKS_DIR)?
+    let stem = "$PACKS_DIR/pack-${many(digit, s.digits())}"
+    t.write_as("$stem.pack", pack, 0o644)?
+    t.write_as("$stem.idx", idx, 0o644)?
+}
+/// Everything that is said of the objects `ids`.
+priv fn packs_read(mut t: Twin, mut s: Suite, name: str, ids: [Vec<u8>]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all = ""
+    for i in 0..ids.len() {
+        let id = bgit.hex(ids[i])
+        all.push("$id\n")
+        // Of many objects the first and the last are asked one by one.
+        if i >= 3 && i + 2 < ids.len() { continue }
+        for x in ["-t", "-s", "-p"] { packs_line(mut t, mut s, name, "cat-file $x $id")? }
+    }
+    packs_ask(mut t, mut s, name, ["cat-file", PACKS_LIST], bytes(all))?
+}
+/// The same, and what is said of the pack as a whole.
+priv fn packs_case(mut t: Twin, mut s: Suite, name: str, m: PacksMade) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let pack = m.p.done()?
+    let l = m.lines()
+    packs_sort(mut l)
+    packs_only(t, s, pack, packs_index(m.p.hash, l, pack, 1 << 31)?)?
+    packs_read(mut t, mut s, name, m.ids)?
+    packs_from(mut t, mut s, name, m.ids)?
+    packs_whole(mut t, mut s, name, pack)?
+}
+/// A new pack with one of the objects `ids`. Of a damaged one git may make a pack that nobody can read, as it does not look into what it copies; then bgit may refuse, too.
+priv fn packs_from(mut t: Twin, mut s: Suite, name: str, ids: [Vec<u8>]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for i in 0..std.num.min<u64>(ids.len(), 4) {
+        let id = bgit.hex(ids[i])
+        let x = s.theirs(t.g, ["pack-objects", "-q", "--stdout"], [], bytes("$id\n"))?
+        let r = s.ours(t.b, ["pack-objects", "-q", "--stdout"], [], bytes("$id\n"))?
+        let sound = x.code == 0 && s.theirs(s.work, ["index-pack", "--object-format=${s.hash().name()}", "--stdin", "-o", "${s.work}/from.idx", "${s.work}/from.pack"], [], x.out)?.code == 0
+        s.check("[$name] pack-objects $id", (r.code == 0 || r.code == 128 && !sound) && (r.code != 0 || x.code == 0), "exit ${x.code} and ours ${r.code} ${brief(r.err)}")
+        if r.code == 0 && sound { let _ = pack_look(mut s, "[$name] pack-objects $id", t.b, r.out, PackLook { want: [id] })? }
+    }
+}
+priv fn packs_whole(mut t: Twin, mut s: Suite, name: str, pack: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    packs_ask(mut t, mut s, name, ["cat-file", "--batch-all-objects", PACKS_LIST], [])?
+    // The list is compared for sound packs; of damaged ones git may have told a part of it before it stops.
+    let idx = "$PACKS_DIR/pack-${many("1", s.digits())}.idx"
+    packs_fails(mut t, mut s, name, "verify-pack $idx", [])?
+    if s.theirs(t.g, ["verify-pack", idx.clone()], [], [])?.code == 0 { packs_line(mut t, mut s, name, "verify-pack -v $idx")? }
+    packs_fails(mut t, mut s, name, "fsck --full --no-dangling", [])?
+    packs_fails(mut t, mut s, name, "unpack-objects -q -n", pack)?
+}
+
+/// Whether both take it or both refuse it: git ends with 1 or 128, by where it stops, and no man page tells which.
+priv fn packs_fails(mut t: Twin, mut s: Suite, name: str, line: str, input: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let x = s.theirs(t.g, cut(line), [], input)?
+    let y = s.ours(t.b, cut(line), [], input)?
+    s.check("[$name] $line", (if packs_apart(name, line) is .Some(code) { code == 0 } else { x.code == 0 }) == (y.code == 0) && y.code >= 0 && y.code <= 128, "exit ${x.code} and ours ${y.code}\n  git  ${brief(x.err)}\n  bgit ${brief(y.err)}")
+}
+
+pub fn packs_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.for_twins()?
+    if s.section("deltas") { packs_deltas(mut s)? }
+    if s.section("damaged") { packs_damaged(mut s)? }
+    if s.section("circles") { let t = Twin.new(mut s, .Plain)?; packs_circles(mut t, mut s)? }
+    if s.section("indexes") { packs_indexes(mut s)? }
+    if s.section("midx") { packs_midx(mut s)? }
+    if s.section("bitmaps") { packs_bitmaps(mut s)? }
+    if s.section("stored") { packs_stored(mut s)? }
+    if s.section("written") { packs_written(mut s)? }
+    s.tidy()?
+}
+
+/// Objects of all kinds, chains of deltas in both directions, and bases that are elsewhere.
+priv fn packs_deltas(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    let h = s.hash()
+    let who = "A <a@example.com> 1 +0000"
+    let kinds = packs_new(s)
+    let tree = bytes("100644 a\0")
+    tree.push_bytes(h.object_id(bgit.BLOB, b"A")?.raw())
+    let commit = bytes("tree ${h.object_id(bgit.TREE, tree)?.hex()}\nauthor $who\ncommitter $who\n\nc\n")
+    let _ = kinds.add(bgit.COMMIT, commit)?
+    let _ = kinds.add(bgit.TREE, tree)?
+    let _ = kinds.add(bgit.BLOB, b"A")?
+    let _ = kinds.add(bgit.TAG, bytes("object ${h.object_id(bgit.COMMIT, commit)?.hex()}\ntype commit\ntag v\ntagger $who\n\nt\n"))?
+    let _ = kinds.add(bgit.BLOB, [])?
+    let _ = kinds.add(bgit.TREE, [])?
+    packs_case(mut t, mut s, "all kinds", kinds)?
+    packs_case(mut t, mut s, "no objects", packs_new(s))?
+    for n in [1u64, 2, 12, 60] {
+        for forward in [false, true] {
+            let m = packs_new(s)
+            let texts: Vec<Vec<u8>> = [b"base\n".to_vec()]
+            for i in 0..n { texts.push(indexpack_plus(texts[i], bytes("$i\n"))) }
+            if !forward {
+                let at = m.add(bgit.BLOB, texts[0])?
+                for i in 0..n { at = m.ofs(indexpack_delta(texts[i], bytes("$i\n")), at, texts[i + 1])? }
+            } else {
+                for k in 0..n { let i = n - 1 - k; let _ = m.by(indexpack_delta(texts[i], bytes("$i\n")), h.object_id(bgit.BLOB, texts[i])?.raw(), h.object_id(bgit.BLOB, texts[i + 1])?.raw()) }
+                let _ = m.add(bgit.BLOB, texts[0])?
+            }
+            packs_case(mut t, mut s, "chain of $n${if forward { ", the base last" } else { "" }}", m)?
+        }
+    }
+    // The base is a loose object, in another pack, or nowhere.
+    let base = b"elsewhere"
+    let made = indexpack_plus(base, b"+")
+    let id = h.object_id(bgit.BLOB, base)?.raw().to_vec()
+    let far = packs_new(s)
+    let _ = far.by(indexpack_delta(base, b"+"), id, h.object_id(bgit.BLOB, made)?.raw())
+    let _ = far.add(bgit.BLOB, b"A")?
+    packs_case(mut t, mut s, "no base", far)?
+    let other = packs_new(s)
+    let _ = other.add(bgit.BLOB, base)?
+    let pack = other.p.done()?
+    packs_more(t, s, "2", pack, packs_index(h, other.lines(), pack, 1 << 31)?)?
+    packs_read(mut t, mut s, "base in another pack", far.ids)?
+    s.check("base in another pack: the content", s.ours(t.b, ["cat-file", "-p", bgit.hex(far.ids[0])], [], [])?.out.eq(made), "")
+    let _ = objects_put(t, s, "blob", base)?
+    packs_case(mut t, mut s, "base that is loose", far)?
+}
+
+/// Deltas that need each other, on which git never ends: only bgit is asked, and it has to refuse them. The object beside them stays readable.
+priv fn packs_circles(mut t: Twin, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let h = s.hash()
+    // Each refers to the next, the last to the first.
+    for (n, close) in [(1u64, false), (2, false), (3, false), (2, true)] {
+        for d in [[0u8, 0].to_vec(), Vec.new<u8>()] {
+            let m = packs_new(s)
+            for i in 0..n {
+                if close && i + 1 == n { m.ids.push(packs_id(h, (i + 1).to_u8())); let _ = m.p.ofs(d, 12) } else { let _ = m.by(d, packs_id(h, ((i + 1) % n + 1).to_u8()), packs_id(h, (i + 1).to_u8())) }
+            }
+            let _ = m.add(bgit.BLOB, b"sound")?
+            let pack = m.p.done()?
+            let l = m.lines()
+            packs_sort(mut l)
+            packs_only(t, s, pack, packs_index(h, l, pack, 1 << 31)?)?
+            let id = bgit.hex(m.ids[0])
+            let good = bgit.hex(m.ids[n])
+            for (line, code, out) in [("cat-file -t $id", 128i32, ""), ("cat-file -s $id", 128, ""), ("cat-file -p $id", 128, ""), ("cat-file -p $good", 0, "sound"), ("verify-pack $PACKS_DIR/pack-${many("1", s.digits())}.idx", 1, ""), ("cat-file blob $id", 128, "")] {
+                let r = s.ours(t.b, cut(line), [], [])?
+                s.check("circle of $n${if close { ", closed by a distance" } else { "" }}, ${d.len()} bytes: $line", r.code == code && r.out.eq(bytes(out)), "exit ${r.code} ${brief(r.out)} ${brief(r.err)}")
+            }
+            packs_fails(mut t, mut s, "circle of $n", "unpack-objects -q -n", pack)?
+        }
+    }
+}
+
+/// Sizes that lie, places that lead nowhere.
+priv fn packs_damaged(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    let h = s.hash()
+    let bad = packs_id(h, 0x77)
+    let base = b"0123456789"
+    let delta = indexpack_delta(base, b"+")
+    let long = std.rand.stream_bytes(7, 4000)
+    let z = packs_z(delta)
+    let back = indexpack_back(12)
+    // What stands before the entry, and its compressed content. The base is the entry before it, at 12, and has this one's distance behind the head.
+    let cases: Vec<(str, Vec<u8>, Vec<u8>, bool)> = [
+        ("plain, says too much", indexpack_head(3, 11), packs_z(base), false), ("plain, says too little", indexpack_head(3, 9), packs_z(base), false), ("plain, says nothing", indexpack_head(3, 0), packs_z(base), false),
+        ("head longer than it must be", [0xba, 0], packs_z(b"9876543210"), false), ("head much longer than it must be", [0xba, 0x80, 0x80, 0x80, 0x80, 0], packs_z(b"9876543210"), false),
+        ("head that never ends", Vec.filled<u8>(30, 0xff), packs_z(base), false), ("size of 1 EB", indexpack_head(3, 1 << 60), packs_z(base), false),
+        ("size above 64 bits", [0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], packs_z(base), false),
+        ("kind 0", indexpack_head(0, 10), packs_z(base), false), ("kind 5", indexpack_head(5, 10), packs_z(base), false),
+        ("no zlib", indexpack_head(3, 10), b"0123456789".to_vec(), false), ("cut stream", indexpack_head(3, 4000), packs_z(long)[0..2000].to_vec(), false),
+        ("delta, says too much", indexpack_head(6, delta.len() + 1), z.clone(), true), ("delta, says too little", indexpack_head(6, delta.len() - 1), z.clone(), true),
+        ("delta, says very much", indexpack_head(6, 1 << 20), z.clone(), true), ("delta with zeros behind", indexpack_head(6, delta.len() + 4), packs_z(indexpack_plus(delta, [0, 0, 0, 0])), true),
+        ("delta for a shorter base", indexpack_head(6, 4), packs_z([9, 1, 0x90, 1]), true), ("delta for a longer base", indexpack_head(6, 4), packs_z([11, 1, 0x90, 1]), true),
+        ("result shorter than said", indexpack_head(6, 4), packs_z([10, 9, 0x90, 1]), true), ("result longer than said", indexpack_head(6, 4), packs_z([10, 1, 0x90, 9]), true),
+        ("result of 1 TB", indexpack_head(6, 9), packs_z(indexpack_join([[10], indexpack_leb(1 << 40), [0x90, 1]])), true),
+        ("copy behind the base", indexpack_head(6, 5), packs_z([10, 5, 0x91, 8, 5]), true), ("copy far behind the base", indexpack_head(6, 8), packs_z([10, 5, 0x9f, 0xff, 0xff, 0xff, 0xff, 5]), true),
+        ("command 0", indexpack_head(6, 3), packs_z([10, 1, 0]), true), ("text cut short", indexpack_head(6, 4), packs_z([10, 5, 5, 65]), true), ("copy cut short", indexpack_head(6, 3), packs_z([10, 5, 0x91]), true),
+        ("delta of one byte", indexpack_head(6, 1), packs_z([10]), true), ("empty delta", indexpack_head(6, 0), packs_z([]), true), ("sizes that never end", indexpack_head(6, 30), packs_z(Vec.filled<u8>(30, 0xff)), true),
+    ]
+    for (name, head, data, by) in cases {
+        let m = packs_new(s)
+        let at = m.add(bgit.BLOB, base)?
+        let here = 12 + m.p.b.len()
+        let _ = m.put(if name.ends_with("longer than it must be") { h.object_id(bgit.BLOB, b"9876543210")?.raw().to_vec() } else { bad.clone() }, if by { indexpack_plus(head, indexpack_back(here - at)) } else { head }, data)
+        let _ = m.add(bgit.BLOB, b"sound")?
+        packs_case(mut t, mut s, name, m)?
+    }
+    // Distances to the base that lead nowhere.
+    for (name, distance) in [("distance 0", 0u64), ("base before the pack", 4000), ("base in the header", 5), ("base in the middle of another", 3), ("distance of 64 bits", std.u64.MAX)] {
+        let m = packs_new(s)
+        let _ = m.add(bgit.BLOB, base)?
+        let _ = m.put(bad, indexpack_plus(indexpack_head(6, delta.len()), indexpack_back(if name == "base in the header" { m.p.b.len() + 5 } else { distance })), z)
+        packs_case(mut t, mut s, name, m)?
+    }
+    let endless = packs_new(s)
+    let _ = endless.add(bgit.BLOB, base)?
+    let _ = endless.put(bad, indexpack_plus(indexpack_head(6, delta.len()), Vec.filled<u8>(30, 0xff)), z)
+    packs_case(mut t, mut s, "distance that never ends", endless)?
+    // The pack ends within the id of the base.
+    let short = packs_new(s)
+    let _ = short.add(bgit.BLOB, base)?
+    let _ = short.put(bad, indexpack_plus(indexpack_head(7, 4), [1, 2, 3]), [])
+    packs_case(mut t, mut s, "id of the base cut short", short)?
+    packs_places(mut t, mut s)?
+}
+/// The index and the header of a pack that disagree with its entries.
+priv fn packs_places(mut t: Twin, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let h = s.hash()
+    let m = packs_new(s)
+    for i in 0..3u64 { let _ = m.add(bgit.BLOB, bytes("blob $i"))? }
+    let pack = m.p.done()?
+    let l = m.lines()
+    packs_sort(mut l)
+    for (name, at) in [("place 0", 0u64), ("place in the header", 4), ("place in the middle", l[1].at + 2), ("place of the sum", pack.len() - h.len()), ("place behind the end", pack.len()), ("place far behind", 1 << 30), ("place above 4 GB", 1 << 40), ("place of 64 bits", std.u64.MAX - 3)] {
+        let v = l.clone()
+        v[1].at = at
+        packs_only(t, s, pack, packs_index(h, v, pack, 1 << 31)?)?
+        packs_read(mut t, mut s, name, m.ids)?
+        packs_whole(mut t, mut s, name, pack)?
+    }
+    for (name, n, version) in [("one object more", 4u64, 2u8), ("one object less", 2, 2), ("4 billion objects", 0xffffffff, 2), ("version 3", 3, 3), ("version 4", 3, 4), ("version 0", 3, 0)] {
+        let p = m.p.says(n)?
+        p[7] = version
+        let q = indexpack_summed(h, p[0..p.len() - h.len()])?
+        packs_only(t, s, q, packs_index(h, l, q, 1 << 31)?)?
+        packs_read(mut t, mut s, name, m.ids)?
+        packs_whole(mut t, mut s, name, q)?
+    }
+    let idx = packs_index(h, l, pack, 1 << 31)?
+    for (name, q) in [("no signature", indexpack_plus(b"KCAP", pack[4..pack.len()])), ("pack cut in the sum", pack[0..pack.len() - 3].to_vec()), ("pack cut in an object", pack[0..30].to_vec()), ("pack of 5 bytes", pack[0..5].to_vec()), ("empty pack file", []),
+        ("damaged in the middle", indexpack_join([pack[0..15].to_vec(), [pack[15] ^ 1], pack[16..pack.len()].to_vec()]))] {
+        packs_only(t, s, q, idx)?
+        packs_read(mut t, mut s, name, m.ids)?
+        packs_whole(mut t, mut s, name, q)?
+    }
+}
+
+/// Indexes of both versions, damaged ones, large places, and ids that lie close together.
+priv fn packs_indexes(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    let h = s.hash()
+    let w = h.len()
+    let m = packs_new(s)
+    for i in 0..40u64 { let _ = m.add(bgit.BLOB, bytes("blob $i"))? }
+    let pack = m.p.done()?
+    let l = m.lines()
+    packs_sort(mut l)
+    let good = packs_index(h, l, pack, 1 << 31)?
+    let wide = packs_index(h, l, pack, 100)?
+    let first = packs_first(h, l, pack)?
+    let n = l.len()
+    let turned = l.clone()
+    turned.reverse()
+    let twice = l.clone()
+    twice[7] = twice[8].clone()
+    let cases: Vec<(str, Vec<u8>)> = [
+        ("sound", good.clone()), ("large places", wide.clone()), ("all places large", packs_index(h, l, pack, 0)?), ("version 1", first.clone()), ("version 3", packs_patch(h, good, 7, [3])?), ("version 1 cut short", first[0..1024 + 20 * (w + 4)].to_vec()),
+        ("large place that is missing", packs_patch(h, wide, wide.len() - 2 * w - 4, [0, 0, 0])?), ("large place out of the table", packs_patch(h, good, 1032 + n * (w + 4), [0x80, 0, 0, 42])?), ("ids in the wrong order", packs_index(h, turned, pack, 1 << 31)?), ("an id twice", packs_index(h, twice, pack, 1 << 31)?),
+        ("counts that fall", packs_patch(h, good, 8 + 100 * 4, [0, 0, 0, 0])?), ("counts above all", packs_patch(h, good, 8 + 100 * 4, [0, 0, 1, 0])?), ("total too high", packs_patch(h, good, 8 + 255 * 4, [0, 0, 1, 0])?), ("total of 4 billion", packs_patch(h, good, 8 + 255 * 4, [255, 255, 255, 255])?),
+        ("wrong sum", indexpack_plus(good[0..good.len() - 1], [good[good.len() - 1] ^ 1])), ("sum of another pack", packs_patch(h, good, good.len() - 2 * w, [1, 2, 3])?), ("wrong sum of an entry", packs_patch(h, good, 1032 + n * w, [1, 2, 3, 4])?),
+        ("cut by one", good[0..good.len() - 1].to_vec()), ("cut in the ids", good[0..1200].to_vec()), ("cut in the counts", good[0..500].to_vec()), ("5 bytes", good[0..5].to_vec()), ("empty", []), ("junk behind", indexpack_plus(good, b"junk")),
+    ]
+    let extra = packs_new(s)
+    let _ = extra.add(bgit.BLOB, b"in the other pack")?
+    let more = extra.p.done()?
+    for (name, idx) in cases {
+        packs_only(t, s, pack, idx)?
+        packs_more(t, s, "2", more, packs_index(h, extra.lines(), more, 1 << 31)?)?
+        let ids = [l[0].id.clone(), l[7].id.clone(), l[8].id.clone(), l[n - 1].id.clone(), packs_id(h, 0), packs_id(h, 255), extra.ids[0].clone()]
+        packs_read(mut t, mut s, "index: $name", ids)?
+        packs_whole(mut t, mut s, "index: $name", pack)?
+        packs_line(mut t, mut s, "index: $name", "rev-parse --short ${bgit.hex(l[8].id)}")?
+        packs_ask(mut t, mut s, "index: $name", ["show-index", "--object-format=${h.name()}"], idx)?
+    }
+    packs_prefixes(mut t, mut s)?
+}
+/// Many ids with the same first byte, spread and in heaps, and parts of ids.
+priv fn packs_prefixes(mut t: Twin, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let h = s.hash()
+    let w = h.len()
+    for (name, near) in [("spread", false), ("in heaps", true)] {
+        let m = packs_new(s)
+        for i in 0..600u64 {
+            let id = packs_id(h, 0xab)
+            // Spread: the bytes behind the first one count up evenly. In heaps: all but the last two are the same.
+            let x = i * 109
+            if near { id[w - 2] = (i / 256).to_u8(); id[w - 1] = (i % 256).to_u8() } else { id[1] = (x / 256).to_u8(); id[2] = (x % 256).to_u8() }
+            let d = bytes("$i")
+            let _ = m.put(id, indexpack_head(3, d.len()), packs_z(d))
+        }
+        let pack = m.p.done()?
+        packs_only(t, s, pack, packs_index(h, m.lines(), pack, 1 << 31)?)?
+        let none = packs_id(h, 0xab)
+        none[w - 1] = 0xac
+        if near { none[w - 2] = 0x77 }
+        packs_read(mut t, mut s, "ids $name", [m.ids[0].clone(), m.ids[299].clone(), m.ids[599].clone(), none])?
+        packs_ask(mut t, mut s, "ids $name", ["cat-file", "--batch"], bytes(std.text.join([bgit.hex(x) for x in m.ids], "\n")))?
+        for i in [0u64, 1, 300, 599] {
+            let id = bgit.hex(m.ids[i])
+            for k in [4u64, 5, 6, 8, 2 * w - 3, 2 * w - 2, 2 * w - 1, 2 * w] {
+                packs_line(mut t, mut s, "ids $name", "rev-parse --verify ${id[0..k]}")?
+                packs_line(mut t, mut s, "ids $name", "rev-parse --disambiguate=${id[0..k]}")?
+            }
+            // git takes an id with more hex digits behind it for the id; bgit knows no such name. Its man page says that --disambiguate wants 4 digits, but two are enough for git.
+            s.check("ids $name: a digit too many", s.ours(t.b, ["rev-parse", "--verify", "${id}0"], [], [])?.code == 128, "")
+            packs_line(mut t, mut s, "ids $name", "rev-parse --disambiguate=${id[0..2]}")?
+            packs_line(mut t, mut s, "ids $name", "rev-parse --verify ${id[0..3]}")?
+            packs_line(mut t, mut s, "ids $name", "rev-parse --short $id")?
+        }
+        if near { packs_heaps(mut t, mut s, m.ids[599])? }
+    }
+}
+/// Two more packs with ids of the same heap, one of them there already, and a multi-pack-index over all.
+priv fn packs_heaps(mut t: Twin, mut s: Suite, last: [u8]) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let h = s.hash()
+    let w = h.len()
+    let ids: Vec<Vec<u8>> = [last.to_vec()]
+    for k in 0..2u64 {
+        let m = packs_new(s)
+        for i in 0..5u64 {
+            let id = last.to_vec()
+            // The first pack has the last id again; the others follow it, two and two under the same digit but one.
+            id[w - 1] = (last[w - 1].to_u64() + i + 4 * k).to_u8()
+            let _ = m.put(id, indexpack_head(3, 1), packs_z(b"x"))
+            ids.push(id)
+        }
+        let pack = m.p.done()?
+        packs_more(t, s, "${k + 2}", pack, packs_index(h, m.lines(), pack, 1 << 31)?)?
+    }
+    for d in t.sides() { let _ = s.git(d, ["multi-pack-index", "write"])? }
+    for id in ids {
+        let id = bgit.hex(id)
+        for k in [4u64, 6, 2 * w - 3, 2 * w - 2, 2 * w - 1, 2 * w] {
+            packs_line(mut t, mut s, "ids by a multi-pack-index", "rev-parse --verify ${id[0..k]}")?
+            packs_line(mut t, mut s, "ids by a multi-pack-index", "rev-parse --disambiguate=${id[0..k]}")?
+        }
+        packs_line(mut t, mut s, "ids by a multi-pack-index", "rev-parse --short $id")?
+    }
+}

@@ -22,6 +22,16 @@
 - `Packer.bitmap` lets `save` write a `.bitmap` file (bitmaps.blood). A pack that lacks something that one of its commits leads to fails: the bitmaps would promise what is not there.
 - Not there: delta islands, splitting by size, objects above 512 MiB (core's limit).
 
+## Packs of others, and differences from git
+`bin/suite packs` has them; the reasons are in `docs/gitoxide-tests/gix-pack.md` too.
+- Indexes of version 1 are read everywhere and written nowhere. They have no checksums of the entries, so an entry is unpacked once before it is copied.
+- A pack that cannot be used, for its index or itself, stops nobody who finds what is wanted elsewhere: `Odb.bad` names it, and so does the fault for an object that is missing.
+  Commands that remove something (`gc`, `repack`, `prune`, `reflog expire`) call `Odb.sound` first and stop.
+- Deltas that need each other are damaged objects. git never ends on them.
+- The base of a delta may be in another pack; git looks in the same one only.
+- `index-pack --stdin` refuses a pack without objects (`unsupported:`), and one with something behind it; git installs the first, and hands on what is behind the second.
+- Of a damaged pack `unpack-objects` may store more objects than git before it stops, or fewer.
+
 `bin/suite pack [--quick]` has git read every pack.
 
 ## for core

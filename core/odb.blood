@@ -2,17 +2,20 @@
 namespace bgit
 
 /// The mapped files, which outlive everything read from them.
-pub linear struct Files { idx: Vec<std.ReadMap>, pack: Vec<std.ReadMap>, graph: Vec<std.ReadMap>, midx: Vec<std.ReadMap> }
-pub fn Files.new() -> Files { Files { idx: Vec.new_linear<std.ReadMap>(), pack: Vec.new_linear<std.ReadMap>(), graph: Vec.new_linear<std.ReadMap>(), midx: Vec.new_linear<std.ReadMap>() } }
+/// `old[k]`, if it is there and not empty, stands for the index of pack `k`, whose file has version 1.
+pub linear struct Files { old: Vec<Vec<u8>>, idx: Vec<std.ReadMap>, pack: Vec<std.ReadMap>, graph: Vec<std.ReadMap>, midx: Vec<std.ReadMap> }
+pub fn Files.new() -> Files { Files { old: [], idx: Vec.new_linear<std.ReadMap>(), pack: Vec.new_linear<std.ReadMap>(), graph: Vec.new_linear<std.ReadMap>(), midx: Vec.new_linear<std.ReadMap>() } }
 pub fn Files.close(move f: Files) {
-    let Files { idx, pack, graph, midx } = move f
+    let Files { old: _, idx, pack, graph, midx } = move f
     Vec.drain_with(move idx) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
     Vec.drain_with(move pack) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
     Vec.drain_with(move graph) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
     Vec.drain_with(move midx) { move m => { std.ReadMap.close(move m) catch { _ => {} } } }
 }
 @inline
-pub fn Files.idx_of(f: Files, k: u64) -> [u8] { f.idx.view_linear()[k].view_of() }
+pub fn Files.idx_of(f: Files, k: u64) -> [u8] { if f.old.len() > k && f.old[k].len() > 0 { return f.old[k] }; f.idx.view_linear()[k].view_of() }
+/// Whether the index of pack `k` tells no checksums of the entries.
+pub fn Files.unsummed(f: Files, k: u64) -> bool { f.old.len() > k && f.old[k].len() > 0 }
 @inline
 pub fn Files.pack_of(f: Files, k: u64) -> [u8] { f.pack.view_linear()[k].view_of() }
 @inline
@@ -32,6 +35,27 @@ pub fn pack_offset(h: Hash, d: [u8], n: u64, p: u64) -> u64 {
     // 0 is no valid offset: `entry_head` refuses it.
     if q + 8 + 2 * w > d.len() { return 0 }
     be64(d, q)
+}
+
+/// Whether an index has version 1, which begins with the counts.
+pub fn is_first(d: [u8]) -> bool { d.len() >= 1024 && be32(d, 0) != 0xff744f63 }
+/// An index of version 1 in the form of version 2, without checksums of the entries and with the old sum of itself; or `None` if it is damaged.
+/// Version 1 has no mark, only the counts, and then for each object 4 bytes with its place and the id.
+pub fn index_from_first(h: Hash, d: [u8]) -> Option<Vec<u8>> {
+    let w = h.len()
+    let n = if d.len() < 1024 + 2 * w { 0 } else { be32(d, 1020) }
+    if d.len() != 1024 + n * (w + 4) + 2 * w || !good_counts(d, 0, n) { return .None }
+    let v: Vec<u8> = Vec.with_capacity_u8(1032 + n * (w + 8) + 2 * w)
+    v.push_bytes(b"\xfftOc\0\0\0\x02")
+    v.push_bytes(d[0..1024])
+    for i in 0..n { let p = 1024 + i * (w + 4); v.push_bytes(d[p + 4..p + 4 + w]) }
+    for _ in 0..n { v.push_u32_be(0) }
+    // The highest bit of a place has no other meaning yet: what is far goes into the table of large places.
+    let far: Vec<u64> = []
+    for i in 0..n { let x = be32(d, 1024 + i * (w + 4)); if x & 0x80000000 == 0 { v.push_u32_be(x.to_u32()) } else { v.push_u32_be(0x80000000 | far.len().to_u32()); far.push(x) } }
+    for x in far { v.push_u64_be(x) }
+    v.push_bytes(d[d.len() - 2 * w..d.len()])
+    .Some(v)
 }
 
 /// Whether the 256 counts at `at` of an index or commit-graph rise and end at `n`; `find_sorted` relies on it.
@@ -130,8 +154,10 @@ struct Late { path: Vec<u8>, idx: Vec<u8> }
 /// `alone` are the packs that no multi-pack-index covers. `known` are the paths of all indexes that were seen, and `stamps` the times of the
 /// pack folders when they were listed: a `git gc` that runs meanwhile may move objects from loose files or old packs into new ones.
 /// `given` has the objects that exist only in memory, by number.
+/// `bad` tells which packs cannot be used, and why.
+/// `odd` tells the same of alternates. `deep` has how far each of `dirs` lies behind others, and `lists` the times of the files that name more of them.
 /// `ask` is the socket of the process that fetches what a server has only promised, in a repository that lacks some objects: see `need`.
-pub struct Odb { hash: Hash, ask: Option<str>, dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<Id>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)>, blanks: bool, replace: Map<Id, Id> = Map.new() }
+pub struct Odb { hash: Hash, bad: Vec<str>, odd: Vec<str> = [], deep: Vec<u32> = [], lists: Vec<(i64, i64)> = [], ask: Option<str>, dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<Id>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)>, blanks: bool, replace: Map<Id, Id> = Map.new() }
 
 const MAX_OBJECT: u64 = 536870912
 
@@ -146,10 +172,14 @@ priv fn inflate(mut z: std.compress.deflate.InflateScratch, input: [u8], size: u
     if r.written != size { fail Fault { msg: "bad zlib stream" } }
 }
 
+priv fn empty_odb(hash: Hash) -> Odb {
+    Odb { hash, bad: [], ask: .None, dirs: [], packs: [], midx: [], alone: [], known: Set.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
+}
 /// Opens the object store at `objects` (usually `<common dir>/objects`) and its alternates.
 pub fn Odb.open(objects: [u8], hash: Hash, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
-    let o = Odb { hash, ask: .None, dirs: [], packs: [], midx: [], alone: [], known: Set.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
+    let o = empty_odb(hash)
     o.dirs.push(objects.to_vec())
+    o.deep.push(0)
     scan_dirs(mut o, mut f, 0)?
     o
 }
@@ -161,51 +191,73 @@ pub fn Odb.of(repo: Repo, mut f: Files) -> Odb needs { std.os.Libc } fails { Fau
     o
 }
 
-/// Opens the folders `dirs`, as `Odb.dirs` has them: the first is where new objects go. No replacements are set.
+/// Opens the folders `dirs` and their alternates: the first is where new objects go. No replacements are set.
 pub fn Odb.over(dirs: [Vec<u8>], hash: Hash, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
     let o = Odb.open(dirs[0], hash, mut f)?
     if dirs.len() > 1 { o.add_dirs(dirs[1..dirs.len()], mut f)? }
     o
 }
 
+/// Opens the folders `dirs` of another `Odb`, in the same order, and no more than these. No replacements are set.
+pub fn Odb.among(dirs: [Vec<u8>], hash: Hash, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } { again(dirs, Vec.filled<u32>(dirs.len(), KNOWN), hash, mut f)? }
+
+/// The stores `dirs`, which lie as far behind others as `deep` tells, and what is new behind them.
+priv fn again(dirs: [Vec<u8>], deep: [u32], hash: Hash, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
+    let o = empty_odb(hash)
+    for i in 0..dirs.len() { o.dirs.push(dirs[i].clone()); o.deep.push(deep[i]) }
+    scan_dirs(mut o, mut f, 0)?
+    o
+}
+
 /// Opens packs and alternates in directories not seen yet.
 pub fn Odb.add_dirs(mut o: Odb, dirs: [Vec<u8>], mut f: Files) needs { std.os.Libc } fails { Fault } {
     let start = o.dirs.len()
-    for d in dirs {
-        let dup = false
-        for x in o.dirs { if std.bytes.eq(x, d) { dup = true } }
-        if !dup { o.dirs.push(d.view_of().to_vec()) }
-    }
+    for d in dirs { o.follow(d, 1)? }
     if start < o.dirs.len() { scan_dirs(mut o, mut f, start)? }
 }
 
 priv fn scan_dirs(mut o: Odb, mut f: Files, start: u64) needs { std.os.Libc } fails { Fault } {
-    let hash = o.hash
     let k = start
     while k < o.dirs.len() {
-        if o.dirs.len() > 64 { fail fault("too many alternates") }
-        let t = read_optional(join(o.dirs[k], "info/alternates"))? ?? []
-        let at: u64 = 0
-        while at < t.len() {
-            let from = at
-            let end = std.bytes.next_line(t, mut at)
-            if from == end || t[from] == '#' { continue }
-            let p = if t[from] == '/' { t[from..end].to_vec() } else { join(o.dirs[k], t[from..end]) }
-            let known = false
-            for d in o.dirs { if std.bytes.eq(d, p) { known = true } }
-            if known { continue }
-            let around = parent(p)
-            if exists(join(around, "config")) { if format_of(around)? != hash { fail fault("unsupported: alternates of another object format: ${text(p)}") } }
-            o.dirs.push(p)
-        }
+        o.lists.push(stamp(join(o.dirs[k], "info/alternates")))
+        o.follow_all(k)?
         open_packs(mut o, mut f, join(o.dirs[k], "pack"))?
         k += 1
     }
 }
-/// Fails unless `idx`, for `n` objects with ids of `w` bytes, is the index of `pack`; it may be that of another one.
-priv fn belong(idx: [u8], pack: [u8], n: u64, w: u64, stem: [u8]) fails { Fault } {
-    if idx.len() < 1032 + n * (w + 8) + 2 * w || pack.len() < 12 + w || be32(pack, 0) != 0x5041434b || be32(pack, 8) != n || !good_counts(idx, 8, n) { fail fault("bad pack") }
-    if !idx[idx.len() - 2 * w..idx.len() - w].eq(pack[pack.len() - w..pack.len()]) { fail fault("packfile ${text(stem)} does not match index") }
+/// What is wrong with an index or its pack, unless `idx` is the index of `pack`.
+priv fn misfit(h: Hash, idx: [u8], pack: [u8]) -> Option<str> {
+    let w = h.len()
+    if idx.len() < 1032 + 2 * w { return .Some("the index is damaged") }
+    if be32(idx, 0) != 0xff744f63 { return .Some("the index is damaged") }
+    if be32(idx, 4) != 2 { return .Some("unsupported: pack index of version ${be32(idx, 4)}") }
+    let n = be32(idx, 8 + 255 * 4)
+    // Behind the tables there may be a place of 8 bytes for each object but one, and no more.
+    if idx.len() < 1032 + n * (w + 8) + 2 * w || idx.len() > 1032 + n * (w + 16) + 2 * w - (if n > 0 { 8 } else { 0 }) || !good_counts(idx, 8, n) { return .Some("the index is damaged") }
+    if pack.len() < 12 + w || be32(pack, 0) != 0x5041434b { return .Some("it is no pack") }
+    if be32(pack, 4) != 2 && be32(pack, 4) != 3 { return .Some("unsupported: pack of version ${be32(pack, 4)}") }
+    if be32(pack, 8) != n { return .Some("it has ${be32(pack, 8)} objects, and its index $n") }
+    if !idx[idx.len() - 2 * w..idx.len() - w].eq(pack[pack.len() - w..pack.len()]) { return .Some("it does not match its index") }
+    .None
+}
+/// Maps the pack of the index `p` and the index as the next ones of `f`. `Err` tells what is wrong with them; `Ok(false)`: they are gone or not complete yet.
+priv fn map_pack(hash: Hash, p: [u8], mut f: Files) -> Result<bool, str> needs { std.os.Libc } {
+    let stem = p[0..p.len() - 4].to_vec()
+    stem.push_bytes(b".pack")
+    // An index without its pack is on its way in or out.
+    let pm = std.os.mmap_ro_bytes(stem) catch { e => return if e.code == std.os.ENOENT { .Ok(false) } else { .Err("it cannot be read: errno ${e.code}") } }
+    // Or it goes right now; what was in it is in a newer pack, which a miss looks for.
+    let im = std.os.mmap_ro_bytes(p) catch { e => { std.ReadMap.close(move pm) catch { _ => {} }; return if e.code == std.os.ENOENT { .Ok(false) } else { .Err("its index cannot be read: errno ${e.code}") } } }
+    let made: Vec<u8> = if is_first(im.view_of()) { index_from_first(hash, im.view_of()) ?? [] } else { [] }
+    if misfit(hash, if made.len() > 0 { made.view_of() } else { im.view_of() }, pm.view_of()) is .Some(why) {
+        std.ReadMap.close(move pm) catch { _ => {} }
+        std.ReadMap.close(move im) catch { _ => {} }
+        return .Err(why)
+    }
+    if made.len() > 0 { while f.old.len() < f.idx.len() { f.old.push([]) }; f.old.push(made) }
+    f.pack.push_linear(move pm)
+    f.idx.push_linear(move im)
+    .Ok(true)
 }
 priv fn open_packs(mut o: Odb, mut f: Files, dir: [u8]) needs { std.os.Libc } fails { Fault } {
     o.stamps.push(stamp(dir))
@@ -217,21 +269,12 @@ priv fn open_packs(mut o: Odb, mut f: Files, dir: [u8]) needs { std.os.Libc } fa
     for name in names {
         if !std.bytes.ends_with(name, ".idx") { continue }
         let p = join(dir, name)
-        let stem = p[0..p.len() - 4].to_vec()
-        stem.push_bytes(b".pack")
-        // An index without its pack is on its way in or out.
-        let pm = std.os.mmap_ro_bytes(stem) catch { _ => continue }
-        // Or it goes right now; what was in it is in a newer pack, which a miss looks for.
-        let im = std.os.mmap_ro_bytes(p) catch { e => { std.ReadMap.close(move pm) catch { _ => {} }; if e.code == std.os.ENOENT { continue }; fail fault_io("cannot map", p, e) } }
-        f.pack.push_linear(move pm)
-        f.idx.push_linear(move im)
-        let k = o.packs.len()
-        let idx = f.idx_of(k)
-        let pack = f.pack_of(k)
-        let w = o.hash.len()
-        if idx.len() < 1032 + 2 * w || be32(idx, 0) != 0xff744f63 || be32(idx, 4) != 2 { fail fault("unsupported or damaged pack index") }
-        let n = be32(idx, 8 + 255 * 4)
-        belong(idx, pack, n, w, stem)?
+        match map_pack(o.hash, p, mut f) {
+            .Ok(there) => if !there { continue },
+            // The other packs can still be read; `need` tells of this one if an object is missing, and `sound` refuses the store.
+            .Err(why) => { o.bad.push("${text(p[0..p.len() - 4])}.pack: $why"); continue },
+        }
+        let n = be32(f.idx_of(o.packs.len()), 8 + 255 * 4)
         let mark = name[0..name.len() - 4].to_vec()
         mark.push_bytes(b".promisor")
         o.packs.push(Pack { n, start: o.total, promisor: partial && names.contains(mark) })
@@ -288,10 +331,10 @@ priv fn midx_of(h: Hash, d: [u8], had: [Vec<u8>], first: u64) -> Option<Midx> {
 
 /// Looks again for packs and loose objects, after something was written by another program.
 pub fn Odb.reopen(mut o: Odb, move f: Files) -> Files needs { std.os.Libc } fails { Fault } {
-    let dirs = o.dirs.clone()
+    let (dirs, deep) = (o.dirs.clone(), o.deep.clone())
     Files.close(move f)
     let g = Files.new()
-    let fresh = Odb.over(dirs, o.hash, mut g) catch { e => { Files.close(move g); fail e } }
+    let fresh = again(dirs, deep, o.hash, mut g) catch { e => { Files.close(move g); fail e } }
     for h in o.given.keys_view() { if o.given.lookup(h) is .Some(x) { fresh.give(o.loose[h.to_u64() - o.total], x.0, x.1) } }
     fresh.blanks = o.blanks
     fresh.replace = std.mem.replace(mut o.replace, Map.new())
@@ -320,12 +363,14 @@ priv fn in_pack(o: Odb, f: Files, k: u64, ids: [u8], at: u64) -> Option<u32> {
     let i = find_sorted(o.hash, f.idx_of(k), 8, 1032, ids, at)
     if i == MISSING { .None } else { .Some((o.packs[k].start + i).to_u32()) }
 }
+/// Whether one of the stores from number `k` on has the object as a loose file.
+priv fn Odb.has_loose(o: Odb, id: [u8], k: u64) -> bool needs { std.os.Libc } { for i in k..o.dirs.len() { if exists(loose_path(o.dirs[i], id)) { return true } }; false }
 @inline(never)
 priv fn find_loose(mut o: Odb, id: [u8]) -> Option<u32> needs { std.os.Libc } {
     if o.loose_at.get_view(id.to_vec()) is .Some(h) { return .Some(h.to_owned()) }
-    let there = false
-    for d in o.dirs { if exists(loose_path(d, id)) { there = true } }
-    if !there && !o.find_late(id) {
+    // A miss may find new stores, whose loose objects count too.
+    let had = o.dirs.len()
+    if !o.has_loose(id, 0) && !o.find_late(id) && !o.has_loose(id, had) {
         if !o.blanks || !std.bytes.eq(id, o.hash.empty_tree().raw()) { return .None }
         o.give(o.hash.empty_tree(), TREE, [])
         return .Some(o.loose_at.get(id.to_vec()) catch { _ => return .None })
@@ -336,25 +381,47 @@ priv fn find_loose(mut o: Odb, id: [u8]) -> Option<u32> needs { std.os.Libc } {
 pub fn Odb.know_blanks(mut o: Odb) { o.blanks = true }
 /// Whether an object is on disk, and not only in memory: what a writer has to ask.
 pub fn Odb.stored(mut o: Odb, f: Files, id: [u8]) -> bool needs { std.os.Libc } { if o.find(f, id, 0) is .Some(h) { !o.given.contains(h) } else { false } }
-/// The time of a folder to the nanosecond.
-priv fn stamp(dir: [u8]) -> (i64, i64) needs { std.os.Libc } { try { let t = std.sys.stat_mtime(std.os.stat_bytes(dir)?); (t.sec, t.nsec) } catch { std.os.Errno { .. } => (0, 0) } }
+/// When a folder or file changed, to the nanosecond; by the time that nobody can set.
+priv fn stamp(dir: [u8]) -> (i64, i64) needs { std.os.Libc } { try { let t = std.sys.stat_ctime(std.os.stat_bytes(dir)?); (t.sec, t.nsec) } catch { std.os.Errno { .. } => (0, 0) } }
+/// Whether the pack of the index `p`, whose content is `idx`, is there and fits.
+priv fn pack_there(h: Hash, p: [u8], idx: [u8]) -> bool needs { std.os.Libc } {
+    let stem = p[0..p.len() - 4].to_vec()
+    stem.push_bytes(b".pack")
+    let m = std.os.mmap_ro_bytes(stem) catch { _ => return false }
+    let good = misfit(h, idx, m.view_of()).is_none()
+    std.ReadMap.close(move m) catch { _ => {} }
+    good
+}
+/// Adds the stores that store `k` names by now. Their packs count as new.
+priv fn Odb.find_stores(mut o: Odb, k: u64) needs { std.os.Libc } {
+    let now = stamp(join(o.dirs[k], "info/alternates"))
+    if now == o.lists[k] { return }
+    o.lists[k] = now
+    let _ = try o.follow_all(k)
+    while o.stamps.len() < o.dirs.len() { o.stamps.push((-1, -1)); o.lists.push((-1, -1)) }
+}
 /// Whether a pack that came after the store was opened has the object.
 @inline(never)
 priv fn Odb.find_late(mut o: Odb, id: [u8]) -> bool needs { std.os.Libc } {
-    for i in 0..o.dirs.len() {
-        if i >= o.stamps.len() { break }
+    let i: u64 = 0
+    while i < o.stamps.len() {
+        o.find_stores(i)
         let dir = join(o.dirs[i], "pack")
         let now = stamp(dir)
-        if now == o.stamps[i] { continue }
-        o.stamps[i] = now
+        i += 1
+        // A pack that could not be used may have been mended in its place.
+        if now == o.stamps[i - 1] && o.bad.len() == 0 { continue }
+        o.stamps[i - 1] = now
         for name in (list_names(dir) catch { _ => continue }) {
             let p = join(dir, name)
             if !std.bytes.ends_with(name, ".idx") || o.known.contains(p) { continue }
             let d = read_file(p) catch { _ => continue }
             let w = o.hash.len()
+            if is_first(d) { d = index_from_first(o.hash, d) ?? [] }
             if d.len() < 1032 + 2 * w || be32(d, 0) != 0xff744f63 || be32(d, 4) != 2 { continue }
             let n = be32(d, 8 + 255 * 4)
             if d.len() < 1032 + n * (w + 8) + 2 * w || !good_counts(d, 8, n) { continue }
+            if !pack_there(o.hash, p, d) { continue }
             let _ = o.known.insert(p.clone())
             o.late.push(Late { path: p, idx: d })
         }
@@ -423,10 +490,10 @@ priv fn load_late(mut o: Odb, mut c: Cache, key: u64, id: Id, pin: u64) -> u64 n
             let one = Files.new()
             defer Files.close(move one)
             one.pack.push_linear(move m)
-            one.idx.push_linear(std.os.mmap_ro_bytes(x.path) catch { _ => continue })
+            one.old.push(x.idx.clone())
             let n = be32(x.idx, 8 + 255 * 4)
             let own = Cache.new(4, 16777216)
-            let only = Odb { hash: o.hash, ask: .None, dirs: o.dirs.clone(), packs: [Pack { n, start: 0, promisor: false }], midx: [], alone: [0], known: Set.new(), stamps: [], late: [], total: n, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
+            let only = Odb { hash: o.hash, bad: [], ask: .None, dirs: o.dirs.clone(), packs: [Pack { n, start: 0, promisor: false }], midx: [], alone: [0], known: Set.new(), stamps: [], late: [], total: n, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
             let s = load_at(mut only, one, mut own, 0, pack_offset(o.hash, x.idx, n, i), NOPIN, 0)?
             c.tmp.clear()
             c.tmp.push_bytes(own.bytes(s))
@@ -436,7 +503,7 @@ priv fn load_late(mut o: Odb, mut c: Cache, key: u64, id: Id, pin: u64) -> u64 n
     }
     let f = Files.new()
     defer Files.close(move f)
-    let now = Odb.over(o.dirs, o.hash, mut f)?
+    let now = again(o.dirs, o.deep, o.hash, mut f)?
     for k in 0..now.packs.len() {
         let i = find_sorted(o.hash, f.idx_of(k), 8, 1032, id.raw(), 0)
         if i == MISSING { continue }
@@ -447,7 +514,7 @@ priv fn load_late(mut o: Odb, mut c: Cache, key: u64, id: Id, pin: u64) -> u64 n
         c.tmp_len = own.lens[s]
         return cache_put(mut c, key, own.kinds[s], pin)
     }
-    fail Fault { msg: "object ${id.hex()} not found" }
+    fail Fault { msg: "object ${id.hex()} not found${o.excuse()}" }
 }
 /// The number of the loose object `id`, without looking whether its file is there.
 pub fn Odb.add_loose(mut o: Odb, id: [u8]) -> u32 {
@@ -476,8 +543,12 @@ pub fn Odb.need(mut o: Odb, f: Files, ids: [u8], at: u64) -> u32 needs { std.os.
         o.wish(f, [o.hash.to_id(ids, at)])?
         if o.find(f, ids, at) is .Some(h) { return h }
     }
-    fail Fault { msg: "object ${hex(ids[at..at + o.hash.len()])} not found" }
+    fail Fault { msg: "object ${hex(ids[at..at + o.hash.len()])} not found${o.excuse()}" }
 }
+/// What to say of the packs and alternates that cannot be used when an object is missing.
+priv fn Odb.excuse(o: Odb) -> str { if o.bad.len() > 0 { "; ${o.bad[0]}" } else if o.odd.len() > 0 { "; ${o.odd[0]}" } else { "" } }
+/// Fails if some pack cannot be used. Who removes objects or packs has to know all of them.
+pub fn Odb.sound(o: Odb) fails { Fault } { if o.bad.len() > 0 { fail Fault { msg: o.bad[0].clone() } } }
 /// The id of object number `h`.
 pub fn Odb.id_of(o: Odb, f: Files, h: u32) -> Id {
     let n = h.to_u64()

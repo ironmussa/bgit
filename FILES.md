@@ -36,6 +36,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `rev/describe` | search after gitoxide, gix-revision; choice of names own |
 | `suite/names` | own; the inputs follow the tests of gitoxide, gix-hash, gix-validate and gix-actor |
 | `suite/objects` | own; the inputs follow the tests of gitoxide, gix-object |
+| `suite/packs`, `suite/packs_more` | own; the inputs follow the tests of gitoxide, gix-pack and gix-bitmap |
 
 ## Own work
 
@@ -49,7 +50,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `choose` | answers, choose_tests, hunks, items, package |
 | `cli` | am, apply, archive, bisect, blame, branches, bundle, cat, changes, commit, compare, difftree, fetch, files, format, fsck, gc, graph, grep, history, hooks, index_tools, init, listing, log, look, mail, main, menu, merge, mv, names, net, notes, objects, opts, pack, package, patch, people, place, pull, push, recurse, remote, revparse, serve, settings, shortlog, sign, small, sparse, stage, stash, status, submodule, subsummary, tag, trailers, work, worktree |
 | `config` | config, config_tests, edit, extra, lex, main, package |
-| `core` | commits, core_tests, hash, id, lock, odb, package, repo, sys, wild |
+| `core` | alternates, commits, core_tests, hash, id, lock, odb, package, repo, sys, wild |
 | `diff` | bytes, convert, diff_tests, driver, languages, main, package, patch, pen, stat, tree |
 | `editor` | editor, editor_tests, message, package |
 | `fsck` | check, fsck, names, package |

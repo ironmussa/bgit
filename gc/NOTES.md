@@ -56,6 +56,7 @@ All stores here are without replacements (`Repo.unreplaced()`), as packs hold th
 ## for core
 `work/pack/core-odb.patch` (the whole file is beside it, in work/pack/core/) does three things:
 - `Odb.find` uses a multi-pack-index if a folder with three or more packs has a sound one, then the packs that it does not cover, then loose files, then all packs.
+  A damaged one is left out, or what it says of an object is not believed: the indexes of the packs tell the truth. git ends then.
 - A miss looks for packs that came after the store was opened, if the folder changed. Without that, a long command fails with "object ... not found" when a `gc` moves
   loose objects into a pack behind its back (nothing is lost; seen about once in 100 commits in the `race` test).
 - `Odb.open` passes over a pack whose index goes while it is being opened.
