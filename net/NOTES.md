@@ -38,7 +38,7 @@ After a deepening all local refs and all new ones are walked again up to the new
 - The border has every commit that the server names, also one that did not come because it lies behind another end (`--shallow-since` with dates that go back). git dies when such a
   commit is no end any more ("error in object: unshallow"); bgit goes on.
 - `push` tells its border; the server decides (`receive.shallowUpdate`).
-- As in git, a new depth is only asked for refs that moved on the server, or for all if none did.
+- As in git, a new depth is only asked for refs that moved on the server, or for all if none did. `deepen` counts from the border that the client has, but only where that lies on the way of what it asks for (`pick.blood`).
 - `clone --depth` of a plain path warns and copies all, as git; but through the protocol, so only tags of the cloned branch come along.
 - Not there: `--shallow-submodules`, `fetch --depth` for several remotes at once, `clone --also-filter-submodules`.
 - Partial clones (partial.blood): `clone` and `fetch` with `--filter`, `--no-filter`, `--refetch`; a pack from a promisor remote gets its `.promisor` file, and only what such packs refer to may be missing. `fill` gets what a checkout needs in one batch, folders before files. `gc` and `repack` refuse such a repository (gc/NOTES.md).
@@ -64,9 +64,10 @@ lines, hints and exit codes. Over ssh and pipes the pack is streamed; over http 
   (`PushOptions.recurse`); `Gate.Plain`, that of `bin/net`, refuses both. `check_protocol` has the rules of `protocol.*.allow` and GIT_ALLOW_PROTOCOL.
 - `--signed` (and `push.gpgSign`) sends a push certificate, made by `bgit.sign`, if the server advertises `push-cert`. Our own server doesn't: checking nonces and signatures is not there, so it takes no signed push.
 - `send_pack` is `git send-pack`: the same push without what the configuration says about remotes. `git fetch-pack` is in cli/net.blood; it lists the refs over a connection of its own first, keeps the pack as a pack, and prints only names that the server has.
+- A name of a group (`remotes.<group>`) pushes to each remote in it. A push to a URL that only one remote pushes to moves the refs that follow that remote.
 - Unsupported, with a message: `--force-if-includes`, `--repo` with refspecs behind it.
 - As in git, a negative refspec is compared with the full name on the server, not on this side: `main:b ^refs/heads/b` pushes nothing, and `refs/heads/*:refs/x/*` with
-  `^refs/heads/a` leaves nothing out. This was found by trying it out (2.43); git-push(1) does not say it.
+  `^refs/heads/a` leaves nothing out. This was found by trying it out; git-push(1) does not say it.
 - `match`: refspecs become pairs (what, where) first, those for one ref before patterns; then the pairs are attached to the server's refs. The first pattern that fits a ref counts, `:` only if
   none does. A source that cannot be found is told before anything about targets. git tells errors about targets even when it then stops with "cannot be resolved to branch"; here only that is told.
 - Wrong options are told in one line, without git's page of usage.
@@ -84,13 +85,15 @@ Certificate chain, dates, host name and purpose are always checked, against GIT_
 `http.sslVerify=false`, GIT_SSL_NO_VERIFY, client certificates, CA folders and `http.sslCAInfo` for a single URL are unsupported.
 
 ## Logins for http
-A login is only sent after a 401 that offers `Basic`, only to the scheme, host and port that it was found for, and at most once per question. It comes from the URL,
+A login is only sent after a 401, or at once with `http.proactiveAuth`, only to the scheme, host and port that it was found for, and at most once per question. It comes from the URL,
 then from git's credential helpers (`credentials` has them as text, for the command `credential` and the file of credential-store) (`credential.helper`, `.username`, `.useHttpPath`, also for URLs), then from GIT_ASKPASS, `core.askPass` or SSH_ASKPASS;
 nothing is asked on a terminal. Helpers get `store` after success and `erase` after a refusal, as from git. Over plain http this is git's rule too: the user or a
 helper that was told `protocol=http` must have given a login for it.
 - After a redirect to another server neither the login nor `http.extraHeader` goes along (git sends the header). A redirect whose address has a user name is refused.
 - Messages, reflogs and FETCH_HEAD never have the login of a URL; `.git/config` keeps the URL as given, as in git.
-- Only `Basic`: no Digest, NTLM or Negotiate.
+- A name and password are only for `Basic`; Digest, NTLM and Negotiate are not there. But a helper that knows `authtype` may answer with a credential for any scheme that the server offers (`Bearer`), and with `state`
+  and `continue` for a login of several steps. Such items reach only those who said `capability[]=authtype` or `state`, as in git (credentials.blood, `Knows`).
+- With a user in the URL and no `http.emptyAuth`, git first tries an empty login where the server offers Negotiate; bgit does not.
 
 ## Proxies
 `http.proxy`, also for a URL (empty: none), then `http_proxy`, `https_proxy`/`HTTPS_PROXY`, `all_proxy`/`ALL_PROXY`; `no_proxy`/`NO_PROXY` has hosts, domains, `*` and ranges
@@ -101,15 +104,19 @@ first request, only to the proxy, and never shown. Unsupported: proxies over htt
 - gzip answers are undone as they come; requests of more than 1 KiB are compressed.
 
 ## Object formats
-The server says its format (`Advert.hash`, from the capability `object-format`, SHA-1 without it), and all that it sends is read by that. Learned by running git 2.43:
+The server says its format (`Advert.hash`, from the capability `object-format`, SHA-1 without it), and all that it sends is read by that. Learned by running git:
 - A clone takes the format of the server, also of an empty one, whatever GIT_DEFAULT_HASH says; that only decides whether `[extensions]` comes before or after `[remote]` in the configuration.
 - `ls-remote` shows any server. Fetching from and pushing to the other format fails, but only when there is something to fetch or push, and a push first calls the `pre-push` hook.
 - An id in full of the other format is a name like any other in a refspec, so `Spec.parse` and `PushSpec.parse` want the format of the repository.
-- Bundles with SHA-256 are of version 3. One of version 2 names no format: it is read by that of the repository around, and by SHA-1 outside and for `clone` (`Connect.hash`).
+- Bundles with SHA-256 are of version 3. One of version 2 names no format and is for SHA-1.
 - A client of version 2 that names no format means SHA-1; so does one that pushes, if it names any capability. In version 0 git does not look at what a fetching client names; `upload-pack` here refuses another one.
 - There is no fetch between formats, as in git: nothing translates ids.
 
-## Differences from git 2.43
+## The HEAD of a remote
+`fetch` keeps `refs/remotes/NAME/HEAD` by `remote.NAME.followRemoteHEAD`, or else `fetch.followRemoteHEAD` (`note_head` in cli/fetch.blood): `create` when it is missing (the default), `always`, `warn`, `warn-if-not-BRANCH`, `never`.
+In a bare mirror it is `HEAD` itself that follows the server. A clone from a server that says nothing of its HEAD takes the default branch if that is there.
+
+## Differences from git
 - Packs are always kept; git unpacks those with less than 100 objects. No `.rev` files, no hooks, `description` or `info/exclude` in a clone.
 - Refs change in one transaction per reflog text (`storing head`, `fast-forward`, ...), not one per ref: a name conflict refuses the whole fetch, where git
   skips that ref. If a later one of these transactions fails, the earlier ones stay, with their objects.
@@ -141,11 +148,13 @@ what it has with a border for each.
 - No keepalive packets while a pack is made, and progress only as four lines.
 
 `receive_pack`: the pack goes to a quarantine as in a fetch, is indexed while it comes, thin ones are completed, `receive.fsckObjects` looks at every object, and all that the new
-refs need has to be there. Then `pre-receive`, then the settings; only if some ref may still change do the objects move, as single files below `receive.unpackLimit`. Then for each
-ref the `update` hook and a transaction of its own, or one for all with `atomic`.
+refs need has to be there. Then `pre-receive`, then the settings; only if some ref may still change do the objects move, as single files below `receive.unpackLimit`. Then the `update` hook for each
+ref, and the changes, each for itself or all or nothing with `atomic`.
 - Nothing but the pack tells where it ends, and the client waits for the answer with the connection open. So when no more comes for a moment, the pack is gone through up to there.
   Damage is told at once, and more than twice the size that an entry claims (and 1 MiB) is not read.
 - If an `update` hook or a lock refuses after the objects moved, they stay, as in git: another push may use them already. Everything that is refused earlier leaves no trace.
+- Without `atomic` the refs change in one go, deletions first, each for itself: where two names are in each other's way only one is refused.
+- The errors of a server program on this machine are shown only if it fails.
 - With `atomic`, a missing object or a hidden ref refuses all; git still makes the other refs. If the ref cannot move, `updateInstead` takes its files back; git leaves them.
 - The ids of hidden refs and of alternates are not sent as `.have`. Failures do not name hidden refs.
 - Output of hooks comes when they have ended, not line by line.

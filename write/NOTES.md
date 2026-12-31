@@ -1,6 +1,6 @@
 # bgit.write
 
-Objects, index, add/rm/commit. The judge is git 2.43; `bin/suite write` compares the index byte for byte, stat data included.
+Objects, index, add/rm/commit. The judge is git 2.98; `bin/suite write` compares the index byte for byte, stat data included.
 
 ## Files
 `object` (signatures, commits, tags, trees, message cleanup), `store` (loose objects), `index` (whole index), `untracked` (UNTR),
@@ -9,7 +9,7 @@ update-index, commit), `main` (command line for the tests; the real one is bgit.
 `walk` finds untracked files: `visit` goes through one folder and tells what it met (excluded or not), and `Walk.folder` then decides from that whether the folder stands for its content.
 The names in a folder are looked up in the part of the index that belongs to the folder, and `lstat` is only asked where the folder does not tell the type of a file. Written from
 git-ls-files(1), git-status(1), git-clean(1) and tries with the program, and so is `clear` in `clean`. `worktree` decides with `verdict` whether an entry and its file are the same: `Same`, `Changed`, or that the content has to be read, because the stat data differ (`Stale`) or because the file is not older than the
-index (`Young`). Only whole seconds count, and `core.checkStat=minimal` leaves the change time out, whatever `core.trustCtime` says: found by trying git 2.43, gitformat-index(5), racy-git. Ignore rules, attributes and conversions come from `bgit.attr`. What may have to run a filter takes a `Converter`;
+index (`Young`). Only whole seconds count, and `core.checkStat=minimal` leaves the change time out, whatever `core.trustCtime` says: found by trying git, gitformat-index(5), racy-git. Ignore rules, attributes and conversions come from `bgit.attr`. What may have to run a filter takes a `Converter`;
 the rest of the code asks for it through `Worktree.asks` and gets the result in `cleaned` (see `answer`).
 
 ## Known differences from git
@@ -23,6 +23,7 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
 - Signatures are made by `bgit.sign`; `ops.commit` refuses to conclude the merge of a signed tag, which `bgit commit` does.
 - No hooks, rerere, core.sharedRepository, core.fsync, core.protectHFS. `Store.sync` flushes loose objects; the index is not flushed.
 - An object that exists in a pack does not get the pack's time renewed (git does, against a `gc` running at the same time).
+- `add -N` of a repository without commits inside this one fails; git stores an entry that names nothing.
 - Compressed bytes of loose objects differ; level bytes and content are the same.
 - `git update-index` without `--replace` on a clash fails before it writes the blob's index entry, but the blob may be written, as in git.
 

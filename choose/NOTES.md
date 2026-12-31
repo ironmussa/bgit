@@ -9,7 +9,7 @@ Choosing parts of a patch by the answers of `git add -p`, and items of a list by
     files[0].pieces[1].fate = .Taken
     let part = files[0].patch(false, false)
 
-Written from git-add(1) and what git 2.43 prints and hands to `git apply`. As in git, a number in a list with another sign behind it than `-` goes on to the end.
+Written from git-add(1) and what git 2.98 prints and hands to `git apply`. As in git, a number in a list with another sign behind it than `-` goes on to the end.
 
 How a patch is put together: each hunk has a side that is certain, the old one, or with `reverse` the new one; the other number follows from the hunks written before. Parts of one hunk remember where in it they begin and end, so that
 neighbours become one hunk again and what both have comes once. `replace` answers `Apart` when an edit takes away or changes such lines: the two would be no patch together.

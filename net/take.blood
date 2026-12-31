@@ -146,10 +146,14 @@ priv fn Taker.hooks(t: Taker) -> bgit.hooks.Hooks needs { std.os.Libc, std.sys.E
 /// Runs a hook and passes on what it prints; true if it is content, or not there.
 priv fn Taker.hook(t: Taker, name: str, args: [Vec<u8>], input: [u8], more: [(str, Vec<u8>)]) -> bool needs { Peer, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     let h = t.hooks()?
-    if h.find(name).is_none() { say_notes(h.notes); return true }
+    if !h.ready(name) { say_notes(h.notes); return true }
     if t.band > 0 { h.said = .Some([]) }
     let r = try h.run(name, args, input, more)
-    if h.said is .Some(d) { t.tell(d)? }
+    if h.said is .Some(d) {
+        t.tell(d)?
+        for n in h.notes { if n.contains(" died of signal ") { t.tell_text("$n\n")? } }
+        h.notes.retain { n => !n.contains(" died of signal ") }
+    }
     say_notes(h.notes)
     r? == 0
 }
@@ -169,7 +173,7 @@ priv fn Taker.lines(t: Taker, done: bool) -> Vec<u8> {
     }
     v
 }
-priv fn Taker.refuse_all(mut t: Taker, why: str) { for x in mut t.orders { if x.why.len() == 0 { x.why = why.clone() } } }
+priv fn Taker.refuse_all(mut t: Taker, why: str) { for x in mut t.orders { if x.why.len() == 0 && !x.done { x.why = why.clone() } } }
 
 /// Everything up to the report.
 priv fn Taker.work(mut t: Taker, mut e: Ear, q: Quarantine) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { bgit.Fault } {
@@ -452,7 +456,7 @@ priv fn Taker.unpack(t: Taker, q: Quarantine) needs { std.os.Libc } fails { bgit
     }
 }
 
-/// Changes the refs, each for itself or all together.
+/// Changes the refs, each for itself or all together. Those to delete come first, unless it is all or nothing.
 priv fn Taker.change(mut t: Taker, said: [str]) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
@@ -460,39 +464,50 @@ priv fn Taker.change(mut t: Taker, said: [str]) needs { Peer, Yard, std.os.Libc,
     let c = bgit.Cache.new(8, 16777216)
     let refs = bgit.refs.Refs.open(t.sv.repo, t.sv.cfg)?
     let note = bgit.refs.Note { who: t.who.clone(), message: .Some(b"push".to_vec()) }
-    let all: Vec<bgit.refs.Edit> = []
-    for i in 0..t.orders.len() {
-        t.tell_text(said[i])?
-        if t.orders[i].why.len() > 0 { continue }
-        let x = t.orders[i].clone()
-        if !t.hook("update", [x.name.clone(), std.bytes.of_str(x.old.hex()), std.bytes.of_str(x.new.hex())], [], [])? {
-            t.tell_text("error: hook declined to update ${quoted(x.name)}\n")?
-            t.orders[i].why = "hook declined"
-            if t.atomic { t.refuse_all("atomic push failure"); return }
-            continue
+    for s in said { t.tell_text(s)? }
+    for round in 0u64..(if t.atomic { 1 } else { 2 }) {
+        let edits: Vec<bgit.refs.Edit> = []
+        let mine: Vec<u64> = []
+        for i in 0..t.orders.len() {
+            if t.orders[i].why.len() > 0 || (!t.atomic && t.orders[i].new.is_null() != (round == 0)) { continue }
+            let edit = t.permit(i, mut refs, mut o, f, mut c)?
+            if t.orders[i].why.len() > 0 { if t.atomic { t.refuse_all("atomic push failure"); return }; continue }
+            if edit is .Some(e) { edits.push(e); mine.push(i) }
         }
-        if x.tree is .Some(k) {
-            // The ref can be known to have moved before the files do.
-            let now = refs.id(x.name) catch { _ => .None }
-            if (now ?? t.sv.repo.hash.null()) == x.old {
-                let why = t.follow(k, x)?
-                if why.len() > 0 { t.orders[i].why = why; if t.atomic { t.refuse_all("atomic push failure"); return }; continue }
-            }
+        if edits.len() == 0 { continue }
+        if !t.commit(edits, mine, note, mut refs, mut o, f, mut c)? { return }
+    }
+}
+/// What is still asked before a ref changes, and the change. With no change and no reason it is one that is made with another.
+priv fn Taker.permit(mut t: Taker, i: u64, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Option<bgit.refs.Edit> needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let x = t.orders[i].clone()
+    if x.skip { t.orders[i].done = true; return .None }
+    if !t.hook("update", [x.name.clone(), std.bytes.of_str(x.old.hex()), std.bytes.of_str(x.new.hex())], [], [])? {
+        t.tell_text("error: hook declined to update ${quoted(x.name)}\n")?
+        t.orders[i].why = "hook declined"
+        return .None
+    }
+    if x.tree is .Some(k) {
+        // The ref can be known to have moved before the files do.
+        let now = refs.id(x.name) catch { _ => .None }
+        if (now ?? t.sv.repo.hash.null()) == x.old {
+            t.orders[i].why = t.follow(k, x)?
+            if t.orders[i].why.len() > 0 { return .None }
         }
-        if x.new.is_null() && x.any { t.tell_text(if (refs.id(x.name) catch { _ => .Some(t.sv.repo.hash.null()) }).is_some() { "warning: allowing deletion of corrupt ref\n" } else { "warning: deleting a non-existent ref\n" })? }
-        if x.skip { t.orders[i].done = true; continue }
-        let expect: bgit.refs.Expect = if x.any { .Any } else if x.old.is_null() { .Missing } else { .Is { id: x.old } }
-        if x.any && (refs.id(x.name) catch { _ => .Some(t.sv.repo.hash.null()) }).is_none() { continue }
-        let edit = if x.new.is_null() { bgit.refs.Edit.delete(x.name, expect) } else { bgit.refs.Edit.set(x.name, x.new, expect) }
-        if t.atomic { all.push(edit); continue }
-        if t.commit([edit], note, mut refs, mut o, f, mut c)? { t.orders[i].done = true } else { t.orders[i].why = "failed to update ref"; t.go_back(x)? }
     }
-    if all.len() == 0 { return }
-    if t.commit(all, note, mut refs, mut o, f, mut c)? { for x in mut t.orders { if x.why.len() == 0 { x.done = true } } } else {
-        t.refuse_all("atomic transaction failed")
-        for x in mut t.orders { x.done = false }
-        for i in 0..t.orders.len() { t.go_back(t.orders[i])? }
+    let there = (refs.id(x.name) catch { _ => .Some(t.sv.repo.hash.null()) }).is_some()
+    if x.new.is_null() {
+        if x.any { t.tell_text(if there { "warning: allowing deletion of corrupt ref\n" } else { "warning: deleting a non-existent ref\n" })? }
+        return .Some(bgit.refs.Edit.delete(x.name, if x.any { .Any } else { .Is { id: x.old } }))
     }
+    let edit = bgit.refs.Edit.set(x.name, x.new, if x.any { .Any } else if x.old.is_null() { .Missing } else { .Is { id: x.old } })
+    if (try edit.fits(mut o, f, mut c)) is .Err(e) {
+        t.tell_text("error: ${e.msg}\n")?
+        t.orders[i].why = "invalid new value provided"
+        t.go_back(x)?
+        return .None
+    }
+    .Some(edit)
 }
 /// Undoes `follow`, for a ref that did not change after all.
 priv fn Taker.go_back(t: Taker, x: PushOrder) needs { Yard } fails { bgit.Fault } {
@@ -500,27 +515,57 @@ priv fn Taker.go_back(t: Taker, x: PushOrder) needs { Yard } fails { bgit.Fault 
     let w = t.trees[k].clone()
     if w.commit is .Some(old) { let _ = Yard.follow(bgit.Repo { git_dir: w.git_dir.clone(), common: t.sv.repo.common.clone(), objects: t.sv.repo.objects.clone(), workdir: .Some(w.path.clone()), hash: t.sv.repo.hash }, t.sv.cfg, .Some(x.new), old)? }
 }
-priv fn Taker.commit(t: Taker, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> bool needs { Peer, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+/// Makes the changes `edits`, of the orders `mine`. False if none was made, and none is to be made any more.
+priv fn Taker.commit(mut t: Taker, edits: Vec<bgit.refs.Edit>, mine: [u64], note: bgit.refs.Note, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> bool needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     let h = t.hooks()?
-    let r = try bgit.hooks.apply(mut refs, mut h, edits, note, mut o, f, mut c)
+    let gone = [e.change is .Delete && e.expect is .Any && (refs.id(e.name) catch { _ => .Some(t.sv.repo.hash.null()) }).is_none() for e in edits]
+    let r: Result<Vec<str>, bgit.Fault> = if t.atomic { match try bgit.hooks.apply(mut refs, mut h, edits, note, mut o, f, mut c) { .Ok(_) => .Ok(["" for _ in edits]), .Err(x) => .Err(x) } } else { try bgit.hooks.apply_each(mut refs, mut h, edits, note, mut o, f, mut c) }
     say_notes(h.notes)
-    let .Err(x) = r else { return true }
-    // git gives up altogether then.
-    if x.msg.starts_with("ref updates aborted by hook") || x.msg.starts_with("unsupported:") { fail x.clone() }
-    // A hidden ref in the way is not named.
-    for e in edits {
-        let below = e.name.clone()
-        below.push('/')
-        for r in refs.list(below) catch { _ => [] } { if t.hide.hides(r.name) { t.tell_text("error: cannot lock ref '${quoted(e.name)}'\n")?; return false } }
+    match r {
+        .Ok(whys) => {
+            for k in 0..mine.len() {
+                let i = mine[k]
+                if whys[k] == "" { t.orders[i].done = !gone[k]; continue }
+                t.tell_text(t.masked(edits[k], mut refs, whys[k]))?
+                let why = refusal(whys[k])
+                // The answer is one for each name.
+                for x in mut t.orders { if std.bytes.eq(x.name, edits[k].name) { x.why = why.clone(); x.done = false } }
+                t.go_back(t.orders[i])?
+            }
+            true
+        },
+        .Err(x) => {
+            // git gives up altogether then.
+            if x.msg.starts_with("in '") || x.msg.starts_with("unsupported:") { fail x.clone() }
+            let line = "error: ${x.msg}\n"
+            for e in edits { let m = t.masked(e, mut refs, x.msg); if m != line { line = m; break } }
+            t.tell_text(line)?
+            for i in mine { t.go_back(t.orders[i])? }
+            t.refuse_all(if t.atomic { "atomic transaction failed" } else { "failed to update refs" })
+            false
+        },
     }
-    t.tell_text("error: ${x.msg}\n")?
-    false
+}
+/// The line about a change that failed. A hidden ref in the way is not named.
+priv fn Taker.masked(t: Taker, e: bgit.refs.Edit, mut refs: bgit.refs.Refs, why: str) -> str needs { std.os.Libc } {
+    let below = e.name.clone()
+    below.push('/')
+    for r in refs.list(below) catch { _ => [] } { if t.hide.hides(r.name) { return "error: cannot lock ref '${quoted(e.name)}'\n" } }
+    "error: $why\n"
+}
+/// What the answer says of a change that failed so.
+priv fn refusal(why: str) -> str {
+    if why.contains("cannot process '") || why.contains("cannot create '") || why.contains("non-empty directory '") { return "refname conflict" }
+    if why.contains("already exists") || why.contains("File exists") || why.contains("locked by another") { return "reference already exists" }
+    if why.contains(": is at ") { return "incorrect old value provided" }
+    if why.contains("unable to resolve") || why.contains("is missing") { return "reference does not exist" }
+    "failed to update refs"
 }
 /// Brings the worktree `k` to the new commit; the reason if that was not done.
 priv fn Taker.follow(t: Taker, k: u64, x: PushOrder) -> str needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     let w = t.trees[k].clone()
     let h = t.hooks()?
-    if h.find("push-to-checkout").is_some() {
+    if h.ready("push-to-checkout") {
         h.env = [("GIT_DIR", bgit.config.real_path(w.git_dir)?), ("GIT_WORK_TREE", w.path.clone())]
         let code = h.run("push-to-checkout", [std.bytes.of_str(x.new.hex())], [], [])?
         say_notes(h.notes)

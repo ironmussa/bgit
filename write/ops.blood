@@ -58,7 +58,7 @@ priv fn enter(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, mut c
     let shut = x.msg.starts_with(SHUT)
     if !shut && !x.msg.ends_with(NO_COMMIT) { fail x }
     w.notes.push("error: ${x.msg}")
-    if shut { w.notes.push("error: unable to index file '${bgit.text(path)}'") }
+    w.notes.push("error: unable to index file '${bgit.text(path)}${if shut { "" } else { "/" }}'")
     w.failed.push(path.to_vec())
     if !w.lenient { fail oops("$doing files failed") }
 }
@@ -217,13 +217,12 @@ priv fn add_below(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, m
 }
 
 /// What `git add` is about: `new` paths, `ignored` ones that a pathspec names and that are left out, and `hidden` pathspecs that only meet
-/// entries without a file.
-pub struct Wanted { pub new: Vec<Vec<u8>>, pub ignored: Vec<Vec<u8>>, pub hidden: Vec<Vec<u8>> }
+/// entries without a file. `unmet` are the pathspecs that meet nothing, tracked or new.
+pub struct Wanted { pub new: Vec<Vec<u8>>, pub ignored: Vec<Vec<u8>>, pub hidden: Vec<Vec<u8>>, pub unmet: Vec<Vec<u8>> }
 /// Leaves out of `new` what git leaves out, and marks which pathspecs were met.
 priv fn keep_wanted(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut specs: bgit.attr.Specs, mut new: Vec<Vec<u8>>) needs { std.os.Libc } fails { bgit.Fault } {
     let q = specs.clone()
     q.once = true
-    q.past_common(true)
     let kept: Vec<Vec<u8>> = []
     for x in new { let a = attributes_for(specs, mut w, ix, mut s, f, x); if q.matches(x, false, a) { kept.push(x.clone()) } }
     new = kept
@@ -234,14 +233,19 @@ priv fn keep_wanted(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut
 pub fn look_specs(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut specs: bgit.attr.Specs, update: bool, force: bool) -> Wanted needs { std.os.Libc } fails { bgit.Fault } {
     for x in specs.list { if !x.exclude { reachable(w, ix, x.text, x.given)? } }
     let rules = if force { bgit.attr.Rules.new(w.top, b"", w.set.fold) } else { rules_of(w)? }
-    let r = Wanted { new: [], ignored: [], hidden: [] }
+    let r = Wanted { new: [], ignored: [], hidden: [], unmet: [] }
     if !update {
         let v = Walk.run(mut w, ix, mut s, f, WalkOptions { named: true }, rules, specs)?
         r.new = std.mem.take(mut v.found)
         r.ignored = std.mem.take(mut v.ignored)
         keep_wanted(mut w, ix, mut s, f, mut specs, mut r.new)?
     }
-    if specs.is_empty() { return r }
+    met(mut w, ix, mut s, f, mut specs, false, mut r)?
+    r
+}
+/// Marks which pathspecs tracked files meet. Fails for the first one that nothing at all is there for, unless `lenient`.
+priv fn met(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut specs: bgit.attr.Specs, lenient: bool, mut r: Wanted) needs { std.os.Libc } fails { bgit.Fault } {
+    if specs.is_empty() { return }
     let left = [false for _ in specs.list]
     for e in ix.entries {
         let p = ix.path(e).to_vec()
@@ -253,14 +257,20 @@ pub fn look_specs(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut s
         let x = specs.list[i]
         if x.exclude || specs.seen[i] != 0 || x.text.len() == 0 { continue }
         if left[i] { r.hidden.push(x.given.clone()); continue }
-        if x.glob || x.icase || bgit.lstat(full(w, x.text)).is_none() { fail oops("pathspec '${bgit.text(x.given)}' did not match any files") }
+        if !lenient && (x.glob || x.icase || bgit.lstat(full(w, x.text)).is_none()) { fail oops("pathspec '${bgit.text(x.given)}' did not match any files") }
     }
-    r
+    r.unmet = unmet(specs, left)
+}
+/// The pathspecs that met nothing, but for those in `left`. Exclusions that leave nothing out only count together with others.
+priv fn unmet(specs: bgit.attr.Specs, left: [bool]) -> Vec<Vec<u8>> {
+    let open: Vec<u64> = []
+    for i in 0..specs.list.len() { if specs.seen[i] == 0 && !left[i] { open.push(i) } }
+    if open.any({ i => !specs.list[i].exclude }) { [specs.list[i].given.clone() for i in open] } else { [] }
 }
 /// Parallel version of `look_specs` using `Walk.run_parallel` when `!specs.wants_attributes()`.
-pub fn look_specs_parallel(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut specs: bgit.attr.Specs, update: bool, force: bool, nth: u64) -> Wanted needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
+pub fn look_specs_parallel(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut specs: bgit.attr.Specs, update: bool, force: bool, lenient: bool, nth: u64) -> Wanted needs { std.os.Libc, std.sys.Threads } fails { bgit.Fault } {
     for x in specs.list { if !x.exclude { reachable(w, ix, x.text, x.given)? } }
-    let r = Wanted { new: [], ignored: [], hidden: [] }
+    let r = Wanted { new: [], ignored: [], hidden: [], unmet: [] }
     if !update {
         let rules = if force { bgit.attr.Rules.new(w.top, b"", w.set.fold) } else { rules_of(w)? }
         let v = if !specs.wants_attributes() {
@@ -272,20 +282,7 @@ pub fn look_specs_parallel(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Fil
         r.ignored = std.mem.take(mut v.ignored)
         keep_wanted(mut w, ix, mut s, f, mut specs, mut r.new)?
     }
-    if specs.is_empty() { return r }
-    let left = [false for _ in specs.list]
-    for e in ix.entries {
-        let p = ix.path(e).to_vec()
-        let before = specs.seen.clone()
-        let a = attributes_for(specs, mut w, ix, mut s, f, p)
-        if specs.matches(p, e.mode == GITLINK, a) && e.skip { for i in 0..before.len() { if before[i] == 0 && specs.seen[i] != 0 { left[i] = true } }; specs.seen = before }
-    }
-    for i in 0..specs.list.len() {
-        let x = specs.list[i]
-        if x.exclude || specs.seen[i] != 0 || x.text.len() == 0 { continue }
-        if left[i] { r.hidden.push(x.given.clone()); continue }
-        if x.glob || x.icase || bgit.lstat(full(w, x.text)).is_none() { fail oops("pathspec '${bgit.text(x.given)}' did not match any files") }
-    }
+    met(mut w, ix, mut s, f, mut specs, lenient, mut r)?
     r
 }
 /// Parallel version of `add_wanted`: scans tracked entries with `DirFd` + `fstatat_bytes` across `nth` threads to skip unchanged files.
@@ -525,7 +522,7 @@ priv fn check_loss(mut w: Worktree, ix: Index, mut s: Store, f: bgit.Files, mut 
     let staged = true
     if head is .Some(t) { if tree_lookup(mut s, f, t, p)? is .Some(x) { staged = tree_mode(x.0) != e.mode || x.1 != e.id } }
     if local && staged {
-        if !cached || !e.ita { fail oops("the following file has staged content different from both the file and the HEAD:\n    ${bgit.text(p)}\n(use -f to force removal)") }
+        if !cached || !e.ita { fail oops("the following file has staged content different from both the\nfile and the HEAD:\n    ${bgit.text(p)}\n(use -f to force removal)") }
     } else if !cached {
         if staged { fail oops("the following file has changes staged in the index:\n    ${bgit.text(p)}\n(use --cached to keep the file, or -f to force removal)") }
         if local { fail oops("the following file has local modifications:\n    ${bgit.text(p)}\n(use --cached to keep the file, or -f to force removal)") }
@@ -687,7 +684,7 @@ pub fn take_paths(mut w: Worktree, mut ix: Index, mut s: Store, f: bgit.Files, m
 /// Removes what a merge, cherry-pick or revert left, once its commit is on the branch.
 pub fn clear_state(git_dir: [u8]) needs { std.os.Libc } {
     let picked = bgit.exists(bgit.join(git_dir, "CHERRY_PICK_HEAD")) || bgit.exists(bgit.join(git_dir, "REVERT_HEAD"))
-    for n in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "AUTO_MERGE"] { remove_quiet(bgit.join(git_dir, n)) }
+    for n in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "AUTO_MERGE", "MERGE_LABELS"] { remove_quiet(bgit.join(git_dir, n)) }
     if !picked { return }
     // The last commit of a series ends the series.
     let q = bgit.join(git_dir, "sequencer")

@@ -66,7 +66,7 @@ pub fn Refs.apply(mut r: Refs, edits: Vec<Edit>, note: Note, mut o: bgit.Odb, f:
     r.commit(mut p)?
 }
 /// Whether there is a reference-transaction hook.
-pub fn Refs.has_hook(r: Refs) -> bool needs { std.os.Libc } { bgit.exec_ok(bgit.join(r.hooks, "reference-transaction")) }
+pub fn Refs.has_hook(r: Refs) -> bool { r.hooked }
 
 /// Edits that are locked and checked. Has to end in `commit` or `abort`, or the lock files stay.
 pub struct Pending { t: Plan, note: Note }
@@ -97,23 +97,40 @@ priv fn Refs.release(mut r: Refs, mut t: Plan) needs { std.os.Libc } {
     t.packed = .None
     for g in t.goals { if !g.placed { prune_up(g.path, g.name()) } }
 }
-/// What the hook reads: `<expected old id> <new id> <ref>` for each change; empty if only symbolic refs change, of which git does not tell.
-/// The refs that were named come first, then those that these lead to.
-pub fn Pending.lines(p: Pending) -> Vec<u8> {
+/// What the hook reads before anything is locked: the changes as they were asked for.
+pub fn asked(edits: Vec<Edit>, hash: bgit.Hash) -> Vec<u8> {
     let v: Vec<u8> = []
-    for g in p.t.goals { if g.chain.len() > 0 { g.tell(g.chain[0], mut v) } }
-    for g in p.t.goals {
-        if g.head > 0 { g.tell(b"HEAD", mut v) }
-        for i in 1..g.chain.len() { g.tell(g.chain[i], mut v) }
-    }
+    for e in edits { tell(e.change, e.expect, hash, e.name, mut v) }
     v
 }
-priv fn Goal.tell(g: Goal, name: [u8], mut v: Vec<u8>) {
-    if g.change is .Point(_) { return }
-    let none = g.old.hash().null()
-    let old = match g.expect { .Is(id) => id, _ => none }
-    let new = match g.change { .Set(id) => id, _ => none }
-    v.push_bytes(std.bytes.of_str("${old.hex()} ${new.hex()} "))
+/// What the hook reads: `<expected old id> <new id> <ref>` for each change; a symbolic ref has `ref:` and the name of its target there.
+/// Each change is told of the ref that it ends at; those that symbolic refs led to come last.
+pub fn Pending.lines(p: Pending) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for g in p.t.goals { if g.chain.len() == 1 { g.tell(g.chain[0], mut v) } }
+    for g in p.t.goals { if g.chain.len() > 1 { g.tell(g.chain[g.chain.len() - 1], mut v) } }
+    v
+}
+/// The lines of changes that are not begun, or not all of them.
+pub fn Refs.told(mut r: Refs, edits: Vec<Edit>) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let p = Pending { t: Plan.new(), note: Note { who: [], message: .None } }
+    r.resolve_all(mut p.t, edits)?
+    p.lines()
+}
+/// Whether what `e` sets its ref to is there, and is a commit if that is a branch.
+pub fn Edit.fits(e: Edit, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } { values([e.clone()], mut o, f, mut c)? }
+/// Fails if a ref is named twice.
+pub fn no_twins(edits: Vec<Edit>) fails { bgit.Fault } {
+    let seen: Set<Vec<u8>> = Set.new()
+    for e in edits { if !seen.insert(e.name.clone()) { fail bgit.fault("multiple updates for ref '${bgit.text(e.name)}' not allowed") } }
+}
+priv fn Goal.tell(g: Goal, name: [u8], mut v: Vec<u8>) { tell(g.change, g.expect, g.old.hash(), name, mut v) }
+priv fn tell(change: Change, expect: Expect, hash: bgit.Hash, name: [u8], mut v: Vec<u8>) {
+    let none = hash.null()
+    let old = match expect { .Is(id) => id, _ => none }
+    v.push_bytes(std.bytes.of_str("${old.hex()} "))
+    if change is .Point(to) { v.push_bytes(b"ref:"); v.push_bytes(to) } else { v.push_bytes(std.bytes.of_str((match change { .Set(id) => id, _ => none }).hex())) }
+    v.push(' ')
     v.push_bytes(name)
     v.push('\n')
 }
@@ -127,11 +144,12 @@ fn Refs.prepare(mut r: Refs, mut t: Plan, edits: Vec<Edit>, note: Note, mut o: b
         let good = if e.change is .Delete | .Verify { valid_name(e.name, true, false) || safe_name(e.name) } else { valid_name(e.name, true, false) }
         if !good { fail bgit.fault("refusing to update ref with bad name '${bgit.text(e.name)}'") }
         if e.change is .Point(to) {
-            if !valid_name(to, true, false) { fail bgit.fault("refusing to set '${bgit.text(e.name)}' to invalid ref '${bgit.text(to)}'") }
+            if !valid_name(to, true, false) { fail bgit.fault("Refusing to set '${bgit.text(e.name)}' to invalid ref '${bgit.text(to)}'") }
             if e.name.eq(b"HEAD") && !bgit.starts(to, 0, b"refs/") { fail bgit.fault("refusing to point HEAD outside of refs/") }
         }
         if e.change is .Set(id) { if id.is_null() { fail bgit.fault("cannot set '${bgit.text(e.name)}' to the null id") } }
     }
+    values(edits, mut o, f, mut c)?
     let ready = false
     for _ in 0..AGAIN {
         r.resolve_all(mut t, edits)?
@@ -143,7 +161,7 @@ fn Refs.prepare(mut r: Refs, mut t: Plan, edits: Vec<Edit>, note: Note, mut o: b
     if !ready { fail bgit.fault("cannot lock refs: symbolic refs keep changing") }
     for g in t.goals { g.expected()? }
     r.room(t)?
-    r.write_all(mut t, note, mut o, f, mut c)?
+    r.write_all(mut t, note)?
     let drop: Set<Vec<u8>> = Set.new()
     for g in t.goals { if g.change is .Delete { let _ = drop.insert(g.name().to_vec()) } }
     if drop.len() == 0 { return }
@@ -154,6 +172,22 @@ fn Refs.prepare(mut r: Refs, mut t: Plan, edits: Vec<Edit>, note: Note, mut o: b
     let hit = false
     for n in drop.items_view() { if r.packed.find(n)?.is_some() { hit = true } }
     if hit { r.store(mut t, path, [], drop, mut o, f, mut c)? }
+}
+
+/// Whether what refs are set to is there, and is a commit where the ref is a branch.
+priv fn values(edits: [Edit], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
+    // Many refs often get the same object.
+    let known: Option<bgit.Id> = .None
+    let commit = false
+    for e in edits {
+        let .Set(id) = e.change else { continue }
+        if known is .Some(k) && k == id {} else {
+            let .Some(h) = o.find(f, id.raw(), 0) else { fail bgit.fault("trying to write ref '${bgit.text(e.name)}' with nonexistent object ${id.hex()}") }
+            commit = o.kind(f, mut c, h)? == bgit.COMMIT
+            known = .Some(id)
+        }
+        if !commit && (e.name.eq(b"HEAD") || bgit.starts(e.name, 0, b"refs/heads/")) { fail bgit.fault("trying to write non-commit object ${id.hex()} to branch '${bgit.text(e.name)}'") }
+    }
 }
 
 /// The ref that HEAD names itself, or nothing.
@@ -180,6 +214,23 @@ priv fn Refs.resolve_all(mut r: Refs, mut t: Plan, edits: Vec<Edit>) needs { std
 }
 priv fn twice(name: [u8], how: str) -> bgit.Fault { bgit.fault("multiple updates for '${bgit.text(name)}' ($how) are not allowed") }
 
+/// Of the clash between HEAD and another way to the ref that it names, git speaks as one of HEAD in some orders of the requests, and in others as one
+/// of that ref. This is the ref in the first case.
+priv fn Plan.head_first(t: Plan) -> Option<Vec<u8>> {
+    let at: Option<u64> = .None
+    for i in 0..t.goals.len() { if t.goals[i].chain.len() > 1 && t.goals[i].chain[0].eq(b"HEAD") { at = .Some(i) } }
+    let .Some(h) = at else { return .None }
+    let to = t.goals[h].chain[1].clone()
+    let far = false
+    let near = false
+    for i in 0..t.goals.len() {
+        let c = t.goals[i].chain
+        if i == h { continue }
+        if c[0].eq(to) { return .None }
+        if c.len() > 1 && c[1].eq(to) { near = true } else if i < h && c.contains(to) { far = true }
+    }
+    if near || far { .Some(to) } else { .None }
+}
 /// Collects the names of all goals and sorts them; no two may be the same, and of the refs that change none may be a folder of another.
 priv fn Plan.claim(mut t: Plan) fails { bgit.Fault } {
     let v: Vec<Claim> = Vec.with_capacity<Claim>(t.goals.len() * 2)
@@ -202,10 +253,16 @@ priv fn Plan.claim(mut t: Plan) fails { bgit.Fault } {
     }
     if bad is .Some(b) {
         let name = t.name(b)
-        if b.link == 0 { fail bgit.fault("multiple updates for '${bgit.text(name)}' not allowed") }
+        if b.link == 0 { fail bgit.fault("multiple updates for ref '${bgit.text(name)}' not allowed") }
+        if t.head_first() is .Some(n) { fail twice(b"HEAD", "including one via its referent '${bgit.text(n)}'") }
         if b.link != HEAD_LINK { fail twice(name, "including one via symref '${bgit.text(t.goals[b.goal].chain[b.link - 1])}'") }
         fail twice(name, "including one via its referent '${bgit.text(t.goals[b.goal].chain[t.goals[b.goal].head - 1])}'")
     }
+    t.apart(v)?
+    t.claims = move v
+}
+/// Refuses a name that is a folder of another one.
+priv fn Plan.apart(t: Plan, v: [Claim]) fails { bgit.Fault } {
     let last: Option<Claim> = .None
     for x in v {
         if !t.real(x) { continue }
@@ -213,13 +270,13 @@ priv fn Plan.claim(mut t: Plan) fails { bgit.Fault } {
             let up = t.name(l)
             let n = t.name(x)
             if n.len() > up.len() && n[up.len()] == '/' && bgit.starts(n, 0, up) {
-                let (a, b) = if l.goal < x.goal { (l, x) } else { (x, l) }
-                fail t.goals[a.goal].fault("cannot process '${bgit.text(t.name(a))}' and '${bgit.text(t.name(b))}' at the same time")
+                // Git finds it when it locks the folder, or at the end if that was locked first.
+                let why = "cannot process '${bgit.text(up)}' and '${bgit.text(n)}' at the same time"
+                fail if l.goal < x.goal { bgit.fault(why) } else { t.goals[l.goal].fault(why) }
             }
         }
         last = .Some(x)
     }
-    t.claims = move v
 }
 /// Takes a lock for each claim, in their order, so that two transactions do not wait for each other.
 priv fn Refs.take_all(mut r: Refs, mut t: Plan) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
@@ -236,7 +293,8 @@ priv fn Refs.take_all(mut r: Refs, mut t: Plan) needs { std.os.Libc, std.sys.Clo
         t.locks.push(.Some(h))
     }
 }
-priv fn exists(g: Goal, other: [u8], n: [u8]) -> bgit.Fault { g.fault("'${bgit.text(other)}' exists; cannot create '${bgit.text(n)}'") }
+priv fn exists(g: Goal, other: [u8], n: [u8]) -> bgit.Fault { g.fault(taken(other, n)) }
+priv fn taken(other: [u8], n: [u8]) -> str { "'${bgit.text(other)}' exists; cannot create '${bgit.text(n)}'" }
 
 /// Reads everything again under the locks. False if a chain is not what it was.
 priv fn Refs.look(mut r: Refs, mut t: Plan) -> bool needs { std.os.Libc } fails { bgit.Fault } {
@@ -270,7 +328,7 @@ priv fn Goal.expected(g: Goal) fails { bgit.Fault } {
     if g.found is .Broken { if !(g.change is .Point(_)) { fail g.fault("unable to resolve reference '${bgit.text(g.name())}': reference broken") } }
     match g.expect {
         .Any => {},
-        .Missing => { if !g.old.is_null() { fail g.fault("reference already exists") } },
+        .Missing => { if !g.old.is_null() { fail g.fault("reference already exists") }; if g.found is .Link { fail g.fault("dangling symref already exists") } },
         .Is(id) => {
             if g.old == id { return }
             if !g.old.is_null() { fail g.fault("is at ${g.old.hex()} but expected ${id.hex()}") }
@@ -287,19 +345,21 @@ priv fn Refs.room(mut r: Refs, t: Plan) needs { std.os.Libc } fails { bgit.Fault
         if !(g.found is .Nothing) && !g.folder { continue }
         let n = t.name(c)
         // The locks lie in these folders, so only packed refs can have their names. Those shared with the name before were looked at with it.
-        for i in common(last, n)..n.len() { if n[i] == '/' { if r.packed.find(n[0..i])?.is_some() { fail exists(g, n[0..i], n) } } }
+        for i in common(last, n)..n.len() { if n[i] == '/' { if r.packed.find(n[0..i])?.is_some() { fail bgit.fault(taken(n[0..i], n)) } } }
         last = n.to_vec()
         let inside = n.to_vec()
         inside.push('/')
         let first: Option<Vec<u8>> = .None
+        // Of a packed ref in the way git learns only after all is locked.
+        let only = true
         let at = r.packed.seek(inside)?
         if at < r.packed.data.len() { let x = r.packed.name(r.packed.row(at)?); if bgit.starts(x, 0, inside) { first = .Some(x.to_vec()) } }
         if g.folder {
             let own: Vec<Ref> = []
             r.walk(inside, inside, mut own)?
-            if own.len() > 0 { let sooner = if first is .Some(x) { std.bytes.cmp(own[0].name, x) is .Less } else { true }; if sooner { first = .Some(own[0].name.clone()) } }
+            if own.len() > 0 { let sooner = if first is .Some(x) { std.bytes.cmp(own[0].name, x) is .Less } else { true }; if sooner { first = .Some(own[0].name.clone()) }; only = false }
         }
-        if first is .Some(x) { fail exists(g, x, n) }
+        if first is .Some(x) { fail if only { bgit.fault(taken(x, n)) } else { exists(g, x, n) } }
         if g.folder && !hollow(g.path) { fail g.fault("there is a non-empty directory '${bgit.text(g.path)}' blocking reference '${bgit.text(n)}'") }
     }
 }
@@ -309,11 +369,8 @@ priv fn hollow(dir: [u8]) -> bool needs { std.os.Libc } {
     for n in names { if !hollow(bgit.join(dir, n)) { return false } }
     true
 }
-/// Checks the new objects and writes the new content of the refs into their lock files.
-priv fn Refs.write_all(mut r: Refs, mut t: Plan, note: Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc } fails { bgit.Fault } {
-    // Many refs often get the same object.
-    let known = r.hash.null()
-    let commit = false
+/// Writes the new content of the refs into their lock files.
+priv fn Refs.write_all(mut r: Refs, mut t: Plan, note: Note) needs { std.os.Libc } fails { bgit.Fault } {
     for i in 0..t.claims.len() {
         if !t.real(t.claims[i]) { continue }
         let at = t.claims[i].goal
@@ -324,13 +381,6 @@ priv fn Refs.write_all(mut r: Refs, mut t: Plan, note: Note, mut o: bgit.Odb, f:
         match g.change {
             .Set(id) => {
                 if !(g.found is .Object) || g.old != id {
-                    let said = "cannot update ref '${bgit.text(g.chain[0])}': trying to write "
-                    if id != known {
-                        let .Some(h) = o.find(f, id.raw(), 0) else { fail bgit.fault("${said}ref '${bgit.text(name)}' with nonexistent object ${id.hex()}") }
-                        commit = o.kind(f, mut c, h)? == bgit.COMMIT
-                        known = id
-                    }
-                    if !commit && (name.eq(b"HEAD") || bgit.starts(name, 0, b"refs/heads/")) { fail bgit.fault("${said}non-commit object ${id.hex()} to branch '${bgit.text(name)}'") }
                     write = true
                     d.push_str(id.hex())
                 }
@@ -381,7 +431,8 @@ fn Refs.finish(mut r: Refs, mut t: Plan, note: Note) needs { std.os.Libc } fails
 /// Adds the line to the reflogs of the symbolic refs that led to the change.
 priv fn Refs.log_followers(mut r: Refs, g: Goal, new: bgit.Id, note: Note) needs { std.os.Libc } fails { bgit.Fault } {
     for k in 1..g.chain.len() { r.log(g.chain[k - 1], g.old, new, note)? }
-    if g.head > 0 { r.log(b"HEAD", g.old, new, note)? }
+    // Git does not know the old value where the ref that HEAD names is symbolic itself.
+    if g.head > 0 { r.log(b"HEAD", if g.head < g.chain.len() { r.hash.null() } else { g.old }, new, note)? }
 }
 
 /// The real `packed-refs`, if it is a link.
@@ -453,6 +504,17 @@ priv fn prune_up(path: [u8], name: [u8]) needs { std.os.Libc } {
     }
 }
 
+/// Whether `git pack-refs --auto` has something to do: more refs have a file of their own than suits the size of `packed-refs`.
+pub fn Refs.wants_packing(mut r: Refs) -> bool needs { std.os.Libc } fails { bgit.Fault } {
+    let own: Vec<Ref> = []
+    r.walk(b"refs/", b"refs/", mut own)?
+    let n: u64 = 0
+    for x in own { if x.state is .Good && x.target.is_none() && r.shared(x.name) { n += 1 } }
+    let size = if bgit.stat(r.packed_path()?) is .Some(m) { m.size / 100 } else { 0 }
+    let twos: u64 = 0
+    while size > 1 { size /= 2; twos += 1 }
+    n >= std.num.max<u64>(5 * twos, 16)
+}
 /// `git pack-refs --all`: moves every shared ref that is not symbolic and whose object exists into `packed-refs`. Loose files that
 /// changed or are locked meanwhile stay; without `prune`, all do.
 pub fn Refs.pack_all(mut r: Refs, prune: bool, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {

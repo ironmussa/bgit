@@ -1,11 +1,11 @@
 # bgit.merge
 
-Three-way merges with the results of git 2.43, and the commands on top of them. Library first: nothing here prints; `cli/merge.blood` does.
+Three-way merges with the results of git 2.98, and the commands on top of them. Library first: nothing here prints; `cli/merge.blood` does.
 
 ## Merging texts (file.blood)
 `FileMerger.new(algorithm)`, `m.merge(base, ours, theirs, FileOptions, mut out) -> conflicts`: levels 0-3, styles merge/diff3/zdiff3, ours/theirs/union, marker size, labels,
 CRLF markers. Follows gitoxide's `gix-merge/src/blob/builtin_driver/text/{function,utils}.rs`; the levels, marker labels and line ends are git's. The caller refuses binary files
-(`bgit.diff.is_binary`). `git merge-file` uses Myers and level 3, merges of trees histogram and level 2; both work without the indent heuristic, which is why `bgit.diff.Differ` has `indent`.
+(`bgit.diff.is_binary`). `git merge-file` uses Myers and level 3, merges of trees histogram, if nothing else is said, and level 2; both work without the indent heuristic, which is why `bgit.diff.Differ` has `indent`.
 
 ## Merging trees (names, state, collect, renames, moves, entries, trees, submodule)
 `Merger.new(TreeOptions, repo)`; `merge_trees` (three trees), `merge_commits` (finds and merges the merge bases), `merge_on` (bases given). The result is `Merged`: the
@@ -30,15 +30,14 @@ These results of git look like defects but are kept, as trees and exit codes hav
 - A file of our side that took the place of a folder and then follows another folder becomes an entry without mode and id (`GHOST`). If something of another type is there, the index has such an entry for the base too. Commands refuse to go on with it before they change files.
 - If one side renames a file to a path that both sides have with the same content, the version of our side there is taken without looking at the other one (`settled`). The same holds when that path is one of the two targets of a rename/rename conflict: it stays in conflict, but the two versions are not merged and nothing is said about them.
 
-## Merges of `am -3` and `checkout -m` (older)
-`TreeOptions.older` takes another way from step 3 on (`settle_older`), as git 2.43 does in `am -3`, in `checkout -m` (carry.blood) and with the strategy subtree only: all renames of both sides count, no file follows a folder, and one pass over the paths from the last to the first decides,
-where a file is decided at its new path. It was found by running `git am -3`. What differs from `merge`:
-- The messages come in the order of that pass and in other words; those about binary files go to the error output (`Merged.warned`).
-- rename/delete is one conflict with only the renamed version in the index; rename/rename to two paths keeps the version of each side in the index and the merged one in the files.
-- A file whose name a folder has goes to `NAME~SIDE`, but the index has it under its own name: `Merged.loose` lists what is only in the worktree. A folder that is just in the worktree counts too, also an empty one.
-- Files of two types: the regular one stays at the path, with all versions in the index.
-- If `am` starts from a file that both sides renamed to the same path, their label has the old name; where the other side added a file at the new path, the renamed file counts as ours in the inner conflict. Both look like slips of git, but are in the files.
-Contradicting renames (one side's target is part of another pair) and a link against a submodule are "unsupported:".
+## Settings and options of a merge of trees
+`TreeOptions.of_repo` reads them, `strategy_option` one `-X`. All commands merge in the same way, `am -3`, `checkout -m`, `stash` and `--remerge-diff` too. What git 2.98 does:
+- Without renames (`merge.renames=false`, or else `diff.renames=false`, or `-X no-renames`) nothing is paired and no file follows a folder. The folders that a search would look into are opened all the same, as what git says of
+  files in the way of folders depends on it (`find_moves`).
+- Lines are compared by histogram, unless `diff.algorithm` or `-X diff-algorithm=` (`patience`, `histogram`) says otherwise. `merge-tree` takes only the option (`TreeOptions.by_setting` is for the others). `checkout --merge PATH` always uses Myers.
+- Settings with a wrong value stop a merge only when there is something to merge (`TreeOptions.wrong`); `merge-tree` at once for renames.
+- `merge` and `merge-tree` refuse a `-X` that they do not know; `cherry-pick`, `revert` and `rebase` pass over it.
+- `MERGE_LABELS` keeps the names of the sides, base first, for `checkout --merge PATH`.
 
 ## Commands (work, pick, sequence, rebase, join, message)
 `Work.open(site, author, level)`, then `join` (merge), `pick_all`/`pick_continue`/`pick_skip`/`pick_abort`/`pick_quit`, `rebase` and its likes; `Work.close` gives the list of
@@ -80,7 +79,7 @@ post-merge, pre-commit, post-commit, post-rewrite, pre-rebase, post-checkout and
 shift.blood brings the base and theirs to the shape of ours, each for itself. A folder that is named and that only one side has is taken as it is. Else the best counts, and the first of
 two that are as good: nothing at all, then the folders of ours, then those of the other tree, each before what is in it, three levels deep. Two folders are compared name by name.
 What both have with the same content is worth 50 (files and submodules), 100 (links) or 200 (folders), with other content -1, a link against a file -10; what only one has costs 10, 100 or 200.
-`-s subtree` is more than `-X subtree`: git then merges as `am -3` does (`TreeOptions.older`), with ids for labels in `cherry-pick` and `rebase`, without AUTO_MERGE and without the paths with conflicts in the message.
+`-s subtree` merges as `-X subtree` does, but never moves HEAD forward to what is merged; `cherry-pick` and `rebase` then have ids for labels.
 These weights come from measurements with git, not from its documentation: trees that differ in one thing, and how many files it takes to make up for it.
 
 ## Rebase by patches
@@ -91,20 +90,19 @@ Followed although they look like slips of git: `--committer-date-is-author-date`
 With several merge bases `rebase -r` puts only what leaves the best one onto the new base (`prepare_rebase`).
 
 ## Not supported, with an error that starts with "unsupported:"
-Strategies other than ort, octopus, ours and subtree, several strategies; `-s subtree` with several merge bases or where files follow a renamed folder (`-X subtree` has neither limit); `merge -v`; `merge-tree --trivial-merge`;
+Strategies other than ort, octopus, ours and subtree (`resolve` too), several strategies; `-s octopus` with a single head (git tries a merge in the index and gives up if a file needs one); `merge-tree --trivial-merge`;
 rebase: `fixup -C` in todo lists,
 `amend!` with autosquash, instructionFormat, abbreviateCommands, missingCommitsCheck; commits in encodings that `log` does not know; core.commentChar;
 `-e` in cherry-pick and revert with `commit.cleanup` set to whitespace, verbatim or scissors (tests of `--cleanup`: `bin/suite merge cleanup`);
 bisect in a bare repository, `bisect start PATHS` with a bad commit and no good one, `bisect visualize` with another program than `log`.
 
 ## Differences from git
-- Contradicting renames on which git 2.43 dies of a failed assertion are refused ("the renames around ..."). Not all are: where one side moves a folder to where the other side had moved another one, git now and then
+- Contradicting renames on which git dies of a failed assertion are refused ("the renames around ..."). Not all are: where one side moves a folder to where the other side had moved another one, git now and then
   stops (seed 7151 of the random trees, merge of c5 and c4) and bgit gives a conflict with all versions.
 - A file that goes although the other side has a folder of its name: git says "directory in the way", unless its search for renames made it begin again, and then sometimes for other files. bgit always says it
   if renames were searched for on the side with the folder. 26 of the 74350 merges of random trees; trees, index and exit code are the same. `MergeRun.alike` in suite/merge.blood accepts only that.
 - The entry without mode and id (`GHOST`) stands only for our side; when the other file there was renamed, git puts one as the version of the base, too (seed 542 of the random trees, c5 and c12). Commands
   refuse to go on with either.
-- `am -3` words its conflicts as `merge` does; git still takes the older words of merge-recursive there, in another order. Where both sides renamed a file its stage of the index can have the merged content, too.
 - The warnings about files that do not follow a folder ("Avoiding applying ...") come sorted by path; git has them in the order of a hash map. One of the 21588 merges of git.git shows it. Trees and index are the same.
   There is none for a file at whose path a file of the other side would have come, following a folder.
 - Which `.gitattributes` tell how to normalise (`merge.renormalize`) where the worktree has none was found by trying; the rule is at `Merger.attributes`.
@@ -117,6 +115,7 @@ bisect in a bare repository, `bisect start PATHS` with a bad commit and no good 
 - `am` with a link to itself where a folder with `.gitattributes` could be: git says that the patch does not fit and merges, bgit applies it.
 - Where a link cannot be made while a rebase by patches goes to the new base, git leaves more files unwritten than bgit (seed 1513 of `patched`).
 - `git rebase` leaves the autostash in `rebase-merge` or `rebase-apply` when pre-rebase refuses, a setting is wrong or HEAD cannot be detached; bgit brings the changes back.
+- Where `git merge --abort` cannot go back ("Entry ... not uptodate"), it forgets `MERGE_AUTOSTASH`, and what was stashed is lost. bgit keeps the file: the next `--abort`, `--quit` or commit still has the changes.
 - Where the system refuses to write a file (a link to nowhere at all), git and bgit both stop, but the words and the exit status differ in some commands.
 - `rebase -r -X OPTION` with an octopus: git cannot make it again with a strategy option and stops; bgit makes it, without the option.
 - `rebase -r` of an octopus of which only one head is left: git's octopus gives up, bgit makes an ordinary merge.

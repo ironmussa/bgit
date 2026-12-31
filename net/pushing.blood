@@ -53,6 +53,19 @@ priv fn PushArgs.parse(args: [Vec<u8>]) -> PushArgs fails { bgit.Fault } {
     a
 }
 priv fn PushArgs.has(a: PushArgs, n: str) -> bool { a.on.contains(n) }
+/// The repository that the command line names; empty if it names none.
+priv fn PushArgs.given(a: PushArgs) -> Vec<u8> { if a.words.len() > 0 { return a.words[0].clone() }; let r = a.all("--repo", "--repo"); if r.len() > 0 { r[0].clone() } else { [] } }
+/// The same push to remote `name`.
+priv fn PushArgs.towards(a: PushArgs, name: [u8]) -> PushArgs {
+    let b = a.clone()
+    if b.words.len() > 0 { b.words[0] = name.to_vec() } else { b.values.retain({ v => v.0 != "--repo" }); b.values.push(("--repo", name.to_vec())) }
+    b
+}
+/// Whether the configuration says where the pushes of `branch` go.
+priv fn named_remote(cfg: bgit.config.Config, branch: Option<Vec<u8>>) -> bool {
+    if branch is .Some(b) { for k in ["pushremote", "remote"] { if cfg.has(bgit.config.name_of(b"branch", b, std.bytes.of_str(k))) { return true } } }
+    cfg.has(b"remote.pushdefault")
+}
 priv fn PushArgs.all(a: PushArgs, x: str, y: str) -> Vec<Vec<u8>> { [v.1.clone() for v in a.values if v.0 == x || v.0 == y] }
 
 /// A ref name for people.
@@ -203,7 +216,7 @@ priv fn finish_sent(rep: PushReport, repo: bgit.Repo, verbose: bool, mut out: st
     defer bgit.Files.close(move f)
     let s = bgit.rev.Store.of(repo.clone(), mut f, true)?
     out.push(table(rep, false, verbose, mut s, f)?)
-    if !rep.ok() { return 255 }
+    if !rep.ok() { return 1 }
     if !rep.refs.any({ x => !(x.fate is .Untouched | .UpToDate) }) { out.push("Everything up-to-date\n") }
     0
 }
@@ -211,7 +224,7 @@ priv fn finish_sent(rep: PushReport, repo: bgit.Repo, verbose: bool, mut out: st
 priv fn atomic_failure(rep: PushReport) -> str {
     for x in rep.refs {
         let n: u64 = match x.fate { .NonFastForward => 2, .AlreadyExists => 3, .NoDelete => 4, .FetchFirst => 5, .NeedsForce => 6, .Stale => 7, _ => 0 }
-        if n > 0 { return "error: atomic push failed for ref ${bgit.text(x.name)}. status: $n\n\n" }
+        if n > 0 { return "error: atomic push failed for ref ${bgit.text(x.name)}. status: $n\n" }
     }
     ""
 }
@@ -226,6 +239,27 @@ priv fn last_signing(a: PushArgs, usual: Signing) -> Signing fails { bgit.Fault 
 /// `[OPTIONS] [REPOSITORY [REFSPEC...]]` as `git push`, in `repo`. `out` and `err` get what git prints there. 1 if something was refused.
 pub fn push_command(args: [Vec<u8>], move repo: bgit.Repo, connect: Connect, mut out: str, mut err: str) -> u8 needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
     let a = PushArgs.parse(args)?
+    push_group(a, repo, connect, 0, mut out, mut err)?
+}
+/// The same, once for each remote if the one that is named stands for several. `depth` tells how many groups this one is in.
+priv fn push_group(a: PushArgs, repo: bgit.Repo, connect: Connect, depth: u64, mut out: str, mut err: str) -> u8 needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let given = a.given()
+    if a.words.len() > 0 && given.len() == 0 { fail bgit.fault("bad repository ''") }
+    let list = if given.len() > 0 { group_members(bgit.config.Config.load(repo)?, given)? } else { [] }
+    if list.len() == 0 { return push_one(a, repo.clone(), connect, mut out, mut err)? }
+    if list.len() == 1 { return push_one(a.towards(list[0]), repo.clone(), connect, mut out, mut err)? }
+    if a.has("--atomic") { fail bgit.fault("--atomic can only be used when pushing to one remote") }
+    if depth > 20 { fail bgit.fault("unsupported: a group of remotes that is in itself") }
+    let code: u8 = 0
+    for n in list {
+        if !a.has("--quiet") { out.push("Pushing to ${bgit.text(n)}\n") }
+        let r = try push_group(a.towards(n), repo, connect, depth + 1, mut out, mut err)
+        let good = match r { .Ok(x) => x == 0, .Err(e) => { if e.msg.starts_with("unsupported:") { fail e.clone() }; err.push("fatal: ${e.msg}\n"); false } }
+        if !good { code = 1; err.push("error: could not push to ${bgit.text(n)}\n") }
+    }
+    code
+}
+priv fn push_one(a: PushArgs, move repo: bgit.Repo, connect: Connect, mut out: str, mut err: str) -> u8 needs { Gate, Wire, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
     for x in ["--delete"] { for y in ["--all", "--mirror", "--tags"] { if a.has(x) && a.has(y) { fail bgit.fault("options '$x' and '$y/--branches/--mirror/--tags' cannot be used together") } } }
     let cfg = bgit.config.Config.load(repo)?
     cfg.check_format()?
@@ -235,10 +269,10 @@ pub fn push_command(args: [Vec<u8>], move repo: bgit.Repo, connect: Connect, mut
     let words = a.words.clone()
     let quiet = a.has("--quiet")
     let porcelain = a.has("--porcelain")
-    let given = if words.len() > 0 { words[0].clone() } else { let r = a.all("--repo", "--repo"); if r.len() > 0 { r[0].clone() } else { [] } }
+    let given = a.given()
     let to = PushTarget.load(cfg, if given.len() > 0 { given } else { push_remote(cfg, branch)? })?
-    if given.len() == 0 && !cfg.has(bgit.config.name_of(b"remote", to.name, b"url")) && !cfg.has(bgit.config.name_of(b"remote", to.name, b"pushurl")) {
-        fail bgit.fault("No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n")
+    if (to.name.len() == 0 || (given.len() == 0 && !named_remote(cfg, branch))) && !cfg.has(bgit.config.name_of(b"remote", to.name, b"url")) {
+        fail bgit.fault("No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n\nTo push to multiple remotes at once, configure a remote group using\n\n    git config remotes.<groupname> \"<remote1> <remote2>\"\n\nand then push using the group name\n\n    git push <groupname>\n")
     }
     let opt = PushOptions {
         all: a.has("--all"), mirror: a.has("--mirror") || (to.mirror && words.len() < 2), prune: a.has("--prune"), force: a.has("--force") || a.has("--mirror") || (to.mirror && words.len() < 2), dry_run: a.has("--dry-run"),
@@ -286,26 +320,7 @@ pub fn push_command(args: [Vec<u8>], move repo: bgit.Repo, connect: Connect, mut
     }
     let store = bgit.refs.Refs.open(repo, cfg)?
     let local: Vec<Vec<u8>> = [r.name.clone() for r in good_refs(mut store)?]
-    if a.has("--tags") { opt.refspecs.push(b"refs/tags/*".to_vec()) }
-    let i: u64 = 1
-    while i < words.len() {
-        let w = words[i].clone()
-        i += 1
-        if w.eq(b"tag") {
-            if i == words.len() { fail bgit.fault("tag shorthand without <tag>") }
-            let n = b"refs/tags/".to_vec()
-            n.push_bytes(words[i])
-            i += 1
-            if a.has("--delete") { let v = b":".to_vec(); v.push_bytes(n); opt.refspecs.push(v) } else { let v = n.clone(); v.push(':'); v.push_bytes(n); opt.refspecs.push(v) }
-            continue
-        }
-        if a.has("--delete") {
-            if has(w, ':') || w.len() == 0 { fail bgit.fault("--delete only accepts plain target ref names") }
-            let v = b":".to_vec()
-            v.push_bytes(w)
-            opt.refspecs.push(v)
-        } else { opt.refspecs.push(mapped(cfg, to, w, local)?) }
-    }
+    opt.refspecs = asked_specs(a, cfg, to, local)?
     if opt.refspecs.len() == 0 && !opt.all && !opt.mirror {
         opt.refspecs = default_specs(cfg, to, branch)?
         if to.push.len() == 0 && (cfg.bool(b"push.autosetupremote")? ?? false) {
@@ -327,7 +342,7 @@ pub fn push_command(args: [Vec<u8>], move repo: bgit.Repo, connect: Connect, mut
             .Err(e) => {
                 if e.msg.starts_with("unsupported:") || e.msg.starts_with("the receiving end does not") || e.msg.starts_with("push options must") { fail e }
                 let ours = !(e.msg.starts_with("src refspec") || e.msg.starts_with("dst ref") || e.msg.starts_with("unable to delete") || e.msg.starts_with("The destination you provided"))
-                if ours { fail e }
+                if ours { fail bgit.fault(unreachable(e.msg, shown)) }
                 err.push("error: ${e.msg}\n")
                 err.push("error: failed to push some refs to '${bgit.text(anonymous(shown))}'\n")
                 code = 1
@@ -347,7 +362,7 @@ pub fn push_command(args: [Vec<u8>], move repo: bgit.Repo, connect: Connect, mut
                 if opt.set_upstream { upstream(repo, rep, to, local, mut store, opt.dry_run, mut said)? }
                 if !quiet { out.push(said) }
                 if a.has("--verbose") && !opt.dry_run {
-                    for x in rep.refs { if x.fate is .Ok | .UpToDate && x.peer.is_some() { if tracking_of(to.fetch, x.name) is .Some(n) { err.push("updating local tracking ref '${bgit.text(n)}'\n") } } }
+                    for x in rep.refs { if x.fate is .Ok | .UpToDate && x.peer.is_some() { if tracking_of(to.follow, x.name) is .Some(n) { err.push("updating local tracking ref '${bgit.text(n)}'\n") } } }
                 }
                 let moved = false
                 for x in rep.refs { if !(x.fate is .Untouched | .UpToDate) { moved = true } }
@@ -361,6 +376,32 @@ pub fn push_command(args: [Vec<u8>], move repo: bgit.Repo, connect: Connect, mut
         }
     }
     code
+}
+/// The refspecs of the command line.
+priv fn asked_specs(a: PushArgs, cfg: bgit.config.Config, to: PushTarget, local: [Vec<u8>]) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let specs: Vec<Vec<u8>> = []
+    if a.has("--tags") { specs.push(b"refs/tags/*".to_vec()) }
+    let words = a.words.clone()
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w.eq(b"tag") {
+            if i == words.len() { fail bgit.fault("tag shorthand without <tag>") }
+            let n = b"refs/tags/".to_vec()
+            n.push_bytes(words[i])
+            i += 1
+            if a.has("--delete") { let v = b":".to_vec(); v.push_bytes(n); specs.push(v) } else { let v = n.clone(); v.push(':'); v.push_bytes(n); specs.push(v) }
+            continue
+        }
+        if a.has("--delete") {
+            if has(w, ':') || w.len() == 0 { fail bgit.fault("--delete only accepts plain target ref names") }
+            let v = b":".to_vec()
+            v.push_bytes(w)
+            specs.push(v)
+        } else { specs.push(mapped(cfg, to, w, local)?) }
+    }
+    specs
 }
 
 /// What a word says about signing.

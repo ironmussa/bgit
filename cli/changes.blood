@@ -6,6 +6,8 @@ priv const LOCAL_SPEC: str = "--cached|--staged --merge-base -p|-u|--patch --che
 const ONE_SIDE: str = "one side of a conflict can only be compared with the files"
 priv const NO_Q: str = "-q is only for a comparison of the index with the files; use --quiet"
 
+/// Brackets in the expression of `REV^{/...}` make no pattern for paths of it.
+priv fn could_be_path(p: Place, c: Cx, w: [u8]) -> bool needs { std.os.Libc } { p.path_like(c, w) && (std.bytes.find(w, 0, w.len(), b"^{/") == w.len() || bgit.lstat(c.path(w)).is_some()) }
 /// Whether `diff` compares two revisions, which `diff` in history.blood does.
 priv fn two_revisions_in(c: Cx, p: Place) -> bool needs { std.os.Libc } {
     if p.repo.workdir.is_none() { return true }
@@ -15,7 +17,7 @@ priv fn two_revisions_in(c: Cx, p: Place) -> bool needs { std.os.Libc } {
     if n >= 1 && std.bytes.find(o.words[0], 0, o.words[0].len(), b"..") < o.words[0].len() && bgit.lstat(c.path(o.words[0])).is_none() { return true }
     if n < 2 { return false }
     if o.dash.is_some() { return true }
-    !p.path_like(c, o.words[0]) && !p.path_like(c, o.words[1])
+    !could_be_path(p, c, o.words[0]) && !could_be_path(p, c, o.words[1])
 }
 
 priv linear struct PrefetchIndex {
@@ -185,7 +187,7 @@ priv fn local_ask(c: Cx, p: Place, cmd: str) -> LocalAsk needs { std.os.Libc, st
     let text = patch_options_outside(p.cfg, o, plumbing, if o.has("--cached") { 0 } else if o.has("-R") { 1 } else { 2 })?
     let forms = forms_of(o, if plumbing && !o.has("-c") && !o.has("--cc") { "--raw" } else { "-p" })?
     if o.has("--cached") && ["-0", "-1", "-2", "-3", "--base", "--ours", "--theirs"].any({ y => o.has(y) }) { fail bad_usage(ONE_SIDE) }
-    let how = renames_of(p.cfg, o, plumbing)?
+    let how = renames_unless_quiet(p.cfg, o, plumbing)?
     if o.get("--abbrev") is .Some(v) {
         if v.len() > 0 { text.abbrev = .Some(natural(v)?) }
     }
@@ -193,7 +195,7 @@ priv fn local_ask(c: Cx, p: Place, cmd: str) -> LocalAsk needs { std.os.Libc, st
 }
 
 /// Whether the content of files counts, and not only that they changed.
-priv fn must_read(forms: Vec<str>, text: bgit.diff.PatchOptions, picks: bgit.history.Picks) -> bool { looks_inside(forms) || picks.wanted.is_some() || ((forms[0] == "-q" || forms[0] == "-s") && (text.ignore != .Nothing || text.skip.len() > 0)) }
+priv fn must_read(forms: Vec<str>, text: bgit.diff.PatchOptions, picks: bgit.history.Picks) -> bool { looks_inside(forms) || picks.wanted.is_some() || text.loose() }
 priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchIndex>) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let asked = try local_ask(c, p, cmd)
     let ask = match asked { .Ok(x) => x, .Err(e) => { drop_prefetch(move pf); fail e } }
@@ -239,7 +241,7 @@ priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchInde
     if tree is .Some(w) {
         let id = b.g.resolve(f, b.unfold(w)?)?
         if o.has("--merge-base") { id = b.parted(f, id)? }
-        let .Some(x) = b.g.peel(f, id, bgit.TREE)? else { fail bgit.fault("bad tree: ${t(w)}") }
+        let .Some(x) = b.g.peel(f, id, bgit.TREE)? else { fail if b.g.kind(f, id)? == bgit.BLOB { bad_usage("git diff [<options>] [<commit>] [--] [<path>...]") } else { bgit.fault("bad tree: ${t(w)}") } }
         base = .Some(x)
     } else if cached { if b.t.head()?.id is .Some(id) { base = .Some(bgit.worktree.tree_of(mut b.s, f, id)?) } }
     let against_tree = tree.is_some() || cached
@@ -250,7 +252,9 @@ priv fn local_diff_with(mut c: Cx, p: Place, cmd: str, move pf: Vec<PrefetchInde
     if o.has("--abbrev") { raw.abbrev = .Some(text.abbrev ?? b.g.default_abbrev()) } else if !plumbing && !o.has("--no-abbrev") { raw.abbrev = .Some(b.g.default_abbrev()) }
     if o.has("--full-index") { text.abbrev = .Some(0) }
     let picks = picks_of(c, p, o, mut b.g, f, plumbing)?
-    let deep = must_read(forms, text, picks)
+    picks.known = against_tree && !cached
+    let told = text.external && (o.has("--exit-code") || o.has("--quiet"))
+    let deep = must_read(forms, text, picks) || (told && !o.has("--quiet")) || (text.external && (if text.outside is .Some(w) { w.asked } else { false }))
 
     let (stat, _) = stat_look(p.cfg, o, plumbing, text.colors.clone(), text.high)?
     let skip = ignored_links(p.cfg, o, plumbing)?
@@ -476,7 +480,15 @@ fn Bench.show(mut b: Bench, f: bgit.Files, mut kit: bgit.attr.Converter, mut c: 
         let side = if back { pairs[i].old.path.clone() } else { pairs[i].new.path.clone() }
         if named[i].new.id != pairs[i].new.id || named[i].old.id != pairs[i].old.id || (pairs[i].status != 'D' && pairs[i].old.id == pairs[i].new.id && changed.contains(side)) { pairs[i].unsure = true }
     }
+    // Where only the content tells what has changed, git has read the files and knows their ids.
+    let bare = named.clone()
+    if k.text.loose() || (k.status && k.text.external) { named = pairs.clone() }
     let text = with_untouched(k.text, p, ix, pairs)?
+    if text.external && text.outside is .Some(o) {
+        let way = o.clone()
+        for i in 0..pairs.len() { if pairs[i].old.id != bare[i].old.id || pairs[i].new.id != bare[i].new.id { let _ = way.unknown.insert(if back { pairs[i].old.path.clone() } else { pairs[i].new.path.clone() }) } }
+        text.outside = .Some(way)
+    }
     if text.links is .Some(l) {
         if k.picks.within.len() > 0 { fail unsupported("--submodule with --relative") }
         // With `-R` git tells nothing of the worktree of a submodule.

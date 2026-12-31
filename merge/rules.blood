@@ -15,13 +15,13 @@ pub struct Rules {
     usual: Option<Vec<u8>> = .None, own: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> = [], merged: Option<Vec<u8>> = .None,
 }
 
-/// The rules for `r`: its worktree has the attributes, or in a bare repository the tree `head`.
-pub fn Rules.of_repo(r: bgit.Repo, c: bgit.config.Config, head: Option<bgit.Id>) -> Rules needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    if c.has(b"attr.tree") { fail bgit.fault("unsupported: the setting attr.tree") }
+/// The rules for `r`: its worktree has the attributes, or the tree `source`. A bare repository without one has only the files outside of its trees.
+pub fn Rules.of_repo(r: bgit.Repo, c: bgit.config.Config, source: Option<bgit.Id>) -> Rules needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if c.has(b"attr.tree") && source.is_none() { fail bgit.fault("unsupported: the setting attr.tree") }
     let user: Option<Vec<u8>> = match c.path(b"core.attributesfile")? { .Some(x) => .Some(x), .None => c.user_file("attributes") }
     let system: Option<Vec<u8>> = .Some(b"/etc/gitattributes".to_vec())
     if std.sys.Env.var("GIT_ATTR_NOSYSTEM") is .Some(v) { if bgit.config.parse_bool(v) == .Some(true) { system = .None } }
-    let x = Rules { files: [bgit.attr.Attributes.new(r.common, system, user, c.bool(b"core.ignorecase")? ?? false)], top: r.workdir.clone(), tree: if r.workdir.is_none() { head } else { .None }, usual: c.string(b"merge.default")? }
+    let x = Rules { files: [bgit.attr.Attributes.new(r.common, system, user, c.bool(b"core.ignorecase")? ?? false)], top: if source.is_none() { r.workdir.clone() } else { .None }, tree: source, usual: c.string(b"merge.default")? }
     for n in c.subsections(b"merge") { x.own.push((n.clone(), c.string(bgit.config.name_of(b"merge", n, b"driver"))?, c.string(bgit.config.name_of(b"merge", n, b"recursive"))?)) }
     x
 }
@@ -34,6 +34,7 @@ priv fn Rules.read(x: Rules, mut s: bgit.rev.Store, f: bgit.Files, name: [u8]) -
         return bgit.read_optional(p)?
     }
     let .Some(t) = x.tree else { return .None }
+    if t.is_empty_tree() { return .None }
     let .Some(e) = s.at_path(f, t, name)? else { return .None }
     if !regular(e.0) { return .None }
     .Some(blob(mut s, f, Ver { mode: e.0, id: e.1 })?)
@@ -77,11 +78,11 @@ priv fn Rules.driver(x: Rules, name: [u8], inner: bool) -> Driver fails { bgit.F
 }
 pub fn style_of(c: bgit.config.Config) -> Style fails { bgit.Fault } {
     let .Some(v) = c.string(b"merge.conflictstyle")? else { return .Merge }
-    known_style(v)?
+    if known_style(v) is .Some(s) { return s }
+    let .Some(x) = c.var(b"merge.conflictstyle") else { return .Merge }
+    fail bgit.fault("error: unknown style '${bgit.text(v)}' given for 'merge.conflictstyle'\nfatal: ${c.wrong(x)}")
 }
-fn known_style(v: [u8]) -> Style fails { bgit.Fault } {
-    if v.eq(b"merge") { .Merge } else if v.eq(b"diff3") { .Diff3 } else if v.eq(b"zdiff3") { .Zdiff3 } else { fail bgit.fault("unknown style '${bgit.text(v)}' given for 'merge.conflictstyle'") }
-}
+fn known_style(v: [u8]) -> Option<Style> { if v.eq(b"merge") { .Some(.Merge) } else if v.eq(b"diff3") { .Some(.Diff3) } else if v.eq(b"zdiff3") { .Some(.Zdiff3) } else { .None } }
 
 /// How much merges tell, from 0 to 5.
 fn verbosity(c: bgit.config.Config) -> i64 needs { std.sys.Env } fails { bgit.Fault } {
@@ -91,14 +92,33 @@ fn verbosity(c: bgit.config.Config) -> i64 needs { std.sys.Env } fails { bgit.Fa
     if deep < 0 || deep > 5 { fail bgit.fault("unsupported: merge.verbosity that is not from 0 to 5") }
     deep
 }
-/// The options of a merge of trees in repository `r`. `head` is the tree of HEAD, which only matters without a worktree.
-pub fn TreeOptions.of_repo(r: bgit.Repo, c: bgit.config.Config, head: Option<bgit.Id>) -> TreeOptions needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let o = TreeOptions { style: style_of(c)?, rules: Rules.of_repo(r, c, head)? }
+/// `merge.renames`, or else `diff.renames`; copies count as renames here.
+priv fn renames_of(c: bgit.config.Config) -> bool fails { bgit.Fault } {
+    let r = true
+    for n in ["diff.renames", "merge.renames"] {
+        let name = std.bytes.of_str(n)
+        let .Some(v) = c.word(name) else { continue }
+        let w = bgit.config.lower(v)
+        r = w.eq(b"copies") || w.eq(b"copy") || (c.bool(name)? ?? true)
+    }
+    r
+}
+/// Fails if the settings are wrong, which merges with nothing to do would not tell.
+pub fn TreeOptions.vet(o: TreeOptions) fails { bgit.Fault } { if o.wrong is .Some(w) { fail bgit.fault(w) } }
+/// Compares lines as `diff.algorithm` says. The commands that change the worktree do so, `merge-tree` does not.
+pub fn TreeOptions.by_setting(mut o: TreeOptions, c: bgit.config.Config) fails { bgit.Fault } {
+    let .Some(v) = c.string(b"diff.algorithm")? else { return }
+    if bgit.diff.Algorithm.named(v) is .Some(a) { o.algorithm = a } else if o.wrong.is_none() { o.wrong = .Some("unknown value for config 'diff.algorithm': ${bgit.text(v)}") }
+}
+/// The options of a merge of trees in repository `r`. `source` is the tree with the attributes, where that is not the worktree.
+pub fn TreeOptions.of_repo(r: bgit.Repo, c: bgit.config.Config, source: Option<bgit.Id>) -> TreeOptions needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let o = TreeOptions { style: style_of(c)?, rules: Rules.of_repo(r, c, source)? }
     let _ = verbosity(c)?
     o.conversions = bgit.attr.Options.of(c, r.workdir.clone() ?? r.git_dir.clone())?
     if c.bool(b"merge.renormalize")? ?? false { o.renormalize = .Some(o.conversions.clone()) }
     if c.int(b"diff.renamelimit")? is .Some(n) { o.limit = n }
     if c.int(b"merge.renamelimit")? is .Some(n) { o.limit = n }
+    match try renames_of(c) { .Ok(b) => o.renames = b, .Err(e) => o.wrong = .Some(e.msg.clone()) }
     if c.string(b"merge.directoryrenames")? is .Some(v) {
         if bgit.config.parse_bool(v) is .Some(b) { o.dir_renames = if b { .On } else { .Off } } else if bgit.config.lower(v).eq(b"conflict") { o.dir_renames = .Conflict }
     }
@@ -108,23 +128,28 @@ pub fn TreeOptions.of_repo(r: bgit.Repo, c: bgit.config.Config, head: Option<bgi
 pub fn TreeOptions.strategy_option(mut o: TreeOptions, x: [u8]) -> bool fails { bgit.Fault } {
     if x.eq(b"ours") { o.favor = .Ours; return true }
     if x.eq(b"theirs") { o.favor = .Theirs; return true }
-    // git's merge-ort takes these and always compares by histogram and with renames.
-    for w in [b"patience".to_vec(), b"histogram".to_vec(), b"no-renames".to_vec(), b"diff-algorithm=myers".to_vec(), b"diff-algorithm=default".to_vec(), b"diff-algorithm=minimal".to_vec(), b"diff-algorithm=patience".to_vec(), b"diff-algorithm=histogram".to_vec()] { if std.bytes.eq(w, x) { return true } }
-    if x.eq(b"find-renames") { o.similarity = 0; return true }
+    let way: [u8] = if bgit.starts(x, 0, b"diff-algorithm=") { x[15..x.len()] } else if x.eq(b"patience") || x.eq(b"histogram") { x } else { [] }
+    if bgit.diff.Algorithm.named(way) is .Some(a) { o.algorithm = a; return true }
+    if x.eq(b"no-renames") { o.renames = false; return true }
+    if x.eq(b"find-renames") { o.similarity = 0; o.renames = true; return true }
     for w in [b"find-renames=".to_vec(), b"rename-threshold=".to_vec()] {
         if !bgit.starts(x, 0, w) { continue }
         let .Some(n) = bgit.diff.parse_score(x[w.len()..x.len()]) else { return false }
         o.similarity = n
+        o.renames = true
         return true
     }
-    // Each of these adds to those before it; what the widest one ignores includes the others.
-    for w in [("ignore-all-space", bgit.diff.Ignore.All), ("ignore-space-change", bgit.diff.Ignore.Amount), ("ignore-space-at-eol", bgit.diff.Ignore.AtEnd), ("ignore-cr-at-eol", bgit.diff.Ignore.CrAtEnd)] {
-        if o.ignore == w.1 { return x.eq(b"ignore-all-space") || x.eq(b"ignore-space-change") || x.eq(b"ignore-space-at-eol") || x.eq(b"ignore-cr-at-eol") }
-        if x.eq(std.bytes.of_str(w.0)) { o.ignore = w.1; return true }
-    }
+    if wider(o.ignore, x) is .Some(w) { o.ignore = w; return true }
     if x.eq(b"renormalize") { o.renormalize = .Some(o.conversions.clone()); return true }
     if x.eq(b"no-renormalize") { o.renormalize = .None; return true }
     if x.eq(b"subtree") { o.subtree = .Some([]); return true }
     if bgit.starts(x, 0, b"subtree=") { o.subtree = .Some(x[8..x.len()].to_vec()); return true }
     false
+}
+/// What is ignored with one more option for blanks: each adds to those before it, and what the widest one ignores includes the others.
+priv fn wider(now: bgit.diff.Ignore, x: [u8]) -> Option<bgit.diff.Ignore> {
+    let all = [("ignore-all-space", bgit.diff.Ignore.All), ("ignore-space-change", bgit.diff.Ignore.Amount), ("ignore-space-at-eol", bgit.diff.Ignore.AtEnd), ("ignore-cr-at-eol", bgit.diff.Ignore.CrAtEnd)]
+    if !all.any({ w => x.eq(std.bytes.of_str(w.0)) }) { return .None }
+    for w in all { if now == w.1 || x.eq(std.bytes.of_str(w.0)) { return .Some(w.1) } }
+    .None
 }

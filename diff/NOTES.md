@@ -27,7 +27,7 @@
 3. Sliding: a line that is indented less than the one before, with only blank lines after it, is the end of a block for git (penalty 23) and the start of one for gix (24).
 4. Sliding: a form feed counts as a blank for gix, not for git.
 5. Sliding: with exactly twenty blank lines up to an end of the file git takes the border for a line without indentation, gix only if one more line follows.
-How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.43.0..HEAD, Myers 0 of 11431, minimal 569 of 11431; random files of the test, Myers 11 and minimal 17 of 3228.
+How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.43.0..HEAD, against git 2.43, Myers 0 of 11431, minimal 569 of 11431; random files of the test, Myers 11 and minimal 17 of 3228.
 Patience and histogram follow git too (gix's histogram is another algorithm).
 
 ## Not supported
@@ -36,16 +36,17 @@ Patience and histogram follow git too (gix's histogram is another algorithm).
 
 ## Differences
 - `--check` (check.blood): in `log --graph` the line about blank lines at the end of a file stands without the graph, as in git.
-- `diff --no-index` (cli/compare.blood) shows the id of the standard input; git shows zeros.
 - Expressions work on bytes. In a UTF-8 locale git's `.` and `[^...]` stop at bytes that are no character; that only shows in files with other encodings.
 - A text conversion always gets a temporary file with the name of the original in it, without the conversions of line ends; git may give it the file in the worktree.
 - `diff.<name>.cachetextconv` is taken, but nothing is cached.
 - Words in Rust: digits and letters that are no number of Rust (`0x1.80xFF`, `1f320o17`) can be cut elsewhere. `bin/suite lang` counts them apart; about 65 of 1600 lines of its random soup, none with valid numbers.
 - Where git's histogram meets 64 different lines in one slot of its hash table it gives up with an error; here it goes on.
-- Git 2.43 forgets the last line of a file without a newline when it measures similarity; so does this. `count_tail` is for git from 2.44 on.
 - `-W`: a change goes on with the hunk before if the heading of its function, or its context, begins no later than where that hunk ends. The comment above the heading is shown, but does not count for this, so two hunks
   can show the same lines, as in git (120000 random small files, all equal). With `--inter-hunk-context` or `--ignore-blank-lines` as well, about 1 of 4000 is split in another way than git's.
-- `diff --no-index` in a repository refuses `attr.tree` and `GIT_ATTR_SOURCE`.
+- `core.attributesFile`, `attr.tree` and bare repositories: see attr/NOTES.md.
+- `diff --no-index` in a repository refuses `attr.tree` and `GIT_ATTR_SOURCE`. It reads files of attributes as if the current folder were the top. Below the top `info/attributes` does not count, unless GIT_DIR or a file `.git` names the repository: so does git 2.98.
+- Where not every change counts (`-w`, `-b`, `-I`...; for `diff --exit-code` also `--ignore-blank-lines` and text conversions), `Patcher.solid` asks what a patch would show, so `-a` and text conversions count in `--raw` and `--name-only`, too.
+- `diff A 'B^{/...[...]...}:path'`: git takes the last word for a pattern of paths if it is no revision, or tells the usage if it is a file; bgit fails.
 - `--stat=W,N` with N below 3 gives `...` alone; git writes bytes from in front of the name.
 - Differences of words: git stops at a NUL in a word and forgets the rest of that piece with the mark that closes it. A text with NUL is refused there.
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.

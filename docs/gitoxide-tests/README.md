@@ -1,7 +1,7 @@
 # The tests of gitoxide
 
 gitoxide (MIT or Apache-2.0) has some 7,500 tests. bgit takes from them what to try: each test in scope gets a verdict here, and those that say something about git become cases of bgit's own.
-What is right comes from git 2.43 alone, never from gitoxide. `CONVENTIONS.md` ("Tests from gitoxide") has the rules.
+What is right comes from git 2.98.0 alone, never from gitoxide. `CONVENTIONS.md` ("Tests from gitoxide") has the rules.
 
 All of this is about gitoxide at commit 5fde445. `<crate>.md` has the list of one crate:
 

@@ -73,7 +73,10 @@ priv fn ref_exists(mut c: Cx, mut r: bgit.refs.Refs, words: Vec<Vec<u8>>) -> u8 
     if words.len() == 0 { fail bgit.fault("--exists requires a reference") }
     if words.len() > 1 { fail bgit.fault("--exists requires exactly one reference") }
     let w = words[0]
-    if (match bgit.stat(bgit.join(r.common, w)) { .Some(m) => m.mode & bgit.FMT == bgit.DIR, .None => false }) { c.err.push_str("error: failed to look up reference: Is a directory\n"); return 1 }
+    for i in 0..w.len() {
+        if w[i] != '/' || i + 1 == w.len() { continue }
+        if (match bgit.stat(bgit.join(r.common, w[0..i])) { .Some(m) => m.mode & bgit.FMT != bgit.DIR, .None => false }) { c.err.push_str("error: failed to look up reference: Not a directory\n"); return 1 }
+    }
     let there = if bgit.refs.valid_name(w, true, false) { r.read(w)?.is_some() } else { false }
     if there { return 0 }
     c.err.push_str("error: reference does not exist\n")
@@ -136,12 +139,13 @@ fn update_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env
     defer bgit.Files.close(move f)
     let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
     let list: Vec<bgit.refs.Edit> = []
+    let gone = false
     if o.has("--stdin") {
         o.count(0, 0)?
         list = ref_lines(mut s, f, stdin()?, o.has("-z"), !o.has("--no-deref"))?
     } else {
         if o.has("-z") { fail bad_usage("-z needs --stdin") }
-        let gone = o.has("-d")
+        gone = o.has("-d")
         o.count(if gone { 1 } else { 2 }, if gone { 2 } else { 3 })?
         let name = o.words[0].clone()
         let at: u64 = if gone { 1 } else { 2 }
@@ -154,16 +158,20 @@ fn update_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env
         let id = if gone { p.repo.hash.null() } else { wanted(mut s, f, o.words[1], "SHA1")? }
         let e = if id.is_null() { bgit.refs.Edit.delete(name, expect) } else { bgit.refs.Edit.set(name, id, expect) }
         e.deref = !o.has("--no-deref")
+        gone = id.is_null()
         list.push(move e)
     }
     c.change(p, mut r, list, bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: o.get("-m"), force: o.has("--create-reflog") }, mut s.odb, f, mut s.cache) catch { e => {
         // Like git, 1 for a refused deletion and 128 for the rest.
-        if !o.has("-d") || e.msg == "ref updates aborted by hook" { fail e }
+        if !o.has("-d") && !o.has("--stdin") && !gone && !e.msg.starts_with("unsupported:") && !e.msg.ends_with(BY_HOOK) { fail bgit.fault("update_ref failed for ref '${t(o.words[0])}': ${e.msg}") }
+        if !o.has("-d") || e.msg.ends_with(BY_HOOK) { fail e }
         c.err.push_str("error: ${e.msg}\n")
         return 1
     } }
     0
 }
+/// How the words end with which the hook stops a change.
+priv const BY_HOOK: str = "aborted by the reference-transaction hook"
 /// The commands of `--stdin`: one per line, or fields that end in NUL.
 priv fn ref_lines(mut s: bgit.rev.Store, f: bgit.Files, d: [u8], nul: bool, deref: bool) -> Vec<bgit.refs.Edit> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let out: Vec<bgit.refs.Edit> = []
@@ -248,6 +256,7 @@ fn symbolic_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.E
     }
     let l = p.pool(mut f)?
     let e = if o.has("-d") {
+        if !bgit.refs.valid_name(name, true, false) { fail bgit.fault("No such ref: ${t(name)}") }
         if r.read(name)? is .Some(.Symbolic(_)) {} else {
             if !o.has("-q") { fail bgit.fault("Cannot delete ${t(name)}, not a symbolic ref") }
             return 1
@@ -256,8 +265,16 @@ fn symbolic_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.E
         let d = bgit.refs.Edit.delete(name, .Any)
         d.deref = false
         d
-    } else { bgit.refs.Edit.point(name, o.words[1]) }
-    c.change(p, mut r, [e], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: o.get("-m") }, mut l.odb, f, mut l.cache)?
+    } else {
+        // Outside of refs/ a name has only large letters.
+        if !bgit.starts(name, 0, b"refs/") && name.any({ x => x >= 'a' && x <= 'z' }) { bgit.put_text(mut c.err, "error: refusing to update ref with bad name '${t(name)}'\n"); return 1 }
+        bgit.refs.Edit.point(name, o.words[1])
+    }
+    c.change(p, mut r, [e], bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: o.get("-m") }, mut l.odb, f, mut l.cache) catch { x => {
+        if !["refusing to update ref with bad name", "cannot lock ref"].any({ y => x.msg.starts_with(y) }) { fail x }
+        c.err.push_str("error: ${x.msg}\n")
+        return 1
+    } }
     0
 }
 
@@ -277,9 +294,9 @@ fn reflog(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.
     log(mut c)?
 }
 
-/// pack-refs --all [--no-prune]
+/// pack-refs --all [--auto] [--no-prune]
 fn pack_refs(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "--all --no-prune --prune")?
+    let o = Opts.parse(c.args, "--all --auto --no-auto --no-prune --prune")?
     o.count(0, 0)?
     if !o.has("--all") { fail unsupported("pack-refs without --all") }
     let p = Place.open(c)?
@@ -289,6 +306,7 @@ fn pack_refs(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, s
     let l = p.pool(mut f)?
     let prune = true
     for g in o.got { if g.0 == "--no-prune" { prune = false } else if g.0 == "--prune" { prune = true } }
+    if last_of(o, "--auto", "--no-auto") && !r.wants_packing()? { return 0 }
     r.pack_all(prune, mut l.odb, f, mut l.cache)?
     0
 }

@@ -1,6 +1,6 @@
 # bgit: a Git library in Blood
 
-Port of gitoxide's functions (reference: gix at commit 5fde445) with git 2.43 as the judge of results.
+Port of gitoxide's functions (reference: gix at commit 5fde445) with git 2.98.0 as the judge of results (`scripts/judge-git.sh` installs it).
 
 ## Layout
 One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder `X/` is package `bgit.X` (namespace `bgit.X`).
@@ -60,7 +60,7 @@ Set GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, fixed dates and names fo
 - git's own tests (`t/` of its repository) are GPL-2.0 too. They may be run against bgit, unchanged and outside of this repository; nothing of them comes in here, neither copied nor translated.
   One agent, the examiner, runs them and may read them and what helps them (`t/`), but not git's other source. It writes down each finding as behaviour in its own words ("`git X` with an empty file
   ends with code 1") and writes no code of bgit and no case of `suite/`. Whoever mends bgit gets that text alone, tries it with the program `git`, writes a case of their own, and does not open the tests.
-- gix is no judge: its tests say what to try, but what is right is what `git` 2.43 does.
+- gix is no judge: its tests say what to try, but what is right is what `git` 2.98.0 does.
 - Tests from gitoxide (commit 5fde445). They may be read and translated, unlike git's. `docs/gitoxide-tests/<crate>.md` gives each test of a crate one verdict: `covered`, `translate`, `translated`
   or `not applicable`, with the case or the reason; `sh scripts/gitoxide-inventory.sh DIR` checks it.
   - What a program shows is a case in `suite/`, which asks git itself; a pure function gets a `test` block in `X/X_tests.blood`, with values that git gave.

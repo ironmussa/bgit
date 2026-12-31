@@ -17,7 +17,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   `clean` tells the files of a folder that stays in sorted order; git in the order of the file system.
 - `hash-object`: filters run and line ends are converted as in `add`.
 - `blame`, `annotate` (blame.blood): lines and output of git; see blame/NOTES.md. For `-M`, `-C` and `--ignore-rev` the choice among several origins is our own. Refused: `--score-debug`, `-M` and `-C` with something that is not a number, encodings other than UTF-8, and options of rev-list but for `--since` and `--first-parent`.
-- `diff`, `diff-tree`, `diff-index`, `diff-files`: the options of `look.blood` (white space, words, colours, whole functions, prefixes, `diff.mnemonicPrefix`, `--binary`, text conversion) and several forms at once. `diff --no-index`, also outside of repositories (compare.blood); not for pipes inside folders. External diff programs and
+- `diff`, `diff-tree`, `diff-index`, `diff-files`: the options of `look.blood` (white space, words, colours, whole functions, prefixes, `diff.mnemonicPrefix`, `--binary`, text conversion) and several forms at once. `diff --no-index`, also outside of repositories (compare.blood), with pathspecs that count from each of the two folders; not for pipes inside folders. External diff programs and
   Not like git: the warning that the limit of `-l` or `diff.renameLimit` kept renames from being looked for is not given, and `--quiet` with `--find-copies-harder` ends with 1 if something differs (git ends with 0 when an unchanged file comes first).
   settings `diff.*` that would change the output and are not known are refused.
 - `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
@@ -26,7 +26,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   `--index-info` can make in git and bgit then refuses to read is a path with an entry that is merged beside others in conflict. `git grep` of a file below a file complains twice for each, in any order; bgit once.
 - `diff A B -- PATH...`, `diff A...B`, `--merge-base`: work for two revisions. `diff-tree`: no parents behind a commit on standard input. The sides of a conflict (`-0` to `-3`, `--base`, `--ours`, `--theirs`, `-c`, `--cc`, `diff --merge-base`) are in changes.blood; the test is `bin/suite diff sides`.
 - `rev-parse`: complete. A table for `--parseopt` (parseopt.blood) that uses a letter twice, or a `_` in the name of an argument, is refused; git aborts there. `@{push}` nowhere; `@{upstream}` by the configuration file of the repository alone.
-- `grep`: `-P` as far as `perl/NOTES.md` says; the locale is known by its name alone (`LC_ALL`, `LC_CTYPE`, `LANG`), whether it is installed or not. `--recurse-submodules` of a commit only without paths and from the top (there git loses files in submodules and gives others wrong names). Not `-O` with `-q`. Faults of basic and extended expressions have not git's words. Its display is in hits.blood. `--end-of-options` counts for every command that `Opts` reads; git 2.43 takes it for a path in `checkout`, refuses it in `reset`, and takes the revisions behind it for paths in `grep`. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files without an `index` line.
+- `grep`: `-P` as far as `perl/NOTES.md` says; the locale is known by its name alone (`LC_ALL`, `LC_CTYPE`, `LANG`), whether it is installed or not. `--recurse-submodules` of a commit only without paths and from the top (there git loses files in submodules and gives others wrong names). Not `-O` with `-q`. Faults of basic and extended expressions have not git's words. Its display is in hits.blood. `--end-of-options` counts for every command that `Opts` reads. `checkout-index`: no absolute `--prefix`. `patch-id`: no binary files without an `index` line.
 - `credential`: nothing is asked on the terminal; without a helper and an askpass program it fails. `credential-cache`: a process of bgit and one of git serve each other's programs; that of bgit has no `--debug`, and ends as soon as it holds nothing.
 - `fast-export`: refused are `--anonymize`, `--boundary`, `--children`, `--cherry-mark`, `--no-walk`, `--merge`, `--reflog` and encodings that `log` does not know (git leaves such text as it is). The files of `--export-marks` are sorted by number; those of git have the order of its table. No warning for a name that is both branch and tag. The test is `bin/suite history fast-export`.
 - `show-branch`: `--more=2` and above shows some more commits behind the first shared one, and in histories with many merges some of these can be others than in git (about 20 of 8300 random calls). A `--reflog` that starts at a date is refused. The test is `bin/suite history show-branch`.
@@ -45,6 +45,8 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   Where a tree of HEAD is replaced, git trusts the ids that the index has of folders and tells of no change in `diff --cached` or `reset`; bgit reads the replacement. `status` does as git: it reads the root, and trusts the ids below it. `GIT_REPLACE_REF_BASE` has to end in a slash.
 - Before the command: no `--namespace`, no `--attr-source`; the `--*-pathspecs` work in all commands but `bisect`.
 
+- Not there of what came after git 2.43: the commands `backfill`, `diff-pairs`, `history`, `last-modified`, `replay`, `repo` and `maintenance is-needed`, `config set`, `get`, `list` and the like as subcommands (hints name them, as git's do), `refs`, `update-ref --batch-updates`, `rebase --trailer`, `--remerge-diff` in `range-diff` and `diff-tree`, `core.commentString` beyond what `core.commentChar` takes in `merge` and its like.
+
 ## Differences
 - Objects whose header does not fit what follows (`docs/gitoxide-tests/gix-object.md`): `cat-file -t` and `-s` refuse a loose object of another size than its header says, `--batch-check` calls it missing; git
   believes the header. Trees with a mode of too many digits are refused, and so are those out of order or with a name twice by `read-tree`; git takes them.
@@ -55,7 +57,6 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `core.quotePath=false` counts in `status`, `diff` and the commands of `files`, not in `log`, which refuses such paths, nor in `--summary`.
 - No identity is guessed from the host name.
 - Settings without a value (`[log] decorate`) are taken as "true", or refused with the words of git (`Config.word`, `Config.string`). Git looks at some settings in every command (`user.name`, `push.default`, `i18n.*`) and fails there; bgit only where it uses them.
-  With a few of them (`log.diffMerges`, `diff.submodule`) git 2.43 ends with a segmentation fault; bgit refuses them.
 - `log --format=email` and `mboxrd`, `format-patch --raw` and `diff-index -m` are refused.
 - A signal that ends bgit leaves `index.lock` behind; git takes it away.
 - `core.hooksPath` stops `commit` even if no hook is there. `commit.template` stops it only without a message, as git ignores it otherwise.
@@ -82,17 +83,17 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 
 
 ## Tools with a window
-`tools.blood` holds the table of the tools that git 2.43 knows, with the words each one gets; measured with a stand-in for every program (`mergetool.<name>.path`), never read from git. `difftool` runs `diff` with
+`tools.blood` holds the table of the tools that git 2.98 knows, with the words each one gets; measured with a stand-in for every program (`mergetool.<name>.path`), never read from git. `difftool` runs `diff` with
 `difftool--helper` as the external program, as git does; `mergetool` goes through the paths with conflicts. Answers are read a line at a time through `/bin/sh`, so that the tool gets the rest of the input.
 - Refused: `difftool --dir-diff`, `difftool --no-index`, `mergetool` of a submodule, `mergetool.<vim>.layout`. The environment of a tool lacks what only git's own scripts set (GIT_DIR, GIT_EXEC_PATH, GIT_PAGER).
 - Where a merge does not end well, the files with the versions stay, as in git. The tests are `bin/suite tools`.
 
 ## Choosing by hand
 `patch.blood` makes the patch, prints, reads answers and applies; what an answer does is decided in bgit.choose. `Way` says what is compared and where the parts go, `Held` whether the index is that of the repository or one in memory
-(`commit` and `stash`, so that nothing has changed if they stop). `Answers` is the one reader of standard input. Written from git-add(1) and from what git 2.43 prints, writes for the editor and hands to `git apply` (seen with a program in the place of `git` in GIT_EXEC_PATH).
+(`commit` and `stash`, so that nothing has changed if they stop). `Answers` is the one reader of standard input. Written from git-add(1) and from what git prints, writes for the editor and hands to `git apply` (seen with a program in the place of `git` in GIT_EXEC_PATH).
 - Refused: `interactive.singleKey`, parts of a submodule for the worktree (for the index they work), `add -e` with a revision, `diff.external` and drivers with a command in the `diff` of the menu.
-- `e` at a change of mode is refused with a message; git 2.43 breaks there if it has offered `e` before. Where an edit leaves only the line with `@@`, git ends with a BUG or asks again; bgit asks again.
-- With answers after which git 2.43 asks the same thing for ever (split and decided parts, then the end of the input), bgit ends.
+- `e` at a change of mode is refused with a message. Where an edit leaves only the line with `@@`, git ends with a BUG or asks again; bgit asks again.
+- With answers after which git asks the same thing for ever (split and decided parts, then the end of the input), bgit ends.
 - The editor for a hunk does not get GIT_INDEX_FILE, as the index of `commit -p` and `stash -p` is in memory.
 - `color.ui=never` also turns the colours of `checkout`, `reset`, `restore` and `stash` off; git ignores `color.ui` there. An edited hunk keeps its line with `@@` where a filter had changed it.
 - `apply.whitespace=fix` with `stash -p`: the stash is made with the mended lines; then git also takes them out of the files, bgit says that it can't, and leaves the files.
@@ -101,12 +102,11 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 ## For others
 - bgit.rev: `describe --long` on a commit whose nearest tag is a tag of a tag: git shows the id of the inner tag, this that of the commit.
 - bgit.refs: `committer` should take author or committer; `date_of` and the author in `place.blood` repeat it.
-- init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
+- init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, the format `reftable` (`--ref-format`, `init.defaultRefFormat`, GIT_DEFAULT_REF_FORMAT), --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
 
 ## Repositories with SHA-256
 - Work: objects, trees, index, refs, reflogs, history, diff, merge, stash, notes, signatures (`gpgsig-sha256`), archive, worktrees, packs with what stands beside them (`gc`, `repack`, `pack-objects`, `multi-pack-index`,
   `commit-graph`, `index-pack`, `verify-pack`, `show-index`, `fast-import`, `fsck`), `init --object-format=sha256`, and what goes from one repository to another: `clone`, `fetch`, `pull`, `push`, `ls-remote`, serving, bundles and submodules (`net/NOTES.md`, "Object formats").
 - Refused with `unsupported:`: alternates with ids of another kind, `init` over a configuration that names a format, and `init` of a repository that is there with another `GIT_DEFAULT_HASH`
   (git writes that one down, which breaks the repository).
-- `git stash push` of git 2.43 fails there ("Cannot save the current status"): the id that it stores has its first byte cleared. bgit saves what `git stash create` and `git stash store` save.
 - `rev-parse --short=N` gives at most 40 digits, as in git.

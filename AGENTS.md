@@ -1,6 +1,6 @@
 # bgit, for agents
 
-A Git library and program in Blood, with git 2.43 as the judge of every result.
+A Git library and program in Blood, with git 2.98.0 as the judge of every result.
 
 ## Read first
 - `CONVENTIONS.md`: the rules of this repository. They win over everything below and over Blood's own guides.
@@ -20,6 +20,7 @@ A Git library and program in Blood, with git 2.43 as the judge of every result.
 ## Commands
 
     blood pkg fetch                                 # once
+    sh scripts/judge-git.sh ~/.local/opt/git-2.98.0  # once: the git to compare with; put its bin/ first in PATH, the git of the system is another version
     blood check bgit.X                              # one package; without a name, everything
     blood test bgit.X                               # its test blocks
     blood lint X/                                   # advice on what you changed

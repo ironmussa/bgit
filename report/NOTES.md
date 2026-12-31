@@ -1,5 +1,5 @@
 # bgit.report
-What `git status` tells, and the texts that `commit` puts below a message. The judge is git 2.43.
+What `git status` tells, and the texts that `commit` puts below a message. The judge is git 2.98.
 
 ## Use
 - `collect(repo, worktree, write store, rev store, files, Options) -> Report`: changes between HEAD (or `base`), index and files, with renames, conflicts, untracked and

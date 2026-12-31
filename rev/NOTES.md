@@ -1,7 +1,7 @@
 # bgit.rev
 
 `Store` (store.blood) is an open repository: refs, objects, commits, cache. The mapped files are linear and travel beside it as `f`.
-Every function is a method of `Store`, except the walk. Results and their order are those of git 2.43.
+Every function is a method of `Store`, except the walk. Results and their order are those of git 2.98.
 
 - `parse.blood`: `expand` (one argument of `git rev-parse`: several tips), `resolve` (one object), `resolve_commit`.
 - `short.blood`: `candidates`, `expand_short` (with a hint for several candidates), `abbrev`, `short`.

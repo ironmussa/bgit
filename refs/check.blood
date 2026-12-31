@@ -1,0 +1,169 @@
+/// What is wrong in the files that hold refs, told as `git refs verify` and `git fsck` tell it.
+namespace bgit.refs
+
+/// `rule` is a message of `fsck.<rule>`, `name` where it is. `unless`: to be told only if no error of the same group came before.
+/// A group is a file, or all refs beside the `refs/` of a worktree, for git ends there at the first error.
+pub struct Flaw { pub name: Vec<u8>, pub rule: str, pub text: Vec<u8>, pub group: Vec<u8>, pub unless: bool = false }
+
+priv struct Look { hash: bgit.Hash, out: Vec<Flaw> }
+priv fn Look.add(mut l: Look, name: [u8], rule: str, text: str) { l.out.push(Flaw { name: name.to_vec(), rule: rule.clone(), text: bgit.raw(text), group: name.to_vec() }) }
+
+/// `HEAD`, `X_HEAD` and a few more that stand beside `refs/`. `MERGE_HEAD` and `FETCH_HEAD` hold more than a ref does.
+priv fn root_name(n: [u8]) -> bool {
+    for x in ["AUTO_MERGE", "BISECT_EXPECTED_REV", "NOTES_MERGE_PARTIAL", "NOTES_MERGE_REF", "MERGE_AUTOSTASH", "HEAD"] { if std.bytes.eq(n, x) { return true } }
+    for c in n { if !(c >= 'A' && c <= 'Z') && c != '_' { return false } }
+    std.bytes.ends_with(n, "_HEAD") && !n.eq(b"MERGE_HEAD") && !n.eq(b"FETCH_HEAD")
+}
+priv fn space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+priv fn cut_end(d: [u8]) -> [u8] { let n = d.len(); while n > 0 && space(d[n - 1]) { n -= 1 }; d[0..n] }
+
+/// The refs of the repository at `common`, of all its worktrees and in `packed-refs`.
+pub fn check_files(common: [u8], hash: bgit.Hash) -> Vec<Flaw> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let l = Look { hash, out: [] }
+    l.worktree(common, b"")?
+    l.packed(bgit.join(common, "packed-refs"))?
+    let dir = bgit.join(common, "worktrees")
+    let names = bgit.list_names(dir) catch { _ => [] }
+    names.sort()
+    for n in names { if bgit.exists(bgit.join(bgit.join(dir, n), "gitdir")) && bgit.exists(bgit.join(bgit.join(dir, n), "commondir")) { let prefix = b"worktrees/".to_vec(); prefix.push_bytes(n); prefix.push('/'); l.worktree(bgit.join(dir, n), prefix)? } }
+    l.out
+}
+priv fn Look.worktree(mut l: Look, dir: [u8], prefix: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    l.folder(dir, prefix, b"refs")?
+    let names = bgit.list_names(dir) catch { _ => [] }
+    names.sort()
+    for n in names {
+        if !root_name(n) { continue }
+        let .Some(m) = bgit.lstat(bgit.join(dir, n)) else { continue }
+        if m.mode & bgit.FMT != bgit.REG { continue }
+        let from = l.out.len()
+        l.file(dir, prefix, n)?
+        for i in from..l.out.len() { l.out[i].group = prefix.to_vec(); l.out[i].unless = true }
+    }
+}
+priv fn Look.folder(mut l: Look, dir: [u8], prefix: [u8], at: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let names = bgit.list_names(bgit.join(dir, at)) catch { _ => [] }
+    names.sort()
+    for x in names {
+        let n = bgit.join(at, x)
+        let .Some(m) = bgit.lstat(bgit.join(dir, n)) else { continue }
+        let kind = m.mode & bgit.FMT
+        if kind == bgit.DIR { l.folder(dir, prefix, n)?; continue }
+        if std.bytes.ends_with(x, ".lock") { continue }
+        let full = prefix.to_vec()
+        full.push_bytes(n)
+        if kind != bgit.REG && kind != bgit.LNK { l.add(full, "badRefFiletype", "unexpected file type"); continue }
+        if !valid_name(n, false, false) { l.add(full, "badRefName", "invalid refname format") }
+        if kind == bgit.LNK { l.link(dir, full, n)? } else { l.file(dir, prefix, n)? }
+    }
+}
+/// A link that stands for a symbolic ref, as old repositories have it.
+priv fn Look.link(mut l: Look, dir: [u8], full: [u8], n: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    l.add(full, "symlinkRef", "use deprecated symbolic link for symref")
+    let .Some(to) = bgit.config.link_target(bgit.join(dir, n))? else { return }
+    let top = bgit.config.real_path(dir)?
+    let path = if to.len() > 0 && to[0] == '/' { to } else { without_dots(bgit.join(bgit.join(top, bgit.parent(n)), to)) }
+    let inside = path.len() > top.len() && path[top.len()] == '/' && std.bytes.starts_with(path, top)
+    l.target(full, path[(if inside { top.len() + 1 } else { 0 })..path.len()], false)
+}
+/// An absolute path without `.` and `..`.
+priv fn without_dots(p: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let from: u64 = 1
+    while from <= p.len() {
+        let e = std.bytes.find_byte(p, from, p.len(), '/')
+        let part = p[from..e]
+        from = e + 1
+        if part.len() == 0 || part.eq(b".") { continue }
+        if part.eq(b"..") { let n = v.len(); while n > 0 { n -= 1; if v[n] == '/' { break } }; v.truncate(n); continue }
+        v.push('/')
+        v.push_bytes(part)
+    }
+    v
+}
+/// The name that a symbolic ref gives.
+priv fn Look.target(mut l: Look, full: [u8], to: [u8], head: bool) {
+    if head && !bgit.starts(to, 0, b"refs/heads/") { l.add(full, "badHeadTarget", "HEAD points to non-branch '${bgit.text(to)}'") }
+    if root_name(to) { return }
+    if !valid_name(to, false, false) {
+        l.add(full, "badReferentName", "points to invalid refname '${bgit.text(to)}'")
+        l.out[l.out.len() - 1].unless = head
+        return
+    }
+    if !bgit.starts(to, 0, b"refs/") && !bgit.starts(to, 0, b"worktrees/") { l.add(full, "symrefTargetIsNotARef", "points to non-ref target '${bgit.text(to)}'") }
+}
+priv fn Look.file(mut l: Look, dir: [u8], prefix: [u8], n: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let full = prefix.to_vec()
+    full.push_bytes(n)
+    let .Some(d) = bgit.read_optional(bgit.join(dir, n))? else { return }
+    if bgit.starts(d, 0, b"ref:") {
+        let from: u64 = 4
+        while from < d.len() && space(d[from]) { from += 1 }
+        let to = cut_end(d[from..d.len()])
+        if from == d.len() || d[d.len() - 1] != '\n' { l.add(full, "refMissingNewline", "misses LF at the end") }
+        else if from + to.len() + 1 != d.len() { l.add(full, "trailingRefContent", "has trailing whitespaces or newlines") }
+        l.target(full, to, n.eq(b"HEAD"))
+        return
+    }
+    let w = l.hash.digits()
+    let id = hex_id(l.hash, d, 0)
+    if id.is_none() || d.len() > w && d[w] != 0 && !space(d[w]) { l.add(full, "badRefContent", bgit.text(cut_end(d))); return }
+    if id is .Some(x) { if x.is_null() && !n.eq(b"HEAD") { l.add(full, "badRefOid", "points to invalid object ID '${x.hex()}'"); return } }
+    if d.len() == w || d[w] == 0 { l.add(full, "refMissingNewline", "misses LF at the end") }
+    else if d[w] != '\n' || d.len() > w + 1 { l.add(full, "trailingRefContent", "has trailing garbage: '${bgit.text(d[w..d.len()])}'") }
+}
+
+priv fn Look.packed(mut l: Look, path: [u8]) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let .Some(m) = bgit.lstat(path) else { return }
+    let kind = m.mode & bgit.FMT
+    if kind != bgit.REG { l.add(b"packed-refs", "badRefFiletype", if kind == bgit.LNK { "not a regular file but a symlink" } else { "not a regular file" }); return }
+    let d = bgit.read_optional(path)? ?? []
+    if d.len() == 0 { l.add(b"packed-refs", "emptyPackedRefsFile", "file is empty"); return }
+    let start = l.out.len()
+    let sorted = false
+    // The name of the line before, and the first one out of order.
+    let last: Option<Vec<u8>> = .None
+    let wrong: Option<Flaw> = .None
+    let named = false
+    let (at, nth): (u64, u64) = (0, 0)
+    while at < d.len() {
+        nth += 1
+        let spot = std.bytes.of_str("packed-refs line $nth")
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..end]
+        if end == d.len() { l.add(spot, "packedRefEntryNotTerminated", "'${bgit.text(line)}' is not terminated with a newline"); break }
+        at = end + 1
+        if nth == 1 && line.len() > 0 && line[0] == '#' {
+            if !bgit.starts(line, 0, b"# pack-refs with: ") { l.add(b"packed-refs.header", "badPackedRefHeader", "'${bgit.text(line)}' does not start with '# pack-refs with: '") }
+            else { for w in std.text.split(bgit.text(line[17..line.len()]), " ") { if w == "sorted" { sorted = true } } }
+            continue
+        }
+        if named && line.len() > 0 && line[0] == '^' {
+            named = false
+            l.peeled(spot, line[1..line.len()])
+            continue
+        }
+        named = true
+        let .Some(name) = l.packed_name(spot, line) else { continue }
+        if last is .Some(x) { if wrong.is_none() && !(std.bytes.cmp(name, x) is .Greater) {
+            wrong = .Some(Flaw { name: spot, rule: "packedRefUnsorted", text: bgit.raw("refname '${bgit.text(name)}' is less than previous refname '${bgit.text(x)}'"), group: b"packed-refs".to_vec(), unless: true })
+        } }
+        last = .Some(name)
+    }
+    if sorted { if wrong is .Some(x) { l.out.push(x) } }
+    for i in start..l.out.len() { l.out[i].group = b"packed-refs".to_vec() }
+}
+/// The name in a line of packed-refs, if it can be read.
+priv fn Look.packed_name(mut l: Look, spot: [u8], line: [u8]) -> Option<Vec<u8>> {
+    let w = l.hash.digits()
+    if hex_id(l.hash, line, 0).is_none() { l.add(spot, "badPackedRefEntry", "'${bgit.text(line)}' has invalid oid"); return .None }
+    if line.len() == w || !space(line[w]) { l.add(spot, "badPackedRefEntry", "has no space after oid '${bgit.text(line[0..w])}' but with '${bgit.text(line[w..line.len()])}'"); return .None }
+    let name = line[w + 1..line.len()].to_vec()
+    if !valid_name(name, false, false) { l.add(spot, "badRefName", "has bad refname '${bgit.text(name)}'") }
+    .Some(name)
+}
+priv fn Look.peeled(mut l: Look, spot: [u8], peeled: [u8]) {
+    let w = l.hash.digits()
+    if hex_id(l.hash, peeled, 0).is_none() { l.add(spot, "badPackedRefEntry", "'${bgit.text(peeled)}' has invalid peeled oid") }
+    else if peeled.len() > w { l.add(spot, "badPackedRefEntry", "has trailing garbage after peeled oid '${bgit.text(peeled[w..peeled.len()])}'") }
+}

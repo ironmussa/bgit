@@ -99,15 +99,16 @@ fn check_attr(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, 
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = p.store(mut f)?
-    let from: From = if o.has("--cached") { .Index } else { .Worktree }
-    let source = o.get("--source") ?? env("GIT_ATTR_SOURCE")
-    if o.has("--cached") { source = [] } else if source.len() == 0 && p.repo.workdir.is_none() { source = b"HEAD".to_vec() }
-    if source.len() > 0 {
+    let from = From.Worktree
+    if o.has("--cached") || p.repo.workdir.is_none() { from = From.Index }
+    if !o.has("--cached") { if v.w.set.attribute_tree is .Some(id) { from = From.Tree { id } } }
+    if o.get("--source") is .Some(source) {
         let g = bgit.Files.new()
         defer bgit.Files.close(move g)
         let r = bgit.rev.Store.of(p.repo.clone(), mut g, true)?
         let tree: Option<bgit.Id> = try { let id = r.resolve(g, source)?; r.peel(g, id, bgit.TREE)? } catch { _ => .None }
-        if tree is .Some(id) { from = From.Tree { id } } else if o.has("--source") { fail bgit.fault("${t(source)}: not a valid tree-ish source") } else { from = .Index }
+        let .Some(id) = tree else { fail bgit.fault("${t(source)}: not a valid tree-ish source") }
+        from = From.Tree { id }
     }
     let a = bgit.attr.Attributes.new(p.repo.common, v.w.set.system_attributes, v.w.set.attributes, v.w.set.fold)
     let numbers = p.numbers()?
@@ -116,7 +117,7 @@ fn check_attr(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, 
         let path = p.lexical(x)?
         if x[x.len() - 1] == '/' { path.push('/') }
         while a.missing(path) is .Some(file) { a.put(file, attr_file(v, from, mut s, f, file)) }
-        let found: Vec<(Vec<u8>, bgit.attr.State)> = if all { a.all(path) } else { [(y.clone(), a.get(path, y)) for y in names] }
+        let found: Vec<(Vec<u8>, bgit.attr.State)> = if all { a.all(path) } else { [(y.clone(), if std.bytes.eq(y, bgit.attr.MODE_NAME) { mode_state(v, o.has("--cached"), path)? } else { a.get(path, y) }) for y in names] }
         for y in found {
             let word: Vec<u8> = match y.1 { .Set => b"set".to_vec(), .Unset => b"unset".to_vec(), .Unspecified => b"unspecified".to_vec(), .Value(z) => z.clone() }
             if zero { for z in [x.clone(), y.0.clone(), word] { c.out.push_bytes(z); c.out.push_byte(0) }; continue }
@@ -130,13 +131,24 @@ fn check_attr(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, 
     }
     0
 }
-priv fn attr_file(v: View, from: From, mut s: bgit.write.Store, f: bgit.Files, file: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
-    if from is .Tree(id) {
-        return try {
-            let .Some(x) = bgit.write.tree_lookup(mut s, f, id, file)? else { return .None }
-            .Some(s.read(f, x.1, bgit.BLOB)?)
-        } catch { _ => .None }
+/// `builtin_objectmode`: what a file in the worktree is, or in the index.
+priv fn mode_state(v: View, cached: bool, path: [u8]) -> bgit.attr.State needs { std.os.Libc } fails { bgit.Fault } {
+    let mode: u32 = 0
+    if cached {
+        let (i, hit) = v.ix.find(path, 0)
+        if !hit { return .Unspecified }
+        mode = v.ix.entries[i].mode
+    } else {
+        let at = bgit.join(v.w.top, path)
+        let m: Option<bgit.Meta> = if path.len() == 0 || path.eq(b"/") { .None } else { bgit.lstat(at) }
+        let .Some(x) = m else { fail bgit.fault("unable to stat '${t(path)}': No such file or directory") }
+        let kind = x.mode & bgit.FMT
+        mode = if kind == bgit.LNK { bgit.LNK } else if kind == bgit.REG { if x.mode & 0o100 != 0 { 0o100755 } else { 0o100644 } } else if bgit.git_dir_of(at).is_some() { bgit.write.GITLINK } else { 0o40000 }
     }
+    .Value { v: std.bytes.of_str(six(mode)) }
+}
+priv fn attr_file(v: View, from: From, mut s: bgit.write.Store, f: bgit.Files, file: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if from is .Tree(id) { return bgit.write.rules_in_tree(mut s, f, id, file) }
     if from is .Worktree {
         let d: Option<Vec<u8>> = try { .Some(bgit.write.plain_file(bgit.join(v.w.top, file))?) } catch { _ => .None }
         if d.is_some() { return d }
@@ -350,7 +362,6 @@ priv fn ls_files_fast(mut c: Cx, p: Place, show: Show, unmerged: bool, error_unm
             let n = bgit.be32(d, 8)
             if n > end / (42 + w) { fail bgit.fault("bad index file: too many entries") }
             let common = specs.common()
-            specs.past_common(false)
             let has_specs = !specs.is_empty()
             let has_from = show.from.len() > 0
             let stop: u8 = if show.zero { 0 } else { '\n' }
@@ -547,7 +558,6 @@ priv fn asked_line(mut out: std.bytes.Bytes, show: Show, mut v: View, mut s: bgi
 priv fn entries(mut c: Cx, mut v: View, show: Show, what: (bool, bool, bool, bool, bool), mut s: bgit.write.Store, f: bgit.Files, mut conv: bgit.attr.Converter, mut rules: bgit.attr.Rules, mut specs: bgit.attr.Specs) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let (cached, deleted, changed, unmerged, only) = what
     let done: Option<Vec<u8>> = .None
-    specs.past_common(false)
     // With `--error-unmatch` git asks the pathspecs again for each line, and only what gets a line has met them. That holds for what the index has: of the other files each gets its line.
     let in_index = cached || show.stage
     for i in 0..v.ix.entries.len() {

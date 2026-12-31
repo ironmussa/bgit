@@ -119,20 +119,6 @@ priv fn lines_that_count(d: [u8]) -> u64 {
     n
 }
 
-/// git's way to clear the line with the progress.
-fn Work.clear_line(mut k: Work) needs { std.sys.Env, std.os.Libc } {
-    // With `-v` the progress has a line for each step.
-    if k.has("rebase-merge/verbose") { return }
-    let term = env("TERM")
-    if term.len() > 0 && !term.eq(b"dumb") { k.err("\r\u{1b}[K"); return }
-    let n: u64 = 80
-    if bgit.config.parse_int(env("COLUMNS")) is .Ok(x) { if x > 0 { n = x.to_u64() } }
-    let v: Vec<u8> = ['\r']
-    for _ in 0..std.num.min<u64>(n, 10000) { v.push(' ') }
-    v.push('\r')
-    k.put(true, v)
-}
-
 /// What a step of a rebase leads to: the next one, a stop with an exit status, or a stop with the same line at the top of the list again.
 @derive(Copy, Eq)
 priv enum After { Go, Halt { code: i32 }, Again { code: i32 } }
@@ -140,6 +126,7 @@ priv enum After { Go, Halt { code: i32 }, Again { code: i32 } }
 /// Works through a list from its current item on, and ends the command if nothing stops it. The files say at each moment where it is.
 fn Work.run_list(mut k: Work, mut l: List, mut o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     if o.action != .Rebase { return k.run_picks(mut l, mut o)? }
+    k.drop("AUTO_MERGE")
     while k.next_line(mut l, !o.allow_ff)? is .Some(t) {
         if (t.cmd != .Noop || !o.allow_ff) && !o.quiet { k.err("Rebasing (${l.done}/${l.total})${if o.verbose { "\n" } else { "\r" }}") }
         let reread = false
@@ -173,7 +160,7 @@ priv fn Work.next_line(mut k: Work, mut l: List, forced: bool) -> Option<Todo> n
     k.forget_step()
     k.drop("rebase-merge/author-script")
     // A list with nothing to do leaves what an earlier command has left.
-    if l.items[l.at].cmd != .Noop || forced { for n in ["REBASE_HEAD", "AUTO_MERGE", "MERGE_HEAD"] { k.drop(n) } }
+    if l.items[l.at].cmd != .Noop || forced { for n in ["REBASE_HEAD", "MERGE_LABELS", "MERGE_HEAD"] { k.drop(n) } }
     .Some(l.items[l.at].clone())
 }
 /// Drops what a rebase keeps about the commit at which it has stopped.
@@ -183,7 +170,6 @@ priv fn Work.do_line(mut k: Work, l: List, t: Todo, mut o: PickOptions, mut rere
     match t.cmd {
         .Noop | .Drop | .Comment => return .Go,
         .Break => {
-            k.clear_line()
             let .Some(h) = k.id(b"HEAD")? else { fail bgit.fault("cannot read HEAD") }
             let c = k.load(h)?
             k.put(true, say("Stopped at ${k.short(h)?} (").b(c.subject).t(")\n").v.clone())
@@ -205,7 +191,7 @@ priv fn Work.do_line(mut k: Work, l: List, t: Todo, mut o: PickOptions, mut rere
         if fate == .Refused { if t.id is .Some(id) { k.mark("REBASE_HEAD", id)? }; return k.put_off(line) }
         if t.id is .Some(id) { k.rewritten(id, l.peek(1))? }
         if fate == .Done { return .Go }
-        if t.id is .Some(id) { k.keep_stop(k.load(id)?, false)?; k.could_not(id, t.arg)? } else {
+        if t.id is .Some(id) { k.keep_stop(k.load(id)?, false, PickOptions { action: .Rebase, allow_ff: true })?; k.could_not(id, t.arg)? } else {
             k.write("rebase-merge/message", say("").b(k.read("MERGE_MSG")? ?? []).v)?
             k.put(true, say("Could not merge ").b(t.arg).t("\n").v.clone())
         }
@@ -220,17 +206,22 @@ priv fn Work.do_line(mut k: Work, l: List, t: Todo, mut o: PickOptions, mut rere
     if fate != .Refused && k.has("sequencer") { k.note_safety()? }
     match fate {
         .Refused => return k.put_off(line),
-        .Dropped => { k.rewritten(id, follows)?; return .Go },
-        .Done => {
-            if t.cmd != .Edit { k.rewritten(id, follows)?; return .Go }
-            k.clear_line()
+        .Dropped | .Done => {
+            if t.cmd != .Edit {
+                // A commit that is dropped has not become another one.
+                if fate == .Done { k.rewritten(id, follows)? } else if last { k.flush_rewritten()? }
+                return .Go
+            }
             k.put(true, say("Stopped at ${k.short(id)?}...  ").b(t.arg).t("\n").v.clone())
-            return k.may_amend(id, 0, o)?
+            if fate == .Done { return k.may_amend(id, 0, o)? }
+            // There is no commit to amend.
+            k.keep_stop(k.load(id)?, false, o)?
+            return .Halt { code: 0 }
         },
         .Conflict | .Stopped(_) => {
-            // The commit itself was taken over, only its message failed.
-            if t.cmd == .Reword && k.id(b"HEAD")? != before { return k.may_amend(id, 1, o)? }
-            k.keep_stop(k.load(id)?, t.cmd.melds())?
+            // The commit itself was taken over, only its message failed; or what it changes, but not into the one before.
+            if t.cmd == .Reword && k.id(b"HEAD")? != before || fate != .Conflict && t.cmd.melds() { return k.may_amend(id, 1, o)? }
+            k.keep_stop(k.load(id)?, t.cmd.melds(), o)?
             k.could_not(id, t.arg)?
             return .Halt { code: 1 }
         },
@@ -239,7 +230,7 @@ priv fn Work.do_line(mut k: Work, l: List, t: Todo, mut o: PickOptions, mut rere
 priv fn Work.could_not(mut k: Work, id: bgit.Id, title: [u8]) needs { std.os.Libc } fails { bgit.Fault } { k.put(true, say("Could not apply ${k.short(id)?}... ").b(title).t("\n").v.clone()) }
 /// Stops at a commit that is in place and may be changed.
 priv fn Work.may_amend(mut k: Work, id: bgit.Id, code: i32, o: PickOptions) -> After needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
-    k.keep_stop(k.load(id)?, true)?
+    k.keep_stop(k.load(id)?, true, o)?
     let sign = sign_word(o)
     k.err("You can amend the commit now, with\n\n  git commit --amend $sign\n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue\n")
     .Halt { code }
@@ -249,11 +240,11 @@ fn sign_word(o: PickOptions) -> str { if o.sign is .Some(s) { let v = shell_quot
 /// A command that could not begin stays in the list.
 priv fn Work.put_off(mut k: Work, line: [u8]) -> After {
     let s = say("Could not execute the todo command\n\n    ").b(line).t("\n\nIt has been rescheduled; To edit the command before continuing, please\nedit the todo list first:\n\n    git rebase --edit-todo\n    git rebase --continue").v
-    for l in lines_of(s) { k.put(true, say("hint: ").b(l).t("\n").v.clone()) }
+    k.hint(bgit.text(s))
     .Again { code: -1 }
 }
 /// Notes the commit at which a rebase stops, with its patch and message.
-priv fn Work.keep_stop(mut k: Work, c: Item, amend: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+priv fn Work.keep_stop(mut k: Work, c: Item, amend: bool, o: PickOptions) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     let out = std.bytes.Bytes.new()
     if c.parents.len() < 2 {
         let p = bgit.diff.Patcher.new(bgit.diff.PatchOptions {})
@@ -262,7 +253,11 @@ priv fn Work.keep_stop(mut k: Work, c: Item, amend: bool) needs { std.os.Libc, s
         for x in bgit.diff.trees(mut k.g, k.f, old, .Some(c.tree), bgit.diff.TreeOptions {})? { if !(x.new.path.any({ c => c == '/' }) || x.old.path.any({ c => c == '/' })) { p.pair(mut k.g, k.f, x, mut out)? } }
     }
     k.write("rebase-merge/patch", out.view_of())?
-    if !k.has("rebase-merge/message") { k.write("rebase-merge/message", say("").b(c.message).t("\n").v)? }
+    if !k.has("rebase-merge/message") {
+        let m = if o.sign_off { sign_off(c.message, k.committer_name()?, false) } else { c.message.clone() }
+        if amend && o.allow_ff && k.id(b"HEAD")? == .Some(c.id) { m.push('\n') }
+        k.write("rebase-merge/message", m)?
+    }
     k.write("rebase-merge/stopped-sha", std.bytes.of_str("${c.id.hex()}\n"))?
     k.mark("REBASE_HEAD", c.id)?
     if amend { k.intend_to_amend()? }
@@ -270,7 +265,6 @@ priv fn Work.keep_stop(mut k: Work, c: Item, amend: bool) needs { std.os.Libc, s
 /// Runs a program of the user. It has to end well and to leave index and files as they are in HEAD.
 priv fn Work.do_exec(mut k: Work, line: [u8], o: PickOptions) -> After needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     let s = bgit.text(line)
-    if !o.quiet { k.clear_line() }
     k.err("Executing: $s\n")
     let good = k.run_program(s)?
     k.look_again()
@@ -282,18 +276,23 @@ priv fn Work.do_exec(mut k: Work, line: [u8], o: PickOptions) -> After needs { s
 }
 /// `cherry-pick` and `revert`: the list begins with the commit at hand.
 priv fn Work.run_picks(mut k: Work, mut l: List, mut o: PickOptions) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    k.drop("AUTO_MERGE")
     while l.at < l.items.len() {
         let t = l.items[l.at].clone()
         if t.id is .Some(id) {
             k.write(todo_path(o.action), l.d[t.from..l.d.len()])?
             // As git does, even if this stands in the middle of a rebase.
             k.forget_step()
+            k.drop("REBASE_HEAD")
+            let before = k.read("AUTO_MERGE")?
+            k.drop_merged()
             let reread = false
             match k.pick(Step { cmd: t.cmd, id }, mut o, mut reread)? {
                 .Done | .Dropped => k.note_safety()?,
                 .Conflict => { k.note_safety()?; return 1 },
                 .Stopped { code } => { k.note_safety()?; return code },
-                .Refused => return -1,
+                // The tree of the step before stays.
+                .Refused => { if before is .Some(t) { k.write("AUTO_MERGE", t)? }; return -1 },
             }
         }
         l.at += 1

@@ -59,18 +59,20 @@ fn mergetool(mut c: Cx) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Proc
     let p = Place.open(c)?
     let k = Kit { cfg: p.cfg.clone(), merging: true, top: bgit.config.real_path(p.top()?)? }
     if g.help { return k.help(mut c)? }
-    let (name, guessed) = if g.tool is .Some(v) { (v.clone(), false) } else { k.chosen(mut c, g.gui ?? wants_window(k, "mergetool.guidefault")?)? }
+    let (name, guessed) = if (g.tool ?? "") != "" { (g.tool.clone() ?? "", false) } else { k.chosen(mut c, g.gui ?? wants_window(k, "mergetool.guidefault")?)? }
     c.say()?
     let paths = open_paths(mut c, p, g)?
     if paths.len() == 0 { c.line("No files need merging"); return 0 }
     c.line("Merging:")
     for x in paths { c.out.push_bytes(x); c.out.push_byte('\n') }
     let prompt = guessed || (g.prompt ?? (p.cfg.bool(b"mergetool.prompt")? ?? false))
-    if g.prompt == .Some(false) { prompt = false }
     let code: u8 = 0
+    let stuck = false
     for i in 0..paths.len() {
         c.line("")
-        if solve_one(mut c, p, k, name, prompt, paths[i])? { continue }
+        let .Some(good) = solve_one(mut c, p, k, name, prompt, paths[i], mut stuck)? else { return 1 }
+        // The last one tells the code, unless a tool that git knows failed before.
+        if good { code = if stuck { 1 } else { 0 }; continue }
         code = 1
         if i + 1 == paths.len() { break }
         loop {
@@ -135,18 +137,16 @@ priv fn Kit.clash(k: Kit, path: [u8], sides: Vec<Option<(u32, bgit.Id)>>) -> Cla
     for w in ["LOCAL", "REMOTE", "BASE", "BACKUP"] { let v = front.clone(); v.push_bytes(stem); v.push_bytes(std.bytes.of_str("_${w}_${std.os.current_pid()}")); v.push_bytes(ext); names.push(v) }
     Clash { path: path.to_vec(), sides: sides.clone(), h: Handful { local: names[0].clone(), remote: names[1].clone(), base: names[2].clone(), merged: path.to_vec() }, backup: names[3].clone(), folder }
 }
-/// Lets the user solve the conflict of `path`; whether that worked.
-priv fn solve_one(mut c: Cx, p: Place, k: Kit, name: str, prompt: bool, path: [u8]) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+/// Lets the user solve the conflict of `path`; whether that worked. `None` if the program is missing: that ends it all, and the versions of the file stay.
+/// `stuck` becomes true if a tool of the table failed.
+priv fn solve_one(mut c: Cx, p: Place, k: Kit, name: str, prompt: bool, path: [u8], mut stuck: bool) -> Option<bool> needs { std.sys.Threads, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let ix = bgit.write.read_index(p.repo.git_dir, p.repo.hash, 2)?
     let sides: Vec<Option<(u32, bgit.Id)>> = []
     for n in [1u8, 2, 3] { let (i, there) = ix.find(path, n); sides.push(if there { Option<(u32, bgit.Id)>.Some((ix.entries[i].mode, ix.entries[i].id)) } else { Option<(u32, bgit.Id)>.None }) }
     if sides.any({ s => match s { .Some(y) => y.0 == bgit.write.GITLINK, .None => false } }) { fail unsupported("mergetool with a conflict in a submodule") }
     let command = k.command(name)?
-    let tool = tool_named(name)
-    if command.is_none() {
-        let .Some(x) = tool else { return false }
-        if !k.can(x) { c.err.push_str("error: '$name' can not be used to resolve merges\n"); c.say()?; return false }
-    }
+    let tool: Option<Tool> = if command.is_some() { tool_named(name) } else { k.known(mut c, name)? }
+    if command.is_none() && tool.is_none() { c.say()?; return .Some(false) }
     let x = k.clash(path, sides)?
     let merged = k.at(path)
     let mode: u32 = 0o644
@@ -165,20 +165,21 @@ priv fn solve_one(mut c: Cx, p: Place, k: Kit, name: str, prompt: bool, path: [u
     c.line("$kind merge conflict for '${t(path)}':")
     x.describe(1, mut c, k)?
     x.describe(2, mut c, k)?
-    if kind == "Deleted" { return x.pick_deleted(mut c, k)? }
-    if kind == "Symbolic link" { return x.pick_link(mut c, k)? }
+    if kind == "Deleted" { return .Some(x.pick_deleted(mut c, k)?) }
+    if kind == "Symbolic link" { return .Some(x.pick_link(mut c, k)?) }
+    if prompt { c.out.push_str("Hit return to start merge resolution tool ($name): "); if shell_line(mut c)?.is_none() { return .Some(false) } }
     if command.is_none() && tool is .Some(y) {
         let program = k.program(y)?
-        if !found_program(program, k.top) { c.say()?; c.err.push_str("The merge tool $name is not available as '${t(program)}'\n"); c.say()?; return false }
+        if !found_program(program, k.top) { c.say()?; bgit.put_text(mut c.err, "The merge tool $name is not available as '${t(program)}'\n"); c.say()?; return .None }
     }
-    if prompt { c.out.push_str("Hit return to start merge resolution tool ($name): "); if shell_line(mut c)?.is_none() { return false } }
     if k.wants(name, "hideresolved")? ?? false { x.hide_resolved(mut c, k)? }
-    if x.launch(mut c, k, name, command, tool)? { x.keep(k)?; tell_index(mut c, k, path, false)?; x.drop(k); return true }
+    if x.launch(mut c, k, name, command, tool)? { x.keep(k)?; tell_index(mut c, k, path, false)?; x.drop(k); return .Some(true) }
+    if command.is_none() { stuck = true }
     c.err.push_str("merge of ${t(path)} failed\n")
     c.say()?
     bgit.rename(k.at(x.backup), merged) catch { _ => {} }
     if !(k.cfg.bool(b"mergetool.keeptemporaries")? ?? false) { x.drop(k) }
-    false
+    .Some(false)
 }
 /// The file as it was before stays as `PATH.orig`, unless the user does not want that.
 priv fn Clash.keep(x: Clash, k: Kit) needs { std.os.Libc } fails { bgit.Fault } {

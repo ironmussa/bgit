@@ -164,6 +164,9 @@ priv fn offset_of(t: Piece) -> Option<i64> {
     .Some(h * 60 + m)
 }
 
+/// The last second that a bare number can stand for: the end of the year 2099.
+priv const LATEST: i64 = 4102444799
+
 /// Reads a full date: seconds since 1970, and minutes east of Greenwich. `None` if it is none. Without a zone it is in the user's.
 pub fn parse_date(given: [u8], now: i64) -> Option<(i64, i64)> needs { std.sys.Clock } {
     let i: u64 = 0
@@ -205,7 +208,7 @@ pub fn parse_date(given: [u8], now: i64) -> Option<(i64, i64)> needs { std.sys.C
         if t.count == 3 || (t.count == 2 && !whole) { continue }
         let n = t.n[0]
         let after_t = before == 'T' && t.from >= 2 && digit(d[t.from - 2])
-        if t.digits >= 9 && t.digits <= 18 && p.year < 0 && p.hour < 0 && p.day < 0 && p.mon < 0 { stamp = .Some(n); continue }
+        if t.digits >= 9 && p.year < 0 && p.hour < 0 && p.day < 0 && p.mon < 0 && n <= LATEST { stamp = .Some(n); continue }
         if t.digits == 8 && p.year < 0 { let y = n / 10000; if take_day(mut p, .Some(y), n / 100 % 100, n % 100, now, false) { continue } }
         if t.digits == 6 && p.hour < 0 { if n / 10000 <= 24 && n / 100 % 100 < 60 && n % 100 <= 60 { p.hour = n / 10000; p.min = n / 100 % 100; p.sec = n % 100; continue } }
         if after_t && p.hour < 0 {
@@ -223,8 +226,9 @@ pub fn parse_date(given: [u8], now: i64) -> Option<(i64, i64)> needs { std.sys.C
     if p.min < 0 { p.min = 0 }
     if p.sec < 0 { p.sec = 0 }
     let t = seconds(p) ?? return .None
-    if zone is .Some(z) { return .Some((t - z * 60, z)) }
+    if zone is .Some(z) { return if t < z * 60 { .None } else { .Some((t - z * 60, z)) } }
     let u = from_local(p)
+    if u < 0 { return .None }
     .Some((u, (t - u) / 60))
 }
 
@@ -234,7 +238,8 @@ pub fn parse_date(given: [u8], now: i64) -> Option<(i64, i64)> needs { std.sys.C
 ///
 /// `summer` is how much summer time the clock had when `p` was last taken from it. git counts with that, so a time in the other
 /// half of the year comes out an hour off, and so does ours.
-priv struct Guess { p: Parts, now: Parts, n: i64, touched: bool, summer: i64 }
+/// `early` is there after an hour like `noon` that has not come yet: unless a day is named, it was yesterday's.
+priv struct Guess { p: Parts, now: Parts, n: i64, touched: bool, summer: i64, early: bool }
 
 /// Takes year, month and day from the present where they were not said.
 priv fn Guess.fill(mut g: Guess) {
@@ -244,7 +249,11 @@ priv fn Guess.fill(mut g: Guess) {
 }
 priv fn Guess.time(g: Guess) -> i64 needs { std.sys.Clock } { let t = from_local(g.p); t + summer_at(t) - g.summer }
 priv fn Guess.go_to(mut g: Guess, t: i64) needs { std.sys.Clock } { g.p = to_local(t); g.summer = summer_at(t) }
-priv fn Guess.back(mut g: Guess, secs: i64) needs { std.sys.Clock } { g.fill(); g.go_to(g.time() - secs) }
+priv fn Guess.back(mut g: Guess, secs: i64) needs { std.sys.Clock } { g.early = false; g.fill(); g.go_to(g.time() - secs) }
+/// The end of the time in which `early` can still be void.
+priv fn Guess.fix(mut g: Guess) needs { std.sys.Clock } { if g.early && g.p.day < 0 { g.back(86400) }; g.early = false; g.fill() }
+/// So many days before today, in the month and year that were named, if any.
+priv fn Guess.days_ago(mut g: Guess, n: i64) needs { std.sys.Clock } { g.n = 0; g.p.day = g.now.day; g.back(n * 86400) }
 /// The number that waits is a day, a month or a year.
 priv fn Guess.settle(mut g: Guess) {
     let n = g.n
@@ -254,9 +263,9 @@ priv fn Guess.settle(mut g: Guess) {
         if n > 1969 && n < 2100 { g.p.year = n } else if n > 69 && n < 100 { g.p.year = 1900 + n } else if n < 38 { g.p.year = 2000 + n }
     }
 }
-/// `noon` and the like; an hour that has not come yet today was yesterday's.
-priv fn Guess.at_hour(mut g: Guess, h: i64) needs { std.sys.Clock } {
-    if g.p.hour < h { g.back(86400) }
+/// `noon` and the like.
+priv fn Guess.at_hour(mut g: Guess, h: i64) {
+    if g.p.day < 0 && g.p.hour < h { g.early = true }
     g.p.hour = h
     g.p.min = 0
     g.p.sec = 0
@@ -271,13 +280,18 @@ priv fn day_named(w: [u8]) -> Option<i64> { for i in 0..DAYS.len() { if means(w,
 /// Gives a word its meaning. Says whether it has one.
 priv fn Guess.word(mut g: Guess, w: [u8]) -> bool needs { std.sys.Clock } {
     if index_in(w, MONTHS) is .Some(m) { g.p.mon = m; return true }
-    if is_word(w, "now") { g.n = 0; g.fill(); return true }
-    if is_word(w, "today") { return true }
-    if is_word(w, "yesterday") { g.n = 0; g.back(86400); return true }
+    if is_word(w, "now") { g.n = 0; g.fix(); return true }
+    if is_word(w, "today") {
+        // Without an hour it is the beginning of the day.
+        if g.p.hour == g.now.hour && g.p.min == g.now.min && g.p.sec == g.now.sec { g.p.hour = 0; g.p.min = 0; g.p.sec = 0 }
+        g.days_ago(0)
+        return true
+    }
+    if is_word(w, "yesterday") { g.days_ago(1); return true }
     if is_word(w, "noon") { g.settle(); g.at_hour(12); return true }
     if is_word(w, "midnight") { g.settle(); g.at_hour(0); return true }
     if is_word(w, "tea") { g.settle(); g.at_hour(17); return true }
-    if is_word(w, "never") { g.go_to(0); g.n = 0; return true }
+    if is_word(w, "never") { g.early = false; g.go_to(0); g.n = 0; return true }
     if is_word(w, "AM") || is_word(w, "PM") {
         let h = g.p.hour
         let n = g.n
@@ -303,7 +317,7 @@ priv fn Guess.word(mut g: Guess, w: [u8]) -> bool needs { std.sys.Clock } {
         let n = g.n
         g.n = 0
         if n == 0 { return true }
-        g.fill()
+        g.fix()
         let m = g.p.year * 12 + g.p.mon - n
         g.p.year = m / 12
         g.p.mon = m % 12
@@ -311,7 +325,7 @@ priv fn Guess.word(mut g: Guess, w: [u8]) -> bool needs { std.sys.Clock } {
         g.p = to_local(from_local(g.p))
         return true
     }
-    if counts(w, "years") { let n = g.n; g.n = 0; if n > 0 && (if g.p.year < 0 { g.now.year } else { g.p.year }) - 1900 > n { g.fill(); g.p.year -= n; g.p = to_local(from_local(g.p)) }; return true }
+    if counts(w, "years") { let n = g.n; g.n = 0; if n > 0 && (if g.p.year < 0 { g.now.year } else { g.p.year }) - 1900 > n { g.fix(); g.p.year -= n; g.p = to_local(from_local(g.p)) }; return true }
     false
 }
 
@@ -319,7 +333,7 @@ priv fn Guess.word(mut g: Guess, w: [u8]) -> bool needs { std.sys.Clock } {
 pub fn approxidate(d: [u8], now: i64) -> Option<i64> needs { std.sys.Clock } {
     if parse_date(d, now) is .Some(x) { return .Some(x.0) }
     let here = to_local(now)
-    let g = Guess { p: here, now: here, n: 0, touched: false, summer: summer_at(now) }
+    let g = Guess { p: here, now: here, n: 0, touched: false, summer: summer_at(now), early: false }
     g.p.year = -1
     g.p.mon = -1
     g.p.day = -1
@@ -328,6 +342,8 @@ pub fn approxidate(d: [u8], now: i64) -> Option<i64> needs { std.sys.Clock } {
         if t.kind == WORD { if g.word(w) { g.touched = true }; continue }
         if t.kind == SIGN { continue }
         g.touched = true
+        // More than any date.
+        if t.digits > 9 && t.n[0] > LATEST { return .Some(0) }
         g.settle()
         if t.sign == ':' {
             let _ = clock_near(mut g.p, t)
@@ -339,6 +355,6 @@ pub fn approxidate(d: [u8], now: i64) -> Option<i64> needs { std.sys.Clock } {
     }
     if !g.touched { return .None }
     g.settle()
-    g.fill()
+    g.fix()
     .Some(g.time())
 }

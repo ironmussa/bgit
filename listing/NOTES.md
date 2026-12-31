@@ -8,7 +8,7 @@ Lists of refs for `for-each-ref`, `branch`, `tag`, and `verify-tag --format`: wh
 - `--contains` keeps what it learned of each commit for the next ref (`bgit.rev.Holds`); `--merged` is one walk for all refs (`Store.reached`). Neither trusts dates for a "no".
 - `%(if)`: for the branch that is not taken nothing is read.
 - The file system is only asked for all names once more than a few short names are wanted.
-- Written from git-for-each-ref(1), git-branch(1), git-tag(1), git-config(1), strverscmp(3) and tries with git 2.43. `%(*field)` goes one tag deep, as in 2.43.
+- Written from git-for-each-ref(1), git-branch(1), git-tag(1), git-config(1), strverscmp(3) and tries with git. `%(*field)` goes down to what is no tag, as in 2.98.
 
 ## Differences from git
 - With a damaged line of a person (no brackets) git reads on into the next line for addresses, `localpart` without `@` included, and dates; here nothing is shown.
@@ -18,7 +18,6 @@ Lists of refs for `for-each-ref`, `branch`, `tag`, and `verify-tag --format`: wh
 - The remote of a branch without settings is the only one there is, or `origin`. git, too, but no longer once it has met a branch with another remote.
 - `--exclude=` with an empty pattern excludes nothing; git then leaves out packed refs.
 - As in git: a key `ahead-behind` changes nothing unless the format has such a field, and `align` counts the visible part of colour codes.
-- `branch` and `tag` with `--sort=ahead-behind:X` and the same field in the format: git 2.43 leaves the field empty, and crashes if the two name different commits. bgit sorts by it and shows it.
 - An object without an empty line behind its header has no message; git still shows a signature that stands in it for `contents:signature`.
 - Of two mistakes in one command another may be told first, with 128 for 129.
 - Options can't be shortened (`--contain`). Refused in walks: what `bgit.rev` refuses.

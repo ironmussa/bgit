@@ -10,7 +10,7 @@
 
 Times are seconds; `NEVER` (0) and `NOW` are the ends. `Rest` says what becomes of unreachable objects in old packs: `.Drop` (-a), `.Loosen` (-A), `.Keep` (-k),
 `.Cruft` (--cruft, what `gc` does). `pack_objects` serves the options of the command that need to know the roots (`--all`, `--unpacked`, ...).
-The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, since it is bgit.worktree's.
+The commands are in cli/gc.blood. Which linked worktrees are gone is found there too (bgit.worktree); `gc` gets their folders in `GcOptions.gone` and deletes them before it packs, so that what only they named goes at once.
 
 ## What is never deleted
 - Roots: all refs, and of every worktree its HEAD, own refs (more than git: `refs/bisect`, `refs/worktree`, `refs/rewritten` of the other ones too), reflogs, index entries,
@@ -25,7 +25,7 @@ The commands are in cli/gc.blood; `worktree prune` inside `gc` is done there, si
 - `gc.pid` is git's lock; whether its owner lives is read from /proc.
 
 ## Partial clones
-Learnt from git 2.98, which section `promised` of the suite needs: 2.43 also copies what packs of the server with a `.keep` have, and fails with `--geometric`. Nothing is ever fetched.
+Learnt from git 2.98. Nothing is ever fetched.
 - What packs with a `.promisor` file have goes into one new pack with an empty one, whether something leads to it or not. `--geometric` joins these packs among themselves.
 - The other packs get what refs, reflogs and indexes lead to without passing an object of those packs. A blob that was made here too, but that only the server's trees name, counts as unreachable: `-a -d` drops it, since the server has it.
 - `prune` looks behind the server's objects too and keeps such a blob; `prune --exclude-promisor-objects`, which `gc` uses, does not.
@@ -38,7 +38,7 @@ Learnt from git 2.98, which section `promised` of the suite needs: 2.43 also cop
 ## Replaced objects
 All stores here are without replacements (`Repo.unreplaced()`), as packs hold the originals. Both an original and its replacement stay, since `refs/replace/` is a root. `gc` writes no commit-graph where something is replaced.
 
-## Differences from git 2.43
+## Differences from git
 - Deltas are chosen anew by bgit.pack, so packs have the same objects as git's and other bytes. Files that have only one right form (multi-pack-index, commit-graph, packed-refs,
   info/refs, reflogs, `.rev`, `.mtimes`) are the same.
 - Bitmaps (`-b`, `repack.writeBitmaps`, and by themselves in a bare repository) are over other commits than git's, without hashes of names, and never in a shallow repository.

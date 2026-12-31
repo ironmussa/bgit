@@ -6,24 +6,100 @@ priv const NAME: str = "reference-transaction"
 /// Tells the hook of changes that are made in another way; false if it is against them.
 pub fn Hooks.announce(mut h: Hooks, word: str, lines: [u8]) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } { h.run(NAME, [std.bytes.of_str(word)], lines, [])? == 0 }
 
-/// `Refs.apply` with the hook: `prepared` can still stop everything, `committed` or `aborted` tells what became of it. The hook prints to
+/// The same with `aborted` after it if it is against them.
+priv fn Hooks.agrees(mut h: Hooks, word: str, lines: [u8]) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let good = try h.announce(word, lines)
+    if !(good is .Ok(true)) { let _ = try h.announce("aborted", lines) }
+    good?
+}
+/// Tells the hook of a whole change that is made in another way: before it, and that it was made.
+pub fn Hooks.announce_all(mut h: Hooks, lines: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    h.announce_start(lines)?
+    let _ = h.announce("committed", lines)?
+}
+/// The part of it that can still stop the change.
+pub fn Hooks.announce_start(mut h: Hooks, lines: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    for w in ["preparing", "prepared"] { if !h.agrees(w, lines)? { fail bgit.fault(refused(w)) } }
+}
+/// Git's words for a change that the hook stops.
+pub fn refused(word: str) -> str { "in '$word' phase, update aborted by the reference-transaction hook" }
+
+/// `Refs.apply` with the hook: `preparing` and `prepared` can still stop everything, `committed` or `aborted` tells what became of it. The hook prints to
 /// the standard error of this process.
 pub fn apply(mut r: bgit.refs.Refs, mut h: Hooks, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
 
+    if h.ready(NAME) {
+        let asked = bgit.refs.asked(edits, r.hash)
+        bgit.refs.no_twins(edits)?
+        if asked.len() > 0 { if !h.agrees("preparing", asked)? { fail bgit.fault(refused("preparing")) } }
+    }
     let p = r.begin(edits, note, mut o, f, mut c)?
     let lines = p.lines()
-    let on = lines.len() > 0 && h.find(NAME).is_some()
+    let on = lines.len() > 0 && h.ready(NAME)
     if on {
-        let code = try h.run(NAME, [b"prepared".to_vec()], lines, [])
-        let good = if code is .Ok(x) { x == 0 } else { false }
-        if !good {
-            r.abort(mut p)
-            let _ = try h.run(NAME, [b"aborted".to_vec()], lines, [])
-            if code is .Err(e) { fail e.clone() }
-            fail bgit.fault("ref updates aborted by hook")
-        }
+        let good = try h.agrees("prepared", lines)
+        if !(good is .Ok(true)) { r.abort(mut p) }
+        if !good? { fail bgit.fault(refused("prepared")) }
     }
     let done = try r.commit(mut p)
     if on { let _ = try h.run(NAME, [std.bytes.of_str(if done.is_ok() { "committed" } else { "aborted" })], lines, []) }
     if done is .Err(e) { fail e.clone() }
+}
+
+/// Like `apply`, but a ref that can't be changed does not stop the others. The answer has a reason for each edit, empty if it was made. The hook hears of all of
+/// them together. It fails if none was made for a reason that is not of one ref.
+pub fn apply_each(mut r: bgit.refs.Refs, mut h: Hooks, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    bgit.refs.no_twins(edits)?
+    let on = h.ready(NAME)
+    if on { if !h.agrees("preparing", bgit.refs.asked(edits, r.hash))? { fail bgit.fault(refused("preparing")) } }
+    let whys = ["" for _ in edits]
+    // Mostly all can be done, and at once.
+    let p = match try r.begin(edits, note, mut o, f, mut c) {
+        .Ok(p) => p,
+        .Err(_) => {
+            for i in 0..edits.len() { whys[i] = alone(mut r, edits, whys, i, note, mut o, f, mut c)? }
+            // Of two that are left, only a folder before what is in it.
+            for i in 0..edits.len() { if whys[i] == "" { whys[i] = crossing(edits, whys, i) } }
+            r.begin([edits[i].clone() for i in 0..edits.len() if whys[i] == ""], note, mut o, f, mut c)?
+        },
+    }
+    let lines = if on { r.told(edits) catch { e => { r.abort(mut p); fail e.clone() } } } else { [] }
+    if on {
+        let good = try h.agrees("prepared", lines)
+        if !(good is .Ok(true)) { r.abort(mut p) }
+        if !good? { fail bgit.fault(refused("prepared")) }
+    }
+    let done = try r.commit(mut p)
+    if on { let _ = try h.run(NAME, [std.bytes.of_str(if done.is_ok() { "committed" } else { "aborted" })], lines, []) }
+    if done is .Err(e) { fail e.clone() }
+    whys
+}
+/// Why the edit `i` can't be made on its own, or beside those before it.
+priv fn alone(mut r: bgit.refs.Refs, edits: Vec<bgit.refs.Edit>, whys: Vec<str>, i: u64, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> str needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    match try r.begin([edits[i].clone()], note, mut o, f, mut c) {
+        .Ok(p) => r.abort(mut p),
+        .Err(e) => {
+            if e.msg.starts_with("cannot lock ref") { return e.msg.clone() }
+            if e.msg.contains("; cannot create '") { return e.msg.clone() }
+            fail e.clone()
+        },
+    }
+    for k in 0..i { if whys[k] == "" && inside(edits[k].name, edits[i].name) { return crossing(edits, whys, i) } }
+    ""
+}
+priv fn inside(n: [u8], folder: [u8]) -> bool { n.len() > folder.len() && n[folder.len()] == '/' && bgit.starts(n, 0, folder) }
+/// The edit that can't be made together with `i`: the shortest folder of it, or else the first ref in it.
+priv fn crossing(edits: Vec<bgit.refs.Edit>, whys: Vec<str>, i: u64) -> str {
+    let n = edits[i].name.clone()
+    let over: Option<Vec<u8>> = .None
+    let under: Option<Vec<u8>> = .None
+    for k in 0..edits.len() {
+        if whys[k] != "" { continue }
+        let x = edits[k].name.clone()
+        if inside(n, x) { if over is .Some(y) && y.len() <= x.len() {} else { over = .Some(x.clone()) } }
+        if inside(x, n) { if under is .Some(y) && !(std.bytes.cmp(x, y) is .Less) {} else { under = .Some(x) } }
+    }
+    let near = if over.is_some() { over } else { under }
+    let .Some(x) = near else { return "" }
+    "cannot process '${bgit.text(n)}' and '${bgit.text(x)}' at the same time"
 }

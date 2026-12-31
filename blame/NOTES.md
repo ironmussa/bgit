@@ -14,7 +14,7 @@
 ## Where the rules come from
 Git's source was not opened. But who wrote this (a language model) knew from its training something of how git works inside, and some of the rules began as guesses from that memory: the order in which a commit
 asks its parents (1 to 3), and what is not committed as something on top of HEAD and MERGE_HEAD (4). An earlier form also modelled how git keeps contents and lists of lines; that is taken out.
-The rules below are what git 2.43 shows in its output, and the search is written from them. For 1 to 4 section `rules` of `bin/suite blame-cli` has for each a history in which another rule would name other commits, and
+The rules below are what git shows in its output, and the search is written from them. For 1 to 4 section `rules` of `bin/suite blame-cli` has for each a history in which another rule would name other commits, and
 checks first what git shows. For moved lines and ignored commits the writer also remembered some of git's way: for `-M` and `-C` a line diff of what is left against each source, and for ignored commits prints of the pairs of bytes
 in a line, of which what was used is taken off. Neither is used: moves.blood and guess.blood work from an index, by the rules below, and those are from the manual, from outputs, or our own. The other rules were found by comparing outputs and are covered by the rest of the test.
 
@@ -25,8 +25,8 @@ in a line, of which what was used is taken off. Neither is used: moves.blood and
    A file that only the index has is blamed too.
 
 Others:
-- The diff has git's rules (`Rules.Git`) and leaves out what both versions have at their ends in pieces of 1024 bytes, as `diff -U0` does. `diff.algorithm` and the options for it do not count, `--minimal`
-  and `diff.indentHeuristic` do.
+- The diff has git's rules (`Rules.Git`) and leaves out what both versions have at their ends in pieces of 1024 bytes, as `diff -U0` does. `diff.algorithm`, `--diff-algorithm`, `--minimal`
+  and `diff.indentHeuristic` count.
 - An origin at another path is looked for as if this file were the only new one, so that several new files can come from one. Neither copies nor `diff.renames` nor `diff.renameLimit` count.
 - Text conversions count, each version with the driver of its path.
 - `--reverse` asks children instead of parents, from the oldest commit on; the children of a commit are in the reverse order of `rev-list`.
@@ -35,7 +35,7 @@ Others:
 
 ## Lines that moved: `-M`, `-C` (moves.blood)
 The method is our own. From git's manual come the aim, the thresholds (20 and 40 letters and digits) and the files that each `-C` looks in; which files those are exactly, that the threshold itself is enough, and rules 2, 4 and
-5 were seen in what git 2.43 prints for small histories (sections `moves` and `blocks` of `bin/suite blame-cli`). The case is always a commit whose lines no parent took by the diff.
+5 were seen in what git prints for small histories (sections `moves` and `blocks` of `bin/suite blame-cli`). The case is always a commit whose lines no parent took by the diff.
 1. Lines that follow each other in the blamed file and in the commit are one run. Of all blocks (equal lines that follow each other in the run and in the source) the one with the most letters and digits (`[A-Za-z0-9]`) goes to the
    parent, if it has as many as the threshold; then the same for what is left of the run before and after it.
 2. Of equally heavy blocks the one with more lines wins, then the one in the later file by path, then the one that begins first in its file, then the one that begins first in the blamed file.
@@ -57,7 +57,7 @@ The manual only says that the lines go to the commit that changed "that line or 
 An old line can be taken by any number of new ones, but for rule 2. Of lines that share a word with more than 2000, and by rule 2, only the 1000 before and behind the place in rule 1 count.
 
 ## How often `-M`, `-C` and `--ignore-rev` differ from git
-Measured by `bin/suite blame-cli`; the second number counts only lines that the option gives another origin, in git or here.
+Measured by `bin/suite blame-cli` against git 2.43; the second number counts only lines that the option gives another origin, in git or here.
 | | all lines equal to git's | of the lines that the option changes |
 |---|---|---|
 | `-M`, path.c, builtin/blame.c, wt-status.c and revision.c of git (and once more with `--reverse`) | 99.6% of 20244 | 84.4% of 552 |

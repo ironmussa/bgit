@@ -27,10 +27,9 @@ fn Answers.line(mut a: Answers, mut c: Cx) -> Option<Vec<u8>> needs { std.sys.St
 
 /// The colours of questions, headers, help and errors: `color.interactive.*`.
 struct Inks { on: bool, prompt: str = "\x1b[1;34m", header: str = "\x1b[1m", help: str = "\x1b[1;31m", error: str = "\x1b[1;31m" }
-/// `ui`: whether `color.ui` turns colours on for the command also where nobody looks, as it does for `add` and `commit` alone.
-fn Inks.of(p: Place, ui: bool) -> Inks needs { std.sys.Stdio, std.sys.Env } fails { bgit.Fault } {
+fn Inks.of(p: Place) -> Inks needs { std.sys.Stdio, std.sys.Env } fails { bgit.Fault } {
     let none = Opts.parse([], "")?
-    let on = if p.cfg.has(b"color.interactive") || ui { colored(p.cfg, none, "color.interactive")? } else { shows_colors(p, ui)? }
+    let on = colored(p.cfg, none, "color.interactive")?
     let k = Inks { on }
     if !on { return k }
     for v in p.cfg.vars {
@@ -42,19 +41,38 @@ fn Inks.of(p: Place, ui: bool) -> Inks needs { std.sys.Stdio, std.sys.Env } fail
     }
     k
 }
-/// Whether the patches have colours. Only `color.ui` counts, not `color.diff`.
-priv fn shows_colors(p: Place, ui: bool) -> bool needs { std.sys.Stdio, std.sys.Env } fails { bgit.Fault } {
-    let on = colored(p.cfg, Opts.parse([], "")?, "color.ui")?
-    on && (ui || std.sys.Stdio.is_tty(1))
-}
-fn Inks.put(k: Inks, mut out: std.bytes.Bytes, ink: str, s: str) { if k.on { out.push_str(ink); out.push_str(s); out.push_str("\x1b[m") } else { out.push_str(s) } }
+fn Inks.put(k: Inks, mut out: std.bytes.Bytes, ink: str, s: str) { if k.on { out.push_str(ink); bgit.put_text(mut out, s); out.push_str("\x1b[m") } else { bgit.put_text(mut out, s) } }
+/// What is said to an answer; unlike other errors it stands among the questions.
+fn Inks.tell(k: Inks, mut c: Cx, s: str) { k.put(mut c.out, k.error, s); c.out.push_byte('\n') }
 fn Inks.wrong(k: Inks, mut c: Cx, s: str) { k.put(mut c.err, k.error, s); c.err.push_byte('\n') }
+
+const AROUND: str = " -U|--unified: --inter-hunk-context:"
+const ADVANCE: str = " --auto-advance --no-auto-advance"
+/// How much of the text around the changes is shown (`None`: as it is set), and whether a file is left only when the user says so.
+struct Around { context: Option<u64> = .None, between: Option<u64> = .None, stay: bool = false }
+/// From AROUND and ADVANCE; `with` names the options without which they have no meaning, and `on` says that one of those is there.
+fn Around.of(o: Opts, on: bool, with: str) -> Around fails { bgit.Fault } {
+    let r = Around { stay: last_of(o, "--no-auto-advance", "--auto-advance") }
+    for (name, long) in [("-U", "unified"), ("--inter-hunk-context", "inter-hunk-context")] {
+        let .Some(v) = o.get(name) else { continue }
+        let .Ok(n) = bgit.config.parse_int(v) else { fail bad_usage("option `$long' expects an integer value with an optional k/m/g suffix") }
+        // -1 is as if it were not there.
+        if n == -1 { continue }
+        if n < 0 { fail bgit.fault("'--$long' cannot be negative") }
+        if !on { fail bgit.fault("the option '--$long' requires '$with'") }
+        if name == "-U" { r.context = .Some(n.to_u64()) } else { r.between = .Some(n.to_u64()) }
+    }
+    if r.stay && !on { fail bgit.fault("the option '--no-auto-advance' requires '$with'") }
+    r
+}
 
 /// What is compared, and where the chosen parts go. `base` is the tree that is compared, or `None` for the index; with `swap` the patch leads to that tree, else
 /// away from it. `index` and `files` say where it is applied. `hidden`: what was
 /// only announced with `add -N` is not in the index; `split`: paths with conflicts count too.
-struct Way { words: bgit.choose.Words, base: Option<bgit.Id> = .None, tree: bool = false, cached: bool = false, swap: bool = false, index: bool = false, files: bool = false, ui: bool = false, hidden: bool = false, split: bool = false }
-fn Way.stage() -> Way { Way { words: bgit.choose.Words { verb: "stage", doing: "staging" }, index: true, ui: true } }
+struct Way { words: bgit.choose.Words, base: Option<bgit.Id> = .None, tree: bool = false, cached: bool = false, swap: bool = false, index: bool = false, files: bool = false, hidden: bool = false, split: bool = false, around: Around = Around {} }
+/// The same with a certain amount of text around the changes.
+fn Way.with(w: Way, x: Around) -> Way { let v = w.clone(); v.around = x.clone(); v }
+fn Way.stage() -> Way { Way { words: bgit.choose.Words { verb: "stage", doing: "staging" }, index: true } }
 fn Way.stash(head: bgit.Id) -> Way { Way { words: bgit.choose.Words { verb: "stash", doing: "stashing" }, base: .Some(head), tree: true, index: true } }
 /// For `reset`: `named` says that something else than HEAD was asked for.
 fn Way.reset(tree: Option<bgit.Id>, named: bool) -> Way {
@@ -79,9 +97,10 @@ fn Bench.differences(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, w: Way, 
     bgit.attr.Converter.close(move v)
     let out: Vec<bgit.diff.Pair> = []
     for x in r? {
-        if x.pair.status == 'U' || x.unmerged { if w.split && w.tree { out.push(x.pair.clone()) }; continue }
+        let torn = x.pair.status == 'U' || x.unmerged
+        if torn && !(w.split && w.tree) { continue }
         // Of a path with a conflict git compares no side with its file here.
-        if !w.tree && !w.split && ix.any_stage(x.pair.new.path) is .Some(e) { if e.stage != 0 { continue } }
+        if !torn && !w.tree && !w.split && ix.any_stage(x.pair.new.path) is .Some(e) { if e.stage != 0 { continue } }
         if specs is .Some(s) {
             let one = s.clone()
             let n = x.pair.new.path.clone()
@@ -95,13 +114,23 @@ fn Bench.differences(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, w: Way, 
 /// The other way round.
 priv fn swapped(x: bgit.diff.Pair) -> bgit.diff.Pair { bgit.diff.Pair { old: x.new.clone(), new: x.old.clone(), status: if x.status == 'A' { 'D' } else if x.status == 'D' { 'A' } else { x.status }, score: x.score } }
 
+/// A number of lines in the settings.
+priv fn set_lines(cfg: bgit.config.Config, name: str) -> Option<u64> fails { bgit.Fault } {
+    let .Some(n) = cfg.int(bgit.config.lower(name))? else { return .None }
+    if n < 0 { fail bgit.fault("$name cannot be negative") }
+    .Some(n.to_u64())
+}
+/// Whether a word names HEAD.
+fn is_head(w: [u8]) -> bool { w.eq(b"HEAD") || w.eq(b"@") }
 /// The patch for `w`, plain and as it is printed, cut into files.
 priv fn Bench.to_choose(mut b: Bench, mut c: Cx, f: bgit.Files, ix: bgit.write.Index, w: Way, k: Inks, specs: Option<bgit.attr.Specs>, mut links: Vec<bgit.diff.Pair>) -> Vec<bgit.choose.File> needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     let p = b.p.clone()
     let o = patch_options(p.cfg, Opts.parse([], "")?, true)?
     o.external = false
-    if algorithm_word(p.cfg)? is .Some(x) { o.algorithm = algorithm_of(x)?; o.fixed = true }
+    if algorithm_set(p.cfg)? is .Some(x) { o.algorithm = x; o.fixed = true }
     if w.swap { o.old_prefix = "b/"; o.new_prefix = "a/" }
+    o.context = w.around.context ?? (set_lines(p.cfg, "diff.context")? ?? o.context)
+    o.between = w.around.between ?? (set_lines(p.cfg, "diff.interHunkContext")? ?? o.between)
     let scratch: Option<bgit.worktree.Scratch> = .Some(bgit.worktree.Scratch.open(ix.hash, temporary())?)
     let r = try {
         let pairs = b.differences(f, ix, w, specs, mut scratch)?
@@ -111,9 +140,9 @@ priv fn Bench.to_choose(mut b: Bench, mut c: Cx, f: bgit.Files, ix: bgit.write.I
         let plain = std.bytes.Bytes.new()
         let q = any_patcher(p, mut b.g, f, o.clone(), true)?
         for x in pairs { q.pair(mut b.g, f, if w.swap { swapped(x) } else { x.clone() }, mut plain)? }
-        if !shows_colors(p, w.ui)? { bgit.choose.read(plain.view_of(), plain.view_of(), bgit.choose.Paint {})? } else {
+        if !colored(p.cfg, Opts.parse([], "")?, "color.diff")? { bgit.choose.read(plain.view_of(), plain.view_of(), bgit.choose.Paint {})? } else {
             let n = colors_of(p.cfg)?
-            let paint = if k.on { bgit.choose.Paint { frag: n.frag.clone(), context: n.context.clone(), old: n.old.clone(), new: n.new.clone(), reset: n.reset.clone() } } else { bgit.choose.Paint {} }
+            let paint = bgit.choose.Paint { frag: n.frag.clone(), context: n.context.clone(), old: n.old.clone(), new: n.new.clone(), reset: n.reset.clone() }
             let z = o.clone()
             z.colors = .Some(n)
             let shown = std.bytes.Bytes.new()
@@ -150,9 +179,9 @@ priv fn filtered(line: [u8], d: [u8], top: [u8]) -> Vec<u8> needs { std.sys.Env,
 @derive(Copy, Eq)
 enum Chosen { Nothing, Binary, Through }
 
-/// Asks for each part of the differences, and applies those that were chosen file by file. An index of `held` is changed in memory.
+/// Asks for each part of the differences, and applies those that were chosen: file by file, or with `w.around.stay` all at the end. An index of `held` is changed in memory.
 fn Bench.choose(mut b: Bench, mut c: Cx, f: bgit.Files, w: Way, specs: Option<bgit.attr.Specs>, mut a: Answers, mut held: Held) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
-    let k = Inks.of(b.p, w.ui)?
+    let k = Inks.of(b.p)?
     let ix = held.index(b.p)?
     let v = bgit.attr.Converter.new(b.t.w.set.convert.clone())
     let fresh = try ix.refresh_with(mut b.t.w, mut b.s, f, mut v)
@@ -163,78 +192,131 @@ fn Bench.choose(mut b: Bench, mut c: Cx, f: bgit.Files, w: Way, specs: Option<bg
     for q in split { c.out.push_bytes(q); c.out.push_str(": needs merge\n") }
     let links: Vec<bgit.diff.Pair> = []
     let files = b.to_choose(mut c, f, ix, w, k, specs, mut links) catch { e => {
-        if e.msg.starts_with("unsupported:") { fail e }
+        if e.msg.starts_with("unsupported:") || e.msg.ends_with("cannot be negative") { fail e }
         c.err.push_str("error: ${e.msg}\n")
         if e.msg.starts_with("mismatched output") { for l in ["Your filter must maintain a one-to-one correspondence", "between its input and output lines."] { k.put(mut c.err, "\x1b[33m", "hint: $l"); c.err.push_byte('\n') } }
         return 1
     } }
-    let binary = false
-    let some = false
-    let nth: u64 = 0
-    for x in files {
-        let link: Option<bgit.diff.Pair> = if x.is_link() { nth += 1; .Some(links[nth - 1].clone()) } else { .None }
-        if x.pieces.len() == 0 { if x.binary { binary = true }; continue }
-        some = true
-        let one = x.clone()
-        let quit = ask_file(mut c, b.p, w, k, mut one, mut a, held)?
-        let put = try b.put_choice(mut c, f, w, one, link, mut a, mut held)
-        // Git looks at all files again when something has changed.
-        if put is .Ok(yes) { if yes { for q in split { c.out.push_bytes(q); c.out.push_str(": needs merge\n") } } }
-        c.out.push_byte('\n')
-        let _ = put?
-        if quit { break }
+    if files.len() == 0 {
+        // Where only conflicts differ, git says nothing at all.
+        let all = w.clone()
+        all.split = true
+        let none: Option<bgit.worktree.Scratch> = .None
+        let torn = try { w.cached && b.differences(f, ix, all, specs, mut none)?.len() > 0 }
+        if move none is .Some(x) { bgit.worktree.Scratch.close(move x) }
+        if !torn? { k.tell(mut c, "No changes.") }
+        return 0
     }
-    if !some { c.err.push_str(if binary { "Only binary files changed.\n" } else { "No changes.\n" }) }
+    let nth: u64 = 0
+    let owned: Vec<Option<bgit.diff.Pair>> = []
+    for x in files { if x.is_link() { nth += 1; owned.push(.Some(links[nth - 1].clone())) } else { owned.push(.None) } }
+    let some = files.any({ x => x.pieces.len() > 0 })
+    // How often a file without anything to choose was passed over; git says so if that is as often as there are files.
+    let passed: u64 = 0
+    let at: u64 = 0
+    while at < files.len() {
+        if files[at].pieces.len() == 0 {
+            passed += 1
+            at += 1
+            if at == files.len() && some && w.around.stay { at = 0 }
+            continue
+        }
+        let one = files[at].clone()
+        one.at = 0
+        one.stays = w.around.stay
+        one.turns = one.stays && files.len() > 1
+        let went = ask_file(mut c, b.p, w, k, mut one, mut a, held)?
+        files[at] = one.clone()
+        if !w.around.stay {
+            let put = try b.put_choice(mut c, f, w, one, owned[at].clone(), mut a, mut held)
+            // Git looks at all files again when something has changed.
+            if put is .Ok(yes) { if yes { for q in split { c.out.push_bytes(q); c.out.push_str(": needs merge\n") } } }
+            c.out.push_byte('\n')
+            let _ = put?
+        } else { c.out.push_byte('\n') }
+        match went {
+            .Next => at = (at + 1) % files.len(),
+            .Previous => at = (at + files.len() - 1) % files.len(),
+            .Quit => break,
+            _ => if w.around.stay { break } else { at += 1 },
+        }
+    }
+    if w.around.stay { for i in 0..files.len() { if files[i].pieces.len() > 0 { let _ = b.put_choice(mut c, f, w, files[i].clone(), owned[i].clone(), mut a, mut held)? } } }
+    if passed == files.len() { k.tell(mut c, "Only binary files changed.") }
     0
 }
 
-/// Asks about one file; true if the user wants no more at all.
-priv fn ask_file(mut c: Cx, p: Place, w: Way, k: Inks, mut x: bgit.choose.File, mut a: Answers, held: Held) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+/// Prints the current piece, in the pager if that is wanted and somebody looks.
+priv fn show_piece(mut c: Cx, p: Place, x: bgit.choose.File, paged: bool) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if !paged || !std.sys.Stdio.is_tty(1) { c.out.push_bytes(x.show(x.at)); return }
+    let line = pager_name(p.cfg)?
+    if !std.bytes.is_valid_utf8(line) { fail unsupported("a pager whose name is not UTF-8") }
+    flush(mut c)?
+    let cmd = bgit.config.command("/bin/sh")
+    cmd.args = ["-c", "LESS=$${LESS-FRX}; LV=$${LV--c}; export LESS LV; ${t(line)}"]
+    let k = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { e => fail bgit.fault("cannot run '${t(line)}': ${e.kind}") }
+    k.write_all(x.show(x.at)) catch { _ => {} }
+    k.close_stdin()
+    let _ = std.sys.IoChild.close_exit(move k) catch { _ => std.sys.Exit.Unknown }
+}
+
+/// Asks for the number of a hunk or for what to look for, if it does not stand in `word`, and goes there. False at the end of the answers.
+priv fn go_elsewhere(mut c: Cx, k: Inks, mut x: bgit.choose.File, mut a: Answers, number: bool, given: Vec<u8>) -> bool needs { std.sys.Stdio } fails { bgit.Fault } {
+    let word = given.clone()
+    let more = bgit.choose.Told {}
+    if number {
+        let at = x.list_from()
+        while word.len() == 0 {
+            let end = std.num.min<u64>(at + bgit.choose.PAGE, x.pieces.len())
+            for i in at..end { c.out.push_bytes(x.list_line(i)) }
+            at = std.num.max<u64>(end, at)
+            bgit.put_text(mut c.out, if at < x.pieces.len() { "go to which hunk (<ret> to see more)? " } else { "go to which hunk? " })
+            let .Some(y) = a.line(mut c)? else { break }
+            word = bgit.choose.trimmed(y)
+        }
+        x.go_to(word, mut more)
+    } else {
+        if word.len() == 0 {
+            c.out.push_str("search for regex? ")
+            let .Some(y) = a.line(mut c)? else { return false }
+            word = bgit.choose.trimmed(y)
+            if word.len() == 0 { return true }
+        }
+        x.search(word, mut more)?
+    }
+    for s in more.errors { k.tell(mut c, s) }
+    true
+}
+
+/// Asks about one file, and gives the step that leads away from it: `Done`, `Quit` (also at the end of the answers), or to another file.
+priv fn ask_file(mut c: Cx, p: Place, w: Way, k: Inks, mut x: bgit.choose.File, mut a: Answers, held: Held) -> bgit.choose.Step needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     c.out.push_bytes(x.header())
+    // Which piece stands above the question; it is printed again only when that is another one.
+    let shown: Option<u64> = .None
     loop {
-        c.out.push_bytes(x.show(x.at))
+        if shown != Option.Some(x.at) { c.out.push_bytes(x.show(x.at)); shown = .Some(x.at) }
         k.put(mut c.out, k.prompt, x.question(w.words))
-        let .Some(l) = a.line(mut c)? else { return false }
+        let .Some(l) = a.line(mut c)? else { return .Quit }
         let told = bgit.choose.Told {}
         let step = x.answer(l, w.words, mut told)?
         for s in told.help { k.put(mut c.out, k.help, s); if !s.ends_with("\n") { c.out.push_byte('\n') } }
         for s in told.out { k.put(mut c.out, k.header, s); c.out.push_byte('\n') }
-        for s in told.errors { k.wrong(mut c, s) }
+        for s in told.errors { k.tell(mut c, s) }
         if step == .Edit { step = edit_piece(mut c, p, w, k, mut x, mut a, held)? }
-        if step == .Number || step == .Pattern {
-            let word = bgit.choose.rest(l)
-            let more = bgit.choose.Told {}
-            if step == .Number {
-                let at = x.list_from()
-                while word.len() == 0 {
-                    let end = std.num.min<u64>(at + bgit.choose.PAGE, x.pieces.len())
-                    for i in at..end { c.out.push_bytes(x.list_line(i)) }
-                    at = std.num.max<u64>(end, at)
-                    c.out.push_str(if at < x.pieces.len() { "go to which hunk (<ret> to see more)? " } else { "go to which hunk? " })
-                    let .Some(y) = a.line(mut c)? else { break }
-                    word = bgit.choose.trimmed(y)
-                }
-                x.go_to(word, mut more)
-            } else {
-                if word.len() == 0 {
-                    c.out.push_str("search for regex? ")
-                    let .Some(y) = a.line(mut c)? else { return false }
-                    word = bgit.choose.trimmed(y)
-                    if word.len() == 0 { continue }
-                }
-                x.search(word, mut more)?
-            }
-            for s in more.errors { k.wrong(mut c, s) }
+        match step {
+            .Number | .Pattern => if !go_elsewhere(mut c, k, mut x, mut a, step == .Number, bgit.choose.rest(l))? { return .Quit },
+            .Print | .Page => { show_piece(mut c, p, x, step == .Page)?; shown = .Some(x.at) },
+            .Done => if !w.around.stay { return .Done },
+            .Quit | .Next | .Previous => return step,
+            _ => {},
         }
-        if step == .Done { return false }
-        if step == .Quit { return true }
     }
 }
 
 /// A question for yes or no; the end of the answers is a no.
 priv fn yes_or_no(mut c: Cx, mut a: Answers, k: Inks, ink: bool, text: str) -> bool needs { std.sys.Stdio } fails { bgit.Fault } {
     loop {
-        if ink { k.put(mut c.out, k.prompt, text) } else { c.out.push_str(text) }
+        if ink { k.put(mut c.out, k.prompt, text) } else { bgit.put_text(mut c.out, text) }
         let .Some(l) = a.line(mut c)? else { return false }
         if l.len() > 0 { if l[0] == 'y' || l[0] == 'Y' { return true }; if l[0] == 'n' || l[0] == 'N' { return false } }
     }
@@ -242,7 +324,7 @@ priv fn yes_or_no(mut c: Cx, mut a: Answers, k: Inks, ink: bool, text: str) -> b
 
 /// Lets the user edit the current piece until it applies.
 priv fn edit_piece(mut c: Cx, p: Place, w: Way, k: Inks, mut x: bgit.choose.File, mut a: Answers, held: Held) -> bgit.choose.Step needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
-    let mark = bgit.editor.comment_char(p.cfg, [])?
+    let mark = bgit.editor.comment_char(p.cfg)?
     let file = bgit.join(p.repo.git_dir, "addp-hunk-edit.diff")
     let sheet = x.sheet(w.words, mark)
     let before = x.pieces[x.at].clone()
@@ -290,10 +372,10 @@ priv fn Bench.put_choice(mut b: Bench, mut c: Cx, f: bgit.Files, w: Way, x: bgit
     if w.index && w.files {
         // Both or none; but the files alone if the user wants that.
         if !apply_choice(mut c, p, w, d, false, true, mut held)? {
-            let k = Inks.of(p, w.ui)?
-            k.wrong(mut c, "The selected hunks do not apply to the index!")
+            let k = Inks.of(p)?
+            k.tell(mut c, "The selected hunks do not apply to the index!")
             if yes_or_no(mut c, mut a, k, false, "Apply them to the worktree anyway? ")? { return apply_choice(mut c, p, w, d, true, false, mut held)? }
-            c.err.push_str("Nothing was applied.\n\n")
+            c.out.push_str("Nothing was applied.\n\n")
             return false
         }
         if !apply_choice(mut c, p, w, d, true, true, mut held)? { return false }
@@ -345,42 +427,44 @@ fn checkout_patch(mut c: Cx, mut b: Bench, f: bgit.Files, o: Opts, first: Option
     let tree: Option<bgit.Id> = .None
     let named = false
     if first is .Some(w) {
-        if (try b.g.resolve(f, b.unfold(w)?)).is_ok() { tree = .Some(b.tree_named(f, w)?); named = !w.eq(b"HEAD") } else if o.dash.is_some() { fail bgit.fault("invalid reference: ${t(w)}") } else { all = [w.clone()]; for x in words { all.push(x.clone()) } }
+        if (try b.g.resolve(f, b.unfold(w)?)).is_ok() { tree = .Some(b.tree_named(f, w)?); named = !is_head(w) } else if o.dash.is_some() { fail bgit.fault("invalid reference: ${t(w)}") } else { all = [w.clone()]; for x in words { all.push(x.clone()) } }
     }
-    patch_command(mut c, mut b, f, Way.checkout(tree, named, tree.is_some()), all)?
+    patch_command(mut c, mut b, f, Way.checkout(tree, named, tree.is_some()).with(Around.of(o, true, "")?), all)?
 }
 /// restore -p [-s TREE] [-S] [-W] [--] [PATHSPEC...]
 fn restore_patch(mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     if o.has("--overlay") { fail bgit.fault("options '-p' and '--overlay' cannot be used together") }
+    let around = Around.of(o, true, "")?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let b = Bench.open(c, mut f)?
     let index = o.has("-S")
     let source = o.get("-s") ?? (if index { b"HEAD".to_vec() } else { Vec.new<u8>() })
-    if source.len() == 0 { return patch_command(mut c, mut b, f, Way.checkout(.None, false, false), o.words)? }
-    let named = !source.eq(b"HEAD")
+    if source.len() == 0 { return patch_command(mut c, mut b, f, Way.checkout(.None, false, false).with(around), o.words)? }
+    let named = !is_head(source)
     if (try b.g.resolve(f, b.unfold(source)?)).is_err() { fail bgit.fault("could not resolve ${t(source)}") }
     let tree = b.tree_named(f, source)?
     let w = if index && !o.has("-W") { Way.reset(.Some(tree), named) } else { Way.checkout(.Some(tree), named, index) }
-    patch_command(mut c, mut b, f, w, o.words)?
+    patch_command(mut c, mut b, f, w.with(around), o.words)?
 }
 /// reset -p [TREE] [--] [PATHSPEC...]. `rev` is `None` before the first commit.
-fn reset_patch(mut c: Cx, mut b: Bench, f: bgit.Files, rev: Option<Vec<u8>>, words: Vec<Vec<u8>>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
-    let .Some(w) = rev else { return patch_command(mut c, mut b, f, Way.reset(.None, false), words)? }
+fn reset_patch(mut c: Cx, mut b: Bench, f: bgit.Files, rev: Option<Vec<u8>>, words: Vec<Vec<u8>>, around: Around) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let .Some(w) = rev else { return patch_command(mut c, mut b, f, Way.reset(.None, false).with(around), words)? }
     let tree = b.tree_named(f, w)?
-    patch_command(mut c, mut b, f, Way.reset(.Some(tree), !w.eq(b"HEAD")), words)?
+    patch_command(mut c, mut b, f, Way.reset(.Some(tree), !is_head(w)).with(around), words)?
 }
 /// add -p | -i [PATHSPEC...]
 fn add_by_hand(mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     if o.has("-n") { fail bgit.fault("options '--dry-run' and '--interactive/--patch' cannot be used together") }
     if o.has("--pathspec-from-file") { fail bgit.fault("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together") }
+    let around = Around.of(o, true, "")?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let b = Bench.open(c, mut f)?
-    if o.has("-p") { return patch_command(mut c, mut b, f, Way.stage(), o.words)? }
+    if o.has("-p") { return patch_command(mut c, mut b, f, Way.stage().with(around), o.words)? }
     let a = Answers.open(b.p)?
     let held = Held {}
-    b.menu(mut c, f, o.words, mut a, mut held)?
+    b.menu(mut c, f, o.words, around, mut a, mut held)?
 }
 /// add -e [PATHSPEC...]: the whole patch in the editor, and what comes back is applied to the index.
 fn add_edited(mut c: Cx, o: Opts) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {

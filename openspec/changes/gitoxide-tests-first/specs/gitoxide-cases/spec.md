@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Says how the tests of gitoxide are used to check bgit against git 2.43: which are taken, who decides what is right, how their origin is named, and when the work is finished.
+Says how the tests of gitoxide are used to check bgit against git 2.98.0: which are taken, who decides what is right, how their origin is named, and when the work is finished.
 
 ## ADDED Requirements
 
@@ -22,14 +22,14 @@ The inventory SHALL list every test of the crates in scope at gitoxide commit 5f
 - **THEN** the check fails and names the entry
 
 ### Requirement: git decides what is right
-The expected result of a translated case SHALL be what git 2.43 does with the same input. A result that only gitoxide gives MUST NOT be expected.
+The expected result of a translated case SHALL be what git 2.98.0 does with the same input. A result that only gitoxide gives MUST NOT be expected.
 
 #### Scenario: gitoxide and git differ
-- **WHEN** gitoxide's test expects something other than what git 2.43 does
+- **WHEN** gitoxide's test expects something other than what git 2.98.0 does
 - **THEN** the case expects git's result, and `NOTES.md` of the package names the difference
 
 #### Scenario: git cannot show the behaviour
-- **WHEN** no command of git 2.43 shows the behaviour and git's documentation does not settle it
+- **WHEN** no command of git 2.98.0 shows the behaviour and git's documentation does not settle it
 - **THEN** the test is `not applicable`, with that reason
 
 ### Requirement: What bgit lacks is refused

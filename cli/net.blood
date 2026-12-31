@@ -64,13 +64,15 @@ fn ls_remote(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, bgit.net.Wire } 
     let order = o.get("--sort")
     if order is .Some(k) { if !["refname", "-refname", "version:refname", "-version:refname", "v:refname", "-v:refname"].any({ y => y == t(k) }) { fail unsupported("ls-remote --sort=${t(k)}") } }
     let cfg = configured(c)?
-    let name = if o.words.len() > 0 { o.words[0].clone() } else { b"origin".to_vec() }
+    let here: Option<Vec<u8>> = if o.words.len() > 0 { .None } else { try { Place.open(c)?.current()? } catch { _ => .None } }
+    let name = if o.words.len() > 0 { o.words[0].clone() } else { bgit.net.fetch_remote(cfg, here)? }
+    let told = if here is .Some(b) { name.len() > 0 && cfg.has(bgit.config.name_of(b"branch", b, b"remote")) } else { false }
     let known = cfg.string(bgit.config.name_of(b"remote", name, b"url"))?
-    if known.is_none() && o.words.len() == 0 { fail bgit.fault("No remote configured to list refs from.") }
+    if known.is_none() && o.words.len() == 0 && !told { fail bgit.fault("No remote configured to list refs from.") }
     let url = bgit.net.rewritten(cfg, match known { .Some(u) => u.clone(), .None => address(c, name)? })?
     if o.has("--get-url") { c.out.push_bytes(if known.is_some() { url } else { bgit.net.rewritten(cfg, name)? }); c.out.push_byte('\n'); return 0 }
-    if o.words.len() == 0 && !o.has("-q") { c.err.push_str("From ${t(known ?? [])}\n") }
-    let l = bgit.net.ls_remote(url, connect_of(cfg, o, url)?)?
+    let l = bgit.net.ls_remote(url, connect_of(cfg, o, url)?) catch { e => fail bgit.fault(bgit.net.unreachable(e.msg, known ?? name)) }
+    if o.words.len() == 0 && !o.has("-q") { bgit.put_text(mut c.err, "From ${t(known ?? name)}\n") }
     let n: u64 = 0
     let list: Vec<(Vec<u8>, str)> = []
     for x in l.refs {
@@ -141,11 +143,13 @@ priv fn there_to_clone(c: Cx, w: [u8]) needs { std.os.Libc } fails { bgit.Fault 
 /// clone [--bare|--mirror] [-n|--no-checkout] [--no-tags] [-o NAME] [-b BRANCH] [-q] [--upload-pack=PROGRAM] [--depth N] [--shallow-since=DATE]
 ///     [--shallow-exclude=REF]... [--[no-]single-branch] [--[no-]reject-shallow] [--filter=SPEC] URL [FOLDER]
 fn clone(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
-    let o = Opts.parse(c.args, "--bare --mirror -n|--no-checkout --no-tags -o|--origin: -b|--branch: -q|--quiet --no-local --upload-pack|-u: --recurse-submodules|--recursive? --no-recurse-submodules --depth: --shallow-since: --shallow-exclude: --single-branch --no-single-branch --reject-shallow --no-reject-shallow --shallow-submodules --no-shallow-submodules --filter: --no-filter --separate-git-dir:")?
+    let o = Opts.parse(c.args, "--bare --mirror -n|--no-checkout --no-tags --ref-format: -o|--origin: -b|--branch: -q|--quiet --no-local --upload-pack|-u: --recurse-submodules|--recursive? --no-recurse-submodules --depth: --shallow-since: --shallow-exclude: --single-branch --no-single-branch --reject-shallow --no-reject-shallow --shallow-submodules --no-shallow-submodules --filter: --no-filter --separate-git-dir: -c|--config:")?
     o.count(1, 2)?
+    if o.has("-c") { fail unsupported("the option -c of clone") }
     if o.has("--shallow-submodules") { fail unsupported("the option --shallow-submodules") }
     let cfg = bgit.config.Config.load_global()?
     clone_knows(cfg)?
+    files_for_refs(mut c, o, cfg)?
     there_to_clone(c, o.words[0])?
     let bare = o.has("--bare") || o.has("--mirror")
     let apart = git_dir_apart(c, o, true)?
@@ -156,42 +160,48 @@ fn clone(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.s
         bgit.net.clone_dir(w, bare)?
     })
     let k = bgit.worktree.CheckoutOptions.of(cfg)?
-    let opt = bgit.net.CloneOptions { usual_hash: bgit.net.usual_hash()?, bare: o.has("--bare"), mirror: o.has("--mirror"), no_checkout: o.has("-n"), no_tags: o.has("--no-tags"), branch: o.get("-b"), connect: connect_of(cfg, o, url)?, checkout: k }
+    // A name that is no format is an error, though the server tells which one it is.
+    let _ = bgit.net.usual_hash()?
+    let opt = bgit.net.CloneOptions { bare: o.has("--bare"), mirror: o.has("--mirror"), no_checkout: o.has("-n"), no_tags: o.has("--no-tags"), branch: o.get("-b"), connect: connect_of(cfg, o, url)?, checkout: k }
     if o.get("-o") is .Some(n) { opt.origin = n }
     let cut = depth_words(o)?
     opt.reject_shallow = last_word(o, "--reject-shallow", "--no-reject-shallow") ?? false
     // As in git, a path is copied whole; `file://` or --no-local goes through the protocol.
+    let quiet = o.has("-q")
+    if !quiet { bgit.put_text(mut c.err, if bare { "Cloning into bare repository '${t(to)}'...\n" } else { "Cloning into '${t(to)}'...\n" }) }
     let near = bgit.net.is_local_path(url) && !o.has("--no-local") && !bgit.net.is_bundle(url)
-    if near { for n in ["--depth", "--shallow-since", "--shallow-exclude"] { if o.has(n) { c.err.push_str("warning: $n is ignored in local clones; use file:// instead.\n") } } } else { opt.depth = cut.0; opt.shallow_since = cut.1; opt.shallow_exclude = cut.2 }
+    if near { for n in ["--depth", "--shallow-since", "--shallow-exclude"] { if o.has(n) { c.err.push_str("warning: $n is ignored in local clones; use file:// instead.\n") } } } else if !bgit.net.is_bundle(url) { opt.depth = cut.0; opt.shallow_since = cut.1; opt.shallow_exclude = cut.2 }
     let sieves: Vec<Vec<u8>> = []
     for g in o.got { if g.0 == "--filter" { sieves.push(g.1.clone()) } else if g.0 == "--no-filter" { sieves = [] } }
     opt.filter = bgit.net.filter_text(sieves)?
     opt.whole = near
+    if !bare { opt.active = [if w.len() == 0 { b".".to_vec() } else { w.clone() } for w in o.all("--recurse-submodules")] }
     if near && sieves.len() > 0 { c.err.push_str("warning: --filter is ignored in local clones; use file:// instead.\n") }
     opt.single = last_word(o, "--single-branch", "--no-single-branch") ?? (o.has("--depth") || o.has("--shallow-since") || o.has("--shallow-exclude"))
     if default_branch(cfg)? is .Some(b) { opt.default_branch = b }
-    if !o.has("-q") { c.err.push_str(if bare { "Cloning into bare repository '${t(to)}'...\n" } else { "Cloning into '${t(to)}'...\n" }) }
     let r = bgit.net.clone(url, to, signer(cfg)?, opt)?
     if apart is .Some(d) { part_git_dir(to, .Some(r.git_dir.clone()), d)?; r.git_dir = d.clone() }
+    if r.empty { c.err.push_str("warning: You appear to have cloned an empty repository.\n") }
+    if near && !quiet { c.err.push_str("done.\n") }
     c.tell(mut r.notes)
-    for w in o.all("--recurse-submodules") { if !bare { bgit.config.add(bgit.join(r.git_dir, "config"), b"submodule.active", if w.len() == 0 { b".".to_vec() } else { w.clone() })? } }
     // The new repository has no hooks, but the user may have some for all of them.
     if r.commit.is_some() && !bare && !o.has("-n") {
         let repo = bgit.Repo.at(r.git_dir, .Some(to.clone()))?
         let h = bgit.hooks.Hooks.of(repo, cfg, [])?
         h.env = [("GIT_DIR", bgit.config.real_path(r.git_dir)?)]
         let _ = c.hook(mut h, "post-index-change", [b"1".to_vec(), b"0".to_vec()], [])?
+        if r.head.len() == 0 && (cfg.bool(b"advice.detachedhead")? ?? true) { if r.commit is .Some(x) { c.err.push_str("Note: switching to '${x.hex()}'.$DETACHED") } }
         let code = c.checked_out(mut h, .None, r.commit, true, true)?
         if code != 0 || !o.has("--recurse-submodules") { return code }
         let k = Cx { dir: to.clone(), args: [b"update".to_vec(), b"--require-init".to_vec(), b"--recursive".to_vec()], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
-        if o.has("-q") { k.args.push(b"-q".to_vec()) }
+        if quiet { k.args.push(b"-q".to_vec()) }
         c.say()?
         let done = try submodule_command(mut k)
         c.out.push_bytes(k.out.view_of())
         c.err.push_bytes(k.err.view_of())
         return done?
     }
-    if r.empty { c.err.push_str("warning: You appear to have cloned an empty repository.\n") }
+    if !r.empty && r.commit.is_none() && !bare && !o.has("-n") { c.err.push_str("warning: remote HEAD refers to nonexistent ref, unable to checkout\n") }
     0
 }
 

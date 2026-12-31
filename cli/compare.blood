@@ -24,13 +24,14 @@ priv fn side(mut c: Cx, mut s: bgit.write.Store, f: bgit.Files, p: Option<Vec<u8
 /// Something below one of the two paths: its name from there on, its kind as `kind_of` gives it, and how to open it.
 priv struct Found { rel: Vec<u8>, kind: u32, full: Vec<u8> }
 
-/// Lists one side: the path itself and, if it is a folder, all that is in it.
-priv fn collect(c: Cx, rel: Vec<u8>, full: Vec<u8>, named: bool, mut out: Vec<Found>) needs { std.os.Libc } fails { bgit.Fault } {
+/// Lists one side: the path itself and, if it is a folder, all that is in it that `limits` lets through.
+priv fn collect(c: Cx, rel: Vec<u8>, full: Vec<u8>, named: bool, mut limits: bgit.attr.Specs, mut out: Vec<Found>) needs { std.os.Libc } fails { bgit.Fault } {
+    if !named && !limits.matches(rel, false, .None) && !(bgit.lstat(c.path(full)) is .Some(m) && m.mode & bgit.FMT == bgit.DIR) { return }
     let kind = kind_of(c, .Some(full.clone()), named)?
     out.push(Found { rel: rel.clone(), kind, full: full.clone() })
     if kind != bgit.DIR { return }
     let names = bgit.list_names(c.path(full)) catch { e => fail bgit.fault_io("Could not open directory", full, e) }
-    for n in names { collect(c, if rel.len() > 0 { bgit.join(rel, n) } else { n.clone() }, bgit.join(full, n), false, mut out)? }
+    for n in names { collect(c, if rel.len() > 0 { bgit.join(rel, n) } else { n.clone() }, bgit.join(full, n), false, mut limits, mut out)? }
 }
 /// The order in which a folder is followed by all that is in it: the slash comes before every other byte.
 priv fn by_parts(a: [u8], b: [u8]) -> Ordering {
@@ -41,11 +42,11 @@ priv fn by_parts(a: [u8], b: [u8]) -> Ordering {
     if a[i] == '/' { .Less } else if b[i] == '/' { .Greater } else { a[i].cmp(b[i]) }
 }
 /// Finds all files that differ between two paths; a name that only one side has is new or deleted.
-priv fn queue(mut c: Cx, mut s: bgit.write.Store, f: bgit.Files, one: Vec<u8>, two: Vec<u8>, mut out: Vec<bgit.diff.Pair>) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+priv fn queue(mut c: Cx, mut s: bgit.write.Store, f: bgit.Files, one: Vec<u8>, two: Vec<u8>, mut limits: bgit.attr.Specs, mut out: Vec<bgit.diff.Pair>) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
     let old: Vec<Found> = []
     let new: Vec<Found> = []
-    collect(c, [], one, true, mut old)?
-    collect(c, [], two, true, mut new)?
+    collect(c, [], one, true, mut limits, mut old)?
+    collect(c, [], two, true, mut limits, mut new)?
     old.sort_by({ (a: Found, b: Found) -> Ordering => by_parts(a.rel, b.rel) })
     new.sort_by({ (a: Found, b: Found) -> Ordering => by_parts(a.rel, b.rel) })
     let i: u64 = 0
@@ -74,17 +75,18 @@ fn compares_paths_in(c: Cx, p: Place) -> bool needs { std.os.Libc, std.sys.Env }
     let words: Vec<Vec<u8>> = []
     let dash = false
     for a in c.args { if !dash && a.eq(b"--") { dash = true; continue }; if dash || a.len() < 2 || a[0] != '-' { words.push(a.clone()) } }
-    let .Some(top) = p.repo.workdir else { return false }
     if words.len() != 2 { return false }
-    let home = bgit.config.real_path(top) catch { _ => return false }
-    for w in words {
-        if bgit.lstat(c.path(w)).is_none() { return false }
-        let full = bgit.config.real_path(c.path(w)) catch { _ => return false }
-        if !std.bytes.eq(full, home) && !(bgit.starts(full, 0, home) && full.len() > home.len() && full[home.len()] == '/') && !home.eq(b"/") { return true }
+    let q = Place { repo: p.repo.clone(), cfg: p.cfg.clone(), prefix: p.prefix.clone() }
+    if q.repo.workdir.is_none() {
+        // The folder of the repository takes the place of the worktree.
+        let top = bgit.config.real_path(p.repo.git_dir) catch { _ => return false }
+        let here = bgit.config.real_path(c.path(b".")) catch { _ => return false }
+        q.repo.workdir = .Some(top.clone())
+        if here.len() > top.len() && bgit.starts(here, 0, top) { q.prefix = here[top.len() + 1..here.len()].to_vec() }
     }
-    false
+    // They need not be there, and what a link at their end stands for does not count.
+    !words.any({ w => w.eq(b"-") }) && words.any({ w => !((try q.lexical(w)) is .Ok(_)) })
 }
-
 /// Whether `diff` compares paths as such: if that is asked for, outside of repositories, or if one of two paths is outside of the worktree.
 fn compares_paths(c: Cx) -> bool needs { std.os.Libc, std.sys.Env } {
     for a in c.args { if a.eq(b"--") { break }; if a.eq(b"--no-index") { return true } }
@@ -93,58 +95,87 @@ fn compares_paths(c: Cx) -> bool needs { std.os.Libc, std.sys.Env } {
     compares_paths_in(c, p)
 }
 
-/// The settings for comparing paths, and where the files of attributes are: in a repository without a worktree git takes those of this folder, outside of repositories none.
-priv fn grounds(c: Cx) -> Place needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+/// The settings for comparing paths, and the worktree if there is one. In a repository the files of attributes are looked up from this folder on, as if it were the top; outside of repositories there are none.
+priv fn grounds(c: Cx) -> (Place, Option<Vec<u8>>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let here = c.path(b".")
-    let .Some(p) = Place.if_any(c)? else { return Place { repo: bgit.Repo { git_dir: here, common: [], workdir: .None, hash: .Sha1 }, cfg: bgit.config.Config.load_global()?, prefix: [] } }
+    let .Some(p) = Place.if_any(c)? else { return (Place { repo: bgit.Repo { git_dir: here, common: [], workdir: .None, hash: .Sha1 }, cfg: bgit.config.Config.load_global()?, prefix: [] }, .None) }
     if p.cfg.has(b"attr.tree") || env("GIT_ATTR_SOURCE").len() > 0 { fail unsupported("attributes from a tree for --no-index") }
-    let g = Place { repo: p.repo.clone(), cfg: p.cfg.clone(), prefix: [], within: p.prefix.clone() }
-    if g.repo.workdir.is_none() { g.repo.workdir = .Some(here) }
-    g
+    let g = Place { repo: p.repo.clone(), cfg: p.cfg.clone(), prefix: [] }
+    // git has the name of a repository that it finds above this folder from the top of the worktree, and here there is none of that name: `info/attributes` does not count.
+    if p.prefix.len() > 0 && !c.told_where() {
+        if p.repo.workdir is .Some(top) { if g.repo.git_dir.eq(bgit.join(top, ".git")) { g.repo.git_dir = bgit.join(here, ".git"); g.repo.common = g.repo.git_dir.clone() } }
+    }
+    g.repo.workdir = .Some(here)
+    (g, p.repo.workdir.clone())
+}
+/// The pathspecs after the two paths. They count from each of the two folders, not from this one; only an absolute one is taken from the worktree `top`.
+priv fn limits_of(ground: Place, top: Option<Vec<u8>>, words: Vec<Vec<u8>>) -> bgit.attr.Specs needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let p = Place { repo: ground.repo.clone(), cfg: ground.cfg.clone(), prefix: [] }
+    p.repo.workdir = top.clone()
+    let s = p.specs(words, false) catch { e => {
+        if !e.msg.contains("' is outside repository at ") { fail e.clone() }
+        let names = e.msg.split("' is outside repository at ")[0].split(": '")
+        fail bgit.fault("'${names[names.len() - 1]}' is outside the directory tree")
+    } }
+    for x in s.list {
+        if !x.top && !x.wants_attributes() { continue }
+        let why = if !x.wants_attributes() { "'top' (mnemonic: '/')" } else if x.top { "'top' (mnemonic: '/'), 'attr'" } else { "'attr'" }
+        fail bgit.fault("${t(x.given)}: pathspec magic not supported by this command: $why")
+    }
+    s
 }
 /// Fails as git where the user names a path that is not there.
-priv fn must_be(c: Cx, ground: Place, words: Vec<Vec<u8>>) needs { std.os.Libc } fails { bgit.Fault } {
+priv fn must_be(c: Cx, words: Vec<Vec<u8>>) needs { std.os.Libc } fails { bgit.Fault } {
     for w in words {
         if w.eq(b"-") || bgit.lstat(c.path(w)).is_some() { continue }
-        let full = if ground.within.len() == 0 || (w.len() > 0 && w[0] == '/') { w.clone() } else { bgit.join(ground.within, w) }
-        fail bgit.fault("Could not access '${t(full)}'")
+        fail bgit.fault("Could not access '${t(w)}'")
     }
 }
-/// diff --no-index [OPTIONS] PATH PATH
+/// The two paths to compare, and whether both are folders. A file is compared with the one of its name in a folder.
+priv fn sides_of(c: Cx, given: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, bool) needs { std.os.Libc } fails { bgit.Fault } {
+    let words: Vec<Vec<u8>> = [given[0].clone(), given[1].clone()]
+    let folder = [false; 2]
+    for i in 0u64..2 { if !words[i].eq(b"-") { if bgit.stat(c.path(words[i])) is .Some(m) { folder[i] = m.mode & bgit.FMT == bgit.DIR } } }
+    if folder[0] == folder[1] { return (words, folder[0]) }
+    let k: u64 = if folder[0] { 0 } else { 1 }
+    let file = words[1 - k].clone()
+    if file.eq(b"-") { fail bgit.fault("cannot compare stdin to a directory") }
+    let d = words[k].clone()
+    while d.len() > 0 && d[d.len() - 1] == '/' { d.truncate(d.len() - 1) }
+    d.push('/')
+    d.push_bytes(bgit.diff.base_of(file))
+    words[k] = d
+    (words, false)
+}
+/// diff --no-index [OPTIONS] PATH PATH [PATHSPEC...]
 fn compare(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let o = stats_too(Opts.parse(c.args, "--no-index -p|-u|--patch --check --raw --name-status --name-only --numstat --shortstat --summary --patch-with-stat --patch-with-raw -s|--no-patch -r -z -M|--find-renames? -C|--find-copies? --no-renames -l: --abbrev? --exit-code --quiet$LOOKS$PICKS_OF$STATS")?)
-    if o.words.len() != 2 { fail bad_usage("git diff --no-index [<options>] <path> <path>") }
-    let ground = grounds(c)?
+    let usage = "git diff --no-index [<options>] <path> <path> [<pathspec>...]"
+    if o.words.len() < 2 { fail bad_usage(usage) }
+    let (ground, top) = grounds(c)?
     let cfg = ground.cfg.clone()
     known_settings(cfg)?
     let text = patch_options(cfg, o, false)?
+    text.apart = true
     mnemonic(mut text, cfg, o, "1/", "2/")?
     let forms = forms_of(o, "-p")?
     let raw = bgit.diff.RawOptions { nul: o.has("-z"), dots: with_dots(), abbrev: .Some(match ground.repo.digits { .Some(n) => if n == 0 { ground.repo.hash.digits() } else { n }, .None => 7 }), high: text.high }
     if o.get("--abbrev") is .Some(v) { if v.len() > 0 { raw.abbrev = .Some(natural(v)?); if !o.has("--full-index") { text.abbrev = raw.abbrev } } }
-    let words: Vec<Vec<u8>> = [o.words[0].clone(), o.words[1].clone()]
-    // A file is compared with the one of its name in a folder.
-    let folder = [false; 2]
-    for i in 0u64..2 { if !words[i].eq(b"-") { if bgit.stat(c.path(words[i])) is .Some(m) { folder[i] = m.mode & bgit.FMT == bgit.DIR } } }
-    if folder[0] != folder[1] {
-        let k: u64 = if folder[0] { 0 } else { 1 }
-        let file = words[1 - k].clone()
-        if file.eq(b"-") { fail bgit.fault("cannot compare stdin to a directory") }
-        let d = words[k].clone()
-        while d.len() > 0 && d[d.len() - 1] == '/' { d.truncate(d.len() - 1) }
-        d.push('/')
-        d.push_bytes(bgit.diff.base_of(file))
-        words[k] = d
+    let (words, folders) = sides_of(c, o.words)?
+    if o.words.len() > 2 && !folders {
+        c.err.push_str("warning: Limiting comparison with pathspecs is only supported if both paths are directories.\n")
+        fail bad_usage(usage)
     }
+    let limits = limits_of(ground, top, o.words[2..o.words.len()].to_vec())?
     let tmp = env("TMPDIR")
     if tmp.len() == 0 { tmp = b"/tmp".to_vec() }
     // The contents go through a repository of their own, which nobody else sees.
     let x = bgit.worktree.Scratch.open(ground.repo.hash, tmp)?
-    let r = try { let dir = bgit.worktree.Scratch.folder(mut x)?; compare_in(mut c, dir, ground, words, forms, raw, move text, o)? }
+    let r = try { let dir = bgit.worktree.Scratch.folder(mut x)?; compare_in(mut c, dir, ground, words, move limits, forms, raw, move text, o)? }
     bgit.worktree.Scratch.close(move x)
     match r { .Ok(code) => code, .Err(e) => { if e.msg.starts_with("Could not ") { c.err.push_str("error: ${e.msg}\n"); return 1 }; fail e.clone() } }
 }
-priv fn compare_in(mut c: Cx, dir: [u8], ground: Place, words: Vec<Vec<u8>>, forms: Vec<str>, raw: bgit.diff.RawOptions, move text: bgit.diff.PatchOptions, o: Opts) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+priv fn compare_in(mut c: Cx, dir: [u8], ground: Place, words: Vec<Vec<u8>>, move limits: bgit.attr.Specs, forms: Vec<str>, raw: bgit.diff.RawOptions, move text: bgit.diff.PatchOptions, o: Opts) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let objects = bgit.join(dir, "objects")
     std.os.mkdir_bytes(objects, 0o700) catch { e => fail bgit.fault_io("cannot create folder", objects, e) }
     let cfg = ground.cfg.clone()
@@ -152,8 +183,8 @@ priv fn compare_in(mut c: Cx, dir: [u8], ground: Place, words: Vec<Vec<u8>>, for
     defer bgit.Files.close(move f)
     let s = bgit.write.Store.open(objects, ground.repo.hash, mut f, 0)?
     let pairs: Vec<bgit.diff.Pair> = []
-    must_be(c, ground, words)?
-    queue(mut c, mut s, f, words[0], words[1], mut pairs)?
+    must_be(c, words)?
+    queue(mut c, mut s, f, words[0], words[1], mut limits, mut pairs)?
     let g = bgit.rev.Store.of(bgit.Repo { git_dir: dir.to_vec(), common: dir.to_vec(), objects: bgit.join(dir, "objects"), workdir: .None, hash: ground.repo.hash }, mut f, true)?
     let picks = picks_of(c, ground, o, mut g, f, false)?
     // These names belong to no folder.
@@ -161,18 +192,21 @@ priv fn compare_in(mut c: Cx, dir: [u8], ground: Place, words: Vec<Vec<u8>>, for
     picks.lenient = true
     if picks.reverse { pairs = [bgit.history.turned(x) for x in pairs] }
     pairs = picks.near(pairs)
-    let found = renames_of(cfg, o, false)?
+    let found = renames_unless_quiet(cfg, o, false)?
     let renames = found.is_some()
     let how = found ?? bgit.diff.RenameOptions {}
     // git works out ids only to look for renames.
-    let hashed = renames && pairs.any({ x => x.status == 'A' }) && pairs.any({ x => x.status == 'D' || how.copies })
+    let known = text.ignore != .Nothing || text.skip.len() > 0
+    let hashed = renames && pairs.any({ x => x.status == 'A' }) && pairs.any({ x => x.status == 'D' || (how.copies && x.status != 'A') })
     if renames { let _ = bgit.diff.find_renames(mut g, f, mut pairs, how)? }
     let (stat, _) = stat_look(cfg, o, false, text.colors.clone(), text.high)?
     let named: Vec<bgit.diff.Pair> = []
-    for x in pairs { 
+    for x in mut pairs {
         let y = x.clone()
-        if !hashed || ((x.status == 'M' || x.status == 'T') && !how.copies) { y.old.id = ground.repo.hash.null() }
-        if !hashed || x.status == 'M' || x.status == 'T' { y.new.id = ground.repo.hash.null() }
+        if !known && (!hashed || ((x.status == 'M' || x.status == 'T') && !how.copies)) { y.old.id = ground.repo.hash.null() }
+        if !known && (!hashed || x.status == 'M' || x.status == 'T') { y.new.id = ground.repo.hash.null() }
+        // For `--dirstat` it does not know what is the same.
+        x.unsure = true
         if x.status == 'D' && forms[0] == "--name-only" { y.old.path = b"/dev/null".to_vec() }
         named.push(y)
     }

@@ -1,6 +1,6 @@
 # bgit
 
-A Git library written in Blood, designed after gitoxide's functions, with git 2.43 as the judge of every result. No C, no `unsafe`.
+A Git library written in Blood, designed after gitoxide's functions, with git 2.98.0 as the judge of every result. No C, no `unsafe`.
 
 | Package | What it does |
 |---|---|
@@ -22,7 +22,7 @@ A Git library written in Blood, designed after gitoxide's functions, with git 2.
 | `bgit.net` | clone, fetch, push, ls-remote, bundles, shallow repositories, over local processes, ssh, http and https |
 | `bgit.cli` | the program `bgit` |
 
-It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or later and lld (`apt install clang lld`). The tests also need git 2.43; those of signatures gpg, gpgsm and ssh-keygen.
+It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or later and lld (`apt install clang lld`). The tests also need git 2.98.0, first in `PATH` (`sh scripts/judge-git.sh DIR` builds it in `DIR`); those of signatures gpg, gpgsm and ssh-keygen.
 
     blood pkg fetch                                         # once: the packages of package.lock
     blood check                                             # everything

@@ -1,6 +1,6 @@
 # bgit.refs
 
-Differences from git 2.43: `verify` of the branch of a symbolic ref writes no reflog line (git logs a change to the null id); after packing, a loose
+Differences from git: `verify` of the branch of a symbolic ref writes no reflog line (git logs a change to the null id); after packing, a loose
 file is only deleted if `packed-refs` still has the ref (git can lose a ref that was deleted and made again with the same id meanwhile);
 `show-ref` passes over broken refs; a failed transaction leaves no empty folders except new ones directly below `refs/`.
 `Refs.begin`, `commit` and `abort` are the two halves of `apply`; `Pending.lines` is what the reference-transaction hook reads (`bgit.hooks.apply` runs it).
@@ -8,6 +8,7 @@ edit.blood: requests are followed to the refs they end at (`Goal`), all names ar
 locks on (check, write the lock files, then on commit new values with the reflog before the ref, then deletions) follows gitoxide's gix-ref/src/store/file/transaction/{prepare,commit}.rs (MIT/Apache-2.0); there the entry in
 `packed-refs` goes after the reflog, here first. If two refs of one request are in each other's way, bgit always says so; git names the existing one if it is to be deleted in the same request. A symbolic ref that names something
 that is no valid ref is refused; git writes there.
+`apply_each` in bgit.hooks is for a server that takes a push: each request stands or falls by itself, and names that are in each other's way refuse only the later one. `update-ref --batch-updates` is not there.
 Unsupported: reftable, unknown extensions, the reference-transaction hook in `apply` and `pack_all`, core.sharedRepository, core.preferSymlinkRefs, other date forms in
 GIT_COMMITTER_DATE than `[@]<seconds> <zone>`.
 
