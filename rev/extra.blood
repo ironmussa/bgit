@@ -7,14 +7,44 @@ pub struct Ref { pub name: Vec<u8>, pub id: bgit.Id, peeled: Option<bgit.Id>, kn
 /// All refs whose name starts with `prefix` (such as `refs/tags/`), in the order of their names. Symbolic refs are resolved;
 /// broken ones are left out. HEAD is not part of it.
 pub fn refs(r: bgit.Repo, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = refs_and_broken(r, prefix)?
+    v.retain { x => !x.id.is_null() }
+    v
+}
+priv fn same_folder(a: [u8], b: [u8]) -> bool needs { std.os.Libc } {
+    let .Some(x) = bgit.stat(a) else { return false }
+    let .Some(y) = bgit.stat(b) else { return false }
+    x.ino == y.ino && x.dev == y.dev
+}
+/// `HEAD` and then those of the other worktrees, which `--all` stands for beside the refs. Leaves out what has no commit yet.
+pub fn heads(r: bgit.Repo) -> Vec<(Vec<u8>, bgit.Id)> needs { std.os.Libc } fails { bgit.Fault } {
+    let out: Vec<(Vec<u8>, bgit.Id)> = []
+    for n in head_names(r) { if r.resolve(n)? is .Some(id) { out.push((n.clone(), id)) } }
+    out
+}
+/// The names of `HEAD` and of those of the other worktrees, as this one calls them.
+pub fn head_names(r: bgit.Repo) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let names: Vec<Vec<u8>> = [b"HEAD".to_vec()]
+    if !same_folder(r.git_dir, r.common) { names.push(b"main-worktree/HEAD".to_vec()) }
+    let all = bgit.join(r.common, "worktrees")
+    let linked = bgit.list_names(all) catch { _ => [] }
+    linked.sort_by { (x: Vec<u8>, y: Vec<u8>) -> Ordering => std.bytes.cmp(x, y) }
+    for n in linked { if !same_folder(r.git_dir, bgit.join(all, n)) { names.push(bgit.join(b"worktrees", bgit.join(n, "HEAD"))) } }
+    names
+}
+/// The refs that are files, with those that a worktree has for itself.
+priv fn all_loose(r: bgit.Repo, prefix: [u8], mut out: Vec<Ref>, mut seen: Map<Vec<u8>, bool>) needs { std.os.Libc } fails { bgit.Fault } {
+    loose_refs(r, r.common, prefix, mut out, mut seen, 0)?
+    if std.bytes.eq(r.git_dir, r.common) { return }
+    for own in [b"refs/bisect/".to_vec(), b"refs/worktree/".to_vec(), b"refs/rewritten/".to_vec()] {
+        if bgit.starts(own, 0, prefix) || bgit.starts(prefix, 0, own) { loose_refs(r, r.git_dir, if own.len() > prefix.len() { own.view_of() } else { prefix }, mut out, mut seen, 0)? }
+    }
+}
+/// Like `refs`, with those whose files hold no id; theirs is zeros. A symbolic ref that leads nowhere is still left out.
+pub fn refs_and_broken(r: bgit.Repo, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fails { bgit.Fault } {
     let out: Vec<Ref> = []
     let seen: Map<Vec<u8>, bool> = Map.new()
-    loose_refs(r, r.common, prefix, mut out, mut seen, 0)?
-    if !std.bytes.eq(r.git_dir, r.common) {
-        for own in [b"refs/bisect/".to_vec(), b"refs/worktree/".to_vec(), b"refs/rewritten/".to_vec()] {
-            if bgit.starts(own, 0, prefix) || bgit.starts(prefix, 0, own) { loose_refs(r, r.git_dir, if own.len() > prefix.len() { own.view_of() } else { prefix }, mut out, mut seen, 0)? }
-        }
-    }
+    all_loose(r, prefix, mut out, mut seen)?
     if bgit.read_optional(bgit.join(r.common, "packed-refs"))? is .Some(d) {
         let at: u64 = 0
         let known = false
@@ -55,9 +85,16 @@ priv fn loose_refs(r: bgit.Repo, base: [u8], prefix: [u8], mut out: Vec<Ref>, mu
         }
         if !name_ok(name) { continue }
         seen.insert(name.clone(), true)
-        let id: Option<bgit.Id> = r.resolve(name) catch { _ => .None }
+        let id: Option<bgit.Id> = r.resolve(name) catch { _ => .Some(r.hash.null()) }
         if id is .Some(x) { out.push(Ref { name, id: x, peeled: .None, known: false }) }
     }
+}
+
+/// The refs below `prefix` as ends of a walk. One without its object is an error.
+pub fn Store.ends_below(mut s: Store, f: bgit.Files, prefix: [u8]) -> Vec<Ref> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = refs_and_broken(s.repo, prefix)?
+    for x in v { if s.odb.find(f, x.id.raw(), 0).is_none() { fail bgit.fault("bad object ${bgit.text(x.name)}") } }
+    v
 }
 
 /// Git's rules for a ref name; one part is enough.
@@ -84,7 +121,7 @@ fn follow(r: bgit.Repo, name: [u8]) -> Option<(Vec<u8>, bgit.Id)> needs { std.os
     let .Some(x) = id else { return .None }
     let at = name.to_vec()
     for _ in 0..6 {
-        let d = bgit.read_file(ref_path(r, at)) catch { _ => break }
+        let d = bgit.read_file(r.ref_file(at, false)) catch { _ => break }
         if !bgit.starts(d, 0, b"ref:") { break }
         let a: u64 = 4
         while a < d.len() && (d[a] == ' ' || d[a] == '\t') { a += 1 }
@@ -94,15 +131,13 @@ fn follow(r: bgit.Repo, name: [u8]) -> Option<(Vec<u8>, bgit.Id)> needs { std.os
     }
     .Some((at, x))
 }
-priv fn own(name: [u8]) -> bool { !bgit.starts(name, 0, b"refs/") || bgit.starts(name, 0, b"refs/bisect/") || bgit.starts(name, 0, b"refs/worktree/") || bgit.starts(name, 0, b"refs/rewritten/") }
-priv fn ref_path(r: bgit.Repo, name: [u8]) -> Vec<u8> { bgit.join(if own(name) { r.git_dir } else { r.common }, name) }
 
 /// One line of a reflog.
 pub struct Move { pub old: bgit.Id, pub new: bgit.Id, pub time: u64, pub message: Vec<u8> }
 
 /// The reflog of a ref by its full name, oldest entry first; `None` if there is none. Lines that are no entries are skipped.
 pub fn reflog(r: bgit.Repo, name: [u8]) -> Option<Vec<Move>> needs { std.os.Libc } fails { bgit.Fault } {
-    let p = bgit.join(bgit.join(if own(name) { r.git_dir } else { r.common }, "logs"), name)
+    let p = r.ref_file(name, true)
     let .Some(m) = bgit.stat(p) else { return .None }
     if m.mode & bgit.FMT != bgit.REG { return .None }
     let .Some(d) = bgit.read_optional(p)? else { return .None }

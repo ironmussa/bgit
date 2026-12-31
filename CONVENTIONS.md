@@ -19,6 +19,8 @@ One workspace. `core/` is package `bgit` (namespace `bgit`); every other folder 
   To check only yours: `blood check bgit.X`. If another package is broken at that moment, wait and retry; never fix it for them.
 - Paths, names and messages are bytes ([u8]), never assumed to be UTF-8. No `unsafe`, no C, no FFI symbols. `ffi: Ffi { symbols: [] }` in package.blood is
   needed for std.os and is fine.
+- `bgit.text` makes a `str` of any bytes and loses none; `bgit.raw` and `bgit.put_text` give the bytes back. Whatever is written, to a file or a stream, and may hold a
+  name, a path or a message goes through one of these two, never through `std.bytes.of_str` or `push_str`.
 - Copy no code between packages. Depend on the package that has it (Dep { name: "bgit", allow_ffi: true }), or list it under "for core".
 - Never special-case a test. What is not supported fails with a clear message that starts with "unsupported:", never with a wrong result.
 - Writers use Lock, write new content fully before renaming, and leave the repository unchanged on error.
