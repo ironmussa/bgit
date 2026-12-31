@@ -142,10 +142,10 @@ In a bare mirror it is `HEAD` itself that follows the server. A clone from a ser
 - Not read here (bgit.cli refuses or reads them): `core.sshCommand`, `protocol.*`, `fetch.fsckObjects`, `transfer.hideRefs`, `clone.*`.
 
 ## The server
-    provide { Peer.Live(timeout) } { upload_pack(Served.open(dir, strict)?, ServeOptions { .. })? }
+    provide { Peer.Live(timeout) } { upload_pack(Served.open(dir, strict, true)?, ServeOptions { .. })? }
     provide { Peer.Live(timeout), Yard.None } { receive_pack(served, options, who)? }
 
-`Served.open` takes the folder that was named, or `.git` in it, never one around it, and checks its owner (`safe.directory`). `Peer` is the client: standard input and output, or
+`Served.open` takes the folder that was named, or `.git` in it, never one around it, and checks its owner (`safe.directory`) unless `anyone` may own it: git 2.98.0 checks it for `receive-pack` and not for `upload-pack`. `Peer` is the client: standard input and output, or
 another layer. `Yard` moves a worktree for `updateInstead`; bgit.cli has one. A fault means exit code 128; what is wrong with single refs of a push is told to the client.
 
 `upload_pack`: versions 0, 1 and 2, `multi_ack`, `multi_ack_detailed`, `no-done`, both side bands, thin packs, `include-tag`, `ref-in-want`, `wait-for-done`, and all kinds of depth. Not
