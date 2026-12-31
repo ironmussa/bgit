@@ -9,6 +9,10 @@ locks on (check, write the lock files, then on commit new values with the reflog
 `packed-refs` goes after the reflog, here first. If two refs of one request are in each other's way, bgit always says so; git names the existing one if it is to be deleted in the same request. A symbolic ref that names something
 that is no valid ref is refused; git writes there.
 `apply_each` in bgit.hooks is for a server that takes a push: each request stands or falls by itself, and names that are in each other's way refuse only the later one. `update-ref --batch-updates` is not there.
+`packed-refs`: some commands of bgit read all of it, and fail on a damaged line that git does not reach. A ref that stands there twice goes with both lines. Written anew, a tab after the id becomes a blank and an id in upper case one in lower case. A tag without its `^` line gets one, also where the old head did not say `peeled`; git leaves it out.
+For a name without `refs/` git can end with `BUG:`; bgit says that the name is dangerous.
+Held locks and what cannot be written: `reset --hard` with `HEAD.lock` ends with 128 (git 1), `gc` with `packed-refs.lock` and `add` with a folder in the place of `packed-refs` with 128 (git 0). `checkout -b` that cannot write HEAD leaves the new branch. When something is in the way of a branch, git has already written the change into the log of HEAD, and bgit writes nothing.
+Not said: that a log `has gap after` or `unexpectedly ended on` a date, and `ignoring dangling symref`.
 Unsupported: reftable, unknown extensions, the reference-transaction hook in `apply` and `pack_all`, core.sharedRepository, core.preferSymlinkRefs, other date forms in
 GIT_COMMITTER_DATE than `[@]<seconds> <zone>`.
 
