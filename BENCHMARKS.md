@@ -32,7 +32,6 @@ REPOS=/tmp/bgit-repos bin/bench guard
 - `name-rev` of a recent commit without a commit-graph: it names the whole history before it answers, where git stops early. With a commit-graph it takes about 24 ms against 18; of a commit as old as `v1.0.0~5` bgit is the quicker one without it, 225 ms against 364.
 - `index-pack`, `clone` and the check of a pack against gitoxide: bgit works with at most two threads there and gitoxide with all. On two cores bgit is the quicker one, see below.
 - `cherry-pick`, `am`, `stash` and `tag -a`.
-- `repack` and `gc`, which the guard runs on one thread. Since `986eeb7` bgit writes a `.bitmap` in a bare repository, as git does, and that took a third of the time: `d3ad691`, which wrote none, took 2.4 s for the same `repack`, and `5296b88` and the version measured here 3.3 to 3.6 s, for the same pack. The bitmaps have since been made cheaper (see `pack/NOTES.md`); the tables below are from before that.
 - `cat-file --batch-check --batch-all-objects`, `ls-tree -l` and `rev-list --objects --all`.
 - `grep -P`, `check-ignore`, and commands of about a millisecond such as `rev-parse HEAD`.
 
@@ -115,7 +114,7 @@ REPOS=/tmp/bgit-repos bin/bench guard
 
 ## With gitoxide (`bin/bench guard`)
 
-The names are those of the cases in `bench/guard.blood`. Those without `bgit` in front run the small program of one package, up to `patch`; the last ones all run `bgit`. `–`: it has no such command, or it is not compared. `index-pack` of git gets `--threads=2`, as that of bgit has. The case `diff --stat` is left out: its runs did not agree.
+The names are those of the cases in `bench/guard.blood`. Those without `bgit` in front run the small program of one package, up to `patch`; the last ones all run `bgit`. `–`: it has no such command, or it is not compared. `index-pack` of git gets `--threads=2`, as that of bgit has. The case `diff --stat` is left out: its runs did not agree. `repack` and `gc` were measured again later the same day, at `b1dbcd9`, after the bitmaps they write became cheaper.
 
 | Case | git 2.98.0 | gitoxide 0.62 | bgit |
 |---|---:|---:|---:|
@@ -139,8 +138,8 @@ The names are those of the cases in `bench/guard.blood`. Those without `bgit` in
 | `add` | 633.3 ms | – | **231.6 ms** |
 | `add changes` | 234.8 ms | – | **135.3 ms** |
 | `commit` | 124.7 ms | – | **83.4 ms** |
-| `repack` | **3.38 s** | – | 3.61 s |
-| `gc` | **3.53 s** | – | 3.76 s |
+| `repack` | 3.00 s | – | **2.57 s** |
+| `gc` | 3.30 s | – | **2.89 s** |
 | `archive` | 171.9 ms | – | **77.6 ms** |
 | `archive file` | 199.2 ms | 103.6 ms | **92.9 ms** |
 | `push` | 5.22 s | – | **4.48 s** |
@@ -167,8 +166,8 @@ The same on two cores (`taskset -c 0,1`), for the cases that depend on the numbe
 | `clone` | 11.16 s | 5.67 s | **4.85 s** |
 | `bgit status` | 5.1 ms | 11.5 ms | **4.3 ms** |
 | `bgit fsck` | 21.64 s | – | **20.05 s** |
-| `repack` | **3.09 s** | – | 3.28 s |
-| `gc` | **3.17 s** | – | 3.29 s |
+| `repack` | 3.04 s | – | **2.68 s** |
+| `gc` | 3.12 s | – | **2.63 s** |
 
 ## Optimization progression (before vs after)
 

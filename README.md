@@ -63,7 +63,7 @@ Median times of git 2.98.0, gitoxide 0.62 and bgit on an AMD Ryzen AI 9 365 with
 | `fsck` | 19.0 s | – | **15.0 s** |
 | `fetch` | 4.9 s | – | **3.4 s** |
 | `rebase` of 10 commits | **632 ms** | – | 656 ms |
-| `gc` | **3.5 s** | – | 3.8 s |
+| `gc` | 3.3 s | – | **2.9 s** |
 | `clone --bare` from a local repository | 7.9 s | **4.0 s** | 4.9 s |
 | `am` of 10 patches | **33 ms** | – | 46 ms |
 | `cherry-pick` | **6.9 ms** | – | 15.8 ms |
