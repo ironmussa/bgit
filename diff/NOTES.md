@@ -28,7 +28,7 @@
 4. Sliding: a form feed counts as a blank for gix, not for git.
 5. Sliding: with exactly twenty blank lines up to an end of the file git takes the border for a line without indentation, gix only if one more line follows.
 How often this shows, in files whose patch differs: git.git v1.5.0..v2.0.0..v2.43.0..HEAD, against git 2.43, Myers 0 of 11431, minimal 569 of 11431; random files of the test, Myers 11 and minimal 17 of 3228.
-Patience and histogram follow git too (gix's histogram is another algorithm).
+Patience and histogram follow git too (gix's histogram is another algorithm). A run of the histogram may be found by a line that occurs 65 times in the old text, but its rarest line may occur 64 times at most.
 
 ## Not supported
 `-B` with `log -L` and `log --follow`.
@@ -52,7 +52,9 @@ Patience and histogram follow git too (gix's histogram is another algorithm).
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.
 - Trees deeper than 2048 folders are an error, as in git with its default `core.maxTreeDepth`.
 
-- Whether a file is binary by an attribute does not count when similarity is measured: git then keeps carriage returns before line ends, this drops them unless there is a NUL.
+- Attributes say whether a file is binary when similarity is measured, too (`RenameOptions.judge`): a text is compared without the carriage returns before its line ends. The renames of a merge do not ask for attributes yet: there only a NUL makes a file binary.
+- `core.bigFileThreshold` makes a file binary unless its driver says something else. Git forgets that size for a file whose content it has read before (in `git diff` with the worktree where both sides have as many bytes, or where it looked for renames), bgit never. Similarity does not follow it.
+- When a text conversion fails, git has already written what came before; bgit writes nothing. The end is the same.
 
 ## Rewrites (`-B`, `-D`)
 `rewrite.blood`, found by experiments; `bin/suite diff anew` repeats them.

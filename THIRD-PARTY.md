@@ -6,7 +6,7 @@ except where a section says otherwise.
 | Work | Licence | Our files |
 |---|---|---|
 | gitoxide | MIT (or Apache-2.0) | see section 1 |
-| gix-imara-diff, from imara-diff | Apache-2.0 only | `diff/lines.blood` |
+| gix-imara-diff, from imara-diff | Apache-2.0 only | `diff/lines.blood`, and inputs of `suite/hunks.blood` |
 | histogram diff of JGit, and of git after it | Eclipse Distribution License 1.0 (BSD, three clauses) | `diff/unique.blood`, function `rarest` |
 | sha1dc 0.1.5 | MIT (or Apache-2.0) | `core/sha.blood`, `gen/` |
 | Unicode character database | Unicode License v3 | `pretty/width_tables.blood`, `perl/tables.blood` |
@@ -47,6 +47,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/patterns`, whose inputs follow their tests | gix-glob, gix-ignore, gix-attributes, gix-pathspec (`tests/` with their fixtures), gix-quote (`tests/quote.rs`) |
 | `suite/people`, `suite/modules`, `suite/note_trees`, whose inputs follow their tests | gix-mailmap (`tests/`), gix-submodule (`tests/file/`), gix-note (`tests/note.rs`), with their fixtures |
 | `suite/places`, `suite/walks`, whose inputs follow their tests | gix-discover (`tests/discover/`, `tests/isolated.rs`, `src/upwards/types.rs`), gix-dir (`tests/dir/`, `tests/dir_cwd.rs`), with their fixtures |
+| `suite/origins`, `suite/contents`, `suite/hunks`, whose inputs follow their tests | gix-diff (`tests/diff/`, `tests/fixtures/`, and the tests in `src/`), gix-imara-diff (`tests/integration/`, `tests/fixtures/`, and the tests in `src/`) |
 | `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
 | `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
 
