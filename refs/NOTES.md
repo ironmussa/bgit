@@ -8,6 +8,8 @@ edit.blood: requests are followed to the refs they end at (`Goal`), all names ar
 locks on (check, write the lock files, then on commit new values with the reflog before the ref, then deletions) follows gitoxide's gix-ref/src/store/file/transaction/{prepare,commit}.rs (MIT/Apache-2.0); there the entry in
 `packed-refs` goes after the reflog, here first. If two refs of one request are in each other's way, bgit always says so; git names the existing one if it is to be deleted in the same request. A symbolic ref that names something
 that is no valid ref is refused; git writes there.
+A change that points a symbolic ref (`Change.Point`) can go through the ref it is asked for (`deref`), and `Expect.Leads` asks for the ref that one leads to. HEAD can't be made to lead outside of `refs/`: "unsupported:".
+`Refs.begin_told` also says, where it fails, which deletions git had come to by then, as the hook hears of them; `commit_most` is all of `commit` but the files of deleted refs.
 `apply_each` in bgit.hooks is for a server that takes a push: each request stands or falls by itself, and names that are in each other's way refuse only the later one. `update-ref --batch-updates` is not there.
 `packed-refs`: some commands of bgit read all of it, and fail on a damaged line that git does not reach. A ref that stands there twice goes with both lines. Written anew, a tab after the id becomes a blank and an id in upper case one in lower case. A tag without its `^` line gets one, also where the old head did not say `peeled`; git leaves it out.
 For a name without `refs/` git can end with `BUG:`; bgit says that the name is dangerous.

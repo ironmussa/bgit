@@ -14,12 +14,30 @@ priv fn Hooks.agrees(mut h: Hooks, word: str, lines: [u8]) -> bool needs { std.s
 }
 /// Tells the hook of a whole change that is made in another way: before it, and that it was made.
 pub fn Hooks.announce_all(mut h: Hooks, lines: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    h.announce_start(lines)?
-    let _ = h.announce("committed", lines)?
+    let gone: Vec<u8> = []
+    h.announce_start(lines, mut gone, false)?
+    h.announce_done(lines, gone)
 }
-/// The part of it that can still stop the change.
-pub fn Hooks.announce_start(mut h: Hooks, lines: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    for w in ["preparing", "prepared"] { if !h.agrees(w, lines)? { fail bgit.fault(refused(w)) } }
+/// The part of it that can still stop the change. `gone` has the lines for the deletions in it, and `packed` says whether one of the refs is in `packed-refs`; see `Begun`.
+pub fn Hooks.announce_start(mut h: Hooks, lines: [u8], mut gone: Vec<u8>, packed: bool) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !h.agrees("preparing", lines)? { fail bgit.fault(refused("preparing")) }
+    let why = try h.asks(lines, mut gone, packed)
+    if why is .Ok(.None) { return }
+    h.dropped(gone)?
+    h.refuses(why, lines)?
+}
+/// The part after it.
+pub fn Hooks.announce_done(mut h: Hooks, lines: [u8], gone: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } {
+    if gone.len() > 0 { let _ = try h.announce("committed", gone) }
+    let _ = try h.announce("committed", lines)
+}
+/// Fails for what `asks` has said, once nothing is locked any more.
+priv fn Hooks.refuses(mut h: Hooks, why: Result<Option<(str, bool)>, bgit.Fault>, lines: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    match why {
+        .Ok(.Some(w)) => { if w.1 { let _ = h.announce("aborted", lines)? }; fail bgit.fault(refused(w.0)) },
+        .Ok(.None) => {},
+        .Err(e) => fail e.clone(),
+    }
 }
 /// Git's words for a change that the hook stops.
 pub fn refused(word: str) -> str { "in '$word' phase, update aborted by the reference-transaction hook" }
@@ -31,43 +49,71 @@ pub fn apply(mut r: bgit.refs.Refs, mut h: Hooks, edits: Vec<bgit.refs.Edit>, no
     finish(mut r, mut h, mut b)?
 }
 /// A change that is locked, checked and told to the hook. Has to end in `finish` or `give_up`, or in `Refs.abort`, of which the hook does not hear.
-pub struct Begun { pub p: bgit.refs.Pending, lines: Vec<u8>, on: bool }
+/// Where refs are deleted git changes `packed-refs` in a transaction of its own, inside the other one, and the hook hears of both. `gone` has the lines of that
+/// one; it only goes on after its beginning where one of the refs is in `packed-refs`, else `gone` is empty again.
+pub struct Begun { pub p: bgit.refs.Pending, lines: Vec<u8>, on: bool, gone: Vec<u8> }
 /// First half of `apply`. With `empty` the hook also hears of a change of nothing.
 pub fn begin(mut r: bgit.refs.Refs, mut h: Hooks, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, empty: bool) -> Begun needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
-    if h.ready(NAME) {
+    let on = h.ready(NAME)
+    if on {
+        bgit.refs.sound(edits, mut o, f, mut c)?
         let asked = bgit.refs.asked(edits, r.hash)
-        bgit.refs.no_twins(edits)?
         if empty || asked.len() > 0 { if !h.agrees("preparing", asked)? { fail bgit.fault(refused("preparing")) } }
     }
-    let p = r.begin(edits, note, mut o, f, mut c)?
+    let gone: Vec<u8> = []
+    let p = r.begin_told(edits, note, mut o, f, mut c, mut gone) catch { e => { if on { h.dropped(gone)? }; fail e } }
     let lines = p.lines()
-    let on = (empty || lines.len() > 0) && h.ready(NAME)
-    if on {
-        let good = try h.agrees("prepared", lines)
-        if !(good is .Ok(true)) { r.abort(mut p) }
-        if !good? { fail bgit.fault(refused("prepared")) }
+    hold(mut r, mut h, move p, move lines, on && (empty || edits.len() > 0))?
+}
+/// Tells the hook of the deletions that come to nothing.
+priv fn Hooks.dropped(mut h: Hooks, gone: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } { if gone.len() > 0 { let _ = h.announce("aborted", gone)? } }
+/// Asks the hook whether what is locked now may be written; if not, lets go of it.
+priv fn hold(mut r: bgit.refs.Refs, mut h: Hooks, move p: bgit.refs.Pending, move lines: Vec<u8>, on: bool) -> Begun needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let b = Begun { gone: if on { p.gone() } else { [] }, p, lines, on }
+    if !on { return b }
+    let why = try h.asks(b.lines, mut b.gone, b.p.in_packed())
+    if why is .Ok(.None) { return b }
+    r.abort(mut b.p)
+    h.dropped(b.gone)?
+    h.refuses(why, b.lines)?
+    b
+}
+/// The phase in which the hook is against it, and whether it is one of the change itself and not of that of `packed-refs`.
+priv fn Hooks.asks(mut h: Hooks, lines: [u8], mut gone: Vec<u8>, packed: bool) -> Option<(str, bool)> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if gone.len() > 0 {
+        if packed { for w in ["preparing", "prepared"] { if !h.announce(w, gone)? { return .Some((w.clone(), false)) } } }
+        else { h.dropped(gone)?; gone = [] }
     }
-    Begun { p, lines, on }
+    if h.announce("prepared", lines)? { .None } else { .Some(("prepared", true)) }
 }
 /// Second half: writes.
 pub fn finish(mut r: bgit.refs.Refs, mut h: Hooks, mut b: Begun) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    let done = try r.commit(mut b.p)
-    let (on, lines) = (b.on, b.lines.clone())
-    if on { let _ = try h.run(NAME, [std.bytes.of_str(if done.is_ok() { "committed" } else { "aborted" })], lines, []) }
+    let done = try {
+        r.commit_most(mut b.p)?
+        // The files of the deleted refs are still there when the hook hears that `packed-refs` has lost them.
+        if b.gone.len() > 0 { let _ = try h.announce("committed", b.gone) }
+        b.gone = []
+        r.commit(mut b.p)?
+    }
+    if b.on {
+        let _ = try h.dropped(b.gone)
+        let _ = try h.announce(if done.is_ok() { "committed" } else { "aborted" }, b.lines)
+    }
     if done is .Err(e) { fail e.clone() }
 }
 
 /// Lets go of the locks without a change, and tells the hook.
 pub fn give_up(mut r: bgit.refs.Refs, mut h: Hooks, mut b: Begun) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     r.abort(mut b.p)
+    h.dropped(b.gone)?
     if b.on { let _ = h.announce("aborted", b.lines)? }
 }
 
 /// Like `apply`, but a ref that can't be changed does not stop the others. The answer has a reason for each edit, empty if it was made. The hook hears of all of
 /// them together. It fails if none was made for a reason that is not of one ref.
 pub fn apply_each(mut r: bgit.refs.Refs, mut h: Hooks, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Vec<str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
-    bgit.refs.no_twins(edits)?
     let on = h.ready(NAME)
+    if on { bgit.refs.sound(edits, mut o, f, mut c)? } else { bgit.refs.no_twins(edits)? }
     if on { if !h.agrees("preparing", bgit.refs.asked(edits, r.hash))? { fail bgit.fault(refused("preparing")) } }
     let whys = ["" for _ in edits]
     // Mostly all can be done, and at once.
@@ -81,14 +127,8 @@ pub fn apply_each(mut r: bgit.refs.Refs, mut h: Hooks, edits: Vec<bgit.refs.Edit
         },
     }
     let lines = if on { r.told(edits) catch { e => { r.abort(mut p); fail e.clone() } } } else { [] }
-    if on {
-        let good = try h.agrees("prepared", lines)
-        if !(good is .Ok(true)) { r.abort(mut p) }
-        if !good? { fail bgit.fault(refused("prepared")) }
-    }
-    let done = try r.commit(mut p)
-    if on { let _ = try h.run(NAME, [std.bytes.of_str(if done.is_ok() { "committed" } else { "aborted" })], lines, []) }
-    if done is .Err(e) { fail e.clone() }
+    let b = hold(mut r, mut h, move p, move lines, on)?
+    finish(mut r, mut h, mut b)?
     whys
 }
 /// Why the edit `i` can't be made on its own, or beside those before it.

@@ -54,7 +54,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - What answers while its standard input is open reads it with `Records` (place.blood): `hash-object --stdin-paths`, and `check-ignore`, `check-attr`, `check-mailmap` and `diff-tree` with `--stdin`; and, whatever GIT_FLUSH says,
   `mktree --batch` (after each tree) and `update-ref --stdin` (after `start`, `prepare`, `commit`, `abort`). Answers go out before bgit waits for more input, not one by one as git's do.
   A bad GIT_FLUSH stops them after the first answer, as in git; with the paths as arguments git complains too, bgit does not look at it. The test is `bin/suite stores answers`.
-- `update-ref --stdin`: no quoted names, no `symref-*` commands. A signal between `prepare` and `commit` leaves the lock files, as bgit handles no signals; the end of the input or a failure does not.
+- `update-ref --stdin`: `symref-delete HEAD` is refused, and what would make HEAD lead to a ref outside of `refs/`. The tests are `bin/suite stores "asked refs"`. A signal between `prepare` and `commit` leaves the lock files, as bgit handles no signals; the end of the input or a failure does not.
 - `hash-object` checks with `bgit.fsck`, all rules as errors but `extraHeaderEntry`, as git does. `mktree` refuses an empty name.
 - `remote remove` also takes `branch.<name>.merge` away if it has several values; git warns and leaves them. `remote rename` and `remove` write the configuration once, after the refs.
 - `commit` with nothing to commit prints that one line, not the status. Its summary has no "rewrite" lines (git breaks files that changed almost completely).

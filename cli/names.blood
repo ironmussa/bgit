@@ -182,7 +182,7 @@ fn update_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env
     0
 }
 /// How the words end with which the hook stops a change.
-priv const BY_HOOK: str = "aborted by the reference-transaction hook"
+const BY_HOOK: str = "aborted by the reference-transaction hook"
 /// How far a transaction of `update-ref --stdin` is. One that nobody has started is `Open`, and the end of the input makes its changes; one that was started comes to nothing without `commit`.
 @derive(Copy, Eq)
 priv enum RefStep { Open, Started, Prepared, Closed }
@@ -205,7 +205,7 @@ priv fn RefBatch.take(mut b: RefBatch, mut c: Cx, p: Place, mut r: bgit.refs.Ref
         if b.step == .Prepared { fail bgit.fault(ONLY_CLOSED) }
         if b.step == .Closed { fail bgit.fault(IS_CLOSED) }
         if v[0].eq(b"option") && v.len() == 2 && v[1].eq(b"no-deref") { b.next = false; continue }
-        let e = ref_edit(mut s, f, v)?
+        let e = if bgit.starts(v[0], 0, b"symref-") { symref_edit(mut s, f, v, b.next)? } else { ref_edit(mut s, f, v, b.nul)? }
         e.deref = b.next
         b.next = b.deref
         b.list.push(move e)
@@ -267,31 +267,43 @@ priv fn RefBatch.abort(mut b: RefBatch, mut c: Cx, p: Place, mut r: bgit.refs.Re
 }
 /// The fields of a command: words of its line, or with `nul` each of them after the name a record of its own.
 priv fn ref_fields(mut c: Cx, mut input: Records, line: Vec<u8>, nul: bool) -> Vec<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Fault } {
+    if !nul { return if bgit.starts(line, 0, b"option ") { [b"option".to_vec(), line[7..line.len()].to_vec()] } else { ref_words(line)? } }
     let v: Vec<Vec<u8>> = []
-    if !nul {
-        if std.bytes.find_byte(line, 0, line.len(), '"') < line.len() { fail unsupported("quoted names in update-ref --stdin, use -z") }
-        let from: u64 = 0
-        while from <= line.len() { let e = std.bytes.find_byte(line, from, line.len(), ' '); v.push(line[from..e].to_vec()); from = e + 1 }
-        return v
-    }
     let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
     v.push(line[0..sp].to_vec())
     if sp < line.len() { v.push(line[sp + 1..line.len()].to_vec()) }
-    let more: u64 = if v[0].eq(b"update") { 2 } else if v[0].eq(b"create") || v[0].eq(b"delete") || v[0].eq(b"verify") { 1 } else { 0 }
+    let sym = bgit.starts(line, 0, b"symref-")
+    let more: u64 = if v[0].eq(b"symref-update") { 3 } else if v[0].eq(b"update") { 2 } else if ["create", "delete", "verify", "symref-create", "symref-delete", "symref-verify"].any({ w => v[0].eq(std.bytes.of_str(w)) }) { 1 } else { 0 }
     for _ in 0..more {
-        let .Some(x) = input.next(mut c)? else { fail bgit.fault("${t(line)}: unexpected end of input") }
+        // The commands for symbolic refs know themselves what may be missing.
+        let .Some(x) = input.next(mut c)? else { if sym { return v }; fail bgit.fault("${t(line)}: unexpected end of input") }
         v.push(x)
+    }
+    // Without a word for the old value, what follows it does not count, but is read.
+    if v.len() == 5 && v[3].len() == 0 { v.truncate(3) }
+    v
+}
+/// The words of a line, one blank before each. A word behind the command that begins with a quote ends with one, and says in between what C would; a null byte cuts it.
+priv fn ref_words(line: [u8]) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from <= line.len() {
+        let e = std.bytes.find_byte(line, from, line.len(), ' ')
+        if from == 0 || from == line.len() || line[from] != '"' { v.push(line[from..e].to_vec()); from = e + 1; continue }
+        let word: Vec<u8> = []
+        let .Some(end) = bgit.attr.unquote(line, from, mut word) else { fail bgit.fault("badly quoted argument: ${t(line[from..line.len()])}") }
+        if end < line.len() && line[end] != ' ' { fail bgit.fault("unexpected character after quoted argument: ${t(line[from..line.len()])}") }
+        v.push(word[0..std.bytes.find_byte(word, 0, word.len(), 0)].to_vec())
+        from = end + 1
     }
     v
 }
 /// The old value of a ref; the null id stands for none.
 priv fn expected(id: bgit.Id) -> bgit.refs.Expect { if id.is_null() { .Missing } else { bgit.refs.Expect.Is { id } } }
-/// What one command changes.
-priv fn ref_edit(mut s: bgit.rev.Store, f: bgit.Files, v: Vec<Vec<u8>>) -> bgit.refs.Edit needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+/// What one command changes. With `nul` an empty old value is none, else it is the null id.
+priv fn ref_edit(mut s: bgit.rev.Store, f: bgit.Files, v: Vec<Vec<u8>>, nul: bool) -> bgit.refs.Edit needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let cmd = v[0].clone()
-    if v.len() < 2 { fail bgit.fault("unknown command: ${t(cmd)}") }
-    let name = v[1].clone()
-    if !bgit.refs.valid_name(name, true, false) { fail bgit.fault("invalid ref format: ${t(name)}") }
+    let name = named_ref(v)?
     let most: u64 = if cmd.eq(b"update") { 4 } else { 3 }
     if v.len() > most { fail bgit.fault("${t(cmd)} ${t(name)}: extra input") }
     let given = v.len()
@@ -301,20 +313,67 @@ priv fn ref_edit(mut s: bgit.rev.Store, f: bgit.Files, v: Vec<Vec<u8>>) -> bgit.
         if given < 3 { fail bgit.fault("update ${t(name)}: missing <newvalue>") }
         let id = wanted(mut s, f, a, "<newvalue>")?
         let old: bgit.refs.Expect = .Any
-        if b.len() > 0 { old = expected(wanted(mut s, f, b, "<oldvalue>")?) }
+        if b.len() > 0 || given > 3 && !nul { old = expected(wanted(mut s, f, b, "<oldvalue>")?) }
         if id.is_null() { bgit.refs.Edit.delete(name, old) } else { bgit.refs.Edit.set(name, id, old) }
     } else if cmd.eq(b"create") {
         let id = wanted(mut s, f, a, "<newvalue>")?
         if id.is_null() { fail bgit.fault("create ${t(name)}: zero <newvalue>") }
         bgit.refs.Edit.create(name, id)
-    } else if cmd.eq(b"delete") || cmd.eq(b"verify") {
-        let x = wanted(mut s, f, a, "<oldvalue>")?
-        let old: bgit.refs.Expect = if a.len() == 0 { .Any } else { expected(x) }
-        if cmd.eq(b"delete") {
-            if old is .Missing { fail bgit.fault("delete ${t(name)}: zero <oldvalue>") }
-            bgit.refs.Edit.delete(name, old)
-        } else { bgit.refs.Edit.verify(name, if a.len() == 0 { .Missing } else { old }) }
-    } else { fail bgit.fault("unknown command: ${t(cmd)}") }
+    } else {
+        if !cmd.eq(b"delete") && !cmd.eq(b"verify") { fail bgit.fault("unknown command: ${t(cmd)}") }
+        kept_edit(cmd.eq(b"delete"), name, if a.len() == 0 && (nul || given < 3) { .Any } else { expected(wanted(mut s, f, a, "<oldvalue>")?) })?
+    }
+}
+/// What `delete` or `verify` changes.
+priv fn kept_edit(gone: bool, name: [u8], old: bgit.refs.Expect) -> bgit.refs.Edit fails { bgit.Fault } {
+    if !gone { return bgit.refs.Edit.verify(name, if old is .Any { .Missing } else { old }) }
+    if old is .Missing { fail bgit.fault("delete ${t(name)}: zero <oldvalue>") }
+    bgit.refs.Edit.delete(name, old)
+}
+/// The ref that a command is about.
+priv fn named_ref(v: Vec<Vec<u8>>) -> Vec<u8> fails { bgit.Fault } {
+    if v.len() < 2 { fail bgit.fault("unknown command: ${t(v[0])}") }
+    if v[1].len() == 0 { fail bgit.fault("${t(v[0])}: missing <ref>") }
+    ref_like(v[1])?
+}
+priv fn ref_like(name: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    if !bgit.refs.valid_name(name, true, false) { fail bgit.fault("invalid ref format: ${t(name)}") }
+    name.to_vec()
+}
+/// The same for the commands `symref-*`.
+priv fn symref_edit(mut s: bgit.rev.Store, f: bgit.Files, v: Vec<Vec<u8>>, deref: bool) -> bgit.refs.Edit needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let cmd = t(v[0])
+    if cmd == "symref-create" || cmd == "symref-update" { return turned_ref(mut s, f, cmd, v, deref)? }
+    if cmd != "symref-delete" && cmd != "symref-verify" { fail bgit.fault("unknown command: $cmd") }
+    if deref { fail bgit.fault("$cmd: cannot operate with deref mode") }
+    let name = named_ref(v)?
+    if v.len() > 3 { fail bgit.fault("$cmd ${t(name)}: extra input") }
+    let gone = cmd == "symref-delete"
+    if gone && name.eq(b"HEAD") { fail unsupported("symref-delete of HEAD, which leaves no repository") }
+    let old: bgit.refs.Expect = if v.len() > 2 && v[2].len() > 0 { bgit.refs.Expect.Leads { target: ref_like(v[2])? } } else if gone { .Any } else { .Missing }
+    bgit.refs.Edit { name, change: if gone { .Delete } else { .Verify }, expect: old, deref }
+}
+/// `symref-create REF TARGET` or `symref-update REF TARGET [(ref | oid) OLD]`.
+priv fn turned_ref(mut s: bgit.rev.Store, f: bgit.Files, cmd: str, v: Vec<Vec<u8>>, deref: bool) -> bgit.refs.Edit needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let name = named_ref(v)?
+    let what = "$cmd ${t(name)}"
+    if v.len() < 3 || v[2].len() == 0 { fail bgit.fault("$what: missing <new-target>") }
+    let to = ref_like(v[2])?
+    if name.eq(b"HEAD") && !deref && !bgit.starts(to, 0, b"refs/") { fail unsupported("HEAD that names a ref outside of refs/") }
+    let old: bgit.refs.Expect = .Missing
+    if cmd == "symref-update" {
+        // A blank at the end of the line has nothing behind it.
+        old = if v.len() == 3 || v.len() == 4 && v[3].len() == 0 { .Any } else { old_symref(mut s, f, what, v[3..v.len()].to_vec())? }
+    } else if v.len() > 3 { fail bgit.fault("$what: extra input") }
+    bgit.refs.Edit { name, change: bgit.refs.Change.Point { target: to }, expect: old, deref }
+}
+/// `ref TARGET` or `oid ID`: what `symref-update` finds before the change.
+priv fn old_symref(mut s: bgit.rev.Store, f: bgit.Files, what: str, v: Vec<Vec<u8>>) -> bgit.refs.Expect needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    if v[0].len() == 0 || v.len() > 2 { fail bgit.fault("$what: extra input") }
+    if v.len() < 2 || v[1].len() == 0 { fail bgit.fault("$what: expected old value") }
+    if v[0].eq(b"ref") { return bgit.refs.Expect.Leads { target: ref_like(v[1])? } }
+    if !v[0].eq(b"oid") { fail bgit.fault("$what: invalid arg '${t(v[0])}' for old value") }
+    expected(wanted(mut s, f, v[1], "old id")?)
 }
 
 /// What the ref itself says, if it is a symbolic one.
