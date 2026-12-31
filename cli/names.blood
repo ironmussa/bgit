@@ -149,7 +149,12 @@ fn update_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env
     let list: Vec<bgit.refs.Edit> = []
     if o.has("--stdin") {
         o.count(0, 0)?
-        list = ref_lines(mut s, f, stdin()?, o.has("-z"), !o.has("--no-deref"))?
+        let b = RefBatch { step: .Open, list: [], begun: .None, deref: !o.has("--no-deref"), next: !o.has("--no-deref"), nul: o.has("-z"), message: o.get("-m"), log: o.has("--create-reflog") }
+        let done = try b.take(mut c, p, mut r, mut s, f)
+        // Where it fails nothing may stay locked. As in git the hook does not hear of it.
+        if std.mem.replace(mut b.begun, .None) is .Some(x) { let y = move x; r.abort(mut y.p) }
+        done?
+        return 0
     } else {
         if o.has("-z") { fail bad_usage("-z needs --stdin") }
         let gone = o.has("-d")
@@ -169,7 +174,7 @@ fn update_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env
     }
     c.change(p, mut r, list, bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: o.get("-m"), force: o.has("--create-reflog") }, mut s.odb, f, mut s.cache) catch { e => {
         // Like git, 1 for a refused deletion and 128 for the rest.
-        if !o.has("-d") && !o.has("--stdin") && !e.msg.starts_with("unsupported:") && !e.msg.ends_with(BY_HOOK) { fail bgit.fault("update_ref failed for ref '${t(o.words[0])}': ${e.msg}") }
+        if !o.has("-d") && !e.msg.starts_with("unsupported:") && !e.msg.ends_with(BY_HOOK) { fail bgit.fault("update_ref failed for ref '${t(o.words[0])}': ${e.msg}") }
         if !o.has("-d") || e.msg.ends_with(BY_HOOK) { fail e }
         c.err.push_str("error: ${e.msg}\n")
         return 1
@@ -178,65 +183,138 @@ fn update_ref(mut c: Cx) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Env
 }
 /// How the words end with which the hook stops a change.
 priv const BY_HOOK: str = "aborted by the reference-transaction hook"
-/// The commands of `--stdin`: one per line, or fields that end in NUL.
-priv fn ref_lines(mut s: bgit.rev.Store, f: bgit.Files, d: [u8], nul: bool, deref: bool) -> Vec<bgit.refs.Edit> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
-    let out: Vec<bgit.refs.Edit> = []
-    let at: u64 = 0
-    let next = deref
-    while at < d.len() {
-        let end = std.bytes.find_byte(d, at, d.len(), if nul { 0 } else { '\n' })
-        let line = d[at..end].to_vec()
-        at = end + 1
-        let v: Vec<Vec<u8>> = []
-        if nul {
-            let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
-            v.push(line[0..sp].to_vec())
-            if sp < line.len() { v.push(line[sp + 1..line.len()].to_vec()) }
-            let more: u64 = if v[0].eq(b"update") { 2 } else if v[0].eq(b"create") || v[0].eq(b"delete") || v[0].eq(b"verify") { 1 } else { 0 }
-            for _ in 0..more {
-                let e = std.bytes.find_byte(d, std.num.min<u64>(at, d.len()), d.len(), 0)
-                if e >= d.len() { fail bgit.fault("${t(v[0])} ${t(line)}: unexpected end of input") }
-                v.push(d[at..e].to_vec())
-                at = e + 1
-            }
-        } else {
-            if std.bytes.find_byte(line, 0, line.len(), '"') < line.len() { fail unsupported("quoted names in update-ref --stdin, use -z") }
-            let from: u64 = 0
-            while from <= line.len() { let e = std.bytes.find_byte(line, from, line.len(), ' '); v.push(line[from..e].to_vec()); from = e + 1 }
+/// How far a transaction of `update-ref --stdin` is. One that nobody has started is `Open`, and the end of the input makes its changes; one that was started comes to nothing without `commit`.
+@derive(Copy, Eq)
+priv enum RefStep { Open, Started, Prepared, Closed }
+/// The commands of `--stdin`. `deref` is for all changes, `next` for the next one. `begun` holds the locks after `prepare`.
+priv struct RefBatch { step: RefStep, list: Vec<bgit.refs.Edit>, begun: Option<bgit.hooks.Begun>, deref: bool, next: bool, nul: bool, message: Option<Vec<u8>>, log: bool }
+priv fn RefBatch.take(mut b: RefBatch, mut c: Cx, p: Place, mut r: bgit.refs.Refs, mut s: bgit.rev.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // Git answers here at once, also into a file.
+    let input = Records.new(if b.nul { 0 } else { '\n' }, true)
+    while input.next(mut c)? is .Some(line) {
+        if line.len() == 0 { fail bgit.fault("empty command in input") }
+        if bgit.write.is_space(line[0]) { fail bgit.fault("whitespace before command: ${t(line)}") }
+        // A line that was cut short may mean something else than it says.
+        if !b.nul && !input.whole() { fail bgit.fault("unexpected end of input: ${t(line)}") }
+        if ["start", "prepare", "commit", "abort"].any({ w => std.bytes.eq(line, w) }) {
+            b.turn(mut c, p, mut r, mut s, f, t(line))?
+            c.line("${t(line)}: ok")
+            continue
         }
-        let cmd = v[0].clone()
-        if cmd.eq(b"option") && v.len() == 2 && v[1].eq(b"no-deref") { next = false; continue }
-        if v.len() < 2 { fail bgit.fault(if bgit.starts(cmd, 0, b"start") || cmd.eq(b"prepare") || cmd.eq(b"commit") || cmd.eq(b"abort") { "unsupported: '${t(cmd)}' in update-ref --stdin" } else { "unknown command: ${t(cmd)}" }) }
-        let name = v[1].clone()
-        if !bgit.refs.valid_name(name, true, false) { fail bgit.fault("invalid ref format: ${t(name)}") }
-        let most: u64 = if cmd.eq(b"update") { 4 } else { 3 }
-        if v.len() > most { fail bgit.fault("${t(cmd)} ${t(name)}: extra input") }
-        let given = v.len()
-        let a: Vec<u8> = if v.len() > 2 { v[2].clone() } else { [] }
-        let b: Vec<u8> = if v.len() > 3 { v[3].clone() } else { [] }
-        let e = if cmd.eq(b"update") {
-            if given < 3 { fail bgit.fault("update ${t(name)}: missing <newvalue>") }
-            let id = wanted(mut s, f, a, "<newvalue>")?
-            let old: bgit.refs.Expect = .Any
-            if b.len() > 0 { let x = wanted(mut s, f, b, "<oldvalue>")?; old = if x.is_null() { .Missing } else { bgit.refs.Expect.Is { id: x } } }
-            if id.is_null() { bgit.refs.Edit.delete(name, old) } else { bgit.refs.Edit.set(name, id, old) }
-        } else if cmd.eq(b"create") {
-            let id = wanted(mut s, f, a, "<newvalue>")?
-            if id.is_null() { fail bgit.fault("create ${t(name)}: zero <newvalue>") }
-            bgit.refs.Edit.create(name, id)
-        } else if cmd.eq(b"delete") || cmd.eq(b"verify") {
-            let x = wanted(mut s, f, a, "<oldvalue>")?
-            let old: bgit.refs.Expect = if a.len() == 0 { .Any } else if x.is_null() { .Missing } else { bgit.refs.Expect.Is { id: x } }
-            if cmd.eq(b"delete") {
-                if old is .Missing { fail bgit.fault("delete ${t(name)}: zero <oldvalue>") }
-                bgit.refs.Edit.delete(name, old)
-            } else { bgit.refs.Edit.verify(name, if a.len() == 0 { .Missing } else { old }) }
-        } else { fail bgit.fault("unknown command: ${t(cmd)}") }
-        e.deref = next
-        next = deref
-        out.push(move e)
+        let v = ref_fields(mut c, mut input, line, b.nul)?
+        if b.step == .Prepared { fail bgit.fault(ONLY_CLOSED) }
+        if b.step == .Closed { fail bgit.fault(IS_CLOSED) }
+        if v[0].eq(b"option") && v.len() == 2 && v[1].eq(b"no-deref") { b.next = false; continue }
+        let e = ref_edit(mut s, f, v)?
+        e.deref = b.next
+        b.next = b.deref
+        b.list.push(move e)
     }
-    out
+    match b.step {
+        .Open => b.commit(mut c, p, mut r, mut s, f, "")?,
+        .Closed => {},
+        _ => b.abort(mut c, p, mut r)?,
+    }
+}
+priv const ONLY_CLOSED: str = "prepared transactions can only be closed"
+priv const IS_CLOSED: str = "transaction is closed"
+/// `start`, `prepare`, `commit` or `abort`.
+priv fn RefBatch.turn(mut b: RefBatch, mut c: Cx, p: Place, mut r: bgit.refs.Refs, mut s: bgit.rev.Store, f: bgit.Files, word: str) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if word == "start" {
+        if b.step == .Started { fail bgit.fault("cannot restart ongoing transaction") }
+        if b.step == .Prepared { fail bgit.fault(ONLY_CLOSED) }
+        b.step = .Started
+        return
+    }
+    if b.step == .Closed { fail bgit.fault(IS_CLOSED) }
+    if word == "abort" { return b.abort(mut c, p, mut r)? }
+    if word == "commit" { return b.commit(mut c, p, mut r, mut s, f, "commit: ")? }
+    if b.step == .Prepared { fail bgit.fault(ONLY_CLOSED) }
+    b.prepare(mut c, p, mut r, mut s, f, "prepare: ")?
+}
+/// Locks and checks the changes. `who` stands before the words of a failure.
+priv fn RefBatch.prepare(mut b: RefBatch, mut c: Cx, p: Place, mut r: bgit.refs.Refs, mut s: bgit.rev.Store, f: bgit.Files, who: str) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let h = p.hooked()?
+    c.say()?
+    let x = try bgit.hooks.begin(mut r, mut h, b.list, bgit.refs.Note { who: bgit.refs.committer(p.cfg)?, message: b.message.clone(), force: b.log }, mut s.odb, f, mut s.cache, true)
+    c.tell(mut h.notes)
+    match move x {
+        .Ok(y) => { b.begun = .Some(y) },
+        .Err(e) => { if e.msg.starts_with("unsupported:") || e.msg.ends_with(BY_HOOK) { fail e }; fail bgit.fault("$who${e.msg}") },
+    }
+    b.step = .Prepared
+}
+priv fn RefBatch.commit(mut b: RefBatch, mut c: Cx, p: Place, mut r: bgit.refs.Refs, mut s: bgit.rev.Store, f: bgit.Files, who: str) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if b.step != .Prepared { b.prepare(mut c, p, mut r, mut s, f, who)? }
+    if std.mem.replace(mut b.begun, .None) is .Some(x) {
+        let y = move x
+        let h = p.hooked()?
+        let done = try bgit.hooks.finish(mut r, mut h, mut y)
+        c.tell(mut h.notes)
+        if done is .Err(e) { fail bgit.fault("$who${e.msg}") }
+    }
+    b.list.clear()
+    b.step = .Closed
+}
+priv fn RefBatch.abort(mut b: RefBatch, mut c: Cx, p: Place, mut r: bgit.refs.Refs) needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let h = p.hooked()?
+    c.say()?
+    if std.mem.replace(mut b.begun, .None) is .Some(x) { let y = move x; bgit.hooks.give_up(mut r, mut h, mut y)? }
+    else { let _ = h.announce("aborted", bgit.refs.asked(b.list, r.hash))? }
+    c.tell(mut h.notes)
+    b.list.clear()
+    b.step = .Closed
+}
+/// The fields of a command: words of its line, or with `nul` each of them after the name a record of its own.
+priv fn ref_fields(mut c: Cx, mut input: Records, line: Vec<u8>, nul: bool) -> Vec<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Fault } {
+    let v: Vec<Vec<u8>> = []
+    if !nul {
+        if std.bytes.find_byte(line, 0, line.len(), '"') < line.len() { fail unsupported("quoted names in update-ref --stdin, use -z") }
+        let from: u64 = 0
+        while from <= line.len() { let e = std.bytes.find_byte(line, from, line.len(), ' '); v.push(line[from..e].to_vec()); from = e + 1 }
+        return v
+    }
+    let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
+    v.push(line[0..sp].to_vec())
+    if sp < line.len() { v.push(line[sp + 1..line.len()].to_vec()) }
+    let more: u64 = if v[0].eq(b"update") { 2 } else if v[0].eq(b"create") || v[0].eq(b"delete") || v[0].eq(b"verify") { 1 } else { 0 }
+    for _ in 0..more {
+        let .Some(x) = input.next(mut c)? else { fail bgit.fault("${t(line)}: unexpected end of input") }
+        v.push(x)
+    }
+    v
+}
+/// The old value of a ref; the null id stands for none.
+priv fn expected(id: bgit.Id) -> bgit.refs.Expect { if id.is_null() { .Missing } else { bgit.refs.Expect.Is { id } } }
+/// What one command changes.
+priv fn ref_edit(mut s: bgit.rev.Store, f: bgit.Files, v: Vec<Vec<u8>>) -> bgit.refs.Edit needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let cmd = v[0].clone()
+    if v.len() < 2 { fail bgit.fault("unknown command: ${t(cmd)}") }
+    let name = v[1].clone()
+    if !bgit.refs.valid_name(name, true, false) { fail bgit.fault("invalid ref format: ${t(name)}") }
+    let most: u64 = if cmd.eq(b"update") { 4 } else { 3 }
+    if v.len() > most { fail bgit.fault("${t(cmd)} ${t(name)}: extra input") }
+    let given = v.len()
+    let a: Vec<u8> = if v.len() > 2 { v[2].clone() } else { [] }
+    let b: Vec<u8> = if v.len() > 3 { v[3].clone() } else { [] }
+    if cmd.eq(b"update") {
+        if given < 3 { fail bgit.fault("update ${t(name)}: missing <newvalue>") }
+        let id = wanted(mut s, f, a, "<newvalue>")?
+        let old: bgit.refs.Expect = .Any
+        if b.len() > 0 { old = expected(wanted(mut s, f, b, "<oldvalue>")?) }
+        if id.is_null() { bgit.refs.Edit.delete(name, old) } else { bgit.refs.Edit.set(name, id, old) }
+    } else if cmd.eq(b"create") {
+        let id = wanted(mut s, f, a, "<newvalue>")?
+        if id.is_null() { fail bgit.fault("create ${t(name)}: zero <newvalue>") }
+        bgit.refs.Edit.create(name, id)
+    } else if cmd.eq(b"delete") || cmd.eq(b"verify") {
+        let x = wanted(mut s, f, a, "<oldvalue>")?
+        let old: bgit.refs.Expect = if a.len() == 0 { .Any } else { expected(x) }
+        if cmd.eq(b"delete") {
+            if old is .Missing { fail bgit.fault("delete ${t(name)}: zero <oldvalue>") }
+            bgit.refs.Edit.delete(name, old)
+        } else { bgit.refs.Edit.verify(name, if a.len() == 0 { .Missing } else { old }) }
+    } else { fail bgit.fault("unknown command: ${t(cmd)}") }
 }
 
 /// What the ref itself says, if it is a symbolic one.

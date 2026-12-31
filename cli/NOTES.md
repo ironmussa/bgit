@@ -50,6 +50,9 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 ## Differences
 - Objects whose header does not fit what follows (`docs/gitoxide-tests/gix-object.md`): `cat-file -t` and `-s` refuse a loose object of another size than its header says, `--batch-check` calls it missing; git
   believes the header. Trees with a mode of too many digits are refused, and so are those out of order or with a name twice by `read-tree`; git takes them.
+- What answers while its standard input is open reads it with `Records` (place.blood): `hash-object --stdin-paths`, and `check-ignore`, `check-attr`, `check-mailmap` and `diff-tree` with `--stdin`; and, whatever GIT_FLUSH says,
+  `mktree --batch` (after each tree) and `update-ref --stdin` (after `start`, `prepare`, `commit`, `abort`). Answers go out before bgit waits for more input, not one by one as git's do. The test is `bin/suite stores answers`.
+- `update-ref --stdin`: no quoted names, no `symref-*` commands. A signal between `prepare` and `commit` leaves the lock files, as bgit handles no signals; the end of the input or a failure does not.
 - `hash-object` checks with `bgit.fsck`, all rules as errors but `extraHeaderEntry`, as git does. `mktree` refuses an empty name.
 - `remote remove` also takes `branch.<name>.merge` away if it has several values; git warns and leaves them. `remote rename` and `remove` write the configuration once, after the refs.
 - `commit` with nothing to commit prints that one line, not the status. Its summary has no "rewrite" lines (git breaks files that changed almost completely).
