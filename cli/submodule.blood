@@ -14,7 +14,7 @@ fn Host.open(mut c: Cx, dir: [u8], over: [u8]) -> Host needs { std.os.Libc, std.
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = p.store(mut f)?
-    let mods = bgit.submodule.Modules.load(top, ix, mut s, f)?
+    let mods = bgit.submodule.Modules.load(p.repo, top, ix, mut s, f)?
     c.tell(mut mods.notes)
     Host { real: bgit.config.real_path(top)?, top, ix, mods, over: over.to_vec(), p }
 }
@@ -108,7 +108,12 @@ priv fn sub_sync(mut c: Cx, dir: [u8], over: [u8], words: [Vec<u8>], deep: bool,
             theirs = bgit.submodule.resolved(h.p.repo, h.p.cfg, h.top, u, bgit.submodule.up_from(l.path), mut notes, true)?
         }
         if !quiet { c.line("Synchronizing submodule url for '${t(h.shown(l.path))}'") }
-        bgit.config.set(h.config(), bgit.submodule.key(m.name, "url"), mine)?
+        let key = bgit.submodule.key(m.name, "url")
+        let r = try bgit.config.set(h.config(), key, mine)
+        if r is .Err(e) {
+            if !e.msg.contains("has multiple values") { fail e.clone() }
+            fail bgit.fault("warning: ${t(key)} has multiple values\nfatal: failed to register url for submodule path '${t(h.shown(l.path))}'")
+        }
         h.reload()?
         let .Some(sub) = bgit.submodule.open(h.top, l.path) else { continue }
         let k = bgit.config.Config.load(sub)?
@@ -263,8 +268,22 @@ fn Host.make(h: Host, mut c: Cx, path: [u8], name: [u8], url: [u8], quiet: bool,
     bgit.submodule.connect(at, gd)?
 }
 
+/// What a ref points at. A name that no ref can have is not there.
+priv fn tip_of(mut r: bgit.refs.Refs, name: [u8]) -> Option<bgit.Id> needs { std.os.Libc } fails { bgit.Fault } { if bgit.refs.valid_name(name, false, false) { r.id(name)? } else { .None } }
+/// An update looks first whether each line of `.gitmodules` can be read, so that nothing else is said of one that cannot.
+priv fn Host.to_update(mut c: Cx, dir: [u8], over: [u8]) -> Host needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let r = try Host.open(mut c, dir, over)
+    match move r {
+        .Ok(h) => h,
+        .Err(e) => {
+            let v = std.bytes.of_str(e.msg)
+            let i = std.bytes.find(v, 0, v.len(), b"fatal: bad config line ")
+            fail if i == v.len() || e.msg.contains("error: missing value") { e.clone() } else { bgit.fault(t(v[i + 7..v.len()])) }
+        }
+    }
+}
 priv fn sub_update(mut c: Cx, dir: [u8], over: [u8], words: [Vec<u8>], u: Updating) -> u8 needs { std.sys.Threads, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
-    let h = Host.open(mut c, dir, over)?
+    let h = Host.to_update(mut c, dir, over)?
     let .Some(links) = h.links(mut c, words)? else { return 1 }
     if u.init { for l in h.wanted(links.clone(), words)? { h.init(mut c, l, u.quiet)? } }
     // First all clones, then the rest, as git does it.
@@ -332,7 +351,7 @@ fn Host.update_one(h: Host, mut c: Cx, l: Link, m: bgit.submodule.Module, new: b
         if !u.no_fetch { if !fetch_there(mut c, at, [])? { fail bgit.fault("Unable to fetch in submodule path '${t(l.path)}'") } }
         let full = bgit.join(bgit.join(b"refs/remotes", bgit.submodule.default_remote(sub, bgit.config.Config.load(sub)?)?), branch)
         let r = bgit.refs.Refs.open(sub, bgit.config.Config.load(sub)?)?
-        let .Some(x) = r.id(full)? else { fail bgit.fault("Unable to find ${t(full)} revision in submodule path '${t(l.path)}'") }
+        let .Some(x) = tip_of(mut r, full)? else { fail bgit.fault("Unable to find ${t(full)} revision in submodule path '${t(l.path)}'") }
         id = x
     }
     if now == .Some(id) && !u.force { return 0 }
@@ -462,20 +481,45 @@ priv fn add_there(mut c: Cx, top: [u8], path: [u8]) -> bool needs { std.os.Libc,
 
 /// Submodules with changes of their own, which git calls dirty, and those that the settings say to ignore. Only untracked files do not count
 /// unless `submodule.<name>.ignore` is `none`, or with `untracked`.
-struct Dirt { dirty: Set<Vec<u8>>, ignored: Set<Vec<u8>>, stains: Map<Vec<u8>, u8>, heads: Map<Vec<u8>, bgit.Id> }
-fn Bench.dirt(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, only: bgit.attr.Specs, cached: bool, untracked: bool, given: Option<Vec<u8>>) -> Dirt needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
-    let r = Dirt { dirty: Set.new(), ignored: Set.new(), stains: Map.new(), heads: Map.new() }
-    let links = [ix.path(e).to_vec() for e in ix.entries if e.mode == bgit.write.GITLINK && e.stage == 0]
+struct Dirt { dirty: Set<Vec<u8>>, ignored: Set<Vec<u8>>, stains: Map<Vec<u8>, u8>, heads: Map<Vec<u8>, bgit.Id>, notes: Vec<str> }
+/// What `submodule.<name>.ignore` says in the configuration, else in `.gitmodules`; empty for nothing.
+fn ignore_of(cfg: bgit.config.Config, m: bgit.submodule.Module) -> Vec<u8> fails { bgit.Fault } {
+    let .Some(v) = cfg.string(bgit.submodule.key(m.name, "ignore"))? else { return (m.ignore ?? []).clone() }
+    known_ignore(v)?
+}
+/// Whether changes of the submodules in the `.gitmodules` of the worktree count between two trees, where the settings say so. A file or a setting that
+/// is wrong says nothing here.
+fn links_told(p: Place, left: LeftOut) -> Map<Vec<u8>, bool> needs { std.os.Libc, std.sys.Env } {
+    let r: Map<Vec<u8>, bool> = Map.new()
+    if left.asked.len() > 0 { return r }
+    let .Some(top) = p.repo.workdir else { return r }
+    let mods = bgit.submodule.Modules.of_file(top) catch { _ => return r }
+    for m in mods.list { if m.path is .Some(at) { let how = ignore_of(p.cfg, m) catch { _ => [] }; if how.len() > 0 { r.insert(at.clone(), !how.eq(b"all")) } } }
+    r
+}
+/// What of the submodule at `path` does not count. What was asked for goes first, then what is said of it alone.
+priv fn LeftOut.of(left: LeftOut, cfg: bgit.config.Config, mods: bgit.submodule.Modules, path: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    if left.asked.len() > 0 { return left.asked.clone() }
+    let how: Vec<u8> = if mods.at(path) is .Some(m) { ignore_of(cfg, m)? } else { [] }
+    if how.len() > 0 { how } else { left.usual.clone() }
+}
+/// The submodules in the index that the patterns take.
+priv fn links_taken(ix: bgit.write.Index, only: bgit.attr.Specs) -> Vec<Vec<u8>> { [ix.path(e).to_vec() for e in ix.entries if e.mode == bgit.write.GITLINK && e.stage == 0 && only.takes(ix.path(e), true)] }
+fn Bench.dirt(mut b: Bench, f: bgit.Files, ix: bgit.write.Index, only: bgit.attr.Specs, moved: Vec<Vec<u8>>, cached: bool, untracked: bool, left: LeftOut) -> Dirt needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+    let r = Dirt { dirty: Set.new(), ignored: Set.new(), stains: Map.new(), heads: Map.new(), notes: [] }
+    // Between a commit and the index only those that `moved` are of interest, and not what is in them.
+    let links = if cached { [] } else { links_taken(ix, only) }
+    let there = links.len()
+    for x in moved { if !links.contains(x) { links.push(x.clone()) } }
     if links.len() == 0 { return r }
     let top = b.p.top()?
-    let mods = bgit.submodule.Modules.load(top, ix, mut b.s, f) catch { _ => bgit.submodule.Modules { list: [], notes: [] } }
-    for x in links {
-        if !only.takes(x, true) { continue }
-        let how: Vec<u8> = []
-        if mods.at(x) is .Some(m) { how = b.p.cfg.string(bgit.submodule.key(m.name, "ignore"))? ?? (m.ignore ?? []) }
-        if given is .Some(v) { how = v.clone() }
+    let mods = if left.asked.len() > 0 { bgit.submodule.Modules.none() } else { bgit.submodule.Modules.seen(b.p.repo, top, ix, mut b.s, f)? }
+    r.notes = mods.notes.clone()
+    for i in 0..links.len() {
+        let x = links[i].clone()
+        let how = left.of(b.p.cfg, mods, x)?
         if how.eq(b"all") { let _ = r.ignored.insert(x.clone()); continue }
-        if cached || how.eq(b"dirty") || bgit.submodule.open(top, x).is_none() { continue }
+        if i >= there || how.eq(b"dirty") || bgit.submodule.open(top, x).is_none() { continue }
         let s = bgit.status.status_of(bgit.join(top, x), 1, .Some(if how.eq(b"none") || (untracked && how.len() == 0) { bgit.status.NORMAL } else { bgit.status.NO }), 0)?
         if bgit.submodule.open(top, x) is .Some(u) { if bgit.submodule.head_of(u) is .Some(id) { let _ = r.heads.insert(x.clone(), id) } }
         if !s.text.is_empty() { let _ = r.dirty.insert(x.clone()); let _ = r.stains.insert(x.clone(), stains_in(s)) }

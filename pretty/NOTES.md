@@ -9,7 +9,8 @@ How git shows dates, people and commits. Nothing here prints.
 - `Proof` (proof.blood): what a check of a signature found. `asks_proof(form)` says whether a format has `%G?` or the like; the caller then puts the answer of `bgit.sign` into
   `Extra.proof`. Without it such a format of a signed commit is refused.
 - `Table`: lists in columns, for `column` and the lists of `branch` and `tag`. `trailer_options` reads the options of `%(trailers)`.
-- `Mailmap`, `Decorations`, `show_trailers`, `color`, `wrap`, `columns`.
+- `Mailmap`: a line for a name with an address goes before one for the address alone. A null byte ends a line, and in `mailmap.blob` everything.
+- `Decorations`, `show_trailers`, `color`, `wrap`, `columns`.
 
 How git reads dates, as found by asking it (`suite/dates.blood` has the texts):
 - Both ways go through the text once. Two or three numbers with the same sign between them are tried as a time or a date; if they are none, only the first counts for itself and reading goes on behind it.

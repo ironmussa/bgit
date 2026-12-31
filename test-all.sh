@@ -23,7 +23,7 @@ serve pairs|push|partial|wire,sieves|hostile,bitmaps
 mv submodules|removing submodules|files
 attr cleaning|encodings,conversions,filters,pathspecs
 worktree sparse|random,content
-submodule recurse|update
+submodule recurse|update|settings,ranks
 sign sequence|merge,ssh,status
 mail threes@3|ams|infos,splits
 net fetch|random fetches,broken servers

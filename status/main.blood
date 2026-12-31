@@ -14,7 +14,7 @@ pub struct Ask { pub untracked: Option<u8> = .None, pub base: Option<Option<bgit
 
 /// Everything the threads share. A linear value, such as a file map or a descriptor, cannot be in it, so the index is
 /// read instead of mapped and each thread opens the worktree itself.
-struct Plan { ix: Index, cfg: Cfg, path: Vec<u8>, gitdir: Vec<u8>, common: Vec<u8>, jobs: Vec<Job>, turn: std.sync.Atomic<u64>, low: std.Set<Vec<u8>>, low_dirs: std.Set<Vec<u8>> }
+struct Plan { ix: Index, cfg: Cfg, path: Vec<u8>, gitdir: Vec<u8>, common: Vec<u8>, jobs: Vec<Job>, turn: std.sync.Atomic<u64>, low: std.Set<Vec<u8>>, low_dirs: std.Set<Vec<u8>>, left_out: Option<Vec<u8>> }
 
 priv linear struct PreArg { hash: bgit.Hash, raw: std.sync.Shared<Vec<u8>>, gitdir: Vec<u8>, common: Vec<u8>, base: Option<Option<bgit.Id>>, origin: Option<Origin>, sum: bool }
 priv linear struct WorkerArg { raw: std.sync.Shared<Vec<u8>>, plan: std.sync.Shared<Plan> }
@@ -91,12 +91,13 @@ pub fn status_of(top: [u8], threads: u64, force: Option<u8>, depth: u64) -> Repo
     status_with(top, threads, Ask { untracked: force }, depth)?
 }
 pub fn status_with(top: [u8], threads: u64, ask: Ask, depth: u64) -> Report needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+
     let home: Option<Vec<u8>> = if ask.git_dir.is_some() { ask.git_dir.clone() } else { git_dir(top) }
     let .Some(gitdir) = home else { fail bgit.fault("not a git worktree: ${bgit.text(top)}") }
     let common = match ask.common { .Some(c) => c.clone(), .None => common_dir(gitdir) }
     let cfg = match ask.cfg { .Some(c) => c.clone(), .None => load(top, gitdir, common)? }
+    known(cfg.sub_ignore ?? NONE_LEFT.to_vec())?
     if ask.untracked is .Some(u) { cfg.untracked = u }
-    if ask.ignore is .Some(x) { cfg.sub_ignore = .Some(x.clone()) }
     cfg.base = ask.base
     cfg.origin = ask.origin.clone()
     // Submodules record their worktree; only the obvious value is supported. In a linked worktree both variables
@@ -118,7 +119,7 @@ pub fn status_with(top: [u8], threads: u64, ask: Ask, depth: u64) -> Report need
         let ix = if mtime is .Some(t) { Index.parse(cfg.hash, data, t)? } else { Index.empty(cfg.hash) }
         let jobs = plan(ix, need_sum, true, 1)
         let (low, low_dirs) = build_fold(cfg.fold, ix, data)
-        let p = Plan { ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs }
+        let p = Plan { ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs, left_out: ask.ignore.clone() }
         let outs: Vec<Result<Out, bgit.Fault>> = [one(data, p)]
         return gather(data, p, move outs, .None, threads, depth)?
     }
@@ -153,7 +154,7 @@ pub fn status_with(top: [u8], threads: u64, ask: Ask, depth: u64) -> Report need
     }
     let jobs = plan(ix, !pre_ok && need_sum, !pre_ok, threads)
     let (low, low_dirs) = raw.with { d => build_fold(cfg.fold, ix, d) }
-    let p = std.sync.Shared.new(move Plan { ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs })
+    let p = std.sync.Shared.new(move Plan { ix, cfg, path: top.to_vec(), gitdir, common, jobs, turn: std.sync.Atomic.new(0u64), low, low_dirs, left_out: ask.ignore.clone() })
     let outs = run_plan(raw, p, threads)
     let ph: Option<Result<PreHead, bgit.Fault>> = .None
     Vec.drain_with(move pre) { move h => { ph = .Some(std.sys.Thread.join(move h)) } }
@@ -221,7 +222,7 @@ priv fn gather(data: [u8], p: Plan, move outs: Vec<Result<Out, bgit.Fault>>, hea
     }
     if all.filtered.len() > 0 { filtered(data, p, mut all)? }
     if all.real.len() != p.ix.dirs.len() - 1 || all.failed.len() > 0 { drop_lost(data, p.ix, p.path, mut all)? }
-    if all.subs.len() > 0 { submodules(p.path, p.cfg, data, p.ix, mut all, threads, depth)? }
+    if all.subs.len() > 0 { submodules(p, data, mut all, threads, depth)? }
     let head_id = all.head
     let r = report(data, p.ix, mut all)
     r.numbers = p.cfg.numbers
@@ -296,29 +297,61 @@ priv fn drop_lost(data: [u8], ix: Index, top: [u8], mut all: Out) needs { std.os
     }
 }
 
+/// What is not to count of the submodule at `path`, by the settings: `none`, `untracked`, `dirty` or `all`. What is said of it alone goes before
+/// `diff.ignoreSubmodules`.
+priv fn sub_left_out(c: Cfg, mods: bgit.submodule.Modules, path: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let how = if c.sub_ignore is .Some(g) { g.clone() } else { b"none".to_vec() }
+    if mods.at(path) is .Some(m) {
+        how = m.ignore ?? how
+        // An entry of the configuration without a path is there for its `ignore`, which can be empty.
+        for x in c.subs { if x.name.eq(m.name) && (x.path.len() == 0 || x.ignore.len() > 0) { how = x.ignore.clone() } }
+    }
+    known(how)?
+    how
+}
+const NONE_LEFT: [u8] = b"none"
+priv fn known(how: [u8]) fails { bgit.Fault } { if !bgit.submodule.is_ignore(how) { fail bgit.fault("bad --ignore-submodules argument: ${bgit.text(how)}") } }
+/// The `.gitmodules` of the worktree, else of the index, else of the commit `head`; nothing if it is in conflict.
+priv fn settings(top: [u8], cfg: Cfg, data: [u8], ix: Index, common: [u8], head: Option<bgit.Id>) -> bgit.submodule.Modules needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let name = std.bytes.of_str(bgit.submodule.FILE)
+    let k = ix.lookup(data, name)
+    if k != NONE && ix.ents[k.to_u64()].flags & STAGES != 0 { return bgit.submodule.Modules.none() }
+    if bgit.lstat(bgit.join(top, name)).is_some() { return bgit.submodule.Modules.of_file(top)? }
+    let s = Objects.new(ix.hash, common, cfg.origin)
+    defer Objects.close(move s)
+    let d: Vec<u8> = []
+    let id: Option<bgit.Id> = .None
+    if k != NONE { id = .Some(ix.hash.to_id(id_of(ix.hash, data, ix.ents[k.to_u64()]), 0)) } else if head is .Some(h) {
+        let _ = s.read(h.raw(), mut d)?
+        let tree = ix.hash.parse_id(d, 5)?
+        d = []
+        let _ = s.read(tree.raw(), mut d)?
+        id = bgit.submodule.file_in(ix.hash, d)?
+    }
+    let .Some(x) = id else { return bgit.submodule.Modules.none() }
+    d = []
+    let _ = s.read(x.raw(), mut d)?
+    bgit.submodule.Modules.read(d, "blob ${x.hex()}")?
+}
 /// A checked-out submodule is modified when its HEAD moved or its own status is not empty.
-priv fn submodules(top: [u8], cfg: Cfg, data: [u8], ix: Index, mut all: Out, threads: u64, depth: u64) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
+priv fn submodules(p: Plan, data: [u8], mut all: Out, threads: u64, depth: u64) needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process } fails { bgit.Fault } {
     if depth > 32 { fail bgit.fault("submodules nest too deeply") }
-    let m = modules(top)?
+    let asked = p.left_out ?? []
+    if std.bytes.eq(asked, "all") { return }
+    let mods = settings(p.path, p.cfg, data, p.ix, p.common, all.head)?
+    all.notes.append_cloned(mods.notes)
     for k in 0..all.subs.len() {
         let i = all.subs[k]
-        let e = ix.ents[i.to_u64()]
-        let path = ix.path(data, e)
-        let ignore: Vec<u8> = std.bytes.of_str("none")
-        for a in 0..m.len() {
-            if !std.bytes.eq(m[a].path, path) { continue }
-            if m[a].ignore.len() > 0 { ignore = m[a].ignore.clone() }
-            for b in 0..cfg.subs.len() { if std.bytes.eq(cfg.subs[b].name, m[a].name) && cfg.subs[b].ignore.len() > 0 { ignore = cfg.subs[b].ignore.clone() } }
-            break
-        }
-        if cfg.sub_ignore is .Some(g) { ignore = g.clone() }
+        let e = p.ix.ents[i.to_u64()]
+        let path = p.ix.path(data, e)
+        let ignore = if asked.len() > 0 { asked.clone() } else { sub_left_out(p.cfg, mods, path)? }
         if std.bytes.eq(ignore, "all") { continue }
-        let sub = bgit.join(top, path)
+        let sub = bgit.join(p.path, path)
         let .Some(g) = git_dir(sub) else { continue }
         let .Some(id) = (head_there(g) catch { _ => .None }) else { continue }
-        let x = SubState { path: path.to_vec(), commits: !std.bytes.eq(id.raw(), id_of(ix.hash, data, e)), modified: false, untracked: false }
+        let x = SubState { path: path.to_vec(), commits: !std.bytes.eq(id.raw(), id_of(p.ix.hash, data, e)), modified: false, untracked: false }
         if !std.bytes.eq(ignore, "dirty") {
-            let mode = if std.bytes.eq(ignore, "untracked") || cfg.untracked == NO { NO } else { NORMAL }
+            let mode = if std.bytes.eq(ignore, "untracked") || p.cfg.untracked == NO { NO } else { NORMAL }
             let r = status_of(sub, threads, .Some(mode), depth + 1) catch { y => fail bgit.fault("in submodule '${bgit.text(path)}': ${y.msg}") }
             x.modified = r.modified()
             x.untracked = r.untracked || r.subs.any({ y => y.untracked })
