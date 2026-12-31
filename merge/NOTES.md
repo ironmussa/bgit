@@ -140,5 +140,5 @@ bisect in a bare repository, `bisect start PATHS` with a bad commit and no good 
 - Deleting refs, git leaves a `packed-refs` with only its header; bgit does not make one.
 
 ## Tests
-`bin/suite merge [--quick] [files|trees|...]`. Fixtures run `git commit`: every run has a folder of its own, and GIT_CEILING_DIRECTORIES keeps git
+`bin/suite merge [--quick] [files|trees|...]`. Fixtures run `git commit`: every run has a folder of its own, and GIT_CEILING_DIRECTORIES keeps both programs
 from finding the repository of the project when one of them is missing. Keep it so.
