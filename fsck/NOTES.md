@@ -5,4 +5,5 @@ Output (as a set of lines), the error and warning lines and the exit code are th
 - `.gitmodules` that cannot be parsed: git also reports what stands before the error.
 - Damaged packs: only the first problem of a pack is named; git's wording differs.
 - References are checked as well (`--no-references` leaves that out): names, contents and links of loose ones, and the lines of `packed-refs`. With a HEAD that is garbage git stops in other words.
-- Not supported: --verbose, --name-objects, shallow repositories; objects that a partial clone was promised are no fault; multi-pack-index and bitmaps are not checked.
+- Not supported: --verbose, --name-objects, shallow repositories (refused); objects that a partial clone was promised are no fault; multi-pack-index and bitmaps are not checked.
+- The commit-graph is checked as by `commit-graph verify`, a chain too. Clones that lack objects: `sieved` in `suite/fsck`, after the tests of gitoxide (gix-fsck).
