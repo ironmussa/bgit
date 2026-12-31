@@ -35,6 +35,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/graph_damage`, the same way | gix-commitgraph (`tests/commitgraph/`, `tests/fixtures/`, and the tests in `src/`), gix-chunk (`tests/decode.rs`), gix-shallow (`tests/shallow.rs`) |
 | `core/core_tests`, the search among ids | gix-commitgraph (`tests/commitgraph/access.rs`) |
 | `suite/fsck`, function `sieved` | gix-fsck (`tests/connectivity/`, `tests/fixtures/`) |
+| `suite/configfile`, whose inputs follow their tests; `config/values_tests`, `config/include_tests` and `pretty/color_tests` too | gix-config (`tests/`, and the tests in `src/`), gix-config-value (`tests/value/`) |
 | `suite/names`, whose inputs follow their tests; `core/core_tests`, `refs/refs_tests` and `write/write_tests` in part | gix-hash (`tests/hash/`), gix-validate (`tests/validate/`), gix-actor (`tests/actor/`, `src/signature/decode.rs`) |
 | `suite/packs`, `suite/packs_more`, whose inputs follow their tests | gix-pack (`tests/pack/`, and the tests in `src/`), gix-bitmap (`tests/bitmap.rs`) |
 | `suite/stores`, whose inputs follow its tests | gix-odb (`tests/`) |

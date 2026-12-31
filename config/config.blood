@@ -11,8 +11,8 @@ pub struct Origin { pub scope: Scope, pub file: Vec<u8> }
 /// What the repository's own file says about its format, which includes can't change.
 pub struct Format { pub version: i64, pub worktree_config: bool, pub object_format: Vec<u8>, pub versioned: bool = false, pub object_format_given: bool = false, pub ref_storage: Vec<u8>, pub unknown: Vec<Vec<u8>> }
 
-/// All variables in the order git reads them: the last one of a name wins.
-pub struct Config { pub vars: Vec<Var>, pub origins: Vec<Origin>, pub home: Option<Vec<u8>>, pub xdg: Option<Vec<u8>>, pub format: Format, pub hash: bgit.Hash = .Sha1 }
+/// All variables in the order git reads them: the last one of a name wins. `base` is where git stands when it looks whether a path is there.
+pub struct Config { pub vars: Vec<Var>, pub origins: Vec<Origin>, pub home: Option<Vec<u8>>, pub xdg: Option<Vec<u8>>, pub format: Format, pub hash: bgit.Hash = .Sha1, pub base: Vec<u8> = [] }
 
 /// What the includes depend on.
 struct Reader { roots: Vec<Origin>, own_idx: u64, own_vars: Option<Vec<Var>>, command: Vec<Var>, git_dir: Option<Vec<u8>>, common: Vec<u8>, urls: Option<Vec<Vec<u8>>>, gather: bool, forbid: bool, follow: bool = true }
@@ -30,8 +30,14 @@ priv fn empty() -> Config needs { std.sys.Env } {
 /// and `core.attributesFile` are there.
 pub fn Config.user_file(c: Config, name: [u8]) -> Option<Vec<u8>> {
     if c.xdg is .Some(x) { return .Some(bgit.join(bgit.join(x, b"git"), name)) }
-    if c.home is .Some(h) { return .Some(bgit.join(bgit.join(h, b".config/git"), name)) }
+    if c.home is .Some(h) { return .Some(bgit.join(in_home(h, b".config/git"), name)) }
     .None
+}
+
+/// An empty HOME is the root, not the current folder.
+pub fn in_home(home: [u8], name: [u8]) -> Vec<u8> {
+    let root: [u8] = b"/"
+    bgit.join(if home.len() > 0 { home } else { root }, name)
 }
 
 /// Everything `git config --list` shows inside the repository.
@@ -40,6 +46,7 @@ pub fn Config.load(r: bgit.Repo) -> Config needs { std.os.Libc, std.sys.Env } fa
 pub fn Config.of_repo(r: bgit.Repo, follow: bool) -> Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let c = empty()
     c.hash = r.hash
+    c.base = r.workdir.clone() ?? r.git_dir.clone()
     let own = bgit.join(r.common, "config")
     let own_raw = bgit.read_optional(own)?
     let own_vars: Option<Vec<Var>> = match own_raw { .Some(d) => .Some(parse_file(d, own)?), .None => .None }
@@ -93,7 +100,7 @@ priv fn user_files(c: Config) -> Vec<Origin> needs { std.sys.Env } fails { bgit.
     if !skip { v.push(Origin { scope: .System, file: env("GIT_CONFIG_SYSTEM") ?? b"/etc/gitconfig".to_vec() }) }
     if env("GIT_CONFIG_GLOBAL") is .Some(g) { v.push(Origin { scope: .Global, file: g.clone() }) } else {
         if c.user_file(b"config") is .Some(p) { v.push(Origin { scope: .Global, file: p.clone() }) }
-        if c.home is .Some(h) { v.push(Origin { scope: .Global, file: bgit.join(h, ".gitconfig") }) }
+        if c.home is .Some(h) { v.push(Origin { scope: .Global, file: in_home(h, b".gitconfig") }) }
     }
     v
 }
@@ -244,6 +251,7 @@ priv fn Reader.holds(mut x: Reader, q: [u8], file: [u8]) -> bool needs { std.os.
         let .Some(b) = x.branch()? else { return false }
         return wildmatch(folder_pattern(q[9..q.len()].to_vec()), b, false)
     }
+    if bgit.starts(q, 0, b"hostname:") { return bgit.wildmatch(q[9..q.len()], host_name(), 0) }
     if bgit.starts(q, 0, b"hasconfig:remote.*.url:") {
         if x.gather { return true }
         if x.urls.is_none() {
@@ -268,8 +276,8 @@ priv fn Reader.in_dir(x: Reader, q: [u8], file: [u8], fold: bool) -> bool needs 
     // The part that comes from a real path is compared as it is.
     let plain: u64 = 0
     if bgit.starts(p, 0, b"./") {
-        // Only a file has a folder. git also reports this as an error, and goes on.
-        if file.len() == 0 { return false }
+        // Only a file has a folder. git reports this as an error, and then takes the condition as one that holds.
+        if file.len() == 0 { return true }
         let base = bgit.parent(real_path(file)?)
         let full = bgit.join(base, p[2..p.len()])
         plain = full.len() - (p.len() - 2)
@@ -277,10 +285,10 @@ priv fn Reader.in_dir(x: Reader, q: [u8], file: [u8], fold: bool) -> bool needs 
     } else if p.len() == 0 || p[0] != '/' { let v = b"**/".to_vec(); v.push_bytes(p); p = v }
     p = folder_pattern(move p)
     let texts: Vec<Vec<u8>> = [real_path(dir)?]
-    if as_named(dir) is .Some(n) { texts.push(absolute(n)?) }
+    if as_named(dir) is .Some(n) { texts.push(absolute(n)?) } else if [env("GIT_DIR"), env(TOLD_DIR)].any({ g => (g ?? []).eq(dir) }) { texts.push(absolute(dir)?) }
     for i in 0..texts.len() {
         let t: [u8] = texts[i]
-        if t.len() < plain { continue }
+        if t.len() < plain { return false }
         if !(if fold { lower(p[0..plain]).eq(lower(t[0..plain])) } else { p[0..plain].eq(t[0..plain]) }) { continue }
         if wildmatch(p[plain..p.len()], t[plain..t.len()], fold) { return true }
     }
@@ -318,11 +326,13 @@ priv fn expand(p: [u8], home: Option<Vec<u8>>, real: bool) -> Vec<u8> needs { st
     let v: Vec<u8> = if n == 1 {
         let .Some(h) = home else { fail bgit.fault("failed to expand user dir in: '${bgit.text(p)}'") }
         if real { real_path(h)? } else { h.clone() }
-    } else { user_home(p[1..n])? }
+    } else { user_home(p, n)? }
     v.push_bytes(p[n..p.len()])
     v
 }
-priv fn user_home(user: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+/// The home folder of the user whose name is `p[1..n]`.
+priv fn user_home(p: [u8], n: u64) -> Vec<u8> needs { std.os.Libc } fails { bgit.Fault } {
+    let user = p[1..n]
     let d = bgit.read_optional(b"/etc/passwd")? ?? []
     let at: u64 = 0
     while at < d.len() {
@@ -338,7 +348,7 @@ priv fn user_home(user: [u8]) -> Vec<u8> needs { std.os.Libc } fails { bgit.Faul
             i = e + 1
         }
     }
-    fail bgit.fault("failed to expand user dir in: '~${bgit.text(user)}'")
+    fail bgit.fault("failed to expand user dir in: '${bgit.text(p)}'")
 }
 
 /// Git's words for true and false, or a whole number; `None` if it is something else.
@@ -346,7 +356,7 @@ pub fn parse_bool(v: [u8]) -> Option<bool> {
     let l = lower(v)
     if l.eq(b"true") || l.eq(b"yes") || l.eq(b"on") { return .Some(true) }
     if l.len() == 0 || l.eq(b"false") || l.eq(b"no") || l.eq(b"off") { return .Some(false) }
-    match parse_int(v) { .Ok(n) if n >= -2147483647 && n <= 2147483647 => .Some(n != 0), _ => .None }
+    match parse_int(v) { .Ok(n) if n >= -2147483648 && n <= 2147483647 => .Some(n != 0), _ => .None }
 }
 /// A number as C writes it (`0x`, `0b` and a leading `0` count) with an optional k, m or g; fails with the reason.
 pub fn parse_int(v: [u8]) -> Result<i64, str> {
@@ -363,19 +373,22 @@ pub fn parse_int(v: [u8]) -> Result<i64, str> {
     let from = i
     let n: u64 = 0
     let big = false
+    let most = most_of(minus)
     while i < v.len() && nibble(v[i]) < radix {
         let c = nibble(v[i])
-        if n > (0x7fffffffffffffff - c) / radix { big = true } else { n = n * radix + c }
+        if n > (most - c) / radix { big = true } else { n = n * radix + c }
         i += 1
     }
     if i == from { return .Err("invalid unit") }
     let u: u64 = if i == v.len() { 0 } else if i + 1 < v.len() { 9 } else { match low(v[i]) { 'k' => 10, 'm' => 20, 'g' => 30, _ => 9 } }
     if big { return .Err("out of range") }
     if u == 9 { return .Err("invalid unit") }
-    if n > 0x7fffffffffffffff >> u { return .Err("out of range") }
-    let r = (n << u).to_i64()
-    .Ok(if minus { 0 - r } else { r })
+    if n > most >> u { return .Err("out of range") }
+    .Ok(signed(n << u, minus))
 }
+/// There is one more number below zero than above.
+priv fn most_of(minus: bool) -> u64 { if minus { 0x8000000000000000 } else { 0x7fffffffffffffff } }
+priv fn signed(n: u64, minus: bool) -> i64 { if n == 0x8000000000000000 { std.i64.MIN } else if minus { 0 - n.to_i64() } else { n.to_i64() } }
 priv fn nibble(c: u8) -> u64 { let l = low(c); if l >= '0' && l <= '9' { (l - '0').to_u64() } else if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 99 } }
 
 pub fn Var.bool(v: Var) -> bool fails { bgit.Fault } {
@@ -496,10 +509,14 @@ pub fn Config.digits(c: Config) -> Option<u64> fails { bgit.Fault } {
     if n > c.hash.digits().to_i64() { return .Some(0) }
     .Some(n.to_u64())
 }
-/// The last value as a path, with `~` and `~user` replaced. Like git, a relative path stays relative.
+/// The last value as a path, with `~` and `~user` replaced. Like git, a relative path stays relative. One that begins with `:(optional)` counts as not set if nothing is there.
 pub fn Config.path(c: Config, name: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    match c.string(name)? { .Some(p) => .Some(expand(p, c.home, false)?), .None => .None }
+    let .Some(p) = c.string(name)? else { return .None }
+    if !bgit.starts(p, 0, OPTIONAL) { return .Some(expand(p, c.home, false)?) }
+    let q = expand(p[OPTIONAL.len()..p.len()], c.home, false)?
+    if q.len() > 0 && bgit.exists(if q[0] == '/' { q.clone() } else { bgit.join(c.base, q) }) { .Some(q) } else { .None }
 }
+priv const OPTIONAL: [u8; 11] = b":(optional)"
 /// All variables called `name`, in order.
 pub fn Config.all(c: Config, name: [u8]) -> Vec<Var> {
     let n = spelled(name)

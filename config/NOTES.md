@@ -1,18 +1,22 @@
 # bgit.config
 
-Differences from git: `--rename-section` on a missing file does not create it; a value with CR is quoted so that it reads back; a NUL in a
-subsection is an error (git cuts the name); `~user` is looked up in /etc/passwd only; `%(prefix)/` is unsupported. `Pick.OneOf` takes the
-values that an expression matched; matching them is for the caller (`config` in cli/settings.blood).
+Differences from git: `--rename-section` on a missing file does not create it; a value with CR is quoted so that it reads back; `~user` is looked up in /etc/passwd only;
+`%(prefix)/` is unsupported. `Pick.OneOf` takes the values that an expression matched; matching them is for the caller (`config` in cli/settings.blood).
+
+A name with a NUL in its subsection is shown whole (git shows what is before it).
+
+As git does: `includeIf "hostname:..."` compares with `*` over slashes too. A path that begins with `:(optional)` and names
+nothing counts as not set, also where an earlier value was there; `config --type=path` passes over it instead and shows the earlier one. `include.path` does not know the prefix.
 
 `--rename-section` goes by the headers that the parser finds: a line of a continued value that looks like a header stays, where git changes it.
 `edit.blood` is written from git-config(1) and compared with the program on random files.
 
 `Config.of_text` reads a text with its includes, `of_repo` and `of_user` can leave them out.
 
-A relative `includeIf "gitdir:./"` that comes from the environment does not hold; git also prints an error there, and goes on too.
+A relative `includeIf "gitdir:./"` that comes from the environment holds, as in git, which also prints an error; bgit prints none.
 
-The cases in `values_tests.blood`, `include_tests.blood` and `pretty/color_tests.blood` follow gitoxide 0.62 (MIT or Apache-2.0): the inputs of
-`gix-config/tests/config` (`parse`, `value`, `key`, `file/init`, `file/mutable`, `file/write`) and `gix-config-value/tests/value`. What is expected
+The cases in `values_tests.blood`, `include_tests.blood`, `pretty/color_tests.blood` and `suite/configfile.blood` follow the tests of gitoxide (commit 5fde445, MIT or Apache-2.0),
+crates gix-config and gix-config-value; `docs/gitoxide-tests/` has the lists. What is expected
 comes from git, which does not always do what gitoxide does.
 
 ## for core
