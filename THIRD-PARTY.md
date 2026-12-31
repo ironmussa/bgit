@@ -32,7 +32,7 @@ The files translate it, or were written anew after a file of it:
 | `rev/describe` | gix-revision (`describe.rs`) |
 | `pretty/parse` | gix-date (time zones) |
 | `suite/objects`, whose inputs follow its tests | gix-object (`tests/object/`, `tests/fixtures/`, and the tests in `src/`) |
-| `suite/graph_damage`, the same way | gix-commitgraph (`tests/commitgraph/`, `tests/fixtures/`, and the tests in `src/`), gix-chunk (`tests/decode.rs`) |
+| `suite/graph_damage`, the same way | gix-commitgraph (`tests/commitgraph/`, `tests/fixtures/`, and the tests in `src/`), gix-chunk (`tests/decode.rs`), gix-shallow (`tests/shallow.rs`) |
 | `core/core_tests`, the search among ids | gix-commitgraph (`tests/commitgraph/access.rs`) |
 
 The `NOTES.md` of a package says which file follows which. Who writes another one adds it here.
