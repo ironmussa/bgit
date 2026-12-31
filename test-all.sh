@@ -33,7 +33,7 @@ write young_entries
 options three-trees|perl|found,conflicts|trees,digits|paths,carry
 END
 }
-ALL="apply tools report push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format names refstore objects packs stores odd"
+ALL="apply tools report push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format names refstore objects packs stores odd urls"
 
 # The names of all parts, as in ONLY; with --shares those of ONLY, each as many times as it has shares.
 if [ "$1" = --parts ]; then
@@ -139,7 +139,7 @@ if [ -z "$NO_BUILD" ]; then
   progs=
   for x in $suites; do
     case $x in
-      net|push|http|depth|serve|remote|submodule) p=net;;
+      net|push|http|depth|serve|remote|submodule|urls) p=net;;
       pack) p="pack indexpack";;
       config|diff|indexpack|merge|pretty|refs|rev|sign|status|write) p=$x;;
       *) p=;;

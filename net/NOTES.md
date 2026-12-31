@@ -76,8 +76,12 @@ lines, hints and exit codes. Over ssh and pipes the pack is streamed; over http 
 - `negotiate`: after `gix-negotiate/src/consecutive.rs` and `mark_complete_and_common_ref` in `gix-protocol/src/fetch/negotiate.rs` (gitoxide 5fde445), with one mark for "the server has it"
   that the queue hands on. A ref of the server counts as shared only if a ref of ours reaches it, looked for back to the newest of them.
 - `match` and `url` (hosts, ports, `anonymous`, `clone_dir`) from git-push(1), git-clone(1) and tries with the program.
-- URLs, where git differs: a port 0, or one with more than five digits, belongs to the host. `anonymous` takes away all up to the last `@` before the path (git: up to the first, so
-  `a@b@h` still shows `b@`), and leaves the bracket of `[me@h:22]:p`.
+- URLs, where git differs: `anonymous` takes away all up to the last `@` before the path (git: up to the first, so `a@b@h` still shows `b@`), and leaves the bracket of `[me@h:22]:p`.
+  In a local path with `@[...]`, git takes only what follows the `]` for the path; here it is a path like others. Learned by running git: the port goes to ssh as it was written (`022`),
+  `host:` and `:path` go to ssh with an empty path or host, one byte before a `~` at the beginning of a path is dropped, and `://` anywhere makes what stands before it a scheme.
+- `urlmatch` (which `http.<url>.*` and `credential.<url>.*` count) from git-config(1) and tries with `git config --get-urlmatch`: both URLs are brought to one spelling first. A dot at the end of a
+  host says nothing when hosts are compared, but counts for their length.
+- A local path given to `fetch`, `push` or `ls-remote` may begin with `~/`; the home folder of another user is `unsupported:`. `clone` takes a folder that is there before it reads the name as a URL.
 
 ## https
 Blood's `tls` is, in its own words, "early pre-alpha and unaudited". https is refused unless `bgit.unauditedTls=true` or BGIT_UNAUDITED_TLS=1 (the variable wins).
@@ -93,7 +97,8 @@ helper that was told `protocol=http` must have given a login for it.
 - Messages, reflogs and FETCH_HEAD never have the login of a URL; `.git/config` keeps the URL as given, as in git.
 - A name and password are only for `Basic`; Digest, NTLM and Negotiate are not there. But a helper that knows `authtype` may answer with a credential for any scheme that the server offers (`Bearer`), and with `state`
   and `continue` for a login of several steps. Such items reach only those who said `capability[]=authtype` or `state`, as in git (credentials.blood, `Knows`).
-- With a user in the URL and no `http.emptyAuth`, git first tries an empty login where the server offers Negotiate; bgit does not.
+- A name without a password in the URL is sent alone first, as git does, if the server offers `Basic` and nothing of Negotiate, Digest and NTLM: it may be a token. git tries an empty login where the server offers Negotiate; bgit does not.
+- git and bgit refuse a blank or a second `@` in the login of an http URL; `%20` and `%40` are fine.
 
 ## Proxies
 `http.proxy`, also for a URL (empty: none), then `http_proxy`, `https_proxy`/`HTTPS_PROXY`, `all_proxy`/`ALL_PROXY`; `no_proxy`/`NO_PROXY` has hosts, domains, `*` and ranges

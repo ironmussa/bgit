@@ -1,0 +1,138 @@
+/// Which settings `<section>.<url>.<key>` count for a URL: git-config(1), "http.<url>.*". Both URLs are brought to one spelling first.
+namespace bgit.net
+
+/// How well the URL in the name of a setting fits: length of the host, of the path, and whether the name of the user was in it.
+@derive(Copy, Eq, Ord)
+pub struct Fit { host: u64, path: u64, user: bool }
+
+/// A URL in one spelling. `port` has no zeros in front and is empty for the usual port of http and https. `path` begins with a slash and goes on to the end, with what follows a `?` or `#`.
+struct Plain { scheme: Vec<u8>, user: Option<Vec<u8>>, host: Vec<u8>, port: Vec<u8>, path: Vec<u8> }
+
+/// One spelling for `%xx`: only what has a meaning, or cannot stand in a URL, is written so.
+priv fn respelled(d: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let hidden = c == '%'
+        if hidden {
+            let (x, y) = if i + 2 < d.len() { (hex_digit(d[i + 1]), hex_digit(d[i + 2])) } else { (16u64, 16u64) }
+            if x > 15 || y > 15 { fail bgit.fault("invalid %XX escape sequence") }
+            c = (x * 16 + y).to_u8()
+            i += 2
+        }
+        i += 1
+        let odd = c <= ' ' || c >= 127 || std.bytes.find_byte(b"\"<>\\^`{|}%", 0, 10, c) < 10
+        let meant = std.bytes.find_byte(b":/?#[]@!$&'()*+,;=", 0, 18, c) < 18
+        if odd || (hidden && meant) { b.push_byte('%'); b.push_hex(c.to_u64(), 2, .Upper) } else { b.push_byte(c) }
+    }
+    b.view_of().to_vec()
+}
+/// Takes `.` and `..` out of a path that is in one spelling already.
+priv fn straight(d: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        // At a slash.
+        let e = index_of(d, i + 1, '/')
+        let one: [u8] = d[i + 1..e]
+        let up = one.eq(b"..")
+        if up {
+            if out.len() == 0 { fail bgit.fault("invalid '..' path segment") }
+            while out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            out.truncate(out.len() - 1)
+        } else if !one.eq(b".") { out.push('/'); out.push_bytes(one) }
+        if e == d.len() && out.len() == 0 { out.push('/') }
+        i = e
+    }
+    out
+}
+/// The port without zeros in front; empty where it is the usual one.
+priv fn plain_port(d: [u8], scheme: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let a: u64 = 0
+    while a < d.len() && d[a] == '0' { a += 1 }
+    let v: u64 = 0
+    for c in d[a..d.len()] { if c < '0' || c > '9' || v > 65535 { fail bgit.fault("invalid port number") }; v = v * 10 + (c - '0').to_u64() }
+    if v > 65535 || (v == 0 && d.len() > 0) { fail bgit.fault("invalid port number") }
+    if v == 0 || (v == 80 && scheme.eq(b"http")) || (v == 443 && scheme.eq(b"https")) { [] } else { d[a..d.len()].to_vec() }
+}
+/// Host and port.
+priv fn plain_host(d: [u8], scheme: [u8], stars: bool) -> (Vec<u8>, Vec<u8>) fails { bgit.Fault } {
+    // The port follows the last colon that is not in brackets.
+    let z = d.len()
+    while z > 0 && d[z - 1] != ':' && d[z - 1] != ']' { z -= 1 }
+    let colon = z > 0 && d[z - 1] == ':'
+    let host = bgit.config.lower(d[0..if colon { z - 1 } else { d.len() }])
+    if host.len() == 0 && !scheme.eq(b"file") { fail bgit.fault("missing host and scheme is not 'file:'") }
+    for c in host { if !is_alnum(c) && std.bytes.find_byte(b".-_[:]", 0, 6, c) == 6 && !(stars && c == '*') { fail bgit.fault("invalid characters in host name") } }
+    let port: Vec<u8> = if colon { plain_port(d[z..d.len()], scheme)? } else { [] }
+    if port.len() > 0 && scheme.eq(b"file") { fail bgit.fault("a 'file:' URL may not have a port number") }
+    (host, port)
+}
+/// What follows the path, with each `?` and `#` as it is.
+priv fn plain_rest(d: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    for i in 0..d.len() { if d[i] == '?' || d[i] == '#' { out.push_bytes(respelled(d[from..i])?); out.push(d[i]); from = i + 1 } }
+    out.push_bytes(respelled(d[from..d.len()])?)
+    out
+}
+/// With `stars` a label of the host may be `*`.
+priv fn Plain.of(raw: [u8], stars: bool) -> Plain fails { bgit.Fault } {
+    let e = scheme_end(raw) ?? 0
+    if e == 0 || (raw[0] >= '0' && raw[0] <= '9') { fail bgit.fault("invalid URL scheme name or missing '://' suffix") }
+    let scheme = bgit.config.lower(raw[0..e])
+    let h = e + 3
+    let p = h
+    while p < raw.len() && raw[p] != '/' && raw[p] != '?' && raw[p] != '#' { p += 1 }
+    let user: Option<Vec<u8>> = .None
+    let at = index_of(raw, h, '@')
+    if at < p {
+        let c = std.num.min<u64>(index_of(raw, h, ':'), at)
+        user = .Some(respelled(raw[h..c])?)
+        let _ = respelled(raw[c..at])?
+        h = at + 1
+    }
+    let (host, port) = plain_host(raw[h..p], scheme, stars)?
+    let q = p
+    while q < raw.len() && raw[q] != '?' && raw[q] != '#' { q += 1 }
+    let path = if q > p { straight(respelled(raw[p..q])?)? } else { b"/".to_vec() }
+    path.push_bytes(plain_rest(raw[q..raw.len()])?)
+    Plain { scheme, user, host, port, path }
+}
+/// Label by label. A dot at the end says nothing.
+priv fn hosts_fit(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() > 0 && a[a.len() - 1] == '.' { a.len() - 1 } else { a.len() }
+    let m = if b.len() > 0 && b[b.len() - 1] == '.' { b.len() - 1 } else { b.len() }
+    let (i, j): (u64, u64) = (0, 0)
+    while i <= n && j <= m {
+        let e = std.bytes.find_byte(a, i, n, '.')
+        let g = std.bytes.find_byte(b, j, m, '.')
+        if !a[i..e].eq(b"*") && !a[i..e].eq(b[j..g]) { return false }
+        i = e + 1
+        j = g + 1
+    }
+    i > n && j > m
+}
+priv fn Plain.fits(p: Plain, u: Plain) -> Option<Fit> {
+    if !p.scheme.eq(u.scheme) || !p.port.eq(u.port) || (p.user.is_some() && p.user != u.user) || !hosts_fit(p.host, u.host) { return .None }
+    // The path may be the beginning of the other one, up to a slash.
+    let n = p.path.len()
+    if n > 0 && p.path[n - 1] == '/' { n -= 1 }
+    if !bgit.starts(u.path, 0, p.path[0..n]) || (u.path.len() > n && u.path[n] != '/') { return .None }
+    .Some(Fit { host: p.host.len(), path: n + 1, user: p.user.is_some() })
+}
+/// How well `pattern`, the URL in the name of a setting, fits a URL that a request goes to. One that is no URL fits nothing.
+fn fit(pattern: [u8], u: Url) -> Option<Fit> {
+    let x = Plain.of(u.raw, false) catch { _ => return .None }
+    if u.user.is_some() { x.user = .Some(respelled(u.name) catch { _ => return .None }) }
+    let p = Plain.of(pattern, true) catch { _ => return .None }
+    p.fits(x)
+}
+/// The same for a URL as `git config --get-urlmatch` gets it, which has to be one.
+pub struct Asked { u: Plain }
+pub fn Asked.of(url: [u8]) -> Asked fails { bgit.Fault } { Asked { u: Plain.of(url, false)? } }
+pub fn Asked.fit(a: Asked, pattern: [u8]) -> Option<Fit> {
+    let p = Plain.of(pattern, true) catch { _ => return .None }
+    p.fits(a.u)
+}

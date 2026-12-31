@@ -36,6 +36,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `rev/describe` | search after gitoxide, gix-revision; choice of names own |
 | `suite/names` | own; the inputs follow the tests of gitoxide, gix-hash, gix-validate and gix-actor |
 | `suite/refstore` | own; the inputs follow the tests of gitoxide, gix-lock and gix-ref |
+| `suite/urls` | own; the inputs follow the tests of gitoxide, gix-url |
 | `suite/objects` | own; the inputs follow the tests of gitoxide, gix-object |
 | `suite/packs`, `suite/packs_more` | own; the inputs follow the tests of gitoxide, gix-pack and gix-bitmap |
 | `suite/stores` | own; the inputs follow the tests of gitoxide, gix-odb |
@@ -65,7 +66,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `log` | package |
 | `mail` | mail_tests, package, read, split, write |
 | `merge` | autostash, bisect, cherry, driver, hooks, hunks, join, main, merge_tests, message, names, octopus, package, pick, ranges, rebase, replay, rerere, rules, script, sequence, show, stash, state, submodule, title, trees, work |
-| `net` | bundle, clone, connected, credential, depth, extra, fetch, gate, http, intake, main, match, net_tests, package, pick, pkt, plan, proto, proxy, push, pushing, receive, refs, refspec, serve, take, thin, upload, url, wire |
+| `net` | bundle, clone, connected, credential, depth, extra, fetch, gate, http, intake, main, match, net_tests, package, pick, pkt, plan, proto, proxy, push, pushing, receive, refs, refspec, serve, take, thin, upload, url, urlmatch, wire |
 | `notes` | notes, package |
 | `pack` | bitmap, delta, ids, main, pack_tests, package, plan, select, write |
 | `pretty` | color, commit, date, expand, mailmap, main, names, package, pretty_tests, proof, signoff, table, trailers, width |
