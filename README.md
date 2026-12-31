@@ -41,26 +41,36 @@ What is not supported fails with a message that starts with `unsupported:`. Each
 
 ## Speed
 
-Median times, git 2.43.0 and gitoxide 0.62 beside bgit, on a virtual machine with two cores (28 December 2026). The repository is that of git itself, with about 83,000 commits; `status` runs on a worktree
-of about 4,400 files. `bin/bench guard` checks that the results are right, measures them, and fails when bgit gets slower. See [`BENCHMARKS.md`](BENCHMARKS.md) for the pure-Blood benchmark suite (`bin/bench`) and recent before/after optimization results (`status`, `for-each-ref`, `mv`, `ls-files`, `grep`, `log`, `diff`, `add`, `commit`).
+Median times of git 2.98.0, gitoxide 0.62 and bgit on an AMD Ryzen AI 9 365 with 20 hardware threads (31 December 2026). The repository is that of git itself at v2.43.0, with 71,556 commits and
+4,411 files. Results were compared with git's before they were measured, except for the clone. `–`: not there, or not compared.
 
 | | git | gitoxide | bgit |
-|---|---|---|---|
-| `blame` of one long file | 1178 ms | 1311 ms | **360 ms** |
-| `status` | 10.8 ms | 19.9 ms | **6.5 ms** |
-| `log`, one line for each commit | 843 ms | 906 ms | **611 ms** |
-| `clone --bare` from a local server | 26.8 s | 13.2 s | **10.9 s** |
-| make the index of a pack | 18.9 s | 7.1 s | **4.9 s** |
-| `merge-tree` | 38.9 ms | 58.4 ms | **19.6 ms** |
-| `merge` | 143 ms | – | **119 ms** |
-| `add` of many files | 788 ms | – | **370 ms** |
-| `commit` | 222 ms | – | **139 ms** |
-| `switch` between two releases | 357 ms | – | **232 ms** |
-| `diff` of the worktree | 311 ms | – | **129 ms** |
-| `gc` | 6.3 s | – | **4.7 s** |
-| `fsck` | 46.5 s | – | **40.3 s** |
-| `for-each-ref` | **3.8 ms** | – | 4.2 ms |
-| `mv` of a folder with 1,700 files | **13.3 ms** | – | 16.2 ms |
+|---|---:|---:|---:|
+| `status` | 7.1 ms | 14.2 ms | **3.3 ms** |
+| `log --oneline`, all commits | 429 ms | 850 ms | **250 ms** |
+| `log --graph --oneline`, all commits | 676 ms | – | **389 ms** |
+| `blame` of one long file | 596 ms | 686 ms | **188 ms** |
+| `merge-base` | 331 ms | 237 ms | **200 ms** |
+| `grep` | 17.5 ms | – | **6.3 ms** |
+| `diff` between two releases | 164 ms | – | **117 ms** |
+| `add` of all files | 633 ms | – | **232 ms** |
+| `commit` | 125 ms | – | **83 ms** |
+| `switch` between two releases | 235 ms | – | **156 ms** |
+| `merge` | 93 ms | – | **79 ms** |
+| `merge-tree` | 21.6 ms | 39.7 ms | **15.3 ms** |
+| `rm -r` of a folder with 1,700 files | 158 ms | – | **60 ms** |
+| `archive` | 157 ms | – | **73 ms** |
+| `fsck` | 19.0 s | – | **15.0 s** |
+| `fetch` | 4.9 s | – | **3.4 s** |
+| `rebase` of 10 commits | **632 ms** | – | 656 ms |
+| `gc` | **3.5 s** | – | 3.8 s |
+| `clone --bare` from a local repository | 7.9 s | **4.0 s** | 4.9 s |
+| `am` of 10 patches | **33 ms** | – | 46 ms |
+| `cherry-pick` | **6.9 ms** | – | 15.8 ms |
+| `name-rev` of a recent commit, without a commit-graph | **19 ms** | – | 223 ms |
+
+gitoxide uses all threads for a clone and bgit at most two; on two cores bgit is the quicker one (4.8 s against 5.5 s).
+[`BENCHMARKS.md`](BENCHMARKS.md) has all 57 commands of `bin/bench`, where bgit is slower, and how to measure again. `bin/bench guard` fails when bgit gets slower.
 
 ## Licence
 
