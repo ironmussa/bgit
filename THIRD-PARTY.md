@@ -41,6 +41,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/refstore`, whose inputs follow their tests | gix-lock (`tests/lock/`), gix-ref (`tests/refs/`, `src/store/`) |
 | `suite/urls`, whose inputs follow its tests | gix-url (`tests/url/`, and the tests in `src/`) |
 | `suite/refspecs`, whose inputs follow its tests | gix-refspec (`tests/refspec/`) |
+| `suite/dates`, whose inputs follow its tests | gix-date (`tests/time/`) |
 | `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
 | `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
 
