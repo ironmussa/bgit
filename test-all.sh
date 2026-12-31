@@ -29,9 +29,10 @@ net fetch|random fetches,broken servers
 history attributes,walks|changes
 remote pull|pushsubs,subs
 write young_entries
+options three-trees|perl|found,conflicts|trees,digits|paths,carry
 END
 }
-ALL="apply tools report options push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format objects odd"
+ALL="apply tools report push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format objects odd"
 
 # The names of all parts, as in ONLY.
 if [ "$1" = --parts ]; then

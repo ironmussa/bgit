@@ -19,15 +19,17 @@ mkdir -p work/complexity
 blood map --hotspots --limit 1000000 --json --db work/complexity/db >"$tmp/map.json" 2>work/cover/map.log || { echo "FAILED: blood map, see work/cover/map.log"; exit 1; }
 sed 's/},{/}\n{/g' "$tmp/map.json" | sed -n '/"kind":"fn"/s/.*"name":"\(bgit[^"]*\)","file":.*/\1/p' | sort -u >"$tmp/known"
 [ -s "$tmp/known" ] && [ -s "$tmp/covered" ] || { echo "FAILED: nothing was counted, see work/cover"; exit 1; }
+sh test-all.sh --parts >"$tmp/there"
 old=tests-map.txt; [ -f "$old" ] || old=/dev/null
-# Lines `part NAME SECONDS` and `fn NAME PART`. What a part had stays when it did not run now, or failed: it may have ended early.
+# Lines `part NAME SECONDS` and `fn NAME PART`. What a part had stays when it did not run now, or failed: it may have ended early. One that test-all.sh no longer has, as after a split, goes.
 {
   awk 'NR == FNR { part[$1] = $2; next } { id = $2; sub(/.*\./, "", id) } id in part { s[part[id]] += $1 } END { for (p in s) print "part", p, s[p] }' "$tmp/covered" "$tmp/times"
   while read -r id part _; do sed "s#^#fn #; s#\$# $part#" "$tmp/cover/$id.fns"; done <"$tmp/covered"
-  awk -v some="$only" '
+  awk -v some="$only" -v there="$tmp/there" '
+    BEGIN { while ((getline p < there) > 0) is[p] = 1 }
     NR == FNR { ran[$2] = 1; if ($3 != 0) failed[$2] = 1; next }
-    $1 == "part" { name[$2] = $3; if (some != "" && !($3 in ran)) print "part", $3, $4; next }
-    $1 == "fn" { n = split($3, k, ","); for (i = 1; i <= n; i++) { p = name[k[i]]; if ((p in failed) || some != "" && !(p in ran)) print "fn", $2, p } }' "$tmp/covered" "$old"
+    $1 == "part" { if (!($3 in is)) next; name[$2] = $3; if (some != "" && !($3 in ran)) print "part", $3, $4; next }
+    $1 == "fn" { n = split($3, k, ","); for (i = 1; i <= n; i++) if (k[i] in name) { p = name[k[i]]; if ((p in failed) || some != "" && !(p in ran)) print "fn", $2, p } }' "$tmp/covered" "$old"
 } | sort -u >"$tmp/lines"
 grep '^part' "$tmp/lines" >"$tmp/parts.sorted"; grep '^fn' "$tmp/lines" >"$tmp/fns.sorted"
 {
