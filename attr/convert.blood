@@ -15,7 +15,8 @@ pub fn Action.guesses(a: Action) -> bool { a == .AutoLf || a == .AutoCrlf }
 pub fn Action.to_crlf(a: Action) -> bool { a == .TextCrlf || a == .AutoCrlf }
 
 /// How the content of one path is converted. `encoding` is empty for UTF-8; `bad_encoding` is for the attribute without a value.
-pub struct Conv { pub ends: Action, pub ident: bool, pub filter: Option<Vec<u8>>, pub encoding: Vec<u8>, pub bad_encoding: bool }
+/// `whole`: on the way out the line ends hang on all of the content, or git at least acts as if they did.
+pub struct Conv { pub ends: Action, pub ident: bool, pub filter: Option<Vec<u8>>, pub encoding: Vec<u8>, pub bad_encoding: bool, pub whole: bool = false }
 /// Whether content stays as it is, whatever it is.
 @inline
 pub fn Conv.none(c: Conv) -> bool { c.ends == .Keep && !c.ident && c.filter.is_none() && c.encoding.len() == 0 && !c.bad_encoding }
@@ -53,8 +54,10 @@ pub fn conversion(files: [AttrFile], layers: [Layer], path: [u8], name: u64, e: 
     // A file that nothing is said about is only looked at with `core.autocrlf`.
     if text == 0 && own.is_none() { if e.auto == .No { return c }; guess = true }
     c.ends = if guess { if crlf { .AutoCrlf } else { .AutoLf } } else if crlf { .TextCrlf } else { .TextLf }
+    c.whole = needs_all(c.ends, text == 4 && own.is_none())
     c
 }
+priv fn needs_all(a: Action, auto: bool) -> bool { a == .AutoCrlf || auto }
 
 // ---- line ends ----
 
@@ -175,7 +178,8 @@ pub fn ident_to_worktree(hash: bgit.Hash, move d: Vec<u8>) -> Vec<u8> fails { bg
     while next_ident(d, at) is .Some(x) {
         // Between `$Id: ` and the last sign before the dollar.
         let foreign = x.1 - x.0 > 7 && std.bytes.find_byte(d, x.0 + 5, x.1 - 2, ' ') < x.1 - 2
-        if foreign { v.push_bytes(d[at..x.1]) } else {
+        // Its last dollar can be the first of the next one.
+        if foreign { v.push_bytes(d[at..x.1 - 1]); at = x.1 - 1; continue } else {
             if id == "" { id = bgit.hex(hash.object_id(bgit.BLOB, d)?.raw()) }
             v.push_bytes(d[at..x.0])
             v.push_bytes(std.bytes.of_str("$$Id: $id $$"))
@@ -184,6 +188,42 @@ pub fn ident_to_worktree(hash: bgit.Hash, move d: Vec<u8>) -> Vec<u8> fails { bg
     }
     if id == "" { return d }
     v.push_bytes(d[at..d.len()])
+    v
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+/// Whether another program has put this between `$Id:` and the dollar, for `ident_in_pieces`.
+priv fn is_foreign(text: [u8]) -> bool { text.len() > 2 && text[0] == ' ' && text[1..text.len() - 1].any({ c => is_blank(c) }) }
+/// The place behind the first dollar or line end from `from` on, or `None`.
+priv fn past_mark(d: [u8], from: u64) -> Option<u64> {
+    for i in from..d.len() { if d[i] == '$' || d[i] == '\n' { return .Some(i + 1) } }
+    .None
+}
+/// The same as git does it for a file that it writes piece by piece, which is not quite the same: what does not go on as `$Id` is skipped
+/// with the sign that does not fit, so that `$$Id$` stays; and foreign is only a text that starts with a blank and has another before its last sign.
+pub fn ident_in_pieces(hash: bgit.Hash, move d: Vec<u8>) -> Vec<u8> fails { bgit.Fault } {
+    let v: Vec<u8> = []
+    let done: u64 = 0
+    let at: u64 = 0
+    let id = ""
+    loop {
+        let k = std.bytes.find_byte(d, at, d.len(), '$')
+        let fit: u64 = 1
+        while fit < 3 && k + fit < d.len() && d[k + fit] == b"$Id"[fit] { fit += 1 }
+        if k + fit >= d.len() { break }
+        at = k + fit + 1
+        if fit < 3 || (d[k + 3] != '$' && d[k + 3] != ':') { continue }
+        if d[k + 3] == ':' {
+            at = past_mark(d, at) ?? break
+            if d[at - 1] == '\n' || is_foreign(d[k + 4..at - 1]) { continue }
+        }
+        if id == "" { id = bgit.hex(hash.object_id(bgit.BLOB, d)?.raw()) }
+        v.push_bytes(d[done..k])
+        v.push_bytes(std.bytes.of_str("$$Id: $id $$"))
+        done = at
+    }
+    if done == 0 { return d }
+    v.push_bytes(d[done..d.len()])
     v
 }
 
@@ -276,15 +316,19 @@ pub fn encode(n: [u8], d: [u8]) -> Option<Vec<u8>> fails { bgit.Fault } {
 priv fn push_unit(mut v: Vec<u8>, c: u32, f: Form) { for k in 0..f.width { v.push((c >> (8 * (if f.big { f.width - 1 - k } else { k })).to_u32()).to_u8()) } }
 
 /// The encoding on the way in. With `strict` (when an object gets written) a problem is a Fault; otherwise the content stays and
-/// `notes` has the reason.
-pub fn encoding_to_git(n: [u8], path: [u8], move d: Vec<u8>, strict: bool, mut notes: Vec<str>) -> Vec<u8> fails { bgit.Fault } {
+/// `notes` has the reason. With `back` the way back has to give the same bytes.
+pub fn encoding_to_git(n: [u8], path: [u8], move d: Vec<u8>, strict: bool, back: bool, mut notes: Vec<str>) -> Vec<u8> fails { bgit.Fault } {
     if n.len() == 0 || d.len() == 0 { return d }
     let p = bgit.text(path)
     let e = bgit.text(n)
     let why = ""
     if (is_utf(n, b"16BE") || is_utf(n, b"16LE")) && mark_of(d, 2) != 0 || (is_utf(n, b"32BE") || is_utf(n, b"32LE")) && mark_of(d, 4) != 0 { why = "BOM is prohibited in '$p' if encoded as $e" }
     else if is_utf(n, b"16") && mark_of(d, 2) == 0 || is_utf(n, b"32") && mark_of(d, 4) == 0 { why = "BOM is required in '$p' if encoded as $e" }
-    else if decode(n, d)? is .Some(v) { return v.clone() } else { why = "failed to encode '$p' from $e to UTF-8" }
+    else if decode(n, d)? is .Some(v) {
+        // Nothing has no way back, not even to a mark.
+        if !back || (v.len() > 0 && (encode(n, v)? ?? []).eq(d)) { return v.clone() }
+        why = "encoding '$p' from $e to UTF-8 and back is not the same"
+    } else { why = "failed to encode '$p' from $e to UTF-8" }
     if strict { fail bgit.fault(why) }
     notes.push(why)
     d

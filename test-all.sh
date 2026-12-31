@@ -21,7 +21,7 @@ gc random|race,kill
 patch random|ways|edit
 serve pairs|push|partial|wire,sieves|hostile,bitmaps
 mv submodules|removing submodules|files
-attr cleaning|encodings,conversions,filters,pathspecs
+attr cleaning|encodings,conversions,filters,pathspecs|changed|changed and filtered,changed in time|contents converted,contents encoded|filter programs,filter protocol
 worktree sparse|random,content
 submodule recurse|update|settings,ranks
 sign sequence|merge,ssh,status

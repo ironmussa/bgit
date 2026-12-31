@@ -47,6 +47,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `suite/origins`, `suite/contents`, `suite/hunks` | own; the inputs follow the tests of gitoxide, gix-diff and gix-imara-diff |
 | `suite/merge_shapes`, `suite/merge_objects` | own; the inputs follow the tests of gitoxide, gix-merge |
 | `suite/blamed` | own; the inputs follow the tests of gitoxide, gix-blame |
+| `suite/changed`, `suite/filtered` | own; the inputs follow the tests of gitoxide, gix-status, gix-filter and gix-encoding |
 | `suite/objects` | own; the inputs follow the tests of gitoxide, gix-object |
 | `suite/packs`, `suite/packs_more` | own; the inputs follow the tests of gitoxide, gix-pack and gix-bitmap |
 | `suite/stores` | own; the inputs follow the tests of gitoxide, gix-odb |

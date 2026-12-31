@@ -33,6 +33,7 @@ A path gets into a command only through `%f`, quoted for the shell.
   out depends on what lies there. bgit compares the exclusion as a whole. One that is long enough is compared as git does it, only behind that folder: `ls-files -- dir1/ ':!dir2/x'` leaves out `dir1/x`.
 - Encodings: UTF-8, UTF-16 and UTF-32 with their LE, BE and BOM forms, ISO-8859-1. Others are "unsupported:". git takes what iconv knows.
 - The `delay` capability of the filter protocol is not announced, which filters have to accept.
+  A program that breaks the protocol by a wrong length or an unknown capability is a Fault for all filters, as in git; anything else counts as a filter that failed.
 - A mark (BOM) at the start of an attribute file is skipped also if the file comes from the index or a tree.
 - `:(prefix:N)`, which git uses between its own programs, is refused. The variables GIT_*_PATHSPECS are read by `cli/place.blood`; `Specs` does not know them.
 - Attributes in `submodule.active` and in the pathspecs of `submodule` are "unsupported:".
@@ -41,3 +42,4 @@ A path gets into a command only through `%f`, quoted for the shell.
 - `builtin_objectmode` is known to `check-attr`; in a pathspec it is "unsupported:".
 - A bare repository has attributes only from `info/attributes`, the files of user and system, and the tree that `attr.tree` or `GIT_ATTR_SOURCE` names; not from HEAD. Writing a worktree with `attr.tree` set is "unsupported:".
 - A filter in a worktree whose path is not UTF-8 is "unsupported:" (std starts programs only in folders named in UTF-8).
+- Where a required filter fails, the lines before the last ("external filter '...' failed") are shown on the way out only. git shows them always.

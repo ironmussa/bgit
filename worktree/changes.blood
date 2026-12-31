@@ -75,23 +75,48 @@ pub fn Scratch.put_into(mut x: Scratch, mut o: bgit.Odb, move d: Vec<u8>) -> bgi
     r?
 }
 
+priv fn strays(e: bgit.write.Entry, z: (u32, bgit.Id)) -> bool { z.1 != e.id || z.0 != e.mode }
+/// Whether an empty file has a blob that is not: a filter made it. `diff` compares such a file as it is.
+priv fn made_of_nothing(e: bgit.write.Entry) -> bool { e.st.size == 0 && !e.id.is_empty_blob() && e.mode & bgit.FMT == bgit.REG }
+/// A pipe or the like in place of a file. It has no content: with `read`, an empty file did not change, as git has it. It is no stand-in for a link.
+priv fn in_place_of(w: bgit.write.Worktree, none: bgit.Id, e: bgit.write.Entry, kind: u32, read: bool) -> (u32, bgit.Id) {
+    let was = e
+    if e.mode == bgit.LNK { was.mode = 0 }
+    let mode = index_mode(w, was, bgit.REG | (kind & 0o777))
+    (mode, if read && mode == e.mode && e.id.is_empty_blob() { e.id } else { none })
+}
+
 /// Index entry against file; `None` if there is no file, or none that can be looked at. With `contents`, a file that only has other stat data is no
 /// difference, and the blob of one that differs goes there.
 priv fn Site.file_change(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, e: bgit.write.Entry, path: [u8], mut contents: Option<Scratch>) -> Option<(u32, bgit.Id)> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
-    if e.valid || e.skip || e.fresh { return .Some((e.mode, e.id)) }
+    if e.valid || e.skip || (e.fresh && !(contents.is_some() && made_of_nothing(e))) { return .Some((e.mode, e.id)) }
     let m: Option<bgit.write.Seen> = if real_folder(t.w, path) { bgit.write.look(full(t.w, path)) catch { _ => .None } } else { .None }
     let .Some(x) = m else { return .None }
     let kind = x.mode & bgit.FMT
     // A repository in place of a file is a submodule for git, if it has a commit.
     if kind == bgit.DIR && e.mode != bgit.write.GITLINK { return match submodule_head(t.w, path) { .Some(id) => .Some((bgit.write.GITLINK, if contents is .None { ix.hash.null() } else { id })), .None => .None } }
-    if kind != bgit.DIR && kind != bgit.REG && kind != bgit.LNK { return .None }
+    if is_special(x.mode) { return .Some(in_place_of(t.w, ix.hash.null(), e, x.mode, contents.is_some())) }
     if kind == bgit.DIR { return .Some((e.mode, submodule_head(t.w, path) ?? e.id)) }
     let mode = index_mode(t.w, e, x.mode)
     if contents is .None { return .Some((mode, ix.hash.null())) }
-    let d = content_of(mut t.w, ix, mut s, f, mut v, path, x.mode)?
+    if kind == bgit.REG && bgit.write.no_entry(t.w, path).is_some() { return .Some((mode, ix.hash.null())) }
+    // For a comparison git asks no filter about an empty file.
+    let d = if kind == bgit.REG && x.size == 0 { [] } else { content_of(mut t.w, ix, mut s, f, mut v, path, x.mode)? }
     let id = s.odb.hash.object_id(bgit.BLOB, d)?
     if id != e.id { keep_blob(mut contents, id, move d)? }
     .Some((mode, id))
+}
+/// Whether the file of an entry that the refresh did not find fresh differs for sure, so that nobody has to read it again. Its id is then one that no
+/// file has. `None` leaves it to `file_change`: also what cannot be read, and what is only announced, as the refresh does not look at that.
+priv fn Site.sure_change(t: Site, ix: bgit.write.Index, e: bgit.write.Entry, path: [u8]) -> Option<(u32, bgit.Id)> needs { std.os.Libc } {
+    if !t.brief || e.fresh || e.ita || e.valid || e.skip || e.mode & bgit.FMT != bgit.REG || !real_folder(t.w, path) { return .None }
+    let .Some(x) = bgit.write.look(full(t.w, path)) catch { _ => .None } else { return .None }
+    if x.mode & bgit.FMT != bgit.REG || x.size == 0 || bgit.write.no_entry(t.w, path).is_some() { .None } else { .Some((e.mode, ix.hash.empty_tree())) }
+}
+/// How the file of an entry differs, without reading it where that is not needed.
+priv fn Site.change_of(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, e: bgit.write.Entry, path: [u8], mut contents: Option<Scratch>) -> Option<(u32, bgit.Id)> needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if t.sure_change(ix, e, path) is .Some(y) { return .Some(y) }
+    t.file_change(ix, mut s, f, mut v, e, path, mut contents)?
 }
 priv fn keep_blob(mut c: Option<Scratch>, id: bgit.Id, move d: Vec<u8>) needs { std.os.Libc } fails { bgit.Fault } {
     match move c {
@@ -114,13 +139,15 @@ priv fn keep_blob(mut c: Option<Scratch>, id: bgit.Id, move d: Vec<u8>) needs { 
 /// What there is to tell of a file with a conflict: that it has one, and how it differs from `ours`, the side that it is compared with.
 priv fn Site.conflict_pairs(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, e: bgit.write.Entry, ours: Option<bgit.write.Entry>, path: [u8], mut contents: Option<Scratch>, mut out: Vec<Changed>) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     let m = bgit.lstat(full(t.w, path))
-    let c = conflict(ix.hash, path, if m is .Some(x) { if x.mode & bgit.FMT == bgit.DIR && submodule_head(t.w, path).is_none() { 0 } else { bgit.write.tidy_mode(x.mode) } } else { 0 })
+    // A folder without a commit is a submodule only where the index says so, and has no id.
+    let bare = if m is .Some(x) { x.mode & bgit.FMT == bgit.DIR && submodule_head(t.w, path).is_none() } else { false }
+    let c = conflict(ix.hash, path, if m is .Some(x) { if bare && e.mode != bgit.write.GITLINK { 0 } else { bgit.write.tidy_mode(x.mode) } } else { 0 })
     // A comparison of contents needs to know what is in the file: something can have been moved over it.
     let q = ours ?? e
     q.stage = 0
     q.fresh = false
     let n = t.file_change(ix, mut s, f, mut v, q, path, mut contents)?
-    if n is .Some(y) { c.pair.new.id = y.1 }
+    if n is .Some(y) { if !bare { c.pair.new.id = y.1 } }
     out.push(c)
     if ours is .Some(o) {
         // git also compares one side with the file, "ours" unless told otherwise.
@@ -150,7 +177,7 @@ pub fn Site.index_to_files(mut t: Site, ix: bgit.write.Index, mut s: bgit.write.
             continue
         }
         if skip || nowhere(e) { continue }
-        let n = t.file_change(ix, mut s, f, mut v, e, path, mut contents)?
+        let n = t.change_of(ix, mut s, f, mut v, e, path, mut contents)?
         if n is .None { if bgit.write.no_answer(t.w, path) is .Some(why) { t.w.notes.push("${bgit.text(path)}: $why"); continue } }
         match n {
             .Some(y) if e.ita => out.push(pair_of(path, (0, ix.hash.null()), y, true)),
@@ -298,7 +325,9 @@ pub fn Site.tree_to_index(mut t: Site, tree: Option<bgit.Id>, ix: bgit.write.Ind
         if y.at_path(k, path) { a = (y.entries[k].mode, y.entries[k].id); k += 1 }
         let cur: Option<bgit.write.Entry> = .None
         let split = false
-        while ix.at_path(i, path) { cur = .Some(known(ix.entries[i])); if ix.entries[i].stage != 0 { split = true }; i += 1 }
+        // Of several sides the first one counts.
+        if ix.at_path(i, path) { cur = .Some(known(ix.entries[i])); split = ix.entries[i].stage != 0 }
+        while ix.at_path(i, path) { i += 1 }
         if !only.takes(path, a.0 == bgit.write.GITLINK || links(cur)) { continue }
         if split && cached { let c = conflict(ix.hash, path, 0); c.pair.old = side(a.0, a.1, path); out.push(c); continue }
         let b: (u32, bgit.Id) = (0, ix.hash.null())
@@ -309,7 +338,7 @@ pub fn Site.tree_to_index(mut t: Site, tree: Option<bgit.Id>, ix: bgit.write.Ind
                 let one = e
                 one.stage = 0
                 let n = t.file_change(ix, mut s, f, mut v, one, path, mut contents)?
-                if n is .Some(z) { b = z; dirty = split || z.1 != e.id || z.0 != e.mode }
+                if n is .Some(z) { b = z; dirty = strays(e, z) || (split && z.0 != bgit.write.GITLINK) }
             }
         }
         // A submodule that went back to the commit in the tree still counts: git sees only that it is not at that of the index.
@@ -336,8 +365,10 @@ pub fn Site.note_fresh(mut t: Site, mut ix: bgit.write.Index, mut s: bgit.write.
         let p = ix.path(e).to_vec()
         if !real_folder(t.w, p) { continue }
         let .Some(m) = bgit.write.look(full(t.w, p)) catch { _ => .None } else { continue }
+        // Its stat data may stand in the index, but a pipe is never up to date.
+        if is_special(m.mode) { continue }
         if e.mode == bgit.write.GITLINK { ix.entries[i].fresh = m.mode & bgit.FMT == bgit.DIR && (submodule_head(t.w, p) ?? e.id) == e.id; continue }
         let racy = ix.time != 0 && ix.time <= e.st.mtime
-        if same_stat(t.w, e, m) && index_mode(t.w, e, m.mode) == e.mode && (!racy || has_content(mut t.w, ix, mut s, f, mut v, e, p, m.mode)) { ix.entries[i].fresh = true }
+        if same_stat(t.w, e, m) && index_mode(t.w, e, m.mode) == e.mode && (!racy || same_content(mut t.w, ix, mut s, f, mut v, e, p, m.mode)?) { ix.entries[i].fresh = true }
     }
 }

@@ -50,6 +50,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/origins`, `suite/contents`, `suite/hunks`, whose inputs follow their tests | gix-diff (`tests/diff/`, `tests/fixtures/`, and the tests in `src/`), gix-imara-diff (`tests/integration/`, `tests/fixtures/`, and the tests in `src/`) |
 | `suite/merge_shapes`, `suite/merge_objects`, whose inputs follow its tests; the histories of its fixtures are written down there in a shorter form | gix-merge (`tests/merge/` with its fixtures, `src/tree/function/`) |
 | `suite/blamed`, whose inputs follow its tests | gix-blame (`tests/blame.rs`, `tests/fixtures/`, and the tests in `src/`) |
+| `suite/changed`, `suite/filtered`, whose inputs follow their tests | gix-status (`tests/status/`), gix-filter (`tests/filter/`), with their fixtures, gix-encoding (`tests/encoding/git_baseline.rs`, `tests/fixtures/git-baseline.sh`) |
 | `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
 | `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
 

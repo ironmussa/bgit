@@ -2,10 +2,11 @@
 /// attributes can just name a driver.
 namespace bgit.attr
 
-pub struct Driver { pub name: Vec<u8>, pub clean: Vec<u8>, pub smudge: Vec<u8>, pub process: Vec<u8>, pub required: bool }
+/// `bare`: no command is named, not even an empty one.
+pub struct Driver { pub name: Vec<u8>, pub clean: Vec<u8>, pub smudge: Vec<u8>, pub process: Vec<u8>, pub required: bool, pub bare: bool = false }
 
 /// What the configuration says about conversions. Commands run in the folder `top`.
-pub struct Options { pub hash: bgit.Hash = .Sha1, pub ends: Ends = Ends {}, pub safe: Safe = .Warn, pub drivers: Vec<Driver> = [], pub top: Vec<u8> = [] }
+pub struct Options { pub hash: bgit.Hash = .Sha1, pub ends: Ends = Ends {}, pub safe: Safe = .Warn, pub round: Option<Vec<u8>> = .None, pub drivers: Vec<Driver> = [], pub top: Vec<u8> = [] }
 
 pub fn Options.of(c: bgit.config.Config, top: [u8]) -> Options fails { bgit.Fault } {
     let o = Options { hash: c.hash, top: top.to_vec() }
@@ -18,15 +19,29 @@ pub fn Options.of(c: bgit.config.Config, top: [u8]) -> Options fails { bgit.Faul
         let word = bgit.config.lower(v.value ?? [])
         o.safe = if word.eq(b"warn") { .Warn } else if v.bool()? { .Fail } else { .No }
     }
+    if c.string(b"core.checkroundtripencoding")? is .Some(v) { o.round = .Some(bgit.config.lower(v)) }
     for n in c.subsections(b"filter") {
         let get = [b"clean".to_vec(), b"smudge".to_vec(), b"process".to_vec()]
         let v: Vec<Vec<u8>> = []
-        for k in get { v.push(c.string(bgit.config.name_of(b"filter", n, k))? ?? []) }
-        o.drivers.push(Driver { name: n.clone(), clean: v[0].clone(), smudge: v[1].clone(), process: v[2].clone(), required: c.bool(bgit.config.name_of(b"filter", n, b"required"))? ?? false })
+        let bare = true
+        for k in get { let x = c.string(bgit.config.name_of(b"filter", n, k))?; if x.is_some() { bare = false }; v.push(x ?? []) }
+        o.drivers.push(Driver { name: n.clone(), clean: v[0].clone(), smudge: v[1].clone(), process: v[2].clone(), required: c.bool(bgit.config.name_of(b"filter", n, b"required"))? ?? false, bare })
     }
     o
 }
 pub fn Options.driver(o: Options, name: [u8]) -> Option<Driver> { for d in o.drivers { if std.bytes.eq(d.name, name) { return .Some(d.clone()) } }; .None }
+/// Whether an encoding is among those of `core.checkRoundtripEncoding`, which names them with blanks or commas between, small and big letters alike.
+pub fn Options.checks(o: Options, n: [u8]) -> bool {
+    let name = bgit.config.lower(n)
+    let all = o.round.clone() ?? b"shift-jis".to_vec()
+    let from: u64 = 0
+    for i in 0..all.len() + 1 {
+        if i < all.len() && all[i] != ' ' && all[i] != ',' { continue }
+        if i > from && all[from..i].eq(name) { return true }
+        from = i + 1
+    }
+    false
+}
 /// Whether the conversion runs a program on the way in.
 pub fn Options.runs(o: Options, c: Conv) -> bool { match c.filter { .Some(n) => o.driver(n).is_some(), .None => false } }
 
@@ -48,8 +63,8 @@ pub fn Converter.close(move c: Converter) needs { std.sys.Process } {
     } }
 }
 
-/// What a `process` filter gets to know about the blob on the way out.
-pub struct Origin { pub ref_: Vec<u8> = [], pub treeish: Option<bgit.Id> = .None, pub blob: Option<bgit.Id> = .None }
+/// What a `process` filter gets to know about the blob on the way out. `file`: it goes to a file of the worktree, which git may write piece by piece.
+pub struct Origin { pub file: bool = false, pub ref_: Vec<u8> = [], pub treeish: Option<bgit.Id> = .None, pub blob: Option<bgit.Id> = .None }
 
 priv fn failed(path: [u8], what: str, name: [u8]) -> bgit.Fault {
     // git quotes the name only on the way in.
@@ -64,12 +79,12 @@ pub fn Converter.clean(mut c: Converter, v: Conv, path: [u8], move d: Vec<u8>, w
     let x = d
     if v.filter is .Some(n) {
         if c.o.driver(n) is .Some(r) {
-            let done = c.apply(r, true, path, x, Origin {})
+            let done = c.apply(r, true, path, x, Origin {})?
             if done is .Some(y) { x = y.clone() } else if r.required { fail failed(path, "clean", n) }
         }
     }
     let notes: Vec<str> = []
-    let y = encoding_to_git(v.encoding, path, move x, write, mut notes)?
+    let y = encoding_to_git(v.encoding, path, move x, write, write && c.o.checks(v.encoding), mut notes)?
     for m in notes { c.notes.push("error: $m") }
     y
 }
@@ -84,23 +99,26 @@ pub fn Converter.finish(mut c: Converter, v: Conv, path: [u8], move d: Vec<u8>, 
 /// The content of a blob as it belongs into the worktree: `ident`, line ends, encoding, `smudge`.
 pub fn Converter.to_worktree(mut c: Converter, v: Conv, path: [u8], move d: Vec<u8>, from: Origin) -> Vec<u8> needs { std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     if v.bad_encoding { fail bgit.fault("true/false are no valid working-tree-encodings") }
-    let x = if v.ident { ident_to_worktree(c.o.hash, move d)? } else { d }
+    let runs = match v.filter { .Some(n) => match c.o.driver(n) { .Some(r) => !r.bare, .None => false }, .None => false }
+    let pieces = from.file && !v.whole && !runs && v.encoding.len() == 0
+    let x = if !v.ident { d } else if pieces { ident_in_pieces(c.o.hash, move d)? } else { ident_to_worktree(c.o.hash, move d)? }
     let y = ends_to_worktree(v.ends, move x)
     let notes: Vec<str> = []
     let z = encoding_to_worktree(v.encoding, path, move y, mut notes)?
     for m in notes { c.notes.push("error: $m") }
     if v.filter is .Some(n) {
         if c.o.driver(n) is .Some(r) {
-            let done = c.apply(r, false, path, z, from)
-            if done is .Some(w) { z = w.clone() } else if r.required { fail failed(path, "smudge", n) }
+            let done = c.apply(r, false, path, z, from)?
+            // Where git writes piece by piece it does not miss the command.
+            if done is .Some(w) { z = w.clone() } else if r.required && !pieces { fail failed(path, "smudge", n) }
         }
     }
     z
 }
 
-/// Runs one filter; `None` if there is nothing to run or it failed, and then `notes` has the reason.
-priv fn Converter.apply(mut c: Converter, r: Driver, clean: bool, path: [u8], d: [u8], from: Origin) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } {
-    if r.process.len() > 0 { return c.long(r.process, clean, path, d, from) }
+/// Runs one filter; `None` if there is nothing to run or it failed, and then `notes` has the reason. A program that breaks the protocol is a Fault.
+priv fn Converter.apply(mut c: Converter, r: Driver, clean: bool, path: [u8], d: [u8], from: Origin) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    if r.process.len() > 0 { return c.long(r.process, clean, path, d, from)? }
     let cmd: [u8] = if clean { r.clean } else { r.smudge }
     if cmd.len() == 0 { return .None }
     c.once(cmd, path, d)
@@ -167,6 +185,10 @@ priv fn Converter.once(mut c: Converter, cmd: [u8], path: [u8], d: [u8]) -> Opti
 // ---- the protocol ----
 
 const MOST: u64 = 65516
+/// How the messages start for what git does not forgive, whether the filter is required or not.
+const BROKEN: str = "protocol error: "
+const TOO_ABLE: str = "requested unsupported capability "
+priv fn is_fatal(e: bgit.Fault) -> bool { e.msg.starts_with(BROKEN) || e.msg.contains(TOO_ABLE) }
 
 priv fn Kid.send(mut k: Kid, d: [u8]) fails { bgit.Fault } {
     let v: Vec<u8> = Vec.with_capacity_u8(d.len() + 4)
@@ -183,44 +205,49 @@ priv fn Kid.need(mut k: Kid, n: u64) fails { bgit.Fault } {
         if got == 0 { fail bgit.fault("the filter ended early") }
     }
 }
-/// The next packet; `None` is a flush.
+/// The next packet; `None` is a flush or another mark without content.
 priv fn Kid.take(mut k: Kid) -> Option<Vec<u8>> fails { bgit.Fault } {
     k.need(4)?
     let n: u64 = 0
     for c in k.buf.view_range(k.at, k.at + 4) {
-        let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bgit.fault("the filter sent a bad packet") }
+        let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bgit.fault("${BROKEN}bad line length character: ${bgit.text(k.buf.view_range(k.at, k.at + 4))}") }
         n = n * 16 + x.to_u64()
     }
     k.at += 4
-    if n == 0 { return .None }
-    if n < 4 { fail bgit.fault("the filter sent a bad packet") }
+    if n < 3 { return .None }
+    if n == 3 { fail bgit.fault("${BROKEN}bad line length 3") }
+    if n - 4 > MOST { fail bgit.fault("${BROKEN}bad line length ${n - 4}") }
     k.need(n - 4)?
     let v = k.buf.view_range(k.at, k.at + n - 4).to_vec()
     k.at += n - 4
     .Some(v)
 }
 priv fn chomp(move v: Vec<u8>) -> Vec<u8> { if v.len() > 0 && v[v.len() - 1] == '\n' { v.truncate(v.len() - 1) }; v }
+/// The next line of a list. An empty one ends the list, as a flush does.
+priv fn Kid.line(mut k: Kid) -> Option<Vec<u8>> fails { bgit.Fault } { let v = chomp(k.take()? ?? []); if v.len() == 0 { .None } else { .Some(v) } }
 
 /// Agrees on the version and on what the program can do.
 priv fn Kid.greet(mut k: Kid) fails { bgit.Fault } {
     k.send(b"git-filter-client\n")?
     k.send(b"version=2\n")?
     k.flush()?
-    if !chomp(k.take()? ?? []).eq(b"git-filter-server") { fail bgit.fault("unexpected line, expected git-filter-server") }
-    if !chomp(k.take()? ?? []).eq(b"version=2") { fail bgit.fault("unexpected line, expected version") }
-    if k.take()?.is_some() { fail bgit.fault("unexpected line, expected flush") }
+    if !(k.line()? ?? []).eq(b"git-filter-server") { fail bgit.fault("unexpected line, expected git-filter-server") }
+    if !(k.line()? ?? []).eq(b"version=2") { fail bgit.fault("unexpected line, expected version") }
+    if k.line()?.is_some() { fail bgit.fault("unexpected line, expected flush") }
     k.send(b"capability=clean\n")?
     k.send(b"capability=smudge\n")?
     k.flush()?
-    while k.take()? is .Some(l) {
-        let w = chomp(l.clone())
+    while k.line()? is .Some(w) {
+        if !bgit.starts(w, 0, b"capability=") { continue }
+        // `delay` was not offered, but git knows it.
         if w.eq(b"capability=clean") { k.clean = true } else if w.eq(b"capability=smudge") { k.smudge = true }
+        else if !w.eq(b"capability=delay") { fail bgit.fault("subprocess '${bgit.text(k.cmd)}' $TOO_ABLE'${bgit.text(w[11..w.len()])}'") }
     }
 }
 /// Reads `key=value` lines up to a flush and returns the last status, or `old` without one.
 priv fn Kid.status(mut k: Kid, old: Vec<u8>) -> Vec<u8> fails { bgit.Fault } {
     let v = old.clone()
-    while k.take()? is .Some(l) { let w = chomp(l.clone()); if bgit.starts(w, 0, b"status=") { v = w[7..w.len()].to_vec() } }
+    while k.line()? is .Some(w) { if bgit.starts(w, 0, b"status=") { v = w[7..w.len()].to_vec() } }
     v
 }
 priv fn Kid.convert(mut k: Kid, clean: bool, path: [u8], d: [u8], from: Origin) -> (Vec<u8>, Vec<u8>) fails { bgit.Fault } {
@@ -255,9 +282,9 @@ priv fn Converter.program(mut c: Converter, cmd: [u8]) -> Kid from {} needs { st
     if move found is .Some(k) { return move k }
     start(cmd, c.o.top)?
 }
-priv fn Converter.long(mut c: Converter, cmd: [u8], clean: bool, path: [u8], d: [u8], from: Origin) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } {
+priv fn Converter.long(mut c: Converter, cmd: [u8], clean: bool, path: [u8], d: [u8], from: Origin) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     let got = try c.program(cmd)
-    let k = match move got { .Ok(k) => k, .Err(e) => { c.notes.push("error: ${e.msg}"); c.notes.push("error: external filter '${bgit.text(cmd)}' failed"); return .None } }
+    let k = match move got { .Ok(k) => k, .Err(e) => { if is_fatal(e) { fail e }; c.notes.push("error: ${e.msg}"); c.notes.push("error: external filter '${bgit.text(cmd)}' failed"); return .None } }
     if !(if clean { k.clean } else { k.smudge }) { c.kids.push_linear(move k); return .None }
     let r = try k.convert(clean, path, d, from)
     match move r {
@@ -268,7 +295,7 @@ priv fn Converter.long(mut c: Converter, cmd: [u8], clean: bool, path: [u8], d: 
             if status.eq(b"abort") { if clean { k.clean = false } else { k.smudge = false }; c.kids.push_linear(move k); return .None }
             stop(move k)
         },
-        .Err(e) => { c.notes.push("error: ${e.msg}"); stop(move k) },
+        .Err(e) => { stop(move k); if is_fatal(e) { fail e }; c.notes.push("error: ${e.msg}") },
     }
     c.notes.push("error: external filter '${bgit.text(cmd)}' failed")
     .None

@@ -41,10 +41,11 @@ priv fn thinned(p: Place, w: bgit.write.Worktree, mut ix: bgit.write.Index, mut 
 priv fn without_slash(x: [u8]) -> Vec<u8> { if x[x.len() - 1] == '/' { x[0..x.len() - 1].to_vec() } else { x.to_vec() } }
 priv fn unborn(w: bgit.write.Worktree, path: [u8]) -> bool needs { std.os.Libc } { let r = bgit.submodule.open(w.top, path); if r is .Some(y) { bgit.submodule.head_of(y).is_none() } else { false } }
 priv struct Doing { path: Vec<u8>, gone: bool, folder: bool = false }
+/// `link`: the index has it as a submodule with a conflict.
 /// Tells why the new `path` can't be added, if that is so: a repository without a commit, or a file that may not be read.
-priv fn tried(mut w: bgit.write.Worktree, path: [u8], folder: bool) -> bool needs { std.os.Libc } {
+priv fn tried(mut w: bgit.write.Worktree, path: [u8], folder: bool, link: bool) -> bool needs { std.os.Libc } {
     let end = ""
-    if unborn(w, path) {
+    if link && bgit.worktree.submodule_head(w, path).is_none() { w.notes.push("error: '${t(path)}'${bgit.write.NO_COMMIT}") } else if unborn(w, path) {
         end = "/"
         w.notes.push("error: '${t(path)}/'${bgit.write.NO_COMMIT}")
     } else {
@@ -67,21 +68,57 @@ priv fn doings(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.wri
         if !specs.is_empty() { let a = bgit.write.attributes_for(specs, mut w, ix, mut s, f, p); if !specs.matches(p, e.mode == bgit.write.GITLINK, a) { continue } }
         let m: Option<bgit.Meta> = if bgit.worktree.real_folder(w, p) { bgit.lstat(bgit.join(w.top, p)) } else { .None }
         let gone = match m { .Some(x) => x.mode & bgit.FMT == bgit.DIR && e.mode != bgit.write.GITLINK, .None => true }
+        if gone && dry && bgit.write.no_answer(w, p) is .Some(why) { w.notes.push("${t(p)}: $why"); continue }
         if gone { if removals { out.push(Doing { path: p, gone: true }) }; continue }
-        if !all && e.stage == 0 && !(ix.differs_now(mut w, mut s, f, mut v, i)? ?? false) { continue }
-        out.push(Doing { path: p, gone: false })
+        match known_turn(mut w, ix, mut s, f, mut v, i, m, all, dry)? { .Skip => continue, .Stop => return out, .Take => out.push(Doing { path: p, gone: false }) }
     }
+    new_doings(mut w, ix, mut s, f, mut v, new, dry, mut out)?
+    out
+}
+/// Whether a tracked file is to be told of, or its failure ends the telling.
+@derive(Copy)
+priv enum Verdict { Skip, Take, Stop }
+priv fn known_turn(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, i: u64, m: Option<bgit.Meta>, all: bool, dry: bool) -> Verdict needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let p = ix.path(ix.entries[i]).to_vec()
+    let now = try changes_now(mut w, ix, mut s, f, mut v, i, m, all)
+    // What came before it is told.
+    if now is .Err(x) { if !dry { fail x.clone() }; w.notes.push("error: ${x.msg}"); w.failed.push(p); return .Stop }
+    if !(now is .Ok(true)) { return .Skip }
+    let split = bgit.write.split_link(ix, p)
+    if dry && (split || ix.entries[i].mode != bgit.write.GITLINK) && tried(mut w, p, false, split) { return if w.lenient { .Skip } else { .Stop } }
+    .Take
+}
+priv fn new_doings(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, new: [Vec<u8>], dry: bool, mut out: Vec<Doing>) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
     for x in new {
         let p = without_slash(x)
         must_answer(w, p)?
         // The trial tells what will not work, too, even if nothing is to be done.
-        if dry && tried(mut w, p, x[x.len() - 1] == '/') {
-            if !w.lenient { return out }
+        if dry && tried(mut w, p, x[x.len() - 1] == '/', false) {
+            if !w.lenient { return }
             continue
         }
+        if dry { if (try trial(mut w, ix, mut s, f, mut v, p)) is .Err(y) { w.notes.push("error: ${y.msg}"); w.failed.push(p); return } }
         out.push(Doing { path: p, gone: false, folder: x[x.len() - 1] == '/' })
     }
-    out
+}
+
+/// Runs the filter of the new file `path`, if it has one: also a trial fails where that has to work and does not.
+priv fn trial(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, path: [u8]) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if w.set.convert.drivers.len() == 0 { return }
+    let .Some(m) = bgit.lstat(bgit.join(w.top, path)) else { return }
+    if m.mode & bgit.FMT != bgit.REG { return }
+    let a = bgit.write.attributes_of(mut w, ix, mut s, f, path)
+    let runs = w.set.convert.runs(a.conv(path, w.set.convert.ends))
+    bgit.write.keep_attributes(mut w, a)
+    if runs { let _ = bgit.worktree.content_of(mut w, ix, mut s, f, mut v, path, m.mode)? }
+}
+/// Whether the file `m` of entry `i` is to be added, `all` even if it is as it was.
+priv fn changes_now(mut w: bgit.write.Worktree, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, i: u64, m: Option<bgit.Meta>, all: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let e = ix.entries[i]
+    if m is .Some(x) { if bgit.worktree.is_special(x.mode) { fail bgit.fault("${t(ix.path(e))}: can only add regular files, symbolic links or git-directories") } }
+    // One that is only announced counts as empty.
+    if e.ita && !all { if m is .Some(x) { return !bgit.worktree.same_content(mut w, ix, mut s, f, mut v, e, ix.path(e).to_vec(), x.mode)? } }
+    all || e.stage != 0 || (ix.differs_now(mut w, mut s, f, mut v, i)? ?? false)
 }
 
 /// Tells what is done, unless files may still fail and be left out: then it comes back, to be told afterwards.

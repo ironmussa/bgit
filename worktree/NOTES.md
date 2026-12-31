@@ -28,6 +28,8 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
   loses the entry. Sparse patterns that are no cone: git leaves entries without files there, or files without entries; here index and files agree afterwards.
 - `checkout -- X` and `restore X` where `X` is only announced (`add -N`): git writes an empty file over it, and its content is lost; here the file stays as it is.
 - No advice text for a detached HEAD, no warning about commits left behind.
+- A pipe, a socket or a device in place of a file is a changed file without an id. git's `diff` takes it for an empty file where the index has one, its plumbing does not; so here.
+- An empty file of which a filter makes something: `diff` compares it as empty, `status` asks the filter. So does git, but its `status` tells the file now and then as `diff` does; here never. In the text of that `diff` git leaves out the line `index`.
 - Stat-dirty files with equal content are left out by diff-files and diff-index with `-p`, `--stat` or `-M`.
 - The file of a path with a conflict counts as a new one in the search for renames of `diff` and `status`, as in git: a deleted file can hide behind the name of one.
 - `diff -U0` of a deleted file with a conflict: git counts 18446744073709551615 lines.
