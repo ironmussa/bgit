@@ -209,7 +209,7 @@ priv fn list_dir(mut w: Work, c: Ctx, di: u32, compare: bool) needs { std.os.Lib
         .Ok(fd) => fd,
         .Err(code) => {
             if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { w.out.failed.push(di); return }
-            std.os.write_stderr("warning: could not open directory '${bgit.text(c.ix.dir_path(c.data, d))}/': errno $code\n")
+            std.os.write_stderr("warning: could not open directory '${bgit.text(c.ix.dir_path(c.data, d))}/': ${bgit.reason(code)}\n")
             if code != std.os.EACCES { fail bgit.fault("cannot list a directory") }
             for i in 0..c.ix.dirs.len() { if c.ix.dirs[i].up == di { w.out.real.push(i.to_u32()) } }
             if compare { by_path(mut w, c, d)? }
@@ -234,7 +234,7 @@ priv fn list_dir(mut w: Work, c: Ctx, di: u32, compare: bool) needs { std.os.Lib
             let i = c.ix.kids[k.to_u64()]
             while s < sn && w.seen[s] < i { s += 1 }
             if s < sn && w.seen[s] == i { s += 1; continue }
-            if c.ix.ents[i.to_u64()].flags & (STAGES | VALID | SKIP) == 0 { w.out.changes.push(Change { ent: i, code: 'D' }) }
+            unlisted(mut w, c, i)
         }
     }
     if w.list.len() > 0 && c.cfg.untracked != NO { untracked(mut w, c, di, fd.borrow_dir())? }
@@ -244,6 +244,10 @@ const CLEAN: u8 = 0
 const CONTENT: u8 = 1
 const MODULE: u8 = 2
 const FOLDER: u8 = 3
+
+/// Whether `name` is a folder with entries. An index can name what is in the repository itself; git does not look there.
+@inline
+priv fn known_folder(g: u32, kind: u8, name: [u8]) -> bool { g != NONE && kind == DT_DIR && !std.bytes.eq(name, ".git") }
 
 /// Handles `filled` bytes of `linux_dirent64` records: inode, offset, length (u16 at 16), type (18) and name (19).
 priv fn chunk(mut w: Work, c: Ctx, fd: std.os.BorrowedDirFd, d: Dir, compare: bool, filled: u64, mut left: u32) needs { std.os.Libc } fails { bgit.Fault } {
@@ -265,7 +269,7 @@ priv fn chunk(mut w: Work, c: Ctx, fd: std.os.BorrowedDirFd, d: Dir, compare: bo
             let e = c.ix.ents[f.to_u64()]
             if compare && e.flags & (STAGES | VALID) == 0 && (e.flags & SKIP == 0 || c.cfg.sparse) {
                 let code: i32 = try { fd.fstatat_in(w.buf, na, len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; 0 } catch { std.os.Errno { code } => code }
-                if code != 0 { missing(mut w, f, code); continue }
+                if code != 0 { missing(mut w, c, f, code); continue }
                 let m = bgit.meta(st)
                 let v = verdict(c, e, m)
                 if v != CLEAN {
@@ -280,7 +284,7 @@ priv fn chunk(mut w: Work, c: Ctx, fd: std.os.BorrowedDirFd, d: Dir, compare: bo
             if code != 0 { continue }
             kind = kind_of(std.sys.stat_mode(st).to_u32())
         }
-        if g != NONE && kind == DT_DIR { w.out.real.push(g); continue }
+        if known_folder(g, kind, w.buf.view_range(na, na + len)) { w.out.real.push(g); continue }
         // git hides a directory that took the place of a tracked file, but `all` lists what is in it.
         if f != NONE && (kind != DT_DIR || c.cfg.untracked != ALL || mode_of(c.data, c.ix.ents[f.to_u64()]) == GITLINK) { continue }
         if kind != DT_DIR && kind != DT_REG && kind != DT_LNK { continue }
@@ -305,8 +309,15 @@ priv fn name_len(b: [u8], at: u64) -> u64 {
 }
 
 @cold
-priv fn missing(mut w: Work, i: u32, code: i32) needs { std.os.Libc } {
-    if code == std.os.ENOENT || code == std.os.ENOTDIR { w.out.changes.push(Change { ent: i, code: 'D' }) } else { std.os.write_stderr("cannot stat a tracked file: errno $code\n") }
+priv fn missing(mut w: Work, c: Ctx, i: u32, code: i32) needs { std.os.Libc } {
+    if code == std.os.ENOENT || code == std.os.ENOTDIR { w.out.changes.push(Change { ent: i, code: 'D' }) } else { std.os.write_stderr("${bgit.text(c.ix.path(c.data, c.ix.ents[i.to_u64()]))}: ${bgit.reason(code)}\n") }
+}
+/// Entry `i`, whose folder does not list it. A name that no folder can have is not listed either; git asks for it and gets another answer than "not there".
+priv fn unlisted(mut w: Work, c: Ctx, i: u32) needs { std.os.Libc } {
+    let e = c.ix.ents[i.to_u64()]
+    if e.flags & (STAGES | VALID | SKIP) != 0 { return }
+    let p = c.ix.path(c.data, e)
+    missing(mut w, c, i, if p.len() - e.name.to_u64() > 255 || p.len() > 4095 { std.os.ENAMETOOLONG } else { std.os.ENOENT })
 }
 
 priv fn files(mut w: Work, c: Ctx, di: u32, a: u32, b: u32) needs { std.os.Libc } fails { bgit.Fault } {
@@ -329,7 +340,7 @@ priv fn one_file(mut w: Work, c: Ctx, i: u32, dir: std.os.BorrowedDirFd, whole: 
     let name = if whole { p } else { p[e.name.to_u64()..p.len()] }
     let st = std.sys.zero_stat()
     let code: i32 = try { st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?; 0 } catch { std.os.Errno { code } => code }
-    if code != 0 { if e.flags & SKIP == 0 { missing(mut w, i, code) }; return }
+    if code != 0 { if e.flags & SKIP == 0 { missing(mut w, c, i, code) }; return }
     let m = bgit.meta(st)
     let v = verdict(c, e, m)
     if v != CLEAN { act(mut w, c, i, v, m, dir, name)? }
@@ -676,7 +687,7 @@ priv fn descend(mut w: Work, c: Ctx, di: u32, parent: std.os.BorrowedDirFd, pn: 
         .Ok(fd) => fd,
         .Err(code) => {
             if code == std.os.EMFILE || code == std.os.ENFILE { fail bgit.fault("unsupported: untracked directories nest too deeply") }
-            std.os.write_stderr("warning: could not open directory '${bgit.text(path)}/': errno $code\n")
+            std.os.write_stderr("warning: could not open directory '${bgit.text(path)}/': ${bgit.reason(code)}\n")
             return false
         },
     }

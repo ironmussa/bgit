@@ -1,0 +1,299 @@
+/// Index files of all shapes: odd, damaged and cut short, with long paths, of several versions, with entries that no file can match, and what a merge of trees keeps of them.
+/// The inputs follow the tests of gitoxide, crate gix-index (`tests/index/`, `tests/fixtures/make_index/`, `tests/fixtures/fuzzed/`, `src/`), commit 5fde445, MIT, see THIRD-PARTY.md.
+/// What is right comes from git alone. docs/gitoxide-tests/gix-index.md says which case stands for which test.
+namespace bgit.suite
+
+/// How bgit has to answer: as git; by refusing, where git reads on past the damage, dies of it, or asks for gigabytes; or `Spared`, as git without
+/// the extensions, where git dies of one or believes it.
+@derive(Copy, Eq)
+enum Shape { Same, Refused, Spared }
+
+/// The repository that the damaged files take turns in: `good` is its index with version 2, `packed` the same with version 4, `end` where the extensions of `good` begin.
+struct ShapeBench { d: str, good: Vec<u8>, packed: Vec<u8>, end: u64, id: str }
+
+fn options_indexes(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    if s.section("index-shapes") { index_shapes(mut s)? }
+    if s.section("index-kept") { index_kept(mut s)? }
+    if s.section("index-unseen") { index_unseen(mut s)? }
+}
+
+fn index_shapes(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let b = shape_bench(mut s)?
+    shape_short(mut s, b)?
+    shape_header(mut s, b)?
+    shape_entries(mut s, b)?
+    shape_packed(mut s, b)?
+    shape_trees(mut s, b)?
+    shape_extensions(mut s, b)?
+}
+
+fn shape_bench(mut s: Suite) -> ShapeBench needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let d = "${s.work}/shapes"
+    folder("$d/d/e")?
+    folder("$d/x/y")?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    for n in ["a", "d/b", "d/e/c", "x/y/z"] { write("$d/$n", bytes("$n\n"))?; write_time("$d/$n", 1700000000, 0)? }
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-qm", "one"])?
+    let _ = s.git(d, ["update-index", "--index-version", "4"])?
+    let packed = read(bytes("$d/.git/index"))?
+    let _ = s.git(d, ["update-index", "--index-version", "2"])?
+    let good = read(bytes("$d/.git/index"))?
+    let id = s.git(d, ["rev-parse", "HEAD:a"])?
+    ShapeBench { d, packed, end: std.bytes.find(good, 0, good.len(), b"TREE"), good: move good, id }
+}
+
+fn shape_id(s: Suite, hex: str) -> Vec<u8> fails { bgit.Fault } { s.hash().parse_id(bytes(hex), 0)?.raw().to_vec() }
+/// The file with a checksum that is right.
+fn shape_sealed(s: Suite, d: [u8]) -> Vec<u8> fails { bgit.Fault } { let v = d.to_vec(); v.push_bytes(s.hash().sum(v)?.raw()); v }
+/// The content without its checksum.
+fn shape_bare(s: Suite, d: [u8]) -> Vec<u8> { d[0..d.len() - s.hash().len()].to_vec() }
+fn shape_extension(mut v: Vec<u8>, name: str, d: [u8]) { v.push_bytes(bytes(name)); v.push_u32_be(d.len().to_u32()); v.push_bytes(d) }
+
+const SHAPE_ASKS: [str; 4] = ["ls-files -s -v", "status --porcelain=v2", "write-tree", "diff --cached --raw"]
+
+/// Each program gets the index `d`, whole with its checksum, and answers. `told` compares what is told on the side, too.
+fn shape_ask(mut s: Suite, name: str, b: ShapeBench, d: [u8], how: Shape, asks: [str], told: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let f = "${b.d}/.git/index"
+    for x in asks {
+        write(f, d)?
+        let y = s.ours(b.d, cut(x), [], [])?
+        let kept = std.bytes.eq(read(bytes(f))?, d)
+        if how == .Refused {
+            let says = ["bad index file", "corrupt index file", "index checksum mismatch"].any({ w => holds(y.err, bytes(w)) }) || holds(y.err, b"unsupported:")
+            s.check("index, $name [$x]", y.code != 0 && says && kept && y.out.len() == 0, "exit ${y.code} ${brief(y.err)} ${brief(y.out)}")
+            continue
+        }
+        write(f, if how == .Spared { shape_sealed(s, b.good[0..b.end])? } else { d.to_vec() })?
+        let z = s.theirs(b.d, cut(x), [], [])?
+        let same = z.code == y.code && std.bytes.eq(z.out, y.out) && (!told || std.bytes.eq(z.err, y.err)) && (y.code == 0 || kept)
+        s.check("index, $name [$x]", same, "exit ${z.code} ${y.code} ${parted(z.out, y.out)}\n  git  ${brief(z.err)}\n  bgit ${brief(y.err)}")
+    }
+    unlink("$f.lock")
+}
+fn shape_try(mut s: Suite, name: str, b: ShapeBench, bare: [u8], how: Shape) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } { shape_ask(mut s, name, b, shape_sealed(s, bare)?, how, SHAPE_ASKS, false)? }
+
+/// Files that are too short to be an index, and an index cut at every place.
+fn shape_short(mut s: Suite, b: ShapeBench) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let all: [str; 14] = ["ls-files", "status", "diff", "add .", "commit -qam x", "commit --allow-empty -qm x", "write-tree", "read-tree -m HEAD", "reset -q --hard", "rm -q a", "stash", "grep a", "blame a", "fsck"]
+    let least = 12 + s.hash().len()
+    for n in [0u64, 1, 12, least - 1] { shape_ask(mut s, "$n bytes", b, b.good[0..n], .Same, all, true)? }
+    shape_ask(mut s, "$least bytes", b, b.good[0..least], .Refused, ["ls-files -s", "status", "write-tree"], false)?
+    write("${b.d}/.git/index", b.good)?
+    let want = s.git(b.d, ["ls-files", "-s"])?
+    for (kind, full) in [("version 2", b.good.clone()), ("version 4", b.packed.clone())] {
+        let bare = shape_bare(s, full)
+        let n: u64 = 12
+        let step = s.few(11, 1)
+        while n < bare.len() {
+            write("${b.d}/.git/index", shape_sealed(s, bare[0..n])?)?
+            let y = s.ours(b.d, ["ls-files", "-s"], [], [])?
+            let z = s.ours(b.d, ["write-tree"], [], [])?
+            // Cut between two extensions it is an index, without the second.
+            let fine = if y.code == 0 { bgit.text(y.out).trim().clone() == want && z.code == 0 } else { y.code == 128 && z.code == 128 && holds(y.err, b"bad index file") && holds(z.err, b"bad index file") }
+            s.check("index, $kind cut at $n", fine, "exit ${y.code} ${z.code} ${brief(y.err)} ${brief(z.err)}")
+            n += step
+        }
+    }
+}
+
+fn shape_header(mut s: Suite, b: ShapeBench) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let bare = shape_bare(s, b.good)
+    shape_try(mut s, "as it is", b, bare, .Same)?
+    for (name, at, x) in [("signature", 0u64, 0x44495243u32 + 1), ("version 0", 4, 0), ("version 1", 4, 1), ("version 5", 4, 5), ("version of 32 bits", 4, 0xffffffff), ("one entry less", 8, 3), ("no entries", 8, 0), ("one entry more", 8, 5), ("many entries", 8, 547345820), ("most entries", 8, 0xffffffff)] {
+        let v = bare.clone()
+        graph_put32(mut v, at, x)
+        shape_try(mut s, name, b, v, .Refused)?
+    }
+    // Zeros stand for no checksum, which is no fault; a wrong one is.
+    let v = bare.clone()
+    v.push_bytes(s.hash().null().raw())
+    shape_ask(mut s, "no checksum", b, v, .Same, SHAPE_ASKS, false)?
+    v[v.len() - 1] = 1
+    shape_ask(mut s, "wrong checksum", b, v, .Refused, ["status", "write-tree", "add a", "commit -qm x"], false)?
+}
+
+/// An entry of version 2 or 3 with no stat data.
+fn shape_entry(s: Suite, mut v: Vec<u8>, mode: u32, id: str, flags: [u32], name: [u8]) fails { bgit.Fault } {
+    let from = v.len()
+    for k in 0..10 { v.push_u32_be(if k == 6 { mode } else { 0 }) }
+    v.push_bytes(shape_id(s, id)?)
+    for x in flags { v.push((x >> 8).to_u8()); v.push((x & 255).to_u8()) }
+    v.push_bytes(name)
+    for _ in 0..8 - (v.len() - from) % 8 { v.push(0) }
+}
+fn shape_head(version: u32, n: u32) -> Vec<u8> { let v = b"DIRC".to_vec(); v.push_u32_be(version); v.push_u32_be(n); v }
+
+fn shape_entries(mut s: Suite, b: ShapeBench) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let i = b.id.clone()
+    for (name, version, mode, flags, path) in [
+        ("mode 100600", 2u32, 0o100600u32, [1u32].to_vec(), "f"), ("mode 100755", 2, 0o100755, [1u32].to_vec(), "f"), ("mode 100664", 2, 0o100664, [1u32].to_vec(), "f"), ("mode 120000", 2, 0o120000, [1u32].to_vec(), "f"), ("mode 160000", 2, 0o160000, [1u32].to_vec(), "f"),
+        ("length that says long", 2, 0o100644, [0xfffu32].to_vec(), "f"),
+        ("stage 1", 2, 0o100644, [0x1001u32].to_vec(), "f"), ("stage 3 valid", 2, 0o100644, [0xb001u32].to_vec(), "f"),
+        ("skipped", 3, 0o100644, [0x4001u32, 0x4000].to_vec(), "f"), ("only announced", 3, 0o100644, [0x4001u32, 0x2000].to_vec(), "f"), ("both", 3, 0o100644, [0x4001u32, 0x6000].to_vec(), "f"), ("no further flag", 3, 0o100644, [0x4001u32, 0].to_vec(), "f"),
+        ("reserved flag", 3, 0o100644, [0x4001u32, 0x8000].to_vec(), "f"), ("unknown flag", 3, 0o100644, [0x4001u32, 1].to_vec(), "f"),
+        ("name .git", 2, 0o100644, [6u32].to_vec(), ".git/x"), ("name ..", 2, 0o100644, [4u32].to_vec(), "../x"),
+    ] {
+        let v = shape_head(version, 1)
+        shape_entry(s, mut v, mode, i, flags, bytes(path))?
+        shape_try(mut s, name, b, v, .Same)?
+    }
+    // git makes something of these, and not the same in each command.
+    let read_all = ["status --porcelain=v2", "write-tree", "diff --cached --raw"]
+    for (name, mode, flags, path) in [
+        ("mode 0", 0u32, [1u32].to_vec(), "f"), ("mode 170000", 0o170000, [1u32].to_vec(), "f"), ("mode 40000", 0o40000, [1u32].to_vec(), "f"), ("length too great", 0o100644, [9u32].to_vec(), "f"), ("length too small", 0o100644, [1u32].to_vec(), "file"),
+        ("extended in version 2", 0o100644, [0x4001u32, 0x4000].to_vec(), "f"), ("no name", 0o100644, [0u32].to_vec(), ""),
+    ] {
+        let v = shape_head(2, 1)
+        shape_entry(s, mut v, mode, i, flags, bytes(path))?
+        shape_ask(mut s, name, b, shape_sealed(s, v)?, .Refused, read_all, false)?
+        if !name.starts_with("mode ") { shape_ask(mut s, name, b, shape_sealed(s, v)?, .Refused, ["ls-files -s"], false)? }
+    }
+    for path in ["f//g", "f/"] {
+        let v = shape_head(2, 1)
+        shape_entry(s, mut v, 0o100644, i, [path.len().to_u32()], bytes(path))?
+        shape_ask(mut s, "name $path", b, shape_sealed(s, v)?, .Refused, ["status --porcelain=v2"], false)?
+    }
+    for (name, list, how) in [("wrong order", ["b", "a"], Shape.Refused), ("the same twice", ["b", "b"], .Refused), ("file and folder", ["b", "b/c"], .Same), ("folder and file", ["b/c", "b"], .Refused), ("with a file between", ["b", "b.c"], .Same)] {
+        let v = shape_head(2, 2)
+        for x in list { shape_entry(s, mut v, 0o100644, i, [x.len().to_u32()], bytes(x))? }
+        shape_ask(mut s, name, b, shape_sealed(s, v)?, how, read_all, false)?
+    }
+    for (name, stages, how) in [("sides 1 2 3", [1u32, 2, 3], Shape.Same), ("sides 0 1 2", [0, 1, 2], .Refused), ("sides 2 2 3", [2, 2, 3], .Refused), ("sides 3 2 1", [3, 2, 1], .Refused)] {
+        let v = shape_head(2, 3)
+        for x in stages { shape_entry(s, mut v, 0o100644, i, [(x << 12) | 1], b"b")? }
+        shape_ask(mut s, name, b, shape_sealed(s, v)?, how, read_all, false)?
+    }
+    // What fills an entry up to a multiple of 8 is not looked at.
+    let v = shape_bare(s, b.good)
+    v[if s.long() { 91 } else { b.end - 1 }] = 'x'
+    shape_try(mut s, "filled with a letter", b, v, .Same)?
+}
+
+/// Version 4, where a path begins with how much of the one before goes.
+fn shape_packed(mut s: Suite, b: ShapeBench) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let i = b.id.clone()
+    for (name, cut_off, how) in [("nothing kept", [2u8].to_vec(), Shape.Same), ("all kept", [0u8].to_vec(), .Same), ("more than there is", [3u8].to_vec(), .Refused), ("number of two bytes", [0x80u8, 0].to_vec(), .Refused), ("number without an end", [0xffu8; 12].to_vec(), .Refused), ("number beyond 64 bits", [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f].to_vec(), .Refused)] {
+        let v = shape_head(4, 2)
+        for (cut_here, path, len) in [([0u8].to_vec(), "ab", 2u8), (cut_off.clone(), "c", if cut_off[0] == 0 { 3 } else { 1 })] {
+            for k in 0..10 { v.push_u32_be(if k == 6 { 0o100644 } else { 0 }) }
+            v.push_bytes(shape_id(s, i)?)
+            v.push(0)
+            v.push(len)
+            v.push_bytes(cut_here)
+            v.push_bytes(bytes(path))
+            v.push(0)
+        }
+        shape_try(mut s, "version 4, $name", b, v, how)?
+    }
+}
+
+/// The trees that the index knows.
+fn shape_trees(mut s: Suite, b: ShapeBench) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let head = b.good[0..b.end].to_vec()
+    let tree = s.git(b.d, ["rev-parse", "HEAD^{tree}"])?
+    let id = shape_id(s, tree)?
+    let sub = shape_id(s, s.git(b.d, ["rev-parse", "HEAD:d"])?)?
+    for (name, first, with_id, rest) in [
+        ("whole", "4 0\n", true, ""), ("not known", "-1 0\n", false, ""), ("not known, with an id", "-1 0\n", true, ""), ("more entries", "547345820 0\n", true, ""), ("fewer entries", "2 0\n", true, ""), ("most entries", "4294967295 0\n", true, ""),
+        ("a child that is missing", "4 1\n", true, ""), ("something after it", "4 0\n", true, "rest"), ("no numbers", "\n", true, ""), ("one number", "4\n", true, ""),
+        ("letters", "x y\n", true, ""), ("no line end", "4 0", false, ""), ("nothing", "", false, ""), ("another count of nothing", "0 0\n", true, ""),
+    ] {
+        let t = [0u8].to_vec()
+        t.push_bytes(bytes(first))
+        if with_id { t.push_bytes(id) }
+        t.push_bytes(bytes(rest))
+        let v = head.clone()
+        shape_extension(mut v, "TREE", t)
+        shape_try(mut s, "trees, $name", b, v, .Same)?
+    }
+    let v = head.clone()
+    shape_extension(mut v, "TREE", b"\0-1 18446744073709551615\n")
+    shape_try(mut s, "trees, children without end", b, v, .Spared)?
+    for (name, child, first) in [("child", "d", "2 0\n"), ("child of a wrong name", "e", "2 0\n"), ("child with more", "d", "3 0\n"), ("child with many more", "d", "2147483647 0\n"), ("child not known", "d", "-1 0\n")] {
+        let t = b"\x004 1\n".to_vec()
+        t.push_bytes(id)
+        t.push_bytes(bytes(child))
+        t.push(0)
+        t.push_bytes(bytes(first))
+        if !first.starts_with("-") { t.push_bytes(sub) }
+        let v = head.clone()
+        shape_extension(mut v, "TREE", t)
+        shape_try(mut s, "trees, $name", b, v, if name.contains("more") { .Spared } else { .Same })?
+        shape_ask(mut s, "trees, $name", b, shape_sealed(s, v)?, .Same, ["fsck --no-dangling"], false)?
+    }
+}
+
+/// The other extensions, known and unknown.
+fn shape_extensions(mut s: Suite, b: ShapeBench) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let head = b.good[0..b.end].to_vec()
+    let three = shape_id(s, b.id)?
+    let undo = b"u\x00100644\x000\x00100755\x00".to_vec()
+    undo.push_bytes(three)
+    undo.push_bytes(three)
+    for (name, d) in [("undo", undo.clone()), ("undo, two", { let v = b"a".to_vec(); v.push_bytes(undo[1..undo.len()]); v.push_bytes(undo); v })] {
+        let v = head.clone()
+        shape_extension(mut v, "REUC", d)
+        shape_ask(mut s, name, b, shape_sealed(s, v)?, .Same, ["ls-files -s", "ls-files --resolve-undo", "status --porcelain", "fsck --no-dangling"], false)?
+    }
+    for (name, d) in [("undo without ids", b"u\x00100644\x000\x00100755\x00".to_vec()), ("undo cut", undo[0..undo.len() - 1].to_vec()), ("undo, letters", b"u\x00x\x00y\x00z\x00".to_vec()), ("undo, only a name", b"u".to_vec())] {
+        let v = head.clone()
+        shape_extension(mut v, "REUC", d)
+        shape_ask(mut s, name, b, shape_sealed(s, v)?, .Refused, ["ls-files --resolve-undo"], false)?
+    }
+    let none: Vec<u8> = []
+    for (name, word, d) in [
+        ("unknown that may be left out", "XYZW", b"abc".to_vec()), ("unknown, empty", "XYZW", none.clone()), ("undo of nothing", "REUC", none.clone()),
+        ("watcher of version 1", "FSMN", b"\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x14\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0".to_vec()), ("watcher of version 2", "FSMN", b"\0\0\0\x02tok\0\0\0\0\x14\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0".to_vec()),
+        ("place of the end", "EOIE", { let v = b"\0\0\0\0".to_vec(); v.push_bytes(s.hash().null().raw()); v }), ("blocks", "IEOT", b"\0\0\0\x01\0\0\0\x0c\0\0\0\x04".to_vec()),
+    ] {
+        let v = head.clone()
+        shape_extension(mut v, word, d)
+        shape_try(mut s, name, b, v, .Same)?
+    }
+    for (name, word) in [("unknown that has to be known", "xyzw"), ("folders in place of files", "sdir")] {
+        let v = head.clone()
+        shape_extension(mut v, word, b"")
+        shape_try(mut s, name, b, v, .Refused)?
+    }
+    for (name, size) in [("an extension past the end", 4u32), ("an extension of 4 GiB", 0xffffffff)] {
+        let v = head.clone()
+        v.push_bytes(b"XYZW")
+        v.push_u32_be(size)
+        v.push_bytes(b"abc")
+        shape_try(mut s, name, b, v, .Refused)?
+    }
+    shape_untracked(mut s, b)?
+}
+
+/// A cache of what is not tracked, damaged at every place: the files that are there have to show.
+fn shape_untracked(mut s: Suite, b: ShapeBench) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let f = "${b.d}/.git/index"
+    folder("${b.d}/new/in")?
+    for n in ["n1", "d/n2", "new/n3", "new/in/n4"] { write("${b.d}/$n", b"new\n")? }
+    write("${b.d}/d/.gitignore", b"*.o\n")?
+    write("${b.d}/d/x.o", b"o\n")?
+    write(f, b.good)?
+    let _ = s.git(b.d, ["update-index", "--force-untracked-cache"])?
+    for _ in 0..2 { let _ = s.git(b.d, ["status", "--porcelain"])? }
+    let full = shape_bare(s, read(bytes(f))?)
+    let from = std.bytes.find(full, 0, full.len(), b"UNTR")
+    let want = s.git(b.d, ["-c", "core.untrackedCache=false", "--no-optional-locks", "status", "--porcelain"])?
+    s.check("index, the cache of what is not tracked is there", from < full.len() && want.contains("new/"), want)
+    let at = from + 8
+    let step = s.few(13, 1)
+    let bad: u64 = 0
+    while at < full.len() {
+        for x in [0u8, 0xff] {
+            let v = full.clone()
+            v[at] = x
+            write(f, shape_sealed(s, v)?)?
+            let y = s.ours(b.d, ["--no-optional-locks", "status", "--porcelain"], [], [])?
+            if y.code != 0 || bgit.text(y.out).trim_end() != want.trim_end() { bad += 1; s.check("index, cache of what is not tracked with $x at ${at - from}", false, "exit ${y.code} ${brief(y.out)} ${brief(y.err)}") }
+        }
+        at += step
+    }
+    s.check("index, damaged caches of what is not tracked", bad == 0, "$bad wrong")
+    remove("${b.d}/new")?
+    for n in ["n1", "d/n2", "d/.gitignore", "d/x.o"] { unlink("${b.d}/$n") }
+}

@@ -16,12 +16,12 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
 - `Index.refresh`, `check_conversion` and `Edit.save` run no filters: a file that needs one counts as changed (`Edit.save` then writes size 0 for an entry
   that is too young to trust, and the next status looks at the content). `Index.refresh_with` and `converted` run them.
 - An index in two parts is read as one (`bgit.config.index_bytes`) and written whole, unless `Index.split` is set. Sparse index, objects above 512 MiB, links whose name is not UTF-8, `rm` of a submodule with its worktree: "unsupported:".
-- An index with a wrong checksum or entries out of order is refused; git notices the first only in `fsck`.
+- A damaged index is refused; see "Damaged and odd indexes".
 - The FSMN extension is dropped when the index is written, as git does without core.fsmonitor; with it, git keeps it. EOIE and IEOT are dropped
   (git writes them only with index.threads or index.record*).
 - `add` of a file named outright ignores .gitignore (git: `-f`). When .gitignore is missing in the worktree but in the index, git reads that one; this does not.
 - Signatures are made by `bgit.sign`; `ops.commit` refuses to conclude the merge of a signed tag, which `bgit commit` does.
-- No hooks, rerere, core.sharedRepository, core.fsync, core.protectHFS. `Store.sync` flushes loose objects; the index is not flushed.
+- No hooks, rerere, core.fsync, core.protectHFS. `Store.sync` flushes loose objects; the index is not flushed.
 - An object that exists in a pack does not get the pack's time renewed (git does, against a `gc` running at the same time).
 - `add -N` of a repository without commits inside this one fails; git stores an entry that names nothing.
 - Compressed bytes of loose objects differ; level bytes and content are the same.
@@ -33,6 +33,24 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
   part could be meant and nothing was. With `-X` and exclusions bgit now and then removes only a part of what git does; never more.
 - `walk`: `ls-files -o` below a missing folder warns also where the folder above holds an empty `.git`; `add -A -- dir/ ':!x'` finds files in a folder with an empty `.git`, git does not.
 - `update-index --refresh` and `status` write the index only if an entry changed; git also writes it when entries were as young as the index, which saves it a look at their content next time.
+
+## Damaged and odd indexes
+Compared by `bin/suite options index-shapes index-kept index-unseen`; docs/gitoxide-tests/gix-index.md tells which case is for what.
+- Refused, where git reads on: a wrong checksum (git notices it only in `fsck`; `ls-files -s` does not look at it here either), entries out of order or twice,
+  sides of a conflict beside a merged entry, a path of another length than its flags say, further flags in version 2, an empty path, a kind of file that git does not have.
+- Refused, where git dies of a signal, asks for gigabytes or takes what is left: an entry or an extension that is cut short, more entries than the file has room for.
+- Unknown versions and extensions that must be understood are `unsupported:`, in other words than git's.
+- Damaged TREE: done without, as in git. Where git believes impossible counts (and tells files as deleted) or dies of them, bgit does without the extension. A cache tree that git forgets
+  on some changes is kept here; the trees are right all the same, which the cases check with git's `write-tree`.
+- Damaged UNTR: done without; git dies of some.
+- The entry keeps its mode as it was read (`write-tree` writes 100664 as git does); comparisons take it as 100644 or 100755.
+- A folder in place of its files (sparse index) and `core.sharedRepository`, which would need other permissions, are `unsupported:`.
+- A tree with a name twice, with a file and a folder of one name, or in wrong order is refused by `read-tree`; git takes one of the two and the other is lost.
+- `read-tree` of three trees refuses where the index has entries that a sparse checkout left out.
+- `write-tree --missing-ok` with a blob that is missing is `unsupported:`.
+- With a damaged index `cat-file -p :b` says `Not a valid object name`, and `checkout -b` works; git stops at the index in both.
+- A file that `lstat` cannot answer for (its folder is closed) is told with its reason and left out, as in git. `reset --hard` stops with another message, and there is no warning for a
+  `.gitattributes` that cannot be read.
 
 ## for core
 - `Meta` with nanoseconds, and an `lstat` that tells "not there" from other errors: the index stores nanoseconds, and "permission denied" must not

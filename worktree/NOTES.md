@@ -26,6 +26,7 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - Where a filter fails the old file stays, git has deleted it by then. A `process` filter that dies is told with its reason.
 - `mv`: a folder together with something in it, a target in `.git`, behind a link or in a submodule is refused before anything moves; git stops half-way through, or
   loses the entry. Sparse patterns that are no cone: git leaves entries without files there, or files without entries; here index and files agree afterwards.
+- `checkout -- X` and `restore X` where `X` is only announced (`add -N`): git writes an empty file over it, and its content is lost; here the file stays as it is.
 - No advice text for a detached HEAD, no warning about commits left behind.
 - Stat-dirty files with equal content are left out by diff-files and diff-index with `-p`, `--stat` or `-M`.
 - The file of a path with a conflict counts as a new one in the search for renames of `diff` and `status`, as in git: a deleted file can hide behind the name of one.

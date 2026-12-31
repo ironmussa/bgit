@@ -90,3 +90,73 @@ test "a new tree is sorted as git wants" {
     let back = parse_tree(bgit.Hash.Sha1, new_tree(es.to_vec())?)?
     assert bgit.text(back[0].name) == "a.b" && bgit.text(back[1].name) == "a" && bgit.text(back[2].name) == "a0"
 }
+
+test "numbers of paths at the edges of a byte" {
+    for (n, d) in [(0u64, [0u8].to_vec()), (127, [0x7fu8].to_vec()), (128, [0x80u8, 0].to_vec()), (255, [0x80u8, 0x7f].to_vec()), (256, [0x81u8, 0].to_vec()), (16383, [0xfeu8, 0x7f].to_vec()), (16384, [0xffu8, 0].to_vec()), (16511, [0xffu8, 0x7f].to_vec()), (16512, [0x80u8, 0x80, 0].to_vec())] {
+        let v: Vec<u8> = []
+        push_varint(mut v, n)
+        assert std.bytes.eq(v, d)
+    }
+    for n in [0xffffffffu64, 0x100000000] {
+        let v: Vec<u8> = []
+        push_varint(mut v, n)
+        let at: u64 = 0
+        assert varint(v, mut at, v.len())? == n
+        let cut: u64 = 0
+        assert (try varint(v, mut cut, v.len() - 1)) is .Err(_)
+    }
+}
+
+test "modes as git takes them" {
+    for (m, file, tree) in [(0o100644u32, 0o100644u32, 0o100644u32), (0o100755, 0o100755, 0o100755), (0o100600, 0o100644, 0o100644), (0o100777, 0o100755, 0o100755), (0o100711, 0o100755, 0o100755), (0o120777, 0o120000, 0o120000), (0o40755, 0o160000, 0o160000), (0o160000, 0o160000, 0o160000)] {
+        assert tidy_mode(m) == file && tree_mode(m) == tree
+    }
+    let set = Settings {}
+    let e = Entry.new(0o100644, bgit.Hash.Sha1.empty_blob(), NO_STAT)
+    assert fits_kind(set, e, 0o100600) && !fits_kind(set, e, 0o100700) && !fits_kind(set, e, 0o120777) && !fits_kind(set, e, 0o40755)
+    assert fits_kind(Settings { file_mode: false }, e, 0o100755)
+    let l = Entry.new(bgit.LNK, bgit.Hash.Sha1.empty_blob(), NO_STAT)
+    assert fits_kind(set, l, 0o120777) && !fits_kind(set, l, 0o100644) && fits_kind(Settings { symlinks: false }, l, 0o100755)
+    let g = Entry.new(GITLINK, bgit.Hash.Sha1.empty_blob(), NO_STAT)
+    assert fits_kind(set, g, 0o40755) && !fits_kind(set, g, 0o100644)
+}
+
+test "what tells that a file was touched" {
+    let a = Stat { mtime: 100, mtime_ns: 1, ctime: 200, ctime_ns: 2, dev: 3, ino: 4, uid: 5, gid: 6, size: 7 }
+    let set = Settings {}
+    assert untouched(set, a, a)
+    // Parts of a second and the device do not count, as in git.
+    assert untouched(set, a, Stat { mtime_ns: 9, ctime_ns: 9, dev: 9, ..a })
+    for b in [Stat { mtime: 101, ..a }, Stat { ctime: 201, ..a }, Stat { ino: 9, ..a }, Stat { uid: 9, ..a }, Stat { gid: 9, ..a }] { assert !untouched(set, a, b) }
+    assert untouched(Settings { trust_ctime: false }, a, Stat { ctime: 201, ..a })
+    let few = Settings { check_stat: false }
+    assert untouched(few, a, Stat { ctime: 201, ino: 9, uid: 9, gid: 9, ..a }) && !untouched(few, a, Stat { mtime: 101, ..a })
+}
+
+test "a path, its sides and its neighbours" {
+    let ix = Index.new(bgit.Hash.Sha1, 2)
+    let e = Entry.new(0o100644, bgit.Hash.Sha1.to_id([7; 20], 0), NO_STAT)
+    for p in ["a", "a-b", "a0", "b/c", "b/d/e", "b.x"] { assert ix.put(bgit.raw(p), e, true, false) == .Done }
+    for n in 1u8..4 { assert ix.put(b"m", Entry { stage: n, ..e }, true, false) == .Done }
+    assert ix.find(b"a-b", 0).1 && !ix.find(b"b", 0).1 && !ix.find(b"m", 0).1 && ix.find(b"m", 2).1
+    assert ix.any_stage(b"m").is_some() && ix.any_stage(b"mm").is_none()
+    assert ix.below(ix.first_below(b"b"), b"b") && !ix.below(ix.first_below(b"a"), b"a") && ix.below(ix.first_below(b"b/d"), b"b/d")
+    // A file against a folder, in both directions.
+    for p in ["a/x", "b", "b/d", "b/c/x"] { assert ix.put(bgit.raw(p), e, true, false) == .Clash }
+    assert ix.put(b"new", e, false, false) == .Absent
+    let n = ix.entries.len()
+    assert ix.put(b"b", e, true, true) == .Done && ix.entries.len() == n - 1 && !ix.find(b"b/c", 0).1 && ix.find(b"b.x", 0).1
+    // An entry without a side takes the place of the sides.
+    assert ix.put(b"m", e, true, true) == .Done && ix.find(b"m", 0).1 && !ix.find(b"m", 1).1 && ix.entries.len() == n - 3
+}
+
+priv fn cached_folder(name: str, kids: Vec<u32>) -> Folder { Folder { name: bgit.raw(name), files: [], kids: kids.clone(), valid: true, only: false, st: [], id: .None } }
+test "what a change makes the cache of untracked files forget" {
+    for (flags, path, gone) in [(0u32, "x", [0u64].to_vec()), (0, "d/x", [1u64].to_vec()), (0, "d/e/x", [2u64].to_vec()), (0, "d/new/x", [9u64].to_vec()), (6, "d/x", [0u64, 1].to_vec()), (6, "d/e/x", [0u64, 1, 2].to_vec()), (6, "d/new/x", [0u64, 1].to_vec())] {
+        let u = Untracked.new(bgit.Hash.Sha1, b"/top")
+        u.flags = flags
+        u.dirs = [cached_folder("", [1]), cached_folder("d", [2]), cached_folder("e", [])]
+        u.forget(bgit.raw(path))
+        for i in 0u64..3 { assert u.dirs[i].valid == !gone.contains(i) }
+    }
+}

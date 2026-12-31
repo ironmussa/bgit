@@ -39,6 +39,8 @@ The files translate it, or were written anew after a file of it:
 | `suite/packs`, `suite/packs_more`, whose inputs follow their tests | gix-pack (`tests/pack/`, and the tests in `src/`), gix-bitmap (`tests/bitmap.rs`) |
 | `suite/stores`, whose inputs follow its tests | gix-odb (`tests/`) |
 | `suite/refstore`, whose inputs follow their tests | gix-lock (`tests/lock/`), gix-ref (`tests/refs/`, `src/store/`) |
+| `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
+| `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
 
 The `NOTES.md` of a package says which file follows which. Who writes another one adds it here.
 
