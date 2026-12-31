@@ -22,12 +22,12 @@ A crate is finished when its list passes, no line says `translate`, and all its 
 
 ## Crates in scope
 
-Finished: `gix-object`, `gix-hash`, `gix-validate`, `gix-actor`, `gix-commitgraph`, `gix-chunk`, `gix-shallow`, `gix-fsck`, `gix-bitmap`, `gix-pack`, `gix-odb`, `gix-lock`, `gix-ref`, `gix-index`, `gix-config`, `gix-config-value`, `gix-url`, `gix-refspec`, `gix-date`, `gix-revision`, `gix-revwalk`, `gix-traverse`, `gix-pathspec`, `gix-glob`, `gix-ignore`, `gix-attributes`, `gix-quote`.
+Finished: `gix-object`, `gix-hash`, `gix-validate`, `gix-actor`, `gix-commitgraph`, `gix-chunk`, `gix-shallow`, `gix-fsck`, `gix-bitmap`, `gix-pack`, `gix-odb`, `gix-lock`, `gix-ref`, `gix-index`, `gix-config`, `gix-config-value`, `gix-url`, `gix-refspec`, `gix-date`, `gix-revision`, `gix-revwalk`, `gix-traverse`, `gix-pathspec`, `gix-glob`, `gix-ignore`, `gix-attributes`, `gix-quote`, `gix-mailmap`, `gix-submodule`, `gix-note`.
 
 To do, with the number of tests, in the order of the work:
 
 1. Foreign or damaged data: finished.
-2. Text that is interpreted: `gix-mailmap` 24, `gix-submodule` 32, `gix-note` 17.
+2. Text that is interpreted: finished.
 3. Operations: `gix-diff` 152, `gix-imara-diff` 40, `gix-merge` 116, `gix-discover` 82, `gix-dir` 105, `gix-status` 65, `gix-filter` 80, `gix-worktree` 72, `gix-worktree-state` 37, `gix-worktree-stream` 7, `gix-archive` 4, `gix-blame` 84.
 4. The network: `gix-packetline` 16, `gix-transport` 138, `gix-protocol` 30, `gix-negotiate` 6, `gix-credentials` 91. Then `gix` 1,229, which uses all others.
 

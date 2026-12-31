@@ -33,7 +33,7 @@
 - [x] 4.3 Do `gix-refspec` (83) and `gix-date` (139)
 - [x] 4.4 Do `gix-revision` (137), `gix-revwalk` (6) and `gix-traverse` (74)
 - [x] 4.5 Do `gix-pathspec` (68), `gix-glob` (46), `gix-ignore` (13), `gix-attributes` (48) and `gix-quote` (13)
-- [ ] 4.6 Do `gix-mailmap` (24), `gix-submodule` (32) and `gix-note` (17)
+- [x] 4.6 Do `gix-mailmap` (24), `gix-submodule` (32) and `gix-note` (17)
 
 ## 5. Operations
 
