@@ -22,7 +22,9 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
 - `add` of a file named outright ignores .gitignore (git: `-f`). When .gitignore is missing in the worktree but in the index, git reads that one; this does not.
 - Signatures are made by `bgit.sign`; `ops.commit` refuses to conclude the merge of a signed tag, which `bgit commit` does.
 - No hooks, rerere, core.fsync, core.protectHFS. `Store.sync` flushes loose objects; the index is not flushed.
-- An object that exists in a pack does not get the pack's time renewed (git does, against a `gc` running at the same time).
+- An object that is stored again gives the time of now to the file that has it (`Odb.renew`), against a `gc` running at the same time: to the `.pack` alone, before a loose one, once for each `Odb`.
+  A cruft pack and a file whose time cannot be set do not count; the object is then written loose. Of several packs git takes the newest, and writes the object if that one does not count;
+  bgit takes the first it finds that counts. `fast-import` renews packs too, git only loose objects.
 - `add -N` of a repository without commits inside this one fails; git stores an entry that names nothing.
 - Compressed bytes of loose objects differ; level bytes and content are the same.
 - `git update-index` without `--replace` on a clash fails before it writes the blob's index entry, but the blob may be written, as in git.
@@ -56,7 +58,6 @@ Compared by `bin/suite options index-shapes index-kept index-unseen`; docs/gitox
 - `Meta` with nanoseconds, and an `lstat` that tells "not there" from other errors: the index stores nanoseconds, and "permission denied" must not
   look like "deleted" (`extra.look`).
 - `Lock` with fsync, and the permissions of core.sharedRepository.
-- `Odb`: the pack path of an object number, to renew its time.
 - `Odb.reopen` only sees packs of other programs; new loose objects are found without it.
 - `parse_id` for exactly 40 digits (`object.whole_id`).
 - `extra.reaches` (is one commit in the history of others, as git's paint-down): belongs with the walks of `bgit.rev`.

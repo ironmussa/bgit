@@ -151,13 +151,14 @@ const NOWHERE: u32 = 0xffffffff
 /// A pack that appeared after the store was opened: its index and where it is.
 struct Late { path: Vec<u8>, idx: Vec<u8> }
 
-/// `alone` are the packs that no multi-pack-index covers. `known` are the paths of all indexes that were seen, and `stamps` the times of the
+/// `alone` are the packs that no multi-pack-index covers. `known` are the paths of all indexes that were seen, with the number of the pack, and `stamps` the times of the
 /// pack folders when they were listed: a `git gc` that runs meanwhile may move objects from loose files or old packs into new ones.
 /// `given` has the objects that exist only in memory, by number.
 /// `bad` tells which packs cannot be used, and why.
+/// `renewed` is for a writer, and empty until it asks (see `renew`): what came of it for each pack, those of `late` behind the others.
 /// `odd` tells the same of alternates. `deep` has how far each of `dirs` lies behind others, and `lists` the times of the files that name more of them.
 /// `ask` is the socket of the process that fetches what a server has only promised, in a repository that lacks some objects: see `need`.
-pub struct Odb { hash: Hash, bad: Vec<str>, odd: Vec<str> = [], deep: Vec<u32> = [], lists: Vec<(i64, i64)> = [], ask: Option<str>, dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Set<Vec<u8>>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<Id>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)>, blanks: bool, replace: Map<Id, Id> = Map.new() }
+pub struct Odb { hash: Hash, bad: Vec<str>, odd: Vec<str> = [], deep: Vec<u32> = [], lists: Vec<(i64, i64)> = [], ask: Option<str>, dirs: Vec<Vec<u8>>, packs: Vec<Pack>, midx: Vec<Midx>, alone: Vec<u32>, known: Map<Vec<u8>, u32>, stamps: Vec<(i64, i64)>, late: Vec<Late>, total: u64, loose: Vec<Id>, loose_at: Map<Vec<u8>, u32>, scratch: std.compress.deflate.InflateScratch, delta: Vec<u8>, raw: Vec<u8>, given: Map<u32, (u8, Vec<u8>)>, blanks: bool, replace: Map<Id, Id> = Map.new(), renewed: Vec<u8> = [] }
 
 const MAX_OBJECT: u64 = 536870912
 
@@ -173,7 +174,7 @@ priv fn inflate(mut z: std.compress.deflate.InflateScratch, input: [u8], size: u
 }
 
 priv fn empty_odb(hash: Hash) -> Odb {
-    Odb { hash, bad: [], ask: .None, dirs: [], packs: [], midx: [], alone: [], known: Set.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
+    Odb { hash, bad: [], ask: .None, dirs: [], packs: [], midx: [], alone: [], known: Map.new(), stamps: [], late: [], total: 0, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
 }
 /// Opens the object store at `objects` (usually `<common dir>/objects`) and its alternates.
 pub fn Odb.open(objects: [u8], hash: Hash, mut f: Files) -> Odb needs { std.os.Libc } fails { Fault } {
@@ -280,7 +281,7 @@ priv fn open_packs(mut o: Odb, mut f: Files, dir: [u8]) needs { std.os.Libc } fa
         o.packs.push(Pack { n, start: o.total, promisor: partial && names.contains(mark) })
         o.total += n
         had.push(name.clone())
-        let _ = o.known.insert(p)
+        let _ = o.known.insert(p, (o.packs.len() - 1).to_u32())
     }
     // With few packs, looking into each is as fast.
     let covered: Vec<bool> = [false for _ in had]
@@ -379,8 +380,57 @@ priv fn find_loose(mut o: Odb, id: [u8]) -> Option<u32> needs { std.os.Libc } {
 }
 /// From here on `find` has the empty tree in any repository.
 pub fn Odb.know_blanks(mut o: Odb) { o.blanks = true }
-/// Whether an object is on disk, and not only in memory: what a writer has to ask.
-pub fn Odb.stored(mut o: Odb, f: Files, id: [u8]) -> bool needs { std.os.Libc } { if o.find(f, id, 0) is .Some(h) { !o.given.contains(h) } else { false } }
+/// What a writer has to ask before it leaves out an object: whether it is on disk, and not only in memory. If so, the file that has it gets the time of now, so that
+/// a `git gc` that runs meanwhile does not take it for garbage. A file whose time cannot be set does not count, and neither does a pack of what `gc` is to clear away.
+pub fn Odb.renew(mut o: Odb, f: Files, id: [u8]) -> bool needs { std.os.Libc } {
+    let .Some(h) = o.find(f, id, 0) else { return false }
+    if o.given.contains(h) { return false }
+    let n = h.to_u64()
+    if n < o.total {
+        let k: u64 = 0
+        while n >= o.packs[k].start + o.packs[k].n { k += 1 }
+        if o.renew_pack(k) || o.renew_other(f, id) { return true }
+    }
+    for i in 0..o.late.len() { if find_sorted(o.hash, o.late[i].idx, 8, 1032, id, 0) != MISSING { if o.renew_pack(o.packs.len() + i) { return true } } }
+    o.dirs.any({ d => renew_file(loose_path(d, id)) })
+}
+/// The same in any pack that has the object, where the first one does not count.
+@inline(never)
+priv fn Odb.renew_other(mut o: Odb, f: Files, id: [u8]) -> bool needs { std.os.Libc } {
+    for k in 0..o.packs.len() { if in_pack(o, f, k, id, 0).is_some() { if o.renew_pack(k) { return true } } }
+    false
+}
+priv const RENEWED: u8 = 1
+priv const LEFT_OUT: u8 = 2
+/// Gives pack `k` the time of now, once for each `Odb`. False if it does not count.
+priv fn Odb.renew_pack(mut o: Odb, k: u64) -> bool needs { std.os.Libc } {
+    while o.renewed.len() < o.packs.len() + o.late.len() { o.renewed.push(0) }
+    if o.renewed[k] == 0 {
+        let p: Vec<u8> = []
+        if k >= o.packs.len() { p = o.late[k - o.packs.len()].path.clone() } else { for q in o.known.keys_view() { if (o.known.lookup(q) ?? std.u32.MAX).to_u64() == k { p = q.clone(); break } } }
+        let stem = p[0..p.len() - 4]
+        let cruft = stem.to_vec()
+        cruft.push_bytes(b".mtimes")
+        let pack = stem.to_vec()
+        pack.push_bytes(b".pack")
+        o.renewed[k] = if !exists(cruft) && renew_file(pack) { RENEWED } else { LEFT_OUT }
+    }
+    o.renewed[k] == RENEWED
+}
+/// Gives a file the time of now, if it is there and may be changed.
+priv fn renew_file(p: [u8]) -> bool needs { std.os.Libc } {
+    // This value of nsec is UTIME_NOW.
+    let now = std.os.Timespec { sec: 0, nsec: 0x3fffffff }
+    let r: Result<std.os.Fd, i32> = try { .Ok(std.os.open_bytes(p, std.os.O_RDONLY, 0)?) } catch { e => .Err(e.code) }
+    match move r {
+        .Ok(fd) => {
+            let good = try { std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: now, modified: now })?; true } catch { _ => false }
+            std.os.close_quiet(move fd)
+            good
+        },
+        .Err(_) => false,
+    }
+}
 /// When a folder or file changed, to the nanosecond; by the time that nobody can set.
 priv fn stamp(dir: [u8]) -> (i64, i64) needs { std.os.Libc } { try { let t = std.sys.stat_ctime(std.os.stat_bytes(dir)?); (t.sec, t.nsec) } catch { std.os.Errno { .. } => (0, 0) } }
 /// Whether the pack of the index `p`, whose content is `idx`, is there and fits.
@@ -422,7 +472,7 @@ priv fn Odb.find_late(mut o: Odb, id: [u8]) -> bool needs { std.os.Libc } {
             let n = be32(d, 8 + 255 * 4)
             if d.len() < 1032 + n * (w + 8) + 2 * w || !good_counts(d, 8, n) { continue }
             if !pack_there(o.hash, p, d) { continue }
-            let _ = o.known.insert(p.clone())
+            let _ = o.known.insert(p.clone(), std.u32.MAX)
             o.late.push(Late { path: p, idx: d })
         }
     }
@@ -493,7 +543,7 @@ priv fn load_late(mut o: Odb, mut c: Cache, key: u64, id: Id, pin: u64) -> u64 n
             one.old.push(x.idx.clone())
             let n = be32(x.idx, 8 + 255 * 4)
             let own = Cache.new(4, 16777216)
-            let only = Odb { hash: o.hash, bad: [], ask: .None, dirs: o.dirs.clone(), packs: [Pack { n, start: 0, promisor: false }], midx: [], alone: [0], known: Set.new(), stamps: [], late: [], total: n, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
+            let only = Odb { hash: o.hash, bad: [], ask: .None, dirs: o.dirs.clone(), packs: [Pack { n, start: 0, promisor: false }], midx: [], alone: [0], known: Map.new(), stamps: [], late: [], total: n, loose: [], loose_at: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), delta: [], raw: [], given: Map.new(), blanks: false }
             let s = load_at(mut only, one, mut own, 0, pack_offset(o.hash, x.idx, n, i), NOPIN, 0)?
             c.tmp.clear()
             c.tmp.push_bytes(own.bytes(s))
