@@ -90,4 +90,5 @@ Differences:
 ## Tests
 `bin/suite blame`: `--line-porcelain` of the worktree and of HEAD for hand-made and random histories, files of git.git with and without a commit-graph, and odd names (`SEEDS=`, `FILES=` change the amount).
 `bin/suite blame-cli`: the options, the rules above, moved lines and ignored commits.
+Its sections `pieces`, `spans`, `histories` and `contents` follow the tests of gitoxide; `docs/gitoxide-tests/gix-blame.md` says which case stands for which test.
 Until December 2026 this package also had a search that printed what `gix blame` does; git is the judge now, so it is gone.
