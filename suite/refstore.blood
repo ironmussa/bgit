@@ -1,0 +1,426 @@
+/// How refs are kept: files that are links, locked or in the way, `packed-refs` and loose files of every shape, reflogs with gaps, names of other worktrees.
+/// The inputs follow the tests of gitoxide (commit 5fde445, MIT, see THIRD-PARTY.md): crate gix-lock (`tests/lock/`) and gix-ref (`tests/refs/`, `src/store/`).
+/// What is right comes from git alone. docs/gitoxide-tests/ says which case stands for which test.
+namespace bgit.suite
+
+pub fn refstore_suite(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.for_twins()?
+    // Some cases leave no repository where one was: nobody may look further up for one.
+    s.set("GIT_CEILING_DIRECTORIES=${s.work}:${s.top}")
+    if s.section("links") { store_links(mut s)? }
+    if s.section("held") { store_held(mut s)? }
+    if s.section("folders") { store_folders(mut s)? }
+    if s.section("packed") { store_packed(mut s)? }
+    if s.section("damaged") { store_damaged(mut s)? }
+    if s.section("loose") { store_loose(mut s)? }
+    if s.section("entries") { store_entries(mut s)? }
+    if s.section("gaps") { store_gaps(mut s)? }
+    if s.section("others") { store_others(mut s)? }
+    if s.section("lookup") { store_lookup(mut s)? }
+    if s.section("chains") { store_chains(mut s)?; store_replaced(mut s)? }
+    if s.section("many") { store_many(mut s)? }
+    if s.section("refusals") { store_refusals(mut s)? }
+    s.tidy()?
+}
+
+/// Twins with a commit, a tag, and a tag object, all packed.
+priv fn store_twin(mut s: Suite) -> (Twin, str) needs { std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let t = Twin.new(mut s, .Plain)?
+    t.commit(mut s, "first", [("f", "x\n")])?
+    let _ = t.both(mut s, ["tag", "a"])?
+    let _ = t.both(mut s, ["tag", "-a", "-m", "x", "b"])?
+    let _ = t.both(mut s, ["pack-refs", "--all"])?
+    let id = t.both(mut s, ["rev-parse", "HEAD"])?
+    (t, id)
+}
+/// The kind of a file, where it leads if it is a link, and what it holds if it is one that git writes in the same way.
+priv fn store_look(d: str, path: str) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let p = bytes("$d/$path")
+    let .Some(m) = bgit.lstat(p) else { return "nothing" }
+    if m.mode & bgit.FMT == bgit.LNK { return "link to ${bgit.text(bgit.read_link_at(p) catch { e => fail bgit.fault_io("cannot read", p, e) })}" }
+    if m.mode & bgit.FMT == bgit.DIR { return "folder" }
+    let d = read(p)?
+    if bgit.starts(d, 0, b"DIRC") { "an index" } else { bgit.text(d) }
+}
+priv fn store_alike(t: Twin, mut s: Suite, name: str, path: str) needs { std.os.Libc, std.sys.Stdio } fails { bgit.Fault } {
+    let x = store_look(t.g, path)?
+    let y = store_look(t.b, path)?
+    s.check("$name: $path", x == y, "$x\n  ours $y")
+}
+
+const STORE_WORK: [str; 12] = [
+    "update-ref -d refs/tags/a", "tag u", "pack-refs --all", "config a.b c", "branch n", "update-ref refs/heads/main HEAD", "symbolic-ref HEAD refs/heads/n", "commit -q --allow-empty -m z", "add f2",
+    "branch -d main", "for-each-ref", "status --short",
+]
+
+/// A link in the place of a file stays, and the file that it names, perhaps through another link, is the one that changes.
+priv fn store_links(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for f in ["packed-refs", "config", "index", "HEAD", "refs/heads", "refs/tags", "logs", "logs/HEAD", "logs/refs/heads/main"] {
+        for kind in ["link", "link to a link", "link to nothing"] {
+            if kind == "link to nothing" && (f == "HEAD" || f == "config") { continue }
+            let (t, _) = store_twin(mut s)?
+            t.write("f2", "y\n")?
+            t.folder(".git/away")?
+            let up = many("../", f.split("/").len())
+            let to = "${up[3..up.len()]}away"
+            for d in t.sides() {
+                if kind == "link to nothing" { remove("$d/.git/$f")? } else { let _ = spawn("mv", [".git/$f", ".git/away/real"], d, s.env, [])? }
+                if kind == "link to a link" { link("real", "$d/.git/away/mid")? }
+                link(if kind == "link to a link" { "$to/mid" } else { "$to/real" }, "$d/.git/$f")?
+            }
+            for c in STORE_WORK { t.with(mut s, cut(c), How { state: false, tag: "$f a $kind: " })? }
+            for p in [".git/$f", ".git/away/real", ".git/away/mid", ".git/packed-refs"] { store_alike(t, mut s, "$f a $kind", p)? }
+        }
+    }
+}
+
+const STORE_LOCKED: [str; 13] = [
+    "add f2", "commit -q --allow-empty -m z", "tag u", "branch n", "update-ref -d refs/tags/a", "pack-refs --all", "config a.b c", "config --unset a.b", "symbolic-ref HEAD refs/heads/x", "read-tree HEAD",
+    "checkout -q -b q", "status --short", "rm -q --cached f",
+]
+/// A lock that somebody holds, as a file or a folder: who needs it fails and changes nothing, and the lock stays.
+priv fn store_held(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for f in ["index", "config", "HEAD", "packed-refs", "refs/tags/u", "refs/heads/main", "refs/heads/n", "refs/heads/q", "logs/HEAD"] {
+        for folder in [false, true] {
+            let (t, _) = store_twin(mut s)?
+            t.write("f2", "y\n")?
+            if folder { t.folder(".git/$f.lock")? } else { t.write(".git/$f.lock", "held")? }
+            for c in STORE_LOCKED { t.with(mut s, cut(c), How { tag: "$f.lock, a ${if folder { "folder" } else { "file" }}: " })? }
+            store_alike(t, mut s, "held", ".git/$f.lock")?
+        }
+    }
+    // The time that a program waits for a lock.
+    let (t, _) = store_twin(mut s)?
+    t.write(".git/refs/heads/n.lock", "")?
+    t.write(".git/packed-refs.lock", "")?
+    for ms in ["0", "50", "300"] {
+        for a in ["core.filesRefLockTimeout=$ms update-ref refs/heads/n HEAD", "core.packedRefsTimeout=$ms pack-refs --all"] {
+            t.run(mut s, with(["-c"], cut(a)))?
+        }
+    }
+    // Nothing to lock in: the folder is not there, or takes no file.
+    t.run(mut s, ["config", "-f", "none/x", "a.b", "c"])?
+    let (t, _) = store_twin(mut s)?
+    t.write("f2", "y\n")?
+    for d in t.sides() { let _ = spawn("chmod", ["555", ".git", ".git/refs/heads"], d, s.env, [])? }
+    for c in STORE_LOCKED { if !c.starts_with("checkout") { t.with(mut s, cut(c), How { state: false, tag: "nothing may be written: " })? } }
+    for d in t.sides() { let _ = spawn("chmod", ["755", ".git", ".git/refs/heads"], d, s.env, [])? }
+    t.run(mut s, ["for-each-ref"])?
+}
+
+/// A folder where a file has to be, empty or not.
+priv fn store_folders(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for f in ["HEAD", "refs/tags/u", "refs/heads/n", "refs/heads/main", "logs/HEAD", "logs/refs/heads/main", "logs/refs/heads/n"] {
+        for full in [false, true] {
+            let (t, _) = store_twin(mut s)?
+            t.write("f2", "y\n")?
+            t.rm(".git/$f")?
+            t.folder(".git/$f")?
+            // What is no name of a ref and no lock: it is only in the way.
+            if full { t.write(".git/$f/z/.q", "x")? }
+            for c in STORE_LOCKED { t.with(mut s, cut(c), How { state: false, tag: "$f a ${if full { "full" } else { "empty" }} folder: " })? }
+            // A folder as HEAD leaves no repository to look at. Where the branch cannot be written git has already told the log of HEAD about a commit that never was; bgit has not.
+            if f != "HEAD" { t.with(mut s, ["for-each-ref"], How { state: !full || !f.ends_with("refs/heads/main") })? }
+        }
+    }
+}
+
+const STORE_ASKED: [str; 14] = [
+    "for-each-ref", "rev-parse main", "rev-parse refs/tags/a refs/tags/b^{}", "show-ref --verify refs/tags/b", "show-ref --verify refs/tags/c", "rev-parse --verify c", "for-each-ref refs/tags/b", "for-each-ref refs/ta", "for-each-ref refs/tags/",
+    "tag -l", "branch --list", "log -1 --format=%d b^{}", "show-ref -d", "for-each-ref --format=%(refname)|%(objecttype)|%(*objectname)|%(symref)",
+]
+const STORE_CHANGES: [str; 5] = ["update-ref -d refs/tags/a", "pack-refs --all", "update-ref refs/tags/zz HEAD", "pack-refs --all", "update-ref -d refs/tags/b"]
+
+/// The lines of `packed-refs`: the head, then those of main, a, b and what b leads to.
+priv fn store_lines(t: Twin) -> Vec<str> needs { std.os.Libc } fails { bgit.Fault } {
+    let v = bgit.text(read(bytes("${t.g}/.git/packed-refs"))?).split("\n")
+    v.truncate(v.len() - 1)
+    v
+}
+priv fn store_ask(mut t: Twin, mut s: Suite, name: str, files: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for c in STORE_ASKED { t.with(mut s, cut(c), How { state: false, tag: "$name: " })? }
+    for c in STORE_CHANGES { t.with(mut s, cut(c), How { state: false, tag: "$name: " })?; if files { store_alike(t, mut s, "$name $c", ".git/packed-refs")? } }
+    for c in STORE_ASKED { t.with(mut s, cut(c), How { state: false, tag: "$name, changed: " })? }
+}
+
+/// Forms of `packed-refs` that git reads, with every head and order.
+priv fn store_packed(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let heads: Vec<str> = ["", "# pack-refs with: peeled ", "# pack-refs with: fully-peeled ", "# pack-refs with: sorted fully-peeled peeled ", "# pack-refs with: foo peeled bar ", "# pack-refs with: peeled fully-peeled sorted", "# pack-refs with: "]
+    for h in heads {
+        let (t, id) = store_twin(mut s)?
+        let l = store_lines(t)?
+        let lead = if h == "" { "" } else { "$h\n" }
+        t.write(".git/packed-refs", "$lead${l[1]}\n${l[2]}\n${l[3]}\n${l[4]}\n")?
+        store_ask(mut t, mut s, "head '$h'", true)?
+        // Without the line of what the tag leads to: whether that is believed depends on the head.
+        t.write(".git/packed-refs", "$lead${l[1]}\n${l[2]}\n${l[3]}\n")?
+        // Where no word of the head speaks of tags, git writes `b` anew without its commit; bgit adds it (refs/NOTES.md).
+        store_ask(mut t, mut s, "head '$h', nothing peeled", h.contains("peeled"))?
+        if !h.contains("sorted") {
+            t.write(".git/packed-refs", "$lead${l[3]}\n${l[4]}\n$id refs/tags/c\n${l[2]}\n${l[1]}\n")?
+            store_ask(mut t, mut s, "head '$h', no order", true)?
+        }
+    }
+    for x in ["", "HEAD"] {
+        let (t, _) = store_twin(mut s)?
+        let l = store_lines(t)?
+        t.write(".git/packed-refs", if x == "" { "" } else { "${l[0]}\n" })?
+        store_ask(mut t, mut s, if x == "" { "an empty file" } else { "only the head" }, true)?
+    }
+    // Names that git passes over, the longest first.
+    for n in ["refs/tags/c..d", "refs/tags/c d", "refs/tags/c.lock", "refs/tags/.c", "refs/tags/c\r"] {
+        let (t, id) = store_twin(mut s)?
+        let l = store_lines(t)?
+        l.push("$id $n")
+        t.write(".git/packed-refs", "${std.text.join(l, "\n")}\n")?
+        // Of a name that sorts between the folder and what is asked for git 2.98 ends with `BUG:`.
+        for c in STORE_ASKED { if c != "show-ref -d" && !(n == "refs/tags/.c" && c == "for-each-ref refs/tags/b") { t.with(mut s, cut(c), How { state: false, tag: "with $n: " })? } }
+    }
+}
+
+/// Damage: where git fails, or never comes to the bad line, bgit gives the same answer or fails. It never gives another one.
+priv fn store_damaged(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let shapes: Vec<str> = [
+        "# pack-refs @", "# pack-refs with:@", "# hello@", "+ID", "+ID ", "+1234 refs/tags/c", "+IDrefs/tags/c", "+", "+# hello", "+^ID@+^ID", "^ID first", "+ID  refs/tags/c", "+ID refs/../x", "+UP refs/tags/c", "no end", "crlf", "peeled short", "peeled junk",
+        "+ID\0refs/tags/c", "+${many("g", s.digits())} refs/tags/c", "+${many("a", s.digits() + 2)} refs/tags/c",
+    ]
+    for x in shapes {
+        let (t, id) = store_twin(mut s)?
+        let l = store_lines(t)?
+        let text = "${std.text.join(l, "\n")}\n"
+        if x.starts_with("# ") { l[0] = x.replace("@", ""); text = "${std.text.join(l, "\n")}\n" } else if x == "^ID first" { text = "${l[0]}\n^$id\n${l[1]}\n${l[2]}\n${l[3]}\n${l[4]}\n" } else if x == "no end" { text = "$text$id refs/tags/c" } else if x == "crlf" { text = text.replace("\n", "\r\n") } else if x == "peeled short" { l[4] = "^1234"; text = "${std.text.join(l, "\n")}\n" } else if x == "peeled junk" { l[4] = "${l[4]}x"; text = "${std.text.join(l, "\n")}\n" } else { let more = "${x[1..x.len()]}"; text = "$text${more.replace("@+", "\n").replace("ID", id).replace("UP", id.upper())}\n" }
+        t.write(".git/packed-refs", text)?
+        for c in with(STORE_ASKED, STORE_CHANGES) {
+            if c == "show-ref -d" { continue }
+            let g = s.theirs(t.g, cut(c), [], [])?
+            let b = s.ours(t.b, cut(c), [], [])?
+            // Of two changes that differ the files would too.
+            let ok = if b.code != 0 { b.code == 1 || b.code == 128 } else { std.bytes.eq(g.out, b.out) && (g.code == 0 || g.out.len() == 0) }
+            s.check("$x: $c", ok, "git ${g.code} ${brief(g.out)} ${brief(g.err)}\n  bgit ${b.code} ${brief(b.out)} ${brief(b.err)}")
+        }
+        if x == "crlf" || x.starts_with("# ") || x == "no end" { store_alike(t, mut s, x, ".git/packed-refs")? }
+    }
+}
+
+/// What a file of a ref may hold.
+priv fn store_loose(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let shapes: Vec<str> = [
+        "ID", "ID\n", "ID\0x\n", "ID\r\n", "ID x\n", "ID\tx", "IDx\n", " ID\n", "ID0123456789abcdef01234567\n", "1234\n", "", "\n", "\0ID\n", "ref: refs/heads/main\0x\n", "ref: refs/heads/main\n", "ref:refs/heads/main", "ref:\trefs/heads/main\n",
+        "ref:     refs/heads/main\n\n", "ref: \n", "ref:", "ref: refs/heads/main junk\n", "ref: refs/heads/main\nx\n", "ref: ../../config\n", "ref: refs/heads/x.lock\n", "ref: refs/heads/.invalid\n", "ref: refs/tags/none\n", "ref: refs/tags/c\n",
+        "ref: refs/tags/a\n", "ref: refs/tags/b", "Ref: refs/heads/main\n", "ref refs/heads/main\n", "reference: x\n", "${many("0", s.digits())}\n", "${many("1", s.digits())}\n", "${many("a", 40)}\n", "${many("a", 64)}\n",
+    ]
+    let (t, id) = store_twin(mut s)?
+    let up = t.both(mut s, ["rev-parse", "HEAD"])?.upper()
+    shapes.push("$up\n")
+    for x in shapes {
+        t.write(".git/refs/tags/c", x.replace("ID", id))?
+        for c in STORE_ASKED {
+            // git ends at a broken ref here, bgit passes over it (refs/NOTES.md).
+            if c == "show-ref -d" { continue }
+            t.with(mut s, cut(c), How { state: false, tag: "$x in a ref: " })?
+        }
+        for c in ["symbolic-ref refs/tags/c", "symbolic-ref --no-recurse refs/tags/c", "cat-file -t refs/tags/c", "update-ref -d refs/tags/none", "pack-refs --all"] { t.with(mut s, cut(c), How { state: false, tag: "$x in a ref: " })? }
+        store_alike(t, mut s, x, ".git/refs/tags/c")?
+        for d in t.sides() { let _ = s.theirs(d, ["update-ref", "--no-deref", "-d", "refs/tags/c"], [], [])?; remove("$d/.git/refs/tags/c")? }
+    }
+}
+
+/// Lines of a reflog, whole and damaged.
+priv fn store_entries(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let who = "a <a@example.com> 1700000100 +0000"
+    let lines: Vec<str> = [
+        "ID ID $who\n", "ID ID $who\tx\n", "ID ID $who\tx", "ID ID $who x\n", "bogus\n", "\n", "ID ID a 1700000100 +0000\tx\n", "ID ID a <a@example.com> 1700000100\tx\n", "1234 ID $who\tx\n", "UP ID $who\tx\n",
+        "ID ID $who\tx > y <z> 7 +0100\n", "ID ID $who\t${many("7", 5000)}\n", "ID ID $who\tx\nbogus\nID ID $who\ty\n", "ID ID $who\t\n", "ID ID <> 1700000100 +0000\tx\n", "ID ID $who\tx\ty\n", "ID ID $who\r\n",
+        "ID ID $who\ta\nID ID $who\tb\nID ID $who\tc\n",
+    ]
+    for x in lines {
+        let (t, id) = store_twin(mut s)?
+        for d in t.sides() { let p = "$d/.git/logs/HEAD"; let b = read(bytes(p))?; b.push_bytes(bytes(x.replace("ID", id).replace("UP", id.upper()))); write(p, b)? }
+        let short = brief(bytes(x))
+        for c in ["reflog", "log -g --format=%gd|%gs|%gn|%ge|%H", "log -g --date=iso --format=%gd|%gs", "log -g -1 --format=%gs", "rev-parse HEAD@{0}", "rev-parse HEAD@{2}", "reflog exists HEAD", "reflog list"] { t.with(mut s, cut(c), How { state: false, tag: "$short: " })? }
+        for c in ["commit -q --allow-empty -m next", "reflog delete HEAD@{0}", "reflog expire --expire=all HEAD"] { t.with(mut s, cut(c), How { state: false, tag: "$short: " })?; store_alike(t, mut s, "$short $c", ".git/logs/HEAD")? }
+    }
+    // Messages as they go to the reflog, and who acts.
+    let (t, _) = store_twin(mut s)?
+    let _ = t.both(mut s, ["config", "core.logAllRefUpdates", "always"])?
+    for m in ["a b", "tab\tx", "line\nx", "  lead", "end  \n", "\x01\x7f", "é", "", " ", "a > b <c> 1 +0000", "${many("long ", 2000)}"] {
+        let short = brief(bytes(m))
+        t.with(mut s, ["update-ref", "-m", m.clone(), "refs/heads/r", "HEAD"], How { tag: "$short: " })?
+        t.with(mut s, ["symbolic-ref", "-m", m.clone(), "HEAD", "refs/heads/r"], How { tag: "$short: " })?
+        t.with(mut s, ["log", "-g", "-1", "--format=%gs%n%gn%n%ge", "HEAD"], How { state: false, tag: "$short: " })?
+        t.with(mut s, ["update-ref", "-d", "refs/heads/r"], How { tag: "$short: " })?
+        t.with(mut s, ["symbolic-ref", "HEAD", "refs/heads/main"], How { tag: "$short: " })?
+    }
+    // Bytes that are no UTF-8 go through a shell.
+    let raw = "-m \"$$(printf 'raw \\377\\376 bytes')\""
+    for c in ["update-ref $raw refs/heads/raw HEAD", "symbolic-ref $raw HEAD refs/heads/raw", "reflog refs/heads/raw"] {
+        let x = spawn("sh", ["-c", "exec git $c"], t.g, with(s.env, s.git_env), [])?
+        let y = spawn("sh", ["-c", "exec \"$$0\" $c", s.bgit.clone()], t.b, s.env, [])?
+        t.judge(mut s, "raw bytes: $c", move x, move y, How {})?
+    }
+    // Which refs have one, as each worktree sees it.
+    let (t, _) = store_twin(mut s)?
+    let _ = t.both(mut s, ["worktree", "add", "-q", "-b", "wt", "w"])?
+    for a in [["."], ["w"]] { let _ = t.both_in(mut s, a[0], ["update-ref", "--create-reflog", "refs/bisect/${if a[0] == "w" { "own" } else { "main" }}", "HEAD"], [])? }
+    let _ = t.both(mut s, ["update-ref", "--create-reflog", "refs/tags/x", "HEAD"])?
+    t.write(".git/logs/refs/heads/orphan", "junk\n")?
+    t.write(".git/logs/refs/heads/a.lock", "junk\n")?
+    t.folder(".git/logs/refs/heads/empty")?
+    for d in [".", "w"] { for c in ["reflog list", "reflog list x", "reflog exists refs/heads/orphan", "reflog exists refs/heads/empty", "reflog exists refs/bisect/own"] { t.with(mut s, cut(c), How { state: false, cwd: d.clone(), tag: "in $d: " })? } }
+}
+
+/// `main@{N}` where an entry does not go on from the one before: the ref was gone for a time, or lines are missing.
+priv fn store_gaps(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (t, _) = store_twin(mut s)?
+    let ids: Vec<str> = [many("0", s.digits())]
+    for i in 1..=5u64 { ids.push(t.both(mut s, ["commit-tree", "-m", "c$i", "HEAD^{tree}"])?) }
+    for log in ["01 12 23", "01 12 03 34", "01 02", "12 34", "01 10 02", "01", "12", "01 12 20 03", "12 32 14 50 05"] {
+        let text = ""
+        let last = ""
+        for (i, e) in numbered(log.split(" ")) {
+            last = ids[(e.byte(1) - '0').to_u64()].clone()
+            text.push("${ids[(e.byte(0) - '0').to_u64()]} $last a <a@example.com> ${1600000010 + 10 * i} +0000\tm$i\n")
+        }
+        let _ = t.both(mut s, ["update-ref", "refs/heads/main", last])?
+        t.write(".git/logs/refs/heads/main", text)?
+        for q in ["0", "1", "2", "3", "4", "5", "6", "1600000005", "1600000010", "1600000015", "1600000020", "1600000025", "1600000030", "1600000035", "1600000040", "1600000045", "1600000099"] { t.with(mut s, ["rev-parse", "--verify", "main@{$q}"], How { state: false, tag: "log $log: " })? }
+        t.with(mut s, ["log", "-g", "--format=%gd %gs", "main"], How { state: false, tag: "log $log: " })?
+    }
+}
+priv fn numbered(v: Vec<str>) -> Vec<(u64, str)> { [(i, v[i].clone()) for i in 0..v.len()] }
+
+/// Names for the refs of other worktrees; shared refs have none.
+priv fn store_others(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (t, _) = store_twin(mut s)?
+    let _ = t.both(mut s, ["worktree", "add", "-q", "-b", "wt", "w"])?
+    let _ = t.both_in(mut s, "w", ["commit", "-q", "--allow-empty", "-m", "second"], [])?
+    for d in [".", "w"] { for r in ["refs/bisect/bad", "refs/worktree/x", "refs/rewritten/y", "ORIG_HEAD"] { let _ = t.both_in(mut s, d, ["update-ref", r.clone(), "HEAD"], [])? } }
+    let _ = t.both(mut s, ["update-ref", "refs/worktree/only", "HEAD"])?
+    for packed in [false, true] {
+        for d in [".", "w"] {
+            for p in ["", "main-worktree/", "worktrees/w/", "worktrees/none/", "worktrees//"] {
+                for r in ["HEAD", "refs/heads/main", "refs/heads/wt", "main", "refs/bisect/bad", "refs/worktree/x", "refs/worktree/only", "refs/rewritten/y", "bisect/bad", "ORIG_HEAD", "refs/tags/none", "refs/tags/b"] {
+                    for c in ["rev-parse --verify", "rev-parse --symbolic-full-name", "show-ref --verify", "show-ref --exists", "symbolic-ref", "cat-file -t", "reflog exists"] {
+                        t.with(mut s, with(cut(c), ["$p$r"]), How { state: false, cwd: d.clone(), tag: "in $d: " })?
+                    }
+                }
+            }
+            t.with(mut s, ["for-each-ref"], How { state: false, cwd: d.clone(), tag: "in $d: " })?
+        }
+        let _ = t.both(mut s, ["pack-refs", "--all"])?
+    }
+    for r in ["main-worktree/refs/heads/z", "worktrees/w/refs/heads/z", "main-worktree/refs/bisect/z", "worktrees/w/refs/bisect/z", "worktrees/w/HEAD", "main-worktree/ORIG_HEAD"] {
+        for d in [".", "w"] {
+            for a in ["update-ref $r HEAD", "update-ref -d $r", "symbolic-ref $r refs/heads/main", "symbolic-ref $r"] { t.with(mut s, cut(a), How { cwd: d.clone(), tag: "in $d: " })? }
+        }
+    }
+}
+
+/// Short names, prefixes and order, with refs that are loose, packed, or both: which ref a short name means, and what a pattern lists.
+priv fn store_lookup(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for packed in ["nothing", "all", "all, then changed"] {
+        let (t, id) = store_twin(mut s)?
+        t.commit(mut s, "second", [("f", "y\n")])?
+        for r in ["refs/heads/A", "refs/d1", "refs/heads/d1", "refs/heads/dt1", "refs/tags/dt1", "refs/heads/a-", "refs/heads/a/b", "refs/heads/a0", "refs/remotes/origin/main", "refs/prefix/feature-suffix", "refs/prefix/feature/sub/dir/algo", "refs/heads/broken", "refs/heads/cycle", "refs/heads/Ü", "refs/heads/U\u{308}", "refs/both", "refs/tags/both", "refs/remotes/both/x"] {
+            let _ = t.both(mut s, ["update-ref", r.clone(), id.clone()])?
+        }
+        for (r, to) in [("refs/remotes/origin/HEAD", "refs/remotes/origin/main"), ("refs/tags/broken", "refs/tags/missing"), ("refs/tags/cycle", "refs/tags/cycle"), ("refs/heads/alias", "refs/heads/a0")] { let _ = t.both(mut s, ["symbolic-ref", r.clone(), to.clone()])? }
+        for f in ["FETCH_HEAD", "JIRI_HEAD", "OTHER", "ORIG_HEAD"] { t.write(".git/$f", "$id\n")? }
+        if packed != "nothing" { let _ = t.both(mut s, ["pack-refs", "--all"])? }
+        if packed == "all, then changed" {
+            for a in ["update-ref refs/heads/d1 main", "update-ref -d refs/heads/a/b", "update-ref refs/heads/a/c main", "update-ref refs/heads/zz main", "update-ref -d refs/d1"] { let _ = t.both(mut s, cut(a))? }
+        }
+        let tag = "packed $packed: "
+        for n in ["A", "a", "d1", "dt1", "heads/d1", "heads/dt1", "tags/dt1", "origin", "origin/HEAD", "origin/main", "remotes/origin", "broken", "cycle", "alias", "tags/broken", "refs/tags/broken", "heads/broken", "missing", "both", "v0.0.1", "zzz", "heads/hello.lock", "FETCH_HEAD", "JIRI_HEAD", "OTHER", "Ü", "U\u{308}", "refs", "refs/heads", "heads", "@"] {
+            for c in ["rev-parse --verify", "rev-parse --symbolic-full-name", "rev-parse --abbrev-ref", "show-ref --verify", "show-ref"] { t.with(mut s, with(cut(c), [n.clone()]), How { state: false, tag: tag.clone() })? }
+        }
+        for p in ["refs/heads/", "refs/heads", "refs/heads/d", "refs/heads/d*", "refs/d", "refs/d1", "refs/d*", "refs/prefix/feature", "refs/prefix/feature/", "refs/prefix/feature*", "refs/prefix/feature/sub", "refs/heads/a", "refs/heads/a*", "refs/heads/**", "refs", "refs/", "HEAD", ""] { t.with(mut s, ["for-each-ref", p.clone()], How { state: false, tag: tag.clone() })? }
+        // A name that only Windows cannot have.
+        for r in ["refs/heads/CON", "refs/CON/x"] { t.with(mut s, ["-c", "core.protectNTFS=true", "update-ref", r.clone(), "HEAD"], How { state: false, tag: tag.clone() })? }
+        for c in ["for-each-ref", "for-each-ref --include-root-refs", "show-ref --head", "for-each-ref --sort=-refname", "for-each-ref --exclude=refs/heads/a", "branch -a", "tag -l d*"] { t.with(mut s, cut(c), How { state: false, tag: tag.clone() })? }
+    }
+}
+
+/// Symbolic refs and tags one behind the other, more than git follows, in a circle, and before and after packing.
+priv fn store_chains(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (t, _) = store_twin(mut s)?
+    let last = "a"
+    for i in 1..=8u64 { let _ = t.both(mut s, ["tag", "-a", "-m", "t$i", "t$i", last])?; last = "t$i" }
+    last = "main"
+    for i in 0..=6u64 { let _ = t.both(mut s, ["symbolic-ref", "refs/heads/s$i", "refs/heads/$last"])?; last = "s$i" }
+    let _ = t.both(mut s, ["symbolic-ref", "refs/heads/l1", "refs/heads/l2"])?
+    let _ = t.both(mut s, ["symbolic-ref", "refs/heads/l2", "refs/heads/l1"])?
+    let _ = t.both(mut s, ["symbolic-ref", "refs/heads/self", "refs/heads/self"])?
+    let _ = t.both(mut s, ["symbolic-ref", "refs/heads/to-tag", "refs/tags/t3"])?
+    for when in ["loose", "packed"] {
+        for r in ["t1", "t8", "t8^{}", "t8^{commit}", "t8^{tag}", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "l1", "self", "to-tag", "to-tag^{}"] {
+            t.with(mut s, ["rev-parse", "--verify", r.clone()], How { state: false, tag: "$when: " })?
+            for c in ["symbolic-ref", "symbolic-ref --no-recurse"] { t.with(mut s, with(cut(c), ["refs/heads/$r"]), How { state: false, tag: "$when: " })? }
+        }
+        for c in ["for-each-ref", "for-each-ref --format=%(refname)|%(symref)|%(*objectname)|%(*refname)|%(objecttype)", "show-ref --heads"] { t.with(mut s, cut(c), How { state: false, tag: "$when: " })? }
+        for r in ["s0", "s3", "s4", "s5", "l1", "self"] { t.with(mut s, ["update-ref", "refs/heads/$r", "HEAD"], How { state: false, tag: "$when: " })?; t.with(mut s, ["update-ref", "-d", "refs/heads/$r"], How { state: false, tag: "$when: " })? }
+        t.run(mut s, ["for-each-ref"])?
+        let _ = t.both(mut s, ["update-ref", "refs/heads/main", "refs/tags/a"])?
+        let _ = t.both(mut s, ["pack-refs", "--all"])?
+    }
+}
+
+/// Tags with a replacement, before and after packing, and a tag that names nothing.
+priv fn store_replaced(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    for early in [false, true] {
+        let (t, _) = store_twin(mut s)?
+        let _ = t.both(mut s, ["tag", "-a", "-m", "two", "two", "b"])?
+        t.commit(mut s, "second", [("f", "y\n")])?
+        let _ = t.both(mut s, ["tag", "-a", "-m", "other", "other"])?
+        let _ = t.both(mut s, ["symbolic-ref", "refs/multi-hop", "refs/tags/two"])?
+        if early { let _ = t.both(mut s, ["replace", "two", "other"])? }
+        let _ = t.both(mut s, ["pack-refs", "--all"])?
+        store_alike(t, mut s, "replaced", ".git/packed-refs")?
+        if !early { let _ = t.both(mut s, ["replace", "two", "other"])? }
+        let when = "replaced ${if early { "before" } else { "after" }} packing: "
+        for c in ["rev-parse two^{}", "rev-parse refs/multi-hop^{}", "rev-parse refs/multi-hop", "show-ref -d", "for-each-ref --format=%(refname)|%(objectname)|%(*objectname)"] {
+            t.with(mut s, cut(c), How { state: false, tag: when.clone() })?
+            t.with(mut s, with(["--no-replace-objects"], cut(c)), How { state: false, tag: when.clone() })?
+        }
+        let bad = t.both_in(mut s, ".", ["hash-object", "-t", "tag", "-w", "--literally", "--stdin"], bytes("object invalid\n"))?
+        t.write(".git/refs/tags/bad", "$bad\n")?
+        for c in ["rev-parse bad", "rev-parse --verify bad^{}", "rev-parse --verify bad^{commit}", "pack-refs --all", "for-each-ref --format=%(refname)|%(objecttype)"] { t.with(mut s, cut(c), How { state: false, tag: "a tag that names nothing: " })? }
+        store_alike(t, mut s, "a tag that names nothing", ".git/packed-refs")?
+    }
+}
+
+/// A transaction with more refs than files that a process may have open.
+priv fn store_many(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (t, id) = store_twin(mut s)?
+    let make = ""
+    let drop = ""
+    for i in 0..600u64 { make.push("create refs/heads/d${i % 7}/n$i $id\n"); drop.push("delete refs/heads/d${i % 7}/n$i $id\n") }
+    for (name, input) in [("create", make.clone()), ("delete", drop), ("create", make.clone())] {
+        let x = spawn("sh", ["-c", "ulimit -n 64; exec git update-ref --stdin"], t.g, with(s.env, s.git_env), bytes(input))?
+        let y = spawn("sh", ["-c", "ulimit -n 64; exec \"$$0\" update-ref --stdin", s.bgit.clone()], t.b, s.env, bytes(input))?
+        t.judge(mut s, "$name 600 refs with 64 files", move x, move y, How {})?
+        t.run(mut s, ["pack-refs", "--all"])?
+        store_alike(t, mut s, name, ".git/packed-refs")?
+    }
+}
+
+/// What bgit does not have says so, and writes nothing.
+priv fn store_refusals(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (t, _) = store_twin(mut s)?
+    let before = t.told(s, t.b, t.b, ["for-each-ref"])?
+    for v in ["group", "all", "0640", "0660", "true", "1"] {
+        for c in ["update-ref refs/heads/q HEAD", "pack-refs --all", "symbolic-ref HEAD refs/heads/q", "tag q"] { store_refused(t, mut s, "core.sharedRepository=$v: $c", with(["-c", "core.sharedRepository=$v"], cut(c)), [])? }
+    }
+    for n in ["a", "a/b", "/a", "a/", "a//b", ".", "a..b", "a\\b", "a.lock"] {
+        store_refused(t, mut s, "--namespace=$n", ["--namespace=$n", "for-each-ref"], [])?
+        store_refused(t, mut s, "GIT_NAMESPACE=$n", ["for-each-ref"], ["GIT_NAMESPACE=$n"])?
+    }
+    s.check("nothing is written", std.bytes.eq(before, t.told(s, t.b, t.b, ["for-each-ref"])?), "the refs changed")
+    // The value that shares nothing is no reason to refuse.
+    for v in ["umask", "false", "0"] { t.run(mut s, ["-c", "core.sharedRepository=$v", "update-ref", "refs/heads/u$v", "HEAD"])? }
+}
+/// The command fails, and says that bgit does not have what it needs.
+priv fn store_refused(t: Twin, mut s: Suite, name: str, args: Vec<str>, more: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let y = s.ours(t.b, args, more, [])?
+    s.check("$name is unsupported", y.code == 128 && std.bytes.find(y.err, 0, y.err.len(), b"unsupported:") < y.err.len(), "${y.code} ${brief(y.err)}")
+}
