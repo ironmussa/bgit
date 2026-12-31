@@ -49,21 +49,26 @@ pub struct FetchOptions {
 priv fn depth_of(o: FetchOptions) -> Depth { Depth { commits: if o.unshallow { .Some(WHOLE) } else { o.depth }, more: o.deepen, since: o.shallow_since, exclude: o.shallow_exclude.clone() } }
 
 @derive(Copy, Eq, Show)
-pub enum Outcome { UpToDate, New, FastForward, Forced, TagUpdate, Pruned, RejectedNonFastForward, RejectedTag, RejectedShallow }
-pub fn Outcome.rejected(o: Outcome) -> bool { o is .RejectedNonFastForward | .RejectedTag }
+pub enum Outcome { UpToDate, New, FastForward, Forced, TagUpdate, Pruned, RejectedNonFastForward, RejectedTag, RejectedShallow,
+    /// No branch can be that object.
+    NoCommit }
+pub fn Outcome.rejected(o: Outcome) -> bool { o is .RejectedNonFastForward | .RejectedTag | .NoCommit }
 
-/// What became of one local ref. `src` is empty for a pruned one; `old` or `new` is zero when there is none.
-pub struct Update { pub dst: Vec<u8>, pub src: Vec<u8>, pub old: bgit.Id, pub new: bgit.Id, pub outcome: Outcome }
+/// What became of one local ref. `src` is empty for a pruned one; `old` or `new` is zero when there is none. `broken` when it could not be written.
+pub struct Update { pub dst: Vec<u8>, pub src: Vec<u8>, pub old: bgit.Id, pub new: bgit.Id, pub outcome: Outcome, pub broken: bool = false }
 
 /// `packs` are the new packs (`pack-<id>`), `messages` is what the server said on side band 2.
 /// `head` is the branch that the server's HEAD names, if that is known.
 /// `wants` is all that was asked for, in git's order; those from `tags_at` on are tags that follow what is fetched, and those from `late` on were only found in what came. `fetch_head` are the lines for FETCH_HEAD.
-pub struct FetchReport { pub updates: Vec<Update>, pub packs: Vec<Vec<u8>>, pub messages: Vec<u8>, pub wants: Vec<Want> = [], pub late: u64 = 0, pub tags_at: u64 = 0, pub fetch_head: Vec<u8> = [], pub unfiltered: bool = false, pub head: Option<Vec<u8>> = .None }
-/// True when a ref was refused, which `git fetch` reports with exit status 1.
+/// `stopped` says why nothing was written at all, where all or nothing was asked for.
+pub struct FetchReport { pub updates: Vec<Update>, pub packs: Vec<Vec<u8>>, pub messages: Vec<u8>, pub wants: Vec<Want> = [], pub late: u64 = 0, pub tags_at: u64 = 0, pub fetch_head: Vec<u8> = [], pub unfiltered: bool = false, pub head: Option<Vec<u8>> = .None, pub stopped: Option<str> = .None }
+/// True when a ref was refused.
 pub fn FetchReport.rejected(r: FetchReport) -> bool {
     for u in r.updates { if u.outcome.rejected() { return true } }
     false
 }
+/// Whether some ref is not as it was asked for, which `git fetch` reports with exit status 1.
+pub fn FetchReport.failed(r: FetchReport) -> bool { r.rejected() || r.updates.any({ u => u.broken }) }
 
 /// The refs of a server, as `git ls-remote <url>` shows them.
 pub fn ls_remote(url: [u8], how: Connect) -> Listing needs { Wire } fails { bgit.Fault } {
@@ -118,15 +123,17 @@ priv fn commit_of(mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, id: bgit.Id
     if kind == bgit.COMMIT { .Some(x) } else { .None }
 }
 
-/// Tags that point into what is there or being fetched, and that are neither here nor in the plan.
-priv fn follow_tags(l: Listing, have: [bgit.refs.Ref], ws: [Want], mut o: bgit.Odb, f: bgit.Files) -> Vec<Want> needs { std.os.Libc } {
-    let ids = ids_of(ws)
+/// Tags that point into what is there, being fetched or `left` out, and that are neither here nor in the plan, nor taken out by `specs`.
+priv fn follow_tags(l: Listing, have: [bgit.refs.Ref], ws: [Want], left: [bgit.Id], specs: [Spec], mut o: bgit.Odb, f: bgit.Files) -> Vec<Want> needs { std.os.Libc } {
+    let all = ids_of(ws).v
+    for x in left { all.push(x) }
+    let ids = Ids.of(move all)
     let taken: Vec<Vec<u8>> = []
     for w in ws { if w.dst.len() > 0 { taken.push(w.dst.clone()) } }
     taken.sort_by({ (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) })
     let out: Vec<Want> = []
     for r in l.refs {
-        if !bgit.starts(r.name, 0, b"refs/tags/") || !storable_ref(r.name) || find_ref(have, r.name).1 || holds(taken, r.name) { continue }
+        if !bgit.starts(r.name, 0, b"refs/tags/") || !storable_ref(r.name) || find_ref(have, r.name).1 || holds(taken, r.name) || excluded(specs, r.name) { continue }
         let near = ids.has(r.id) || o.find(f, r.id.raw(), 0).is_some()
         if !near { if r.peeled is .Some(p) { near = ids.has(p) || o.find(f, p.raw(), 0).is_some() } }
         if near { out.push(Want { src: r.name.clone(), id: r.id, dst: r.name.clone(), force: false, merge: .No }) }
@@ -158,7 +165,7 @@ priv fn current_branches(r: bgit.Repo, bare: bool) -> Vec<(Vec<u8>, Vec<u8>)> ne
 
 /// All that a transfer needs to know about this side.
 /// `shallow` is the border of the history: before the transfer that of the repository, then the new one.
-priv struct Local { common: Vec<u8>, hash: bgit.Hash, objects: Vec<u8>, more: Vec<Vec<u8>> = [], replace: Map<bgit.Id, bgit.Id> = Map.new(), held: Vec<bgit.Id>, shallow: Vec<bgit.Id> }
+priv struct Local { common: Vec<u8>, hash: bgit.Hash, objects: Vec<u8>, more: Vec<Vec<u8>> = [], replace: Map<bgit.Id, bgit.Id> = Map.new(), held: Vec<bgit.Id>, shallow: Vec<bgit.Id>, dry: bool = false }
 
 priv fn Local.store(me: Local, mut f: bgit.Files) -> bgit.Odb needs { std.os.Libc } fails { bgit.Fault } {
     let dirs: Vec<Vec<u8>> = [me.objects.clone()]
@@ -208,7 +215,7 @@ priv fn absent(ws: [Want], mut o: bgit.Odb, f: bgit.Files) -> Vec<bgit.Id> needs
 
 /// What is to be written once the objects are in place.
 /// `changes` are grouped by what their reflogs say.
-priv struct Decision { updates: Vec<Update>, prune: Vec<bgit.refs.Edit>, changes: Vec<(str, Vec<bgit.refs.Edit>)>, fetch_head: Vec<u8> }
+priv struct Decision { notes: Vec<str> = [], updates: Vec<Update>, prune: Vec<bgit.refs.Edit>, changes: Vec<(str, Vec<bgit.refs.Edit>)>, fetch_head: Vec<u8> }
 priv fn Decision.add(mut d: Decision, why: str, e: bgit.refs.Edit) {
     for g in mut d.changes { if g.0 == why { g.1.push(e.clone()); return } }
     d.changes.push((why.clone(), [e.clone()]))
@@ -253,6 +260,9 @@ priv fn decide(ws: [Want], have: [bgit.refs.Ref], gone: [u64], url: [u8], force:
                 }
             }
         }
+        if !me.dry && !(what is .UpToDate | .RejectedTag | .RejectedNonFastForward) && bgit.starts(w.dst, 0, b"refs/heads/") && !bgit.starts(w.src, 0, b"refs/heads/") {
+            if commit_of(mut o, f, mut c, w.id)? != .Some(w.id) { what = .NoCommit; d.notes.push("error: trying to write non-commit object ${w.id.hex()} to branch '${bgit.text(w.dst)}'") }
+        }
         if !(what is .UpToDate) && !what.rejected() {
             let why = match what {
                 .FastForward => "fast-forward",
@@ -276,7 +286,8 @@ priv fn Talk.same_format(t: Talk, own: bgit.Hash) needs { std.os.Libc } fails { 
 
 /// Fetches from `rem` into `r`, whose configuration is `cfg`. `who` signs the reflogs, as `bgit.refs.committer` gives it. Either everything is stored, or nothing and it fails;
 /// refs that git would refuse to move are reported and left alone, as git does.
-pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], opt: FetchOptions) -> FetchReport needs { Wire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
+/// `notes` gets complaints about single refs, lines in the words of git, also where it fails.
+pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], opt: FetchOptions, mut notes: Vec<str>) -> FetchReport needs { Wire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
     let store = bgit.refs.Refs.open(r, cfg)?
     let bare = cfg.bool(b"core.bare")? ?? r.workdir.is_none()
     let given: Vec<Spec> = []
@@ -289,18 +300,19 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     let tags = opt.tags ?? rem.tags
     let asked: Vec<Spec> = if given.len() > 0 { given.clone() } else { rem.specs.clone() }
     let prune_specs = asked.clone()
+    let merges: Vec<Vec<u8>> = []
     if given.len() == 0 {
-        if rem.merge_here { for m in rem.merge { asked.push(Spec { force: false, negative: false, glob: false, exact: false, src: m.clone(), dst: .None }) } }
-        if asked.len() == 0 { asked.push(nameless(b"HEAD")?) }
+        if rem.merge_here { merges = rem.merge.clone() }
     }
-    let prefix = prefixes(asked, !(tags is .None))
-    if !asked.any({ s => !s.exact && !s.negative }) { prefix = [b"HEAD".to_vec()] }
+    let prefix = what_to_list(asked, merges, tags)
     if opt.ask_head && prefix.len() > 0 { prefix.push(b"HEAD".to_vec()) }
 
     let t = Talk.open(Url.parse(if opt.place.len() > 0 { opt.place.clone() } else { rem.url.clone() })?, opt.connect)?
     defer Talk.close(move t)
     let l = t.list(prefix)?
-    let (ws, follow) = plan(l.refs, rem, given, tags)?
+    let all = plan(l.refs, rem, given, tags, mut notes)?
+    let ws = all.wants.clone()
+    let follow = all.follow
     if ws.len() > 0 { t.same_format(r.hash)? }
     if !opt.update_head_ok {
         let busy = current_branches(r, bare)?
@@ -308,7 +320,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     }
     let have = good_refs(mut store)?
     let gone: Vec<u64> = if opt.prune ?? rem.prune { stale(have, prune_specs, ws) } else { [] }
-    let me = Local { common: r.common.clone(), hash: r.hash, objects: r.objects.clone(), more: r.alternates.clone(), replace: bgit.rev.replacements(r)?, held: [], shallow: read_shallow(r.common, r.hash)? }
+    let me = Local { common: r.common.clone(), hash: r.hash, objects: r.objects.clone(), more: r.alternates.clone(), replace: bgit.rev.replacements(r)?, held: [], shallow: read_shallow(r.common, r.hash)?, dry: opt.dry_run }
     let old_border = me.shallow.clone()
     let d = Decision { updates: [], prune: [], changes: [], fetch_head: [] }
     let complete = false
@@ -319,7 +331,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         let o = me.store(mut f)?
         o.alone()
         me.held = local_ids(r, have, mut o, f)
-        if follow { for w in follow_tags(l, have, ws, mut o, f) { ws.push(w.clone()) } }
+        if follow { for w in follow_tags(l, have, ws, all.left, prune_specs, mut o, f) { ws.push(w.clone()) } }
         // Like git, ask for nothing if all is here and nothing below it is missing.
         if !opt.refetch && !depth_of(opt).any() && absent(ws, mut o, f).len() == 0 { complete = try { check_connected(mut o, mut f, r.common, me.shallow, ids_of(ws).v, me.held)?; true } catch { _ => false } }
         if complete { d = decide(ws, have, gone, rem.url, opt.force, me, mut o, mut f)? }
@@ -328,7 +340,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     let installed: Vec<Installed> = []
     if !complete {
         let q = Quarantine.open(me.objects, me.more)?
-        let res = try gather(q, mut t, l, mut me, mut ws, have, gone, follow, rem.url, opt, mut report)
+        let res = try gather(q, mut t, l, mut me, mut ws, have, gone, follow, all.left, prune_specs, rem.url, opt, mut report)
         match res {
             .Err(e) => { Quarantine.discard(move q); fail e.clone() },
             .Ok(x) => d = x.clone(),
@@ -342,12 +354,14 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     report.tags_at = tags_at
     report.fetch_head = d.fetch_head.clone()
     report.updates = d.updates.clone()
+    for x in d.notes { notes.push(x.clone()) }
     report.messages = t.messages.clone()
     report.unfiltered = t.unfiltered
     // A branch that the server did not tell, as nobody asked for it, does not count.
     if l.head is .Some(h) { if l.find(h) is .Some(_) { report.head = .Some(h.clone()) } }
     if opt.dry_run { return report }
     if opt.atomic && report.rejected() { d = Decision { updates: [], prune: [], changes: [], fetch_head: [] } }
+    let whys: Vec<(Vec<u8>, str)> = []
     let began = false
     let end = try {
         let f = bgit.Files.new()
@@ -357,14 +371,16 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         let c = bgit.Cache.new(8, 16777216)
         write_shallow(r.common, r.hash, old_border, me.shallow)?
         if !same_ids(old_border, me.shallow) { began = true }
+        if opt.atomic { report.stopped = in_the_way(mut store, d, who, mut o, f, mut c)?; if report.stopped.is_some() { d = Decision { updates: [], prune: [], changes: [], fetch_head: [] } } }
         // One transaction for each text in the reflogs, those that make new names first: they are the ones that can fail.
         if d.prune.len() > 0 { store.apply(d.prune, bgit.refs.Note { who: who.to_vec() }, mut o, f, mut c)?; began = true }
+        drop_folders(mut d, mut whys)
         for first in [true, false] {
             for g in d.changes {
                 if g.0.starts_with("storing") != first { continue }
                 let m = opt.action.clone()
                 m.push_bytes(std.bytes.of_str(": ${g.0}"))
-                store.apply(g.1, bgit.refs.Note { who: who.to_vec(), message: .Some(m) }, mut o, f, mut c)?
+                write_each(mut store, g.1, bgit.refs.Note { who: who.to_vec(), message: .Some(m) }, mut o, f, mut c, mut whys)?
                 began = true
             }
         }
@@ -380,8 +396,69 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         for p in installed { if began { p.release() } else { p.undo() } }
         fail e.clone()
     }
-    for p in installed { p.release() }
+    // Nothing uses what came if nothing was written.
+    for p in installed { if report.stopped.is_some() { p.undo() } else { p.release() } }
+    note(whys, remote, mut report, mut notes)
     report
+}
+
+/// What to ask the server for: the refs of these refspecs and, as they are written, those that the branch `merges`, so that a short name finds only what is listed
+/// for another reason. Empty for everything.
+priv fn what_to_list(asked: [Spec], merges: [Vec<u8>], tags: Tags) -> Vec<Vec<u8>> {
+    let out = prefixes(asked, !(tags is .None))
+    if !asked.any({ s => !s.exact && !s.negative }) {
+        // Without a name to look for, there is HEAD, and the tags that may follow an id.
+        out = if (asked.len() == 0 && merges.len() == 0) || tags is .None { [b"HEAD".to_vec()] } else { [] }
+        if !(tags is .None) { out.push(b"refs/tags/".to_vec()) }
+    }
+    if out.len() > 0 { for m in merges { out.push(m.clone()) } }
+    out
+}
+/// Whether a fault is one of a single ref, so that others can still be written.
+priv fn of_one_ref(e: bgit.Fault) -> bool { e.msg.starts_with("cannot lock ref '") || is_crossed(e.msg) }
+/// Whether a ref cannot be there because of another one, inside it or around it.
+priv fn is_crossed(why: str) -> bool { why.contains("; cannot create '") || why.ends_with("at the same time") }
+
+/// What keeps the changes in `d` from being made all together, if it is one of the refs.
+priv fn in_the_way(mut store: bgit.refs.Refs, d: Decision, who: [u8], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Option<str> needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    let all = d.prune.clone()
+    for g in d.changes { for e in g.1 { all.push(e.clone()) } }
+    match try store.begin(all, bgit.refs.Note { who: who.to_vec() }, mut o, f, mut c) {
+        .Ok(p) => { store.abort(mut p); .None },
+        .Err(e) => if of_one_ref(e) { .Some(e.msg.clone()) } else { fail e.clone() },
+    }
+}
+/// Takes out new refs whose name is the folder of another new one: git writes that one.
+priv fn drop_folders(mut d: Decision, mut whys: Vec<(Vec<u8>, str)>) {
+    let folders: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for g in d.changes { for e in g.1 { if e.expect is .Missing { for i in 5..e.name.len() { if e.name[i] == '/' { folders.insert(e.name[0..i].to_vec(), e.name.clone()) } } } } }
+    let rest: Vec<(str, Vec<bgit.refs.Edit>)> = []
+    for g in d.changes {
+        let keep: Vec<bgit.refs.Edit> = []
+        for e in g.1 {
+            let inner: Option<Vec<u8>> = if e.expect is .Missing { folders.get_cloned(e.name) } else { .None }
+            if inner is .Some(x) { whys.push((e.name.clone(), "cannot lock ref '${bgit.text(e.name)}': cannot process '${bgit.text(e.name)}' and '${bgit.text(x)}' at the same time")) } else { keep.push(e.clone()) }
+        }
+        rest.push((g.0.clone(), keep))
+    }
+    d.changes = rest
+}
+/// Makes `edits` all at once or, where one of them stands in the way, one after another. Those that cannot be made go to `whys`.
+priv fn write_each(mut store: bgit.refs.Refs, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, mut whys: Vec<(Vec<u8>, str)>) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
+    match try store.apply(edits, note, mut o, f, mut c) { .Ok(_) => return, .Err(e) => if !of_one_ref(e) { fail e.clone() } }
+    for x in edits { match try store.apply([x.clone()], note, mut o, f, mut c) { .Ok(_) => {}, .Err(e) => if of_one_ref(e) { whys.push((x.name.clone(), e.msg.clone())) } else { fail e.clone() } } }
+}
+/// Marks the refs in `whys` as not written, and says why as git does: the first that another ref keeps from its place with an advice.
+priv fn note(whys: [(Vec<u8>, str)], from: Remote, mut r: FetchReport, mut notes: Vec<str>) {
+    let told = false
+    for u in mut r.updates {
+        for w in whys {
+            if !std.bytes.eq(w.0, u.dst) || u.outcome is .Pruned { continue }
+            u.broken = true
+            let name = bgit.text(if from.name.len() > 0 { from.name } else { from.url })
+            notes.push(if is_crossed(w.1) && !told { told = true; "error: some local refs could not be updated; try running\n 'git remote prune $name' to remove any old, conflicting branches" } else { "error: ${w.1}" })
+        }
+    }
 }
 
 /// Whether the history of `from`, as far as `held` does not have it, comes to one of `ends`.
@@ -429,7 +506,7 @@ priv fn settle(mut me: Local, border: Border, came: Ids, asked: bool, ws: [Want]
 }
 
 /// Transfers, checks and decides, all inside the quarantine.
-priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Vec<Want>, have: [bgit.refs.Ref], gone: [u64], follow: bool, url: [u8], opt: FetchOptions, mut report: FetchReport) -> Decision needs { Wire, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
+priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Vec<Want>, have: [bgit.refs.Ref], gone: [u64], follow: bool, left: [bgit.Id], specs: [Spec], url: [u8], opt: FetchOptions, mut report: FetchReport) -> Decision needs { Wire, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
     let also: Vec<bgit.Id> = []
     let depth = depth_of(opt)
     let border = Border { shallow: [], whole: [] }
@@ -441,7 +518,12 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
             defer bgit.Files.close(move f)
             let o = bgit.Odb.open(q.dir, me.hash, mut f)?
             o.alone()
-            if round > 0 && follow { if report.late == 0 { report.late = ws.len() }; for w in follow_tags(l, have, ws, mut o, f) { ws.push(w.clone()) } }
+            if round > 0 && follow {
+                if report.late == 0 { report.late = ws.len() }
+                // Once a ref was refused, git does not look for more.
+                let more = follow_tags(l, have, ws, left, specs, mut o, f)
+                if more.len() > 0 { if !decide(ws, have, gone, url, opt.force, me, mut o, mut f)?.updates.any({ u => u.outcome.rejected() }) { for w in more { ws.push(w.clone()) } } }
+            }
             wants = absent(ws, mut o, f)
             // Nothing is missing at first sight, but something below is: ask for all of it.
             if round == 0 && (wants.len() == 0 || opt.refetch) { wants = ids_of(ws).v }
@@ -505,6 +587,13 @@ pub fn Remote.load(cfg: bgit.config.Config, name: [u8], branch: Option<Vec<u8>>)
     }
     r.url = rewritten(cfg, r.url)?
     r
+}
+/// Fails for a refspec without sense of any remote, as git does before it does anything with one of them.
+pub fn check_refspecs(cfg: bgit.config.Config) fails { bgit.Fault } {
+    for r in cfg.subsections(b"remote") {
+        for v in cfg.all(bgit.config.name_of(b"remote", r, b"fetch")) { let _ = Spec.parse(v.string()?, cfg.hash)? }
+        for v in cfg.all(bgit.config.name_of(b"remote", r, b"push")) { let _ = PushSpec.parse(v.string()?, cfg.hash)? }
+    }
 }
 /// Applies `url.<base>.insteadOf`: the longest match wins.
 pub fn rewritten(cfg: bgit.config.Config, url: [u8]) -> Vec<u8> fails { bgit.Fault } { replaced(cfg, url, b"insteadof")? ?? url.to_vec() }

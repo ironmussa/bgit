@@ -82,6 +82,13 @@ lines, hints and exit codes. Over ssh and pipes the pack is streamed; over http 
 - `urlmatch` (which `http.<url>.*` and `credential.<url>.*` count) from git-config(1) and tries with `git config --get-urlmatch`: both URLs are brought to one spelling first. A dot at the end of a
   host says nothing when hosts are compared, but counts for their length.
 - A local path given to `fetch`, `push` or `ls-remote` may begin with `~/`; the home folder of another user is `unsupported:`. `clone` takes a folder that is there before it reads the name as a URL.
+- Refspecs (`suite/urls` refspecs, fetching, pruning, tracking, asked): the entries of FETCH_HEAD, the lines and the faults follow what git does with several refspecs at once, also the names that
+  it ignores (`Ignoring funny ref`), two refs for one place and refs that cannot be written, after which it goes on with the others.
+- git 2.98.0 with `--prune` deletes a ref whose refspec names its source in short (`main:refs/x`), and then says that it cannot write it. bgit keeps such a ref and moves it.
+- A bad refspec of any remote stops `fetch`, `pull`, `push`, `ls-remote`, `remote` and `clone`. In git it also stops commands that only look at what a branch follows, such as `branch -vv`,
+  `status -sb` and `for-each-ref` with `%(upstream)`; there bgit leaves it out.
+- With `--atomic`, if more than one ref cannot be written, git and bgit may name another one of them. Nothing is changed in either.
+- For a held lock bgit has its own words.
 
 ## https
 Blood's `tls` is, in its own words, "early pre-alpha and unaudited". https is refused unless `bgit.unauditedTls=true` or BGIT_UNAUDITED_TLS=1 (the variable wins).

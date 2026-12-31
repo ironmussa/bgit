@@ -58,12 +58,14 @@ priv fn add_spec(refs: [RemoteRef], s: Spec, missing_ok: bool, merge: Merge, mut
 
 /// One reason to take refs, with what FETCH_HEAD says of those it takes.
 priv struct Rule { spec: Spec, merge: Merge, may_lack: bool }
-/// A ref that rule number `rule` takes; `at` is its place in the list of the server.
-priv struct Taken { rule: u64, at: u64, want: Want }
 
-/// Which refs to fetch, in the order of git: those for merging first, each group by the rules that took them. `given` are the refspecs of the
-/// command line. Also tells whether tags that point into what comes are to be taken along.
-pub fn plan(refs: [RemoteRef], r: Remote, given: [Spec], tags: Tags) -> (Vec<Want>, bool) fails { bgit.Fault } {
+/// What a fetch is to do. `follow`: tags that point into what comes are to be taken along, and those that point at one of `left` too, which are the refs that a negative
+/// refspec took out.
+pub struct Plan { pub wants: Vec<Want>, pub follow: bool, pub left: Vec<bgit.Id> }
+
+/// Which refs to fetch, in the order of git: those for merging first, each group by the rules that took them. `given` are the refspecs of the command line.
+/// `notes` gets lines for the user, in the words of git, also where it fails.
+pub fn plan(refs: [RemoteRef], r: Remote, given: [Spec], tags: Tags, mut notes: Vec<str>) -> Plan fails { bgit.Fault } {
     let asked = given.len() > 0
     let used: [Spec] = if asked { given } else { r.specs }
     let own: [Vec<u8>] = if r.merge_here && !asked { r.merge } else { [] }
@@ -74,60 +76,59 @@ pub fn plan(refs: [RemoteRef], r: Remote, given: [Spec], tags: Tags) -> (Vec<Wan
         rules.push(Rule { spec: used[i].clone(), merge: if asked || first { .Yes } else { .No }, may_lack: false })
     }
     if used.len() == 0 && own.len() == 0 { rules.push(Rule { spec: nameless(b"HEAD")?, merge: .Yes, may_lack: false }) }
-    let got = taken_by(refs, rules, 0)?
+    let got = taken_by(refs, rules, mut notes)?
     // Each name that the branch merges marks the first ref of that name; one that no rule took is taken for itself.
     let extra: Vec<Rule> = []
     for name in own {
         let k: u64 = 0
-        while k < got.len() && !short_match(name, got[k].want.src) { k += 1 }
-        if k < got.len() { got[k].want.merge = .Yes } else { extra.push(Rule { spec: Spec { force: false, negative: false, glob: false, exact: false, src: name.clone(), dst: .None }, merge: .Yes, may_lack: true }) }
+        while k < got.len() && !short_match(name, got[k].src) { k += 1 }
+        if k < got.len() { got[k].merge = .Yes } else { extra.push(Rule { spec: Spec { force: false, negative: false, glob: false, exact: false, src: name.clone(), dst: .None }, merge: .Yes, may_lack: true }) }
     }
     if tags is .All { extra.push(Rule { spec: nameless(b"refs/tags/*:refs/tags/*")?, merge: .No, may_lack: true }) }
-    // What the command line names also moves the refs that the configuration keeps for it.
-    let also: Vec<Taken> = []
-    if asked {
-        for i in 0..r.specs.len() {
-            let s = r.specs[i]
-            if s.negative || !s.stores() { continue }
-            for x in got {
-                let to = destination(s, x.want.src)
-                if to.len() > 0 { also.push(Taken { rule: i, at: 0, want: Want { src: x.want.src.clone(), id: x.want.id, dst: to, force: s.force, merge: .Ignore } }) }
-            }
-        }
-    }
-    for x in move taken_by(refs, extra, rules.len())? { got.push(x) }
+    let also: Vec<Want> = if asked { kept_too(r.specs, got) } else { [] }
+    for x in move taken_by(refs, extra, mut notes)? { got.push(x) }
     for x in move also { got.push(x) }
     let out: Vec<Want> = []
-    for group in [Merge.Yes, Merge.No, Merge.Ignore] { for x in got { if x.want.merge == group && !excluded(used, x.want.src) { out.push(x.want.clone()) } } }
+    let left: Vec<bgit.Id> = []
+    for group in [Merge.Yes, Merge.No, Merge.Ignore] { for x in got { if x.merge == group { if excluded(used, x.src) { left.push(x.id) } else { out.push(x.clone()) } } } }
     let follow = false
     if tags is .Auto { for s in used { if !s.negative && s.stores() { follow = true } } }
-    (without_duplicates(move out)?, follow)
+    Plan { wants: without_duplicates(move out, mut notes)?, follow, left }
 }
-/// Where a refspec puts the ref `name` of the server; empty if it does not store it.
+/// What the command line names also moves the refs that the configuration, `specs`, keeps for it.
+priv fn kept_too(specs: [Spec], got: [Want]) -> Vec<Want> {
+    let v: Vec<Want> = []
+    for s in specs {
+        if s.negative { continue }
+        for x in got {
+            let to = destination(s, x.src)
+            // One that stores nothing is still told to the user.
+            if storable_ref(to) || (!s.stores() && !s.exact && short_match(s.src, x.src)) { v.push(Want { src: x.src.clone(), id: x.id, dst: to, force: s.force, merge: .Ignore }) }
+        }
+    }
+    v
+}
+/// Where a refspec puts the ref `name` of the server; empty if it does not store it. The name need not be one that a ref can have.
 priv fn destination(s: Spec, name: [u8]) -> Vec<u8> {
     let right: Vec<u8> = s.dst ?? []
-    let to: Vec<u8> = if s.glob { glob_map(s.src, name, right) ?? [] } else if short_match(s.src, name) { local_name(right) } else { [] }
-    if storable_ref(to) { to } else { [] }
+    if s.glob { glob_map(s.src, name, right) ?? [] } else if short_match(s.src, name) { local_name(right) } else { [] }
 }
-/// Asks the rules, which are counted from `base`, about the refs of the server; the result is in the order of the rules, then of the server.
-priv fn taken_by(refs: [RemoteRef], rules: [Rule], base: u64) -> Vec<Taken> fails { bgit.Fault } {
-    let v: Vec<Taken> = []
-    let patterns: Vec<u64> = []
+/// Asks the rules about the refs of the server, one after another. What goes to `notes` is there after a failure too.
+priv fn taken_by(refs: [RemoteRef], rules: [Rule], mut notes: Vec<str>) -> Vec<Want> fails { bgit.Fault } {
+    let v: Vec<Want> = []
     for i in 0..rules.len() {
-        if rules[i].spec.glob { if !rules[i].spec.negative { patterns.push(i) }; continue }
-        let one: Vec<Want> = []
-        add_spec(refs, rules[i].spec, rules[i].may_lack, rules[i].merge, mut one)?
-        for w in move one { v.push(Taken { rule: base + i, at: 0, want: w }) }
-    }
-    if patterns.len() > 0 {
-        for k in 0..refs.len() {
-            for i in patterns {
-                let to = destination(rules[i].spec, refs[k].name)
-                if to.len() > 0 { v.push(Taken { rule: base + i, at: k, want: Want { src: refs[k].name.clone(), id: refs[k].id, dst: to, force: rules[i].spec.force, merge: rules[i].merge } }) }
+        let s = rules[i].spec
+        if !s.glob {
+            add_spec(refs, s, rules[i].may_lack, rules[i].merge, mut v)?
+        } else if !s.negative {
+            for r in refs {
+                let to = destination(s, r.name)
+                if to.len() == 0 { continue }
+                if !storable_ref(to) { notes.push("error: * Ignoring funny ref '${bgit.text(to)}' locally"); continue }
+                v.push(Want { src: r.name.clone(), id: r.id, dst: to, force: s.force, merge: rules[i].merge })
             }
         }
     }
-    v.sort_by({ (a: Taken, b: Taken) -> Ordering => if a.rule != b.rule { if a.rule < b.rule { .Less } else { .Greater } } else if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
     v
 }
 priv fn short_match(short: [u8], full: [u8]) -> bool {
@@ -135,20 +136,21 @@ priv fn short_match(short: [u8], full: [u8]) -> bool {
     false
 }
 
-/// Drops a second entry for the same local ref. Two different refs cannot go to one.
-priv fn without_duplicates(move v: Vec<Want>) -> Vec<Want> fails { bgit.Fault } {
-    let by: Vec<u64> = []
-    for i in 0..v.len() { if v[i].dst.len() > 0 { by.push(i) } }
-    by.sort_by({ (x: u64, y: u64) -> Ordering => std.bytes.cmp(v[x].dst, v[y].dst) })
+/// Drops a second entry for the same local ref. Two different refs cannot go to one, but what the command line says wins over the configuration.
+priv fn without_duplicates(move v: Vec<Want>, mut notes: Vec<str>) -> Vec<Want> fails { bgit.Fault } {
+    let first: Map<Vec<u8>, u64> = Map.new()
     let drop: Vec<bool> = Vec.filled<bool>(v.len(), false)
-    for k in 1..std.num.max<u64>(by.len(), 1) {
-        let a = by[k - 1]
-        let b = by[k]
-        if !std.bytes.eq(v[a].dst, v[b].dst) { continue }
-        if !std.bytes.eq(v[a].src, v[b].src) { fail bgit.fault("Cannot fetch both ${quoted(v[a].src)} and ${quoted(v[b].src)} to ${quoted(v[a].dst)}") }
+    for i in 0..v.len() {
+        if v[i].dst.len() == 0 { continue }
+        let .Some(k) = first.get_cloned(v[i].dst) else { first.insert(v[i].dst.clone(), i); continue }
+        if !std.bytes.eq(v[k].src, v[i].src) {
+            let (a, b, to) = (quoted(v[k].src), quoted(v[i].src), quoted(v[i].dst))
+            if v[k].merge is .Ignore { fail bgit.fault("$to tracks both $a and $b") }
+            if !(v[i].merge is .Ignore) { fail bgit.fault("Cannot fetch both $a and $b to $to") }
+            notes.push("warning: $to usually tracks $b, not $a")
+        }
         // The one that FETCH_HEAD shows stays as it is.
-        drop[b] = true
-        by[k] = a
+        drop[i] = true
     }
     let out: Vec<Want> = []
     let i: u64 = 0
@@ -182,6 +184,9 @@ pub fn ids_of(ws: [Want]) -> Ids { Ids.of([w.id for w in ws]) }
 pub fn stale(have: [bgit.refs.Ref], specs: [Spec], ws: [Want]) -> Vec<u64> {
     let names: Vec<Vec<u8>> = [w.src.clone() for w in ws]
     names.sort_by({ (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) })
+    // A refspec may name its source in short.
+    let written: Set<Vec<u8>> = Set.new()
+    for w in ws { let _ = written.insert(w.dst.clone()) }
     let out: Vec<u64> = []
     for i in 0..have.len() {
         if have[i].target is .Some(_) { continue }
@@ -193,7 +198,7 @@ pub fn stale(have: [bgit.refs.Ref], specs: [Spec], ws: [Want]) -> Vec<u64> {
             let src: Option<Vec<u8>> = if s.glob { glob_map(d, have[i].name, s.src) } else if std.bytes.eq(d, have[i].name) { .Some(s.src.clone()) } else { .None }
             if src is .Some(n) {
                 known = true
-                if holds(names, n) || excluded(specs, n) { alive = true }
+                if holds(names, n) || written.contains(have[i].name) || excluded(specs, n) { alive = true }
             }
         }
         if known && !alive { out.push(i) }

@@ -31,6 +31,7 @@ fn fetch_at(mut c: Cx, p: Place) -> u8 needs { std.os.Libc, std.sys.Process, std
     for n in FETCH_NOT { if o.has(n) { fail unsupported("fetch $n") } }
     p.writable()?
     let cfg = p.cfg
+    bgit.net.check_refspecs(cfg)?
     if !(cfg.bool(b"fetch.showforcedupdates")? ?? true) { fail unsupported("the setting fetch.showForcedUpdates") }
     let a = Asked { loud: 0, recurse: "", format: "full", dry: either(o, "--dry-run", "--no-dry-run") ?? false, head: either(o, "--write-fetch-head", "--no-write-fetch-head") ?? true, append: either(o, "-a", "--no-append") ?? false, o }
     if a.dry { a.head = false }
@@ -192,7 +193,9 @@ priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], m
     for x in c.args { f.action.push(' '); f.action.push_bytes(bgit.net.anonymous(x)) }
     let v = env("GIT_REFLOG_ACTION")
     if v.len() > 0 { f.action = v }
-    let r = try { f.connect = connect_of(p.cfg, a.o, rem.url)?; bgit.net.fetch(p.repo, p.cfg, rem, signer(p.cfg)?, f)? } catch { e => {
+    let notes: Vec<str> = []
+    let r = try { f.connect = connect_of(p.cfg, a.o, rem.url)?; bgit.net.fetch(p.repo, p.cfg, rem, signer(p.cfg)?, f, mut notes)? } catch { e => {
+        for x in notes { c.err.push_str("$x\n") }
         // What was fetched before is not to be merged by mistake.
         if a.head && !a.append && !e.msg.starts_with("unsupported:") { bgit.net.write_file(bgit.join(p.repo.git_dir, "FETCH_HEAD"), b"")? }
         // As git does when a bundle builds on something that is not here, or has objects of another format.
@@ -201,13 +204,15 @@ priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], m
         fail e
     } }
     let was: Map<Vec<u8>, bgit.net.Update> = Map.new()
+    for x in notes { c.err.push_str("$x\n") }
     if r.unfiltered { c.err.push_str("warning: filtering not recognized by server, ignoring\n") }
     for u in r.updates { if !(u.outcome is .Pruned) { was.insert(u.dst.clone(), u.clone()) } }
     for w in r.wants { if w.dst.len() == 0 { after.push(w.id) } else if was.get_cloned(w.dst.clone()) is .Some(u) { if u.old != u.new { after.push(w.id) } } }
-    if f.ask_head && !r.rejected() { if r.head is .Some(h) { if bgit.starts(h, 0, b"refs/heads/") { note_head(mut c, p, name, without_heads(h), follow, a.loud >= 0)? } } }
-    if a.o.has("--set-upstream") && !r.rejected() { set_upstream(mut c, p, name, r.wants[0..r.late].to_vec())? }
+    if f.ask_head && !r.failed() { if r.head is .Some(h) { if bgit.starts(h, 0, b"refs/heads/") { note_head(mut c, p, name, without_heads(h), follow, a.loud >= 0)? } } }
+    if a.o.has("--set-upstream") && !r.failed() { set_upstream(mut c, p, name, r.wants[0..r.late].to_vec())? }
     if a.loud >= 0 { fetch_table(mut c, p, a, rem, r, was)? }
-    if r.rejected() { 1 } else { 0 }
+    if r.stopped is .Some(e) { c.err.push_str("error: $e\n"); return 254 }
+    if r.failed() { 1 } else { 0 }
 }
 
 /// What `followRemoteHEAD` says about `refs/remotes/NAME/HEAD`: `create`, `always`, `warn`, `never` or `warn-if-not-BRANCH`.
@@ -282,6 +287,16 @@ priv fn starred(d: [u8], part: [u8]) -> Option<Vec<u8>> {
     .Some(v)
 }
 
+priv fn new_kind(src: [u8]) -> str { if bgit.starts(src, 0, b"refs/tags/") { "[new tag]" } else if bgit.starts(src, 0, b"refs/heads/") { "[new branch]" } else { "[new ref]" } }
+/// What the row of a ref says that could not be written.
+priv fn not_written(mut s: bgit.rev.Store, f: bgit.Files, u: bgit.net.Update, src: [u8]) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    match u.outcome {
+        .FastForward => "${s.short(f, u.old, .None)?}..${s.short(f, u.new, .None)?}",
+        .Forced => "${s.short(f, u.old, .None)?}...${s.short(f, u.new, .None)?}",
+        .TagUpdate => "[tag update]",
+        _ => new_kind(src),
+    }
+}
 priv fn fetch_table(mut c: Cx, p: Place, a: Asked, rem: bgit.net.Remote, r: bgit.net.FetchReport, was: Map<Vec<u8>, bgit.net.Update>) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
@@ -324,7 +339,7 @@ priv fn fetch_table(mut c: Cx, p: Place, a: Asked, rem: bgit.net.Remote, r: bgit
     for i in r.tags_at..r.late { order.push(i) }
     for i in 0..r.tags_at { if r.wants[i].merge == bgit.net.Merge.Ignore { order.push(i) } }
     // With --dry-run no tag was made, so git finds all of them again.
-    let last: Vec<u64> = [i for i in (if a.dry { r.tags_at } else { r.late })..r.wants.len()]
+    let last: Vec<u64> = [i for i in (if a.dry && !r.rejected() { r.tags_at } else { r.late })..r.wants.len()]
     last.sort_by({ (x: u64, y: u64) -> Ordering => std.bytes.cmp(r.wants[x].src, r.wants[y].src) })
     for i in last { order.push(i) }
     for i in order {
@@ -336,16 +351,17 @@ priv fn fetch_table(mut c: Cx, p: Place, a: Asked, rem: bgit.net.Remote, r: bgit
             continue
         }
         let .Some(u) = was.get_cloned(w.dst.clone()) else { continue }
+        if u.broken || u.outcome is .NoCommit { rows.row(mut c, "!", not_written(mut s, f, u, w.src)?, w.src, w.dst, "unable to update local ref", u.old, u.new); continue }
         match u.outcome {
             .UpToDate => if a.loud > 0 { rows.row(mut c, "=", "[up to date]", w.src, w.dst, "", u.old, u.new) },
-            .New => rows.row(mut c, "*", if bgit.starts(w.src, 0, b"refs/tags/") { "[new tag]" } else if bgit.starts(w.src, 0, b"refs/heads/") { "[new branch]" } else { "[new ref]" }, w.src, w.dst, "", u.old, u.new),
+            .New => rows.row(mut c, "*", new_kind(w.src), w.src, w.dst, "", u.old, u.new),
             .FastForward => rows.row(mut c, " ", "${s.short(f, u.old, .None)?}..${s.short(f, u.new, .None)?}", w.src, w.dst, "", u.old, u.new),
             .Forced => rows.row(mut c, "+", "${s.short(f, u.old, .None)?}...${s.short(f, u.new, .None)?}", w.src, w.dst, "forced update", u.old, u.new),
             .TagUpdate => rows.row(mut c, "t", "[tag update]", w.src, w.dst, "", u.old, u.new),
             .RejectedNonFastForward => rows.row(mut c, "!", "[rejected]", w.src, w.dst, "non-fast-forward", u.old, u.new),
             .RejectedTag => rows.row(mut c, "!", "[rejected]", w.src, w.dst, "would clobber existing tag", u.old, u.new),
             .RejectedShallow => { if w.merge == bgit.net.Merge.Yes { c.err.push_str("warning: rejected ${t(w.src)} because shallow roots are not allowed to be updated\n") } },
-            .Pruned => {},
+            .NoCommit | .Pruned => {},
         }
     }
 }
