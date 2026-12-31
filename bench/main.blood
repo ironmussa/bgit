@@ -1,5 +1,5 @@
-/// Pure-Blood benchmark runner comparing `bgit` against `git` 2.43 (parity check + median times).
-/// Usage: bin/bench [REPOS_DIR] [BGIT_BIN]
+/// Compares the times of `bgit` with those of the `git` in PATH, after a check that both give the same result.
+/// usage: bin/bench [REPOS_DIR [BGIT_BIN [SECTION...]]]   sections: files, history, objects, change; without one, all
 /// `bin/bench guard` is the longer one that also compares with gix and with the last measures, in guard.blood.
 namespace bgit.bench
 
@@ -18,6 +18,8 @@ priv fn clean_env() -> Vec<str> needs { std.sys.Env } {
         "GIT_COMMITTER_NAME=Bench",
         "GIT_COMMITTER_EMAIL=bench@example.com",
         "GIT_ADVICE=0",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000000 +0000",
     ]
 }
 
@@ -98,109 +100,197 @@ priv fn out_line(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(b) catch { _ => {} }
 }
 
-priv fn bench_ro(label: str, cwd: str, args: [str], bgit_bin: str, env: [str], reps: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    let (gc, go) = run_capture("git", args, cwd, env)?
-    let (bc, bo) = run_capture(bgit_bin, args, cwd, env)?
-    let matched = gc == bc && std.bytes.eq(go, bo)
-    for _ in 0..2 {
-        let _ = run_timed("git", args, cwd, env)?
-        let _ = run_timed(bgit_bin, args, cwd, env)?
-    }
-    let gt: Vec<u64> = []
-    let bt: Vec<u64> = []
-    for _ in 0..reps {
-        gt.push(run_timed("git", args, cwd, env)?)
-        bt.push(run_timed(bgit_bin, args, cwd, env)?)
-    }
-    let gm = median(mut gt)
-    let bm = median(mut bt)
-    let ok = if matched { "ok" } else { "MISMATCH" }
-    out_line("| ${pad_right(label, 38)} | ${pad_left(fmt_ms(gm), 10)} | ${pad_left(fmt_ms(bm), 10)} | ${pad_left(fmt_ratio(gm, bm), 6)} | $ok |")
-    matched
+priv fn run_shell(script: str, cwd: str, env: [str]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Fault } {
+    let (c, out) = run_capture("/bin/sh", ["-ec", script.clone()], cwd, env)?
+    if c != 0 { fail bgit.fault("shell failed ($c): $script") }
+    out
 }
 
-priv fn run_shell(script: str, cwd: str, env: [str]) needs { std.sys.Process } fails { bgit.Fault } {
-    let (c, _) = run_capture("/bin/sh", ["-c", script.clone()], cwd, env)?
-    if c != 0 { fail bgit.fault("setup shell failed ($c): $script") }
+/// One command, the same for git and bgit.
+priv struct Bench {
+    name: str,
+    /// The folder below REPOS, or empty for the clone that the section `change` makes.
+    dir: str,
+    args: Vec<str>,
+    /// Run before each run, untimed. Empty for a command that only reads.
+    reset: str = "",
 }
 
-/// Benchmarks a mutating command with a reset command run before each iteration (not timed).
-priv fn bench_mut(label: str, cwd: str, args: [str], reset_sh: str, bgit_bin: str, env: [str], reps: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
-    let gt: Vec<u64> = []
-    let bt: Vec<u64> = []
-    for _ in 0..2 {
-        run_shell(reset_sh, cwd, env)?
-        let _ = run_timed("git", args, cwd, env)?
-        run_shell(reset_sh, cwd, env)?
-        let _ = run_timed(bgit_bin, args, cwd, env)?
-    }
-    for _ in 0..reps {
-        run_shell(reset_sh, cwd, env)?
-        gt.push(run_timed("git", args, cwd, env)?)
-        run_shell(reset_sh, cwd, env)?
-        bt.push(run_timed(bgit_bin, args, cwd, env)?)
-    }
-    let gm = median(mut gt)
-    let bm = median(mut bt)
-    out_line("| ${pad_right(label, 38)} | ${pad_left(fmt_ms(gm), 10)} | ${pad_left(fmt_ms(bm), 10)} | ${pad_left(fmt_ratio(gm, bm), 6)} | ok |")
+/// A command that only reads; its name is its line, with a note when the folder has a commit-graph.
+priv fn looks(dir: str, line: str) -> Bench { Bench { name: if dir == "wt-cg" { "$line (commit-graph)" } else { line.clone() }, dir: dir.clone(), args: cut(line) } }
+
+/// A command that changes the clone, which `reset` brings back.
+priv fn alters(note: str, line: str, reset: str) -> Bench { Bench { name: "$line$note", dir: "", args: cut(line), reset: reset.clone() } }
+
+priv fn sections() -> Vec<str> { ["files", "history", "objects", "change"] }
+
+/// The commands of a section that only read. `wt` has no commit-graph, `wt-cg` has one, `git.git` is bare.
+priv fn reading(section: str) -> Vec<Bench> {
+    if section == "files" { return [
+        looks("wt", "status"),
+        looks("wt", "status --porcelain=v2"),
+        looks("wt", "ls-files"),
+        looks("wt", "ls-files -s"),
+        looks("wt", "ls-files -o --exclude-standard"),
+        looks("wt", "check-ignore -v git"),
+        looks("wt", "grep -n strbuf_add"),
+        looks("wt", "grep -i -n strbuf_add"),
+        looks("wt", r"grep -P -n strbuf_\w+\("),
+        looks("wt", "grep -c TODO v2.30.0"),
+        looks("wt", "diff"),
+        looks("wt", "diff --cached"),
+        looks("wt", "diff v2.42.0 v2.43.0"),
+        looks("wt", "diff --word-diff v2.42.0 v2.43.0"),
+        looks("wt", "diff -M --stat v2.0.0 v2.43.0"),
+    ] }
+    if section == "history" { return [
+        looks("wt", "log -n 50"),
+        looks("wt", "log -n 100 --oneline"),
+        looks("wt", "log -n 200 --stat"),
+        looks("wt", "log -n 200 -p"),
+        looks("git.git", "log --oneline"),
+        looks("wt-cg", "log --oneline"),
+        looks("wt-cg", "log --oneline --graph"),
+        looks("wt", "log --oneline --author=Junio"),
+        looks("wt", "log --oneline --grep=rebase"),
+        looks("wt-cg", "log --oneline -- builtin/commit.c"),
+        looks("wt", "log --oneline -S strbuf_addf v2.42.0..v2.43.0"),
+        looks("wt", "show v2.43.0~5"),
+        looks("wt", "shortlog -sn HEAD"),
+        looks("wt", "blame builtin/commit.c"),
+        looks("wt-cg", "rev-list --count HEAD"),
+        looks("wt", "merge-base v2.0.0 HEAD"),
+        looks("wt", "describe --tags"),
+        looks("wt", "name-rev HEAD~100"),
+    ] }
+    if section == "objects" { return [
+        looks("git.git", "rev-parse HEAD"),
+        looks("git.git", "for-each-ref"),
+        looks("git.git", "for-each-ref --format=%(refname)"),
+        looks("git.git", "tag -l"),
+        looks("git.git", "tag --contains v2.30.0"),
+        looks("wt", "ls-tree -r HEAD"),
+        looks("wt", "ls-tree -r -l HEAD"),
+        looks("git.git", "cat-file --batch-check --batch-all-objects"),
+        looks("git.git", "rev-list --objects --all"),
+        looks("git.git", "archive --format=tar v2.43.0"),
+        looks("git.git", "count-objects -v"),
+    ] }
+    []
 }
 
-priv fn run_all(repos: str, bgit_bin: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+/// The number of runs of each program: about three seconds for both, but at least 5 and at most 41.
+priv fn runs(both: u64) -> u64 { std.num.max<u64>(5, std.num.min<u64>(41, 3_000_000_000 / std.num.max<u64>(both, 1))) }
+
+/// What a command that changes something leaves: the commit, the index, the worktree and the stash.
+priv const STATE: str = "git rev-parse HEAD; git --no-optional-locks status --porcelain; git ls-files -s; git for-each-ref; git diff | cksum"
+
+/// Compares one result of git and bgit, then times both in turn and prints a line of the table.
+priv fn Bench.measure(b: Bench, cwd: str, bgit_bin: str, env: [str]) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let progs = ["git", bgit_bin.clone()]
+    let seen: Vec<Vec<u8>> = []
+    let codes: Vec<i32> = []
+    for p in progs {
+        if b.reset.len() > 0 { let _ = run_shell(b.reset, cwd, env)? }
+        let (c, out) = run_capture(p, b.args, cwd, env)?
+        if b.reset.len() > 0 { out.append_move(run_shell(STATE, cwd, env)?) }
+        codes.push(c)
+        seen.push(out)
+    }
+    let same = codes[0] == codes[1] && std.bytes.eq(seen[0], seen[1])
+    let times: Vec<Vec<u64>> = [[], []]
+    let n: u64 = 0
+    let i: u64 = 0
+    // The first run warms up and says how many follow.
+    while i <= n {
+        let both: u64 = 0
+        for k in 0..2 {
+            if b.reset.len() > 0 { let _ = run_shell(b.reset, cwd, env)? }
+            let ns = run_timed(progs[k], b.args, cwd, env)?
+            both += ns
+            if i > 0 { times[k].push(ns) }
+        }
+        if i == 0 { n = runs(both) }
+        i += 1
+    }
+    let g = median(mut times[0])
+    let o = median(mut times[1])
+    out_line("| ${pad_right("`${b.name}`", 52)} | ${pad_left(fmt_ms(g), 11)} | ${pad_left(fmt_ms(o), 11)} | ${pad_left(fmt_ratio(g, o), 7)} | ${if same { "ok" } else { "MISMATCH" }} |")
+    same
+}
+
+/// Makes the clone that `changing` works on: 20 files of builtin/ changed, and a branch `topic` of ten commits that starts at v2.42.0.
+priv const CLONE: str = r#"
+rm -rf "$D"; git clone -q --shared "$SRC" "$D"; cd "$D"
+git config gc.auto 0; git config advice.detachedHead false
+git checkout -q -b topic v2.42.0
+for i in 1 2 3 4 5 6 7 8 9 10; do echo "line $i" >>topic.txt; git add topic.txt; git commit -q -m "topic $i"; done
+git tag topic-start; git format-patch -q --stdout v2.42.0..topic >.git/topic.patch
+git checkout -q master
+git ls-files builtin/ | head -n 20 >.git/twenty
+cat >.git/dirty <<'X'
+git reset -q --hard; while read -r f; do printf '\n/* bench */\n' >>"$f"; done <.git/twenty
+X
+# so that the index knows the files, and not only their time
+find . -path ./.git -prune -o -type f -exec touch -d '10 seconds ago' {} +
+git update-index -q --refresh
+"#
+
+/// The commands that change the clone. Each `reset` leaves the state from which it starts.
+priv fn changing() -> Vec<Bench> {
+    let dirty = "git checkout -qf master; git reset -q --hard v2.43.0; sh .git/dirty"
+    let clean = "git checkout -qf master; git reset -q --hard v2.43.0; git clean -fdq"
+    let topic = "git checkout -qf topic; git reset -q --hard topic-start; git clean -fdq"
+    let commit = alters(" (20 files)", "commit -q -m bench", "$dirty; git add -u")
+    [
+        alters(" (20 files)", "add -u", dirty),
+        alters(" (20 files)", "add .", dirty),
+        commit,
+        alters(" (20 files)", "restore .", dirty),
+        alters(" (20 files)", "stash push -q", "$dirty; git stash clear"),
+        alters("", "checkout -q --detach v2.42.0", clean),
+        alters("", "reset -q --hard v2.42.0", clean),
+        alters("", "cherry-pick topic-start", "git checkout -qf --detach topic-start~1; git clean -fdq"),
+        alters(" (10 commits)", "rebase -q v2.43.0", topic),
+        alters(" (10 patches)", "am -q .git/topic.patch", "git checkout -qf --detach v2.42.0; git clean -fdq"),
+        alters("", "tag -a -m bench bench", "$clean; git tag -d bench >/dev/null 2>&1 || :"),
+        alters(" (1,700 files)", "mv t tests", clean),
+        alters(" (1,700 files)", "rm -r -q t", clean),
+    ]
+}
+
+/// The table's head, with the versions that were measured.
+priv fn head(bgit_bin: str, env: [str]) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (_, git) = run_capture("git", ["version"], "/", env)?
+    out_line("${bgit.text(git).trim()} against $bgit_bin")
+    out_line("")
+    out_line("| ${pad_right("Command", 52)} | ${pad_left("git", 11)} | ${pad_left("bgit", 11)} | ${pad_left("ratio", 7)} | result |")
+    out_line("|---|---:|---:|---:|---|")
+}
+
+priv fn run_all(repos: str, bgit_bin: str, names: [str]) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    for n in names { if !sections().any({ s => s == n }) { fail bgit.fault("no section $n: there are files, history, objects and change") } }
     let env = clean_env()
-    let wt = "$repos/wt"
-    let bare = "$repos/git.git"
-    let wtcg = "$repos/wt-cg"
     let all_ok = true
-
-    out_line("| Command                                |        git |       bgit |  ratio | parity |")
-    out_line("|----------------------------------------|-----------:|-----------:|-------:|--------|")
-
-    // Read-only benchmarks
-    all_ok = bench_ro("status", wt, ["status"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("status --porcelain=v2", wt, ["status", "--porcelain=v2"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("for-each-ref", bare, ["for-each-ref"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("for-each-ref --format=%(refname)", bare, ["for-each-ref", "--format=%(refname)"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("tag -l", bare, ["tag", "-l"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("ls-files", wt, ["ls-files"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("ls-files -s", wt, ["ls-files", "-s"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("ls-files -o --exclude-standard", wt, ["ls-files", "-o", "--exclude-standard"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("grep -n strbuf_add", wt, ["grep", "-n", "strbuf_add"], bgit_bin, env, 11)? && all_ok
-    all_ok = bench_ro("grep -i -n strbuf_add", wt, ["grep", "-i", "-n", "strbuf_add"], bgit_bin, env, 11)? && all_ok
-    all_ok = bench_ro("log -n 100 --oneline", wt, ["log", "-n", "100", "--oneline"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("log -n 50", wt, ["log", "-n", "50"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("log --oneline (all, wt-cg)", wtcg, ["log", "--oneline"], bgit_bin, env, 5)? && all_ok
-    all_ok = bench_ro("log --oneline (all, git.git)", bare, ["log", "--oneline"], bgit_bin, env, 5)? && all_ok
-    all_ok = bench_ro("diff (clean wt)", wt, ["diff"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("diff --cached (clean wt)", wt, ["diff", "--cached"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("diff v2.42.0..v2.43.0", wt, ["diff", "v2.42.0..v2.43.0"], bgit_bin, env, 5)? && all_ok
-    all_ok = bench_ro("blame builtin/commit.c", wt, ["blame", "builtin/commit.c"], bgit_bin, env, 5)? && all_ok
-    all_ok = bench_ro("describe --tags", wt, ["describe", "--tags"], bgit_bin, env, 15)? && all_ok
-    all_ok = bench_ro("rev-list --count HEAD (wt-cg)", wtcg, ["rev-list", "--count", "HEAD"], bgit_bin, env, 9)? && all_ok
-
-    // Temporary shared clone for dirty diff / add / commit / mv benchmarks
-    let tmp = "/tmp/bgit-blood-bench-${std.os.current_pid()}"
-    run_shell("rm -rf '$tmp' && git clone -q --shared '$bare' '$tmp'", "/tmp", env)?
-    // Age all files by 10s and refresh index so stat cache is realistic (non-racy)
-    run_shell("find '$tmp' -path '$tmp/.git' -prune -o -type f -exec touch -d '10 seconds ago' {} + && git -C '$tmp' update-index -q --refresh", "/tmp", env)?
-
-    // Modify 20 files in builtin/
-    run_shell("git ls-files builtin/ | head -n 20 | while read f; do printf '\\n/* bench */\\n' >> \"$$f\"; done", tmp, env)?
-    all_ok = bench_ro("diff (20 dirty files)", tmp, ["diff"], bgit_bin, env, 11)? && all_ok
-    all_ok = bench_ro("diff --stat (20 dirty files)", tmp, ["diff", "--stat"], bgit_bin, env, 11)? && all_ok
-
-    bench_mut("add -u (20 dirty files)", tmp, ["add", "-u"], "git reset -q", bgit_bin, env, 9)?
-    bench_mut("add . (20 dirty files)", tmp, ["add", "."], "git reset -q", bgit_bin, env, 9)?
-
-    run_shell("git add -u", tmp, env)?
-    all_ok = bench_ro("diff --cached (20 staged files)", tmp, ["diff", "--cached"], bgit_bin, env, 11)? && all_ok
-    bench_mut("commit -q (20 staged files)", tmp, ["commit", "-q", "-m", "bench"], "if [ \"$$(git log -1 --format=%s)\" = bench ]; then git reset --soft HEAD~1; fi", bgit_bin, env, 9)?
-
-    // mv t tests (1,700 files) — run last since reset --hard rewrites file mtimes
-    run_shell("git reset -q --hard", tmp, env)?
-    bench_mut("mv t tests (1,700 files)", tmp, ["mv", "t", "tests"], "if [ -d tests ]; then git reset -q --hard && rm -rf tests; fi", bgit_bin, env, 9)?
-
-    run_shell("rm -rf '$tmp'", "/tmp", env)?
+    head(bgit_bin, env)?
+    for section in sections() {
+        if names.len() > 0 && !names.any({ n => n == section }) { continue }
+        for b in reading(section) { all_ok = b.measure("$repos/${b.dir}", bgit_bin, env)? && all_ok }
+        if section == "change" { all_ok = run_changes(repos, bgit_bin, env)? && all_ok }
+    }
     if all_ok { 0 } else { 1 }
+}
+
+priv fn run_changes(repos: str, bgit_bin: str, env: [str]) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let tmp = "/tmp/bgit-blood-bench-${std.os.current_pid()}"
+    let more = env.to_vec()
+    more.push("D=$tmp")
+    more.push("SRC=$repos/git.git")
+    defer { let _ = run_shell("rm -rf \"$$D\"", "/tmp", more) catch { _ => [] } }
+    let _ = run_shell(CLONE, "/tmp", more)?
+    let ok = true
+    for b in changing() { ok = b.measure(tmp, bgit_bin, env)? && ok }
+    ok
 }
 
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -211,7 +301,8 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Pro
         let cwd = std.sys.Env.var("PWD") ?? "."
         "$cwd/bin/bgit"
     }
-    run_all(repos, bgit_bin) catch { e => {
+    let names = if args.len() > 2 { args[2..args.len()].to_vec() } else { [] }
+    run_all(repos, bgit_bin, names) catch { e => {
         std.sys.Stdio.eprintln("bench error: ${e.msg}")
         1
     } }
