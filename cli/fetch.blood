@@ -144,11 +144,13 @@ priv fn make_partial(p: Place, name: [u8], filter: [u8]) needs { std.os.Libc, st
     bgit.config.set(file, remote_key(name, "partialclonefilter"), filter)?
 }
 
+/// Whether FETCH_HEAD stays as it is after this failure: the hook has its say when that is written.
+priv fn keeps_head(e: bgit.Fault) -> bool { e.msg.starts_with("unsupported:") || e.msg.ends_with(BY_HOOK) }
 /// Fetches from one remote and prints the table. `after` gets the ids that are new for this repository.
 priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], mut after: Vec<bgit.Id>) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, bgit.net.Wire, std.sys.Stdio } fails { bgit.Fault } {
     let rem = bgit.net.Remote.load(p.cfg, name, p.current()?)?
     let f = bgit.net.FetchOptions {
-        force: a.o.has("-f"), update_head_ok: either(a.o, "-u", "--no-update-head-ok") ?? false, place: p.far_place(rem.url)?,
+        force: a.o.has("-f"), update_head_ok: either(a.o, "-u", "--no-update-head-ok") ?? false, place: p.far_place(rem.url)?, prefix: p.prefix.clone(),
         append: a.append, write_head: a.head, dry_run: a.dry, atomic: either(a.o, "--atomic", "--no-atomic") ?? false,
         prune: either(a.o, "-p", "--no-prune"), prune_tags: either(a.o, "-P", "--no-prune-tags"),
     }
@@ -197,7 +199,7 @@ priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], m
     let r = try { f.connect = connect_of(p.cfg, a.o, rem.url)?; bgit.net.fetch(p.repo, p.cfg, rem, signer(p.cfg)?, f, mut notes)? } catch { e => {
         for x in notes { c.err.push_str("$x\n") }
         // What was fetched before is not to be merged by mistake.
-        if a.head && !a.append && !e.msg.starts_with("unsupported:") { bgit.net.write_file(bgit.join(p.repo.git_dir, "FETCH_HEAD"), b"")? }
+        if a.head && !a.append && !keeps_head(e) { bgit.net.write_file(bgit.join(p.repo.git_dir, "FETCH_HEAD"), b"")? }
         // As git does when a bundle builds on something that is not here, or has objects of another format.
         if e.msg.contains("does not appear to be a git repository") { fail bgit.fault(bgit.net.unreachable(e.msg, rem.url)) }
         if ["Repository lacks these", "the bundle is for"].any({ x => e.msg.starts_with(x) }) { c.err.push_str("error: ${e.msg}\n"); return 1 }
@@ -208,8 +210,8 @@ priv fn fetch_one(mut c: Cx, p: Place, a: Asked, name: [u8], words: [Vec<u8>], m
     if r.unfiltered { c.err.push_str("warning: filtering not recognized by server, ignoring\n") }
     for u in r.updates { if !(u.outcome is .Pruned) { was.insert(u.dst.clone(), u.clone()) } }
     for w in r.wants { if w.dst.len() == 0 { after.push(w.id) } else if was.get_cloned(w.dst.clone()) is .Some(u) { if u.old != u.new { after.push(w.id) } } }
-    if f.ask_head && !r.failed() { if r.head is .Some(h) { if bgit.starts(h, 0, b"refs/heads/") { note_head(mut c, p, name, without_heads(h), follow, a.loud >= 0)? } } }
-    if a.o.has("--set-upstream") && !r.failed() { set_upstream(mut c, p, name, r.wants[0..r.late].to_vec())? }
+    if f.ask_head && r.accepted() { if r.head is .Some(h) { if bgit.starts(h, 0, b"refs/heads/") { note_head(mut c, p, name, without_heads(h), follow, a.loud >= 0)? } } }
+    if a.o.has("--set-upstream") && r.accepted() { set_upstream(mut c, p, name, r.wants[0..r.late].to_vec())? }
     if a.loud >= 0 { fetch_table(mut c, p, a, rem, r, was)? }
     if r.stopped is .Some(e) { c.err.push_str("error: $e\n"); return 254 }
     if r.failed() { 1 } else { 0 }
@@ -234,6 +236,19 @@ priv fn follow_head(mut c: Cx, p: Place, name: [u8], counts: bool) -> str fails 
     }
     if out.len() == 0 { "create" } else { out }
 }
+/// Points `full` at `target` where it is not `there` yet, or `always`; false if it is as it was.
+priv fn point_head(mut c: Cx, p: Place, full: [u8], target: [u8], there: bool, always: bool) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    // Where it is there, git tries to create it all the same, and the hook hears the beginning of that.
+    if there && !always && !p.refs()?.has_hook() { return false }
+    let e = bgit.refs.Edit.point(full, target)
+    if !always { e.expect = .Missing }
+    let made = try p.edit_remotes(mut c, [move e], b"fetch")
+    if made is .Err(x) {
+        if x.msg.ends_with(BY_HOOK) { fail x.clone() }
+        if !there || always { c.err.push_str("error: ${x.msg}\n") }
+    }
+    !there || always
+}
 /// Makes `refs/remotes/NAME/HEAD` lead to `branch`, which is HEAD in the remote, as far as `follow` lets it.
 priv fn note_head(mut c: Cx, p: Place, name: [u8], branch: [u8], follow: str, loud: bool) needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     // In a bare mirror it is the HEAD of the repository, whatever it was.
@@ -243,10 +258,7 @@ priv fn note_head(mut c: Cx, p: Place, name: [u8], branch: [u8], follow: str, lo
     let store = p.refs()?
     if store.id(target)?.is_none() { return }
     let now = store.read(full)?
-    if mirror || now.is_none() || follow == "always" {
-        p.edit_remotes(mut c, [bgit.refs.Edit.point(full, target)], b"fetch") catch { e => c.err.push_str("error: ${e.msg}\n") }
-        return
-    }
+    if point_head(mut c, p, full, target, now.is_some(), mirror || follow == "always")? { return }
     if !loud || !follow.starts_with("warn") || follow == "warn-if-not-${t(branch)}" { return }
     // What leads somewhere else is the user's own.
     let b = bgit.join(below_remotes(name), "")

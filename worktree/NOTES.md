@@ -31,7 +31,8 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - Stat-dirty files with equal content are left out by diff-files and diff-index with `-p`, `--stat` or `-M`.
 - The file of a path with a conflict counts as a new one in the search for renames of `diff` and `status`, as in git: a deleted file can hide behind the name of one.
 - `diff -U0` of a deleted file with a conflict: git counts 18446744073709551615 lines.
-- `branch -m` of a branch that HEAD is on is several steps (refs, HEAD, reflogs, config), as in git; a kill in between can leave both names.
+- `branch -m` of a branch to its own name leaves a packed ref packed; git writes a file for it.
+- `branch -m` of a branch that HEAD is on is several steps (refs, HEAD, reflogs, config), as in git; a kill in between can leave both names, and so can a `packed-refs.lock` of someone else.
 
 ## Refused with "unsupported:"
 core.ignoreCase (but for `mv`, `add`, `rm`); sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,

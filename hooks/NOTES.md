@@ -20,7 +20,9 @@ templates, and the configuration of the other side is not read. `bin/suite hooks
 ## Known differences from git
 - With `commit -a` the index that hooks see is `next-index-PID.lock`, git's is `index.lock`.
 - reference-transaction: `bgit.hooks.apply` in place of `Refs.apply` (in the command line `c.change`, in worktree `Site.change`); bgit.refs alone refuses where there is such a hook. `remote` runs it for a rename with one transaction per ref.
-  git's extra calls for its work on `packed-refs` are left out, among them an `aborted` after nothing had changed; a deletion tells the old id. Deletions of AUTO_MERGE and the like in passing are not told.
+  Where refs are deleted git changes `packed-refs` in a transaction of its own inside the other one, and the hook hears of both (`Begun.gone`): `preparing` and `prepared` of the inner one before the outer `prepared`, its
+  `committed` while the files of the refs are still there; or one `aborted` if none of the refs is packed. bgit does the same, but at the inner `preparing` the new file is already written, and when `aborted` is told no lock is left.
+  Deletions of AUTO_MERGE and the like in passing are not told. A `branch -m` that the hook refuses keeps its reflog; git loses it. `pack-refs` with such a hook is refused. The tests are `bin/suite stores "refs gone"` and `"asked refs"`.
 - `commit` decides before pre-commit whether there is something to commit, as git. What it then shows (in the editor, or when it refuses) is the index after the hook; git shows that
   from before it, with untracked files from after it.
 - post-index-change is refused by the commands that do not run it (merge, rebase, ...).

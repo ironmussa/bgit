@@ -45,6 +45,8 @@ pub struct FetchOptions {
     pub refetch: bool = false
     /// Ask which branch the server's HEAD is, for `FetchReport.head`.
     pub ask_head: bool = false
+    /// The folder of the user below the top, for the reference-transaction hook.
+    pub prefix: Vec<u8> = []
 }
 priv fn depth_of(o: FetchOptions) -> Depth { Depth { commits: if o.unshallow { .Some(WHOLE) } else { o.depth }, more: o.deepen, since: o.shallow_since, exclude: o.shallow_exclude.clone() } }
 
@@ -69,6 +71,9 @@ pub fn FetchReport.rejected(r: FetchReport) -> bool {
 }
 /// Whether some ref is not as it was asked for, which `git fetch` reports with exit status 1.
 pub fn FetchReport.failed(r: FetchReport) -> bool { r.rejected() || r.updates.any({ u => u.broken }) }
+
+/// Whether nothing was refused, even if a ref could not be written: for git that is enough to go on with `refs/remotes/<name>/HEAD` and `--set-upstream`.
+pub fn FetchReport.accepted(r: FetchReport) -> bool { !r.rejected() && r.stopped.is_none() }
 
 /// The refs of a server, as `git ls-remote <url>` shows them.
 pub fn ls_remote(url: [u8], how: Connect) -> Listing needs { Wire } fails { bgit.Fault } {
@@ -214,11 +219,19 @@ priv fn absent(ws: [Want], mut o: bgit.Odb, f: bgit.Files) -> Vec<bgit.Id> needs
 }
 
 /// What is to be written once the objects are in place.
-/// `changes` are grouped by what their reflogs say.
-priv struct Decision { notes: Vec<str> = [], updates: Vec<Update>, prune: Vec<bgit.refs.Edit>, changes: Vec<(str, Vec<bgit.refs.Edit>)>, fetch_head: Vec<u8> }
+priv struct Decision { notes: Vec<str> = [], updates: Vec<Update>, prune: Vec<bgit.refs.Edit>, changes: Vec<bgit.refs.Edit>, fetch_head: Vec<u8> }
+priv fn Decision.all(d: Decision) -> Vec<bgit.refs.Edit> { let all = d.prune.clone(); for e in d.changes { all.push(e.clone()) }; all }
 priv fn Decision.add(mut d: Decision, why: str, e: bgit.refs.Edit) {
-    for g in mut d.changes { if g.0 == why { g.1.push(e.clone()); return } }
-    d.changes.push((why.clone(), [e.clone()]))
+    let x = e.clone()
+    x.why = .Some(std.bytes.of_str(why))
+    d.changes.push(move x)
+}
+
+/// In git's order of writing them: those that were only found on the way come after the tags.
+priv fn in_turn(ws: [Want]) -> Vec<Want> {
+    let v = [w.clone() for w in ws if !(w.merge is .Ignore)]
+    for w in ws { if w.merge is .Ignore { v.push(w.clone()) } }
+    v
 }
 
 /// Applies git's rules for updating refs.
@@ -229,7 +242,7 @@ priv fn decide(ws: [Want], have: [bgit.refs.Ref], gone: [u64], url: [u8], force:
     let cs = commits_of(me.common, me.shallow, o, mut f)?
     let c = bgit.Cache.new(8, 16777216)
     for i in gone {
-        d.prune.push(bgit.refs.Edit { name: have[i].name.clone(), change: .Delete, expect: .Is { id: have[i].id }, deref: false })
+        d.prune.push(bgit.refs.Edit { name: have[i].name.clone(), change: .Delete, expect: .Any, deref: false })
         d.updates.push(Update { dst: have[i].name.clone(), src: [], old: have[i].id, new: me.hash.null(), outcome: .Pruned })
     }
     for pass in [Merge.Yes, Merge.No] {
@@ -239,7 +252,7 @@ priv fn decide(ws: [Want], have: [bgit.refs.Ref], gone: [u64], url: [u8], force:
             if m == pass { d.fetch_head.push_bytes(fetch_head_line(Want { merge: m, ..w.clone() }, url)) }
         }
     }
-    for w in ws {
+    for w in in_turn(ws) {
         if w.dst.len() == 0 { continue }
         let (k, there) = find_ref(have, w.dst)
         if there {
@@ -287,8 +300,9 @@ priv fn Talk.same_format(t: Talk, own: bgit.Hash) needs { std.os.Libc } fails { 
 /// Fetches from `rem` into `r`, whose configuration is `cfg`. `who` signs the reflogs, as `bgit.refs.committer` gives it. Either everything is stored, or nothing and it fails;
 /// refs that git would refuse to move are reported and left alone, as git does.
 /// `notes` gets complaints about single refs, lines in the words of git, also where it fails.
-pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], opt: FetchOptions, mut notes: Vec<str>) -> FetchReport needs { Wire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
+pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], opt: FetchOptions, mut notes: Vec<str>) -> FetchReport needs { Wire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { bgit.Fault } {
     let store = bgit.refs.Refs.open(r, cfg)?
+    let h = bgit.hooks.Hooks.of(r, cfg, opt.prefix)?
     let bare = cfg.bool(b"core.bare")? ?? r.workdir.is_none()
     let given: Vec<Spec> = []
     for s in opt.refspecs { given.push(Spec.parse(s, r.hash)?) }
@@ -359,8 +373,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     report.unfiltered = t.unfiltered
     // A branch that the server did not tell, as nobody asked for it, does not count.
     if l.head is .Some(h) { if l.find(h) is .Some(_) { report.head = .Some(h.clone()) } }
-    if opt.dry_run { return report }
-    if opt.atomic && report.rejected() { d = Decision { updates: [], prune: [], changes: [], fetch_head: [] } }
+    if opt.dry_run { only_told(mut h, opt.atomic && report.rejected(), mut notes)?; return report }
     let whys: Vec<(Vec<u8>, str)> = []
     let began = false
     let end = try {
@@ -371,26 +384,9 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         let c = bgit.Cache.new(8, 16777216)
         write_shallow(r.common, r.hash, old_border, me.shallow)?
         if !same_ids(old_border, me.shallow) { began = true }
-        if opt.atomic { report.stopped = in_the_way(mut store, d, who, mut o, f, mut c)?; if report.stopped.is_some() { d = Decision { updates: [], prune: [], changes: [], fetch_head: [] } } }
-        // One transaction for each text in the reflogs, those that make new names first: they are the ones that can fail.
-        if d.prune.len() > 0 { store.apply(d.prune, bgit.refs.Note { who: who.to_vec() }, mut o, f, mut c)?; began = true }
-        drop_folders(mut d, mut whys)
-        for first in [true, false] {
-            for g in d.changes {
-                if g.0.starts_with("storing") != first { continue }
-                let m = opt.action.clone()
-                m.push_bytes(std.bytes.of_str(": ${g.0}"))
-                write_each(mut store, g.1, bgit.refs.Note { who: who.to_vec(), message: .Some(m) }, mut o, f, mut c, mut whys)?
-                began = true
-            }
-        }
-        if opt.write_head {
-            let file = bgit.join(r.git_dir, "FETCH_HEAD")
-            let all: Vec<u8> = if opt.append { bgit.read_optional(file)? ?? [] } else { [] }
-            all.push_bytes(d.fetch_head)
-            write_file(file, all)?
-        }
+        change_refs(mut store, mut h, mut d, r, opt, who, mut o, f, mut c, mut report, mut whys, mut began)?
     }
+    for n in h.notes { notes.push(n.clone()) }
     if end is .Err(e) {
         // What a ref uses by now has to stay.
         for p in installed { if began { p.release() } else { p.undo() } }
@@ -419,34 +415,57 @@ priv fn of_one_ref(e: bgit.Fault) -> bool { e.msg.starts_with("cannot lock ref '
 /// Whether a ref cannot be there because of another one, inside it or around it.
 priv fn is_crossed(why: str) -> bool { why.contains("; cannot create '") || why.ends_with("at the same time") }
 
-/// What keeps the changes in `d` from being made all together, if it is one of the refs.
-priv fn in_the_way(mut store: bgit.refs.Refs, d: Decision, who: [u8], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Option<str> needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
-    let all = d.prune.clone()
-    for g in d.changes { for e in g.1 { all.push(e.clone()) } }
-    match try store.begin(all, bgit.refs.Note { who: who.to_vec() }, mut o, f, mut c) {
-        .Ok(p) => { store.abort(mut p); .None },
+/// Makes the changes in `d`, and writes FETCH_HEAD. `began` tells whether something of it is there, also after a failure; the refs in `whys` could not be changed.
+priv fn change_refs(mut store: bgit.refs.Refs, mut h: bgit.hooks.Hooks, mut d: Decision, r: bgit.Repo, opt: FetchOptions, who: [u8], mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, mut report: FetchReport, mut whys: Vec<(Vec<u8>, str)>, mut began: bool) needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    let signed = bgit.refs.Note { who: who.to_vec() }
+    for e in mut d.changes { let m = opt.action.clone(); m.push_bytes(b": "); m.push_bytes(e.why.clone() ?? []); e.why = .Some(m) }
+    if opt.write_head && !opt.append { put_fetch_head(r, opt, [])? }
+    if opt.atomic {
+        // Where a ref was refused the hook only hears that nothing comes of the others.
+        if report.rejected() { let _ = h.announce("aborted", bgit.refs.asked(d.all(), r.hash))? } else { report.stopped = all_or_none(mut store, mut h, d, signed, mut o, f, mut c)? }
+        if report.rejected() || report.stopped.is_some() { d = Decision { updates: [], prune: [], changes: [], fetch_head: [] } } else { began = true }
+        if opt.write_head { put_fetch_head(r, opt, d.fetch_head)? }
+    } else {
+        if d.prune.len() > 0 { bgit.hooks.apply(mut store, mut h, d.prune, signed, mut o, f, mut c)?; began = true }
+        // Git writes this file before it changes the refs, so it is there also if the hook is against that.
+        if opt.write_head { put_fetch_head(r, opt, d.fetch_head)? }
+        drop_folders(mut d, mut whys)
+        if d.changes.len() > 0 || h.ready("reference-transaction") {
+            let why = bgit.hooks.apply_each(mut store, mut h, d.changes, signed, mut o, f, mut c)?
+            for i in 0..why.len() { if why[i] != "" { whys.push((d.changes[i].name.clone(), why[i].clone())) } }
+            began = true
+        }
+    }
+}
+/// With --dry-run the hook hears of a change of nothing, and can be against it, but not where a ref was `refused` and it is all or nothing.
+priv fn only_told(mut h: bgit.hooks.Hooks, refused: bool, mut notes: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    let end = try { if refused { let _ = h.announce("aborted", [])? } else { h.announce_all([])? } }
+    for n in h.notes { notes.push(n.clone()) }
+    end?
+}
+/// Makes the changes in `d` all together, or says which of the refs stands in the way.
+priv fn all_or_none(mut store: bgit.refs.Refs, mut h: bgit.hooks.Hooks, d: Decision, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+    match try bgit.hooks.begin(mut store, mut h, d.all(), note, mut o, f, mut c, true) {
+        .Ok(b) => { let x = move b; bgit.hooks.finish(mut store, mut h, mut x)?; .None },
         .Err(e) => if of_one_ref(e) { .Some(e.msg.clone()) } else { fail e.clone() },
     }
+}
+priv fn put_fetch_head(r: bgit.Repo, opt: FetchOptions, lines: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let file = bgit.join(r.git_dir, "FETCH_HEAD")
+    let all: Vec<u8> = if opt.append { bgit.read_optional(file)? ?? [] } else { [] }
+    all.push_bytes(lines)
+    write_file(file, all)?
 }
 /// Takes out new refs whose name is the folder of another new one: git writes that one.
 priv fn drop_folders(mut d: Decision, mut whys: Vec<(Vec<u8>, str)>) {
     let folders: Map<Vec<u8>, Vec<u8>> = Map.new()
-    for g in d.changes { for e in g.1 { if e.expect is .Missing { for i in 5..e.name.len() { if e.name[i] == '/' { folders.insert(e.name[0..i].to_vec(), e.name.clone()) } } } } }
-    let rest: Vec<(str, Vec<bgit.refs.Edit>)> = []
-    for g in d.changes {
-        let keep: Vec<bgit.refs.Edit> = []
-        for e in g.1 {
-            let inner: Option<Vec<u8>> = if e.expect is .Missing { folders.get_cloned(e.name) } else { .None }
-            if inner is .Some(x) { whys.push((e.name.clone(), "cannot lock ref '${bgit.text(e.name)}': cannot process '${bgit.text(e.name)}' and '${bgit.text(x)}' at the same time")) } else { keep.push(e.clone()) }
-        }
-        rest.push((g.0.clone(), keep))
+    for e in d.changes { if e.expect is .Missing { for i in 5..e.name.len() { if e.name[i] == '/' { folders.insert(e.name[0..i].to_vec(), e.name.clone()) } } } }
+    let keep: Vec<bgit.refs.Edit> = []
+    for e in d.changes {
+        let inner: Option<Vec<u8>> = if e.expect is .Missing { folders.get_cloned(e.name) } else { .None }
+        if inner is .Some(x) { whys.push((e.name.clone(), "cannot lock ref '${bgit.text(e.name)}': cannot process '${bgit.text(e.name)}' and '${bgit.text(x)}' at the same time")) } else { keep.push(e.clone()) }
     }
-    d.changes = rest
-}
-/// Makes `edits` all at once or, where one of them stands in the way, one after another. Those that cannot be made go to `whys`.
-priv fn write_each(mut store: bgit.refs.Refs, edits: Vec<bgit.refs.Edit>, note: bgit.refs.Note, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, mut whys: Vec<(Vec<u8>, str)>) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
-    match try store.apply(edits, note, mut o, f, mut c) { .Ok(_) => return, .Err(e) => if !of_one_ref(e) { fail e.clone() } }
-    for x in edits { match try store.apply([x.clone()], note, mut o, f, mut c) { .Ok(_) => {}, .Err(e) => if of_one_ref(e) { whys.push((x.name.clone(), e.msg.clone())) } else { fail e.clone() } } }
+    d.changes = keep
 }
 /// Marks the refs in `whys` as not written, and says why as git does: the first that another ref keeps from its place with an advice.
 priv fn note(whys: [(Vec<u8>, str)], from: Remote, mut r: FetchReport, mut notes: Vec<str>) {

@@ -132,7 +132,7 @@ In a bare mirror it is `HEAD` itself that follows the server. A clone from a ser
 - Packs are always kept; git unpacks those with less than 100 objects. No `.rev` files, no hooks, `description` or `info/exclude` in a clone.
 - Refs change in one transaction per reflog text (`storing head`, `fast-forward`, ...), not one per ref: a name conflict refuses the whole fetch, where git
   skips that ref. If a later one of these transactions fails, the earlier ones stay, with their objects.
-- `fetch` here writes FETCH_HEAD only when all went well; bgit.cli empties it after a failure, as git does before it starts.
+- `fetch` here empties FETCH_HEAD just before it changes refs, and bgit.cli after an earlier failure; git empties it before it starts. The changes of refs, and of remote-tracking refs after a push, go through the reference-transaction hook. With `--dry-run` it hears of a change of nothing, as from git.
 - `--dry-run` throws away what was sent; git keeps the pack.
 - With v0/v1 servers there is one request with up to 256 ids and no `multi_ack`, so packs can be larger than needed.
 - Refused where git goes on: trees that are out of order, have the same path twice or a file and a folder of one name, or names with a slash; a server that
