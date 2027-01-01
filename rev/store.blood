@@ -7,6 +7,8 @@ pub struct Store {
     gens: Gens, paint: Paint,
     /// `core.abbrev`: digits of short ids where nothing else is asked for, 0 for all, `None` for git's own choice.
     pub digits: Option<u64> = .None,
+    /// `core.disambiguate`: default hint for ambiguous short ids.
+    pub disambiguate: bgit.rev.Hint = .Any,
     loose_ready: bool = false, loose_mask: [u8; 32] = [0; 32],
     loose_buckets: Map<u8, Vec<bgit.Id>> = Map.new(),
     /// The dates of the authors, by the number of the commit, where `know_dates` has read them.
@@ -23,10 +25,11 @@ pub fn Store.of(move repo: bgit.Repo, mut f: bgit.Files, use_graph: bool) -> Sto
     let odb = bgit.Odb.of(repo, mut f)?
     odb.know_blanks()
     load_replace(repo, mut odb)?
-    let commits = bgit.Commits.open(repo.common, odb, mut f, use_graph)?
+    let commits = bgit.Commits.open(repo.common, odb, mut f, use_graph && !repo.no_graph)?
     let gens = Gens.open(commits, f)
     let digits = repo.digits
-    Store { repo, odb, commits, cache: bgit.Cache.new(10, 100663296), gens, paint: Paint.new(), digits }
+    let disambiguate = hint_of(repo.disambiguate)
+    Store { repo, odb, commits, cache: bgit.Cache.new(10, 100663296), gens, paint: Paint.new(), digits, disambiguate }
 }
 /// The same for reading objects alone, without a walk through the history: what only walks need is not made.
 pub fn Store.light(move repo: bgit.Repo, mut f: bgit.Files) -> Store needs { std.os.Libc } fails { bgit.Fault } {
@@ -37,7 +40,16 @@ pub fn Store.light(move repo: bgit.Repo, mut f: bgit.Files) -> Store needs { std
     let commits = bgit.Commits { hash: repo.hash, all: [], pool: [], by_object: [], by_graph: [], layers: [], shallow: [], cache: bgit.Cache.new(4, 1048576) }
     let gens = Gens.open(commits, f)
     let digits = repo.digits
-    Store { repo, odb, commits, cache: bgit.Cache.new(10, 100663296), gens, paint: Paint.new(), digits }
+    let disambiguate = hint_of(repo.disambiguate)
+    Store { repo, odb, commits, cache: bgit.Cache.new(10, 100663296), gens, paint: Paint.new(), digits, disambiguate }
+}
+priv fn hint_of(name: [u8]) -> bgit.rev.Hint {
+    if name.eq(b"commit") { return .Commit }
+    if name.eq(b"committish") { return .Committish }
+    if name.eq(b"tree") { return .Tree }
+    if name.eq(b"treeish") { return .Treeish }
+    if name.eq(b"blob") { return .Blob }
+    .Any
 }
 /// Like `Store.light`, with a tiny cache.
 pub fn Store.slim(move repo: bgit.Repo, mut f: bgit.Files) -> Store needs { std.os.Libc } fails { bgit.Fault } {
@@ -48,7 +60,8 @@ pub fn Store.slim(move repo: bgit.Repo, mut f: bgit.Files) -> Store needs { std.
     let commits = bgit.Commits { hash: repo.hash, all: [], pool: [], by_object: [], by_graph: [], layers: [], shallow: [], cache: bgit.Cache.new(2, 65536) }
     let gens = Gens.open(commits, f)
     let digits = repo.digits
-    Store { repo, odb, commits, cache: bgit.Cache.new(5, 16777216), gens, paint: Paint.new(), digits }
+    let disambiguate = hint_of(repo.disambiguate)
+    Store { repo, odb, commits, cache: bgit.Cache.new(5, 16777216), gens, paint: Paint.new(), digits, disambiguate }
 }
 
 /// Lets `o` read replacements instead of what `refs/replace/` (or what `Repo.replace_base` names) says is replaced.
@@ -286,7 +299,40 @@ pub fn Gens.open(c: bgit.Commits, f: bgit.Files) -> Gens {
         if k == 0 { g.on = true }
         if l.n == 0 || bgit.be32(f.graph_of(k), l.data + c.hash.len() + 8) >> 2 == 0 { g.on = false }
     }
+    if g.on && g.dates && !g.rising(c, f) { g.dates = false }
     g
+}
+/// The corrected date of commit `i` of file `k`; `None` if the file ends before it.
+priv fn Gens.date(g: Gens, c: bgit.Commits, f: bgit.Files, k: u64, i: u64) -> Option<u64> {
+    let d = f.graph_of(k)
+    let o = bgit.be32(d, g.data[k] + i * 4)
+    if o & 0x80000000 != 0 {
+        let at = g.extra[k] + (o & 0x7fffffff) * 8
+        if g.extra[k] == 0 || at + 8 > g.extra_end[k] { return .None }
+        o = bgit.be64(d, at)
+    }
+    .Some((bgit.be64(d, c.layers[k].data + i * (c.hash.len() + 16) + c.hash.len() + 8) & 0x3ffffffff).wrapping_add(o))
+}
+/// Whether no commit has a corrected date before that of a parent in an older file of the chain. An old git cut dates after 2106 short there,
+/// and then only the levels are right. What lies in one file was worked out at once, so it is not looked at.
+priv fn Gens.rising(g: Gens, c: bgit.Commits, f: bgit.Files) -> bool {
+    for k in 1..c.layers.len() {
+        let l = c.layers[k]
+        let d = f.graph_of(k)
+        for i in 0..l.n {
+            let row = l.data + i * (c.hash.len() + 16) + c.hash.len()
+            for at in [row, row + 4] {
+                let p = bgit.be32(d, at)
+                // A parent in this file, none at all, or a list of more than two.
+                if p >= l.start { continue }
+                let j: u64 = 0
+                while p >= c.layers[j].start + c.layers[j].n { j += 1 }
+                let (Some(mine), Some(theirs)) = (g.date(c, f, k, i), g.date(c, f, j, p - c.layers[j].start)) else { continue }
+                if mine <= theirs { return false }
+            }
+        }
+    }
+    true
 }
 /// The generation of a loaded commit: the corrected date if the graph has it, or the level; `FAR` outside the graph and where it says nothing.
 fn Store.generation(s: Store, f: bgit.Files, n: u32) -> u64 fails { bgit.Fault } {
@@ -303,13 +349,7 @@ fn Store.generation(s: Store, f: bgit.Files, n: u32) -> u64 fails { bgit.Fault }
         // The greatest level that there is room for: it may be that of a parent as well.
         if x == 0x3fffffff { 0 } else { x }
     } else {
-        let o = bgit.be32(d, s.gens.data[k] + i * 4)
-        if o & 0x80000000 != 0 {
-            let at = s.gens.extra[k] + (o & 0x7fffffff) * 8
-            if s.gens.extra[k] == 0 || at + 8 > s.gens.extra_end[k] { fail bgit.fault("bad commit-graph") }
-            o = bgit.be64(d, at)
-        }
-        c.time.to_u64().wrapping_add(o)
+        s.gens.date(s.commits, f, k, i) ?? fail bgit.fault("bad commit-graph")
     }
     if v == 0 { FAR } else { v }
 }

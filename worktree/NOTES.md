@@ -35,6 +35,7 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - `stash push` that fails on a path with such a mark leaves the index as it was; git has staged other changed files by then.
 - The marks skip-worktree of the user, without a sparse checkout, are heeded as in git: such a file is moved, written and removed like others, and keeps its mark.
   With a sparse checkout on, a marked entry is one without a file (`has_no_file`); `show_present` takes the mark from those that have one, and has to run before the index is asked.
+- `branch -m` with a locked configuration: git renames the ref first and then tries the configuration, reporting "fatal: branch is renamed, but update of config-file failed"; bgit locks both before it begins and changes nothing when the lock fails.
 - No advice text for a detached HEAD, no warning about commits left behind.
 - A pipe, a socket or a device in place of a file is a changed file without an id. git's `diff` takes it for an empty file where the index has one, its plumbing does not; so here.
 - An empty file of which a filter makes something: `diff` compares it as empty, `status` asks the filter. So does git, but its `status` tells the file now and then as `diff` does; here never. In the text of that `diff` git leaves out the line `index`.

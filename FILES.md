@@ -50,7 +50,8 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `suite/changed`, `suite/filtered` | own; the inputs follow the tests of gitoxide, gix-status, gix-filter and gix-encoding |
 | `suite/worktree_trees`, `suite/worktree_state`, `suite/worktree_rules` | own; the inputs follow the tests of gitoxide, gix-worktree and gix-worktree-state |
 | `suite/archive_filters` | own; the inputs follow the tests of gitoxide, gix-worktree-stream and gix-archive |
-| `suite/unread` | own |
+| `suite/unread`, `suite/short_ids`, `suite/leaving` | own |
+| `suite/gix_rev`, `suite/gix_scenes` | own; the inputs follow the tests of gitoxide, gix |
 | `suite/objects` | own; the inputs follow the tests of gitoxide, gix-object |
 | `suite/packs`, `suite/packs_more` | own; the inputs follow the tests of gitoxide, gix-pack and gix-bitmap |
 | `suite/stores` | own; the inputs follow the tests of gitoxide, gix-odb |
@@ -65,7 +66,7 @@ State: 28 December 2026, 351 `.blood` files. "Own" means: written for bgit; a co
 | `attr` | attr, attr_tests, convert, filter, ignore, main, package, pat, spec |
 | `blame` | blame_tests, guess, local, moves, package, ranges |
 | `choose` | answers, choose_tests, hunks, items, package |
-| `cli` | am, apply, archive, bisect, blame, branches, bundle, cat, changes, commit, compare, difftree, fetch, files, format, fsck, gc, graph, grep, history, hooks, index_tools, init, listing, log, look, mail, main, menu, merge, mv, names, net, notes, objects, opts, pack, package, patch, people, place, pull, push, recurse, remote, revparse, serve, settings, shortlog, sign, small, sparse, stage, stash, status, submodule, subsummary, tag, trailers, work, worktree |
+| `cli` | am, apply, archive, bisect, blame, branches, bundle, cat, changes, commit, compare, difftree, fetch, files, format, fsck, gc, graph, grep, history, hooks, index_tools, init, listing, log, look, mail, main, menu, merge, missing, mv, names, net, notes, objects, opts, pack, package, patch, people, place, pull, push, recurse, remote, revparse, serve, settings, shortlog, sign, small, sparse, stage, stash, status, submodule, subsummary, tag, trailers, work, worktree |
 | `config` | config, config_tests, edit, extra, lex, main, package |
 | `core` | alternates, commits, core_tests, hash, id, lock, odb, package, repo, sys, wild |
 | `diff` | bytes, convert, diff_tests, driver, languages, main, package, patch, pen, stat, tree |

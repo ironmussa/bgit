@@ -62,7 +62,8 @@ touches index or files; "ours" is there too. `Work.title(data, TitleOptions)` (t
 Autostash (autostash.blood): the id of the stash is in `MERGE_AUTOSTASH` or `rebase-merge/autostash` before a file changes. `Work.apply_autostash` is for the commit that concludes a merge,
 `Work.keep_autostash` for commands that end one in another way. A rebase that fails brings the changes back before the Fault goes on.
 `rebase` with `merges` writes its list by script.blood (labels, branch points, cousins as in git) and replay.blood has the steps `label`, `reset` and `merge`; `update_refs` keeps
-the refs that go along in `rebase-merge/update-refs`.
+the refs that go along in `rebase-merge/update-refs`. Each is changed only if it is still where it was when the rebase began, else the rebase ends with 1. If someone takes an `update-ref` line out of the list
+by hand while no editor is open, git deletes the branch at the end; here it stays.
 
 Similarity: the attribute `diff` says whether a file is binary, as in `diff/NOTES.md`; `TreeOptions.judge` is made anew for each merge, since a pick can bring other attributes. Those of the worktree count, else (`TreeOptions.indexed`) those in the index.
 `merge-tree` and `--remerge-diff` leave out the index, and `merge-tree` leaves out `diff.<name>.binary` too, but not a plain `diff` or `-diff`.

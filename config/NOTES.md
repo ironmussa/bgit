@@ -37,8 +37,9 @@ comes from git, which does not always do what gitoxide does.
 
 Values that git refuses. `Config.check_values` has those that stop every command that opens a repository. `index.threads`, `core.bigFileThreshold` and `checkout.workers` stop only some commands;
 `cli/reads.blood` has the list, found by running each command of git with a bad value. What differs (suite `where`, section "refused values", has the rest):
-- `core.disambiguate=bad`: git 128, bgit does not look at it.
-- `core.deltaBaseCacheLimit` and `fetch.negotiationAlgorithm`: git passes over a bad one where it lists or renames branches, in `hash-object`, `count-objects`, `rerere`, `config -l` and `notes list` where there are no notes; of these bgit does so only in `config`.
+- `core.commitGraph`, `core.deltaBaseCacheLimit` and `fetch.negotiationAlgorithm`: git passes over a bad one where it lists or renames branches, in `hash-object`, `count-objects`, `rerere`, `config -l` and `notes list` where there are no notes; of these bgit does so only in `config`.
+- Of two bad values at once `status` of git tells `core.commitGraph` before those of `check_usual`; bgit tells it after them, as git does elsewhere.
+- `core.disambiguate=bad`: git lets `remote`, `mktree`, `cherry` and `bisect` go on, bgit does not.
 - `core.bigFileThreshold=bad` counts once git looks into a file (`Index.right_size`, `Place.right_content`; suite `where`, section "looked into"). It stops `bisect start`, `rerere`, `checkout FILE` without `--`, and a merge, cherry-pick or rebase that has nothing to do or is refused, in bgit alone. `stash` of a file of another size gives 128, and 1 in git; `mv` moves the file in git before it stops, and bgit moves nothing. `diff-tree -p` prints the commit in only one of the two before it stops.
 - `index.threads=bad` stops `rev-parse :FILE` and `cat-file :FILE` in git alone, and `grep` with a revision in bgit alone.
 - `core.logAllRefUpdates=bad` stops `bisect start`, `checkout HEAD`, a rebase that has nothing to do, and `push` after it has written the ref of the remote, in git alone. `worktree add` gives 255 in git, and leaves the new branch; bgit gives 128. `gc` goes on in git. After a `cherry-pick` that it stops, the index has the change in bgit and not in git.

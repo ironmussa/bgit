@@ -16,6 +16,7 @@ A change that points a symbolic ref (`Change.Point`) can go through the ref it i
 `packed-refs`: some commands of bgit read all of it, and fail on a damaged line that git does not reach. A ref that stands there twice goes with both lines. Written anew, a tab after the id becomes a blank and an id in upper case one in lower case. A tag without its `^` line gets one, also where the old head did not say `peeled`; git leaves it out.
 For a name without `refs/` git can end with `BUG:`; bgit says that the name is dangerous.
 Held locks and what cannot be written: `reset --hard` with `HEAD.lock` ends with 128 (git 1), `gc` with `packed-refs.lock` and `add` with a folder in the place of `packed-refs` with 128 (git 0). `checkout -b` that cannot write HEAD leaves the new branch. When something is in the way of a branch, git has already written the change into the log of HEAD, and bgit writes nothing.
+HEAD that leads in a circle: `status` and `diff --cached` of git take it for a branch without commits and end with 0; bgit says that the refs nest too deeply.
 Not said: that a log `has gap after` or `unexpectedly ended on` a date, and `ignoring dangling symref`.
 Unsupported: reftable, unknown extensions, the reference-transaction hook in `apply` and `pack_all`, core.sharedRepository, core.preferSymlinkRefs, other date forms in
 GIT_COMMITTER_DATE than `[@]<seconds> <zone>`.

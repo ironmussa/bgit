@@ -270,21 +270,21 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/clone.rs | clone_with_worktree_and_destination_must_be_empty | translate | |
 | tests/gix/clone_refs.rs | bare_clone_persists_an_explicit_default_mapping | translate | |
 | tests/gix/clone_refs.rs | reference_and_head_state_agrees_with_git_clone | covered | `suite/net` clone: refs and HEAD comparisons |
-| tests/gix/commit.rs | describe::lightweight_tags_are_sorted_lexicographically | translate | |
-| tests/gix/commit.rs | describe::malformed_nested_tags_are_skipped | translate | |
-| tests/gix/commit.rs | describe::nested_annotated_tags_match_git | covered | `suite/cli` porcelain: describe |
-| tests/gix/commit.rs | describe::tags_are_sorted_by_date_and_lexicographically | covered | `suite/cli` porcelain: describe |
-| tests/gix/commit.rs | describe::tags_are_sorted_by_priority | translate | |
-| tests/gix/commit.rs | describe::with_dirty_suffix::dirty_suffix_applies_automatically_if_dirty | translate | |
-| tests/gix/commit.rs | describe::with_dirty_suffix::dirty_suffix_does_not_apply_if_not_dirty | translate | |
-| tests/gix/commit.rs | signature::default_signing_key_uses_trusted_identity | translate | |
-| tests/gix/commit.rs | signature::expands_verification_program_paths | translate | |
-| tests/gix/commit.rs | signature::resolves_format_defaults_and_program_paths | covered | `suite/sign` programs: gpg format |
-| tests/gix/commit.rs | signature::resolves_signing_options_only_when_enabled | covered | `suite/sign` commit: commit.gpgSign |
-| tests/gix/commit.rs | signature::resolves_the_default_ssh_key_command | translate | |
-| tests/gix/commit.rs | signature::sign_write_and_verify_an_ssh_commit | covered | `suite/sign` ssh: sign and verify |
-| tests/gix/commit.rs | signature::signing_policy_respects_the_section_filter | translate | |
-| tests/gix/commit.rs | signature::verifies_a_commit_signed_by_git_with_ssh | covered | `suite/sign` ssh: verify |
+| tests/gix/commit.rs | describe::lightweight_tags_are_sorted_lexicographically | translated | `suite/rev` gix, scene `tags`: `describe --tags` |
+| tests/gix/commit.rs | describe::malformed_nested_tags_are_skipped | translated | `suite/rev` reflog_edges: describe with malformed nested tag |
+| tests/gix/commit.rs | describe::nested_annotated_tags_match_git | translated | `suite/rev` gix, scene `nested-both`: `describe` |
+| tests/gix/commit.rs | describe::tags_are_sorted_by_date_and_lexicographically | translated | `suite/rev` gix, scene `tags`: `describe` |
+| tests/gix/commit.rs | describe::tags_are_sorted_by_priority | translated | `suite/rev` gix, scene `tags`: `describe --all` |
+| tests/gix/commit.rs | describe::with_dirty_suffix::dirty_suffix_applies_automatically_if_dirty | translated | `suite/rev` gix, scene `tags-dirty`: `describe --dirty` |
+| tests/gix/commit.rs | describe::with_dirty_suffix::dirty_suffix_does_not_apply_if_not_dirty | translated | `suite/rev` gix, scene `tags`: `describe --dirty` |
+| tests/gix/commit.rs | signature::default_signing_key_uses_trusted_identity | covered | `suite/sign` commit: user.signingkey, and commit -S of the committer and of another author |
+| tests/gix/commit.rs | signature::expands_verification_program_paths | covered | `suite/sign` programs: gpg.program `~/gpg` with verify-commit, log and commit -S |
+| tests/gix/commit.rs | signature::resolves_format_defaults_and_program_paths | covered | `suite/sign` programs: gpg.format, gpg.openpgp.program and gpg.x509.program |
+| tests/gix/commit.rs | signature::resolves_signing_options_only_when_enabled | covered | `suite/sign` commit: commit.gpgSign true, false and nope, with and without -S |
+| tests/gix/commit.rs | signature::resolves_the_default_ssh_key_command | covered | `suite/sign` ssh: gpg.ssh.defaultKeyCommand with nine commands |
+| tests/gix/commit.rs | signature::sign_write_and_verify_an_ssh_commit | covered | `suite/sign` cross: commits signed by bgit and checked by git |
+| tests/gix/commit.rs | signature::signing_policy_respects_the_section_filter | not applicable | gitoxide section filter trust model |
+| tests/gix/commit.rs | signature::verifies_a_commit_signed_by_git_with_ssh | covered | `suite/sign` cross: commits signed by git and checked by bgit |
 | tests/gix/config/file_mut.rs | applies_shared_repository_permissions_to_new_files | not applicable | gitoxide config_file_mut() shared repository permissions API |
 | tests/gix/config/file_mut.rs | follows_symlinked_configuration_files | not applicable | gitoxide config_file_mut() API with symlinks; `suite/configfile` "own ways" tests config through links |
 | tests/gix/config/file_mut.rs | honors_core_config_lock_timeout | not applicable | gitoxide-specific core.configLockTimeout; git has no config-specific lock timeout |
@@ -366,7 +366,7 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/config/tree.rs | remote::url_and_push_url | not applicable | gitoxide Remote::URL validator API; git and bgit give the same result for these values; the gitoxide validator tests the parsing API |
 | tests/gix/config/tree.rs | ssh::variant | translated | `suite/where` refused values: ssh.variant (without a server) |
 | tests/gix/config/tree.rs | status::default | translated | `suite/where` refused values: status.showUntrackedFiles |
-| tests/gix/diff.rs | resource_cache | translate | |
+| tests/gix/diff.rs | resource_cache | covered | `suite/diff` drivers: diff.conv.textconv, diff.mine.algorithm and the other settings of drivers |
 | tests/gix/error.rs | clone_revision_classification_preserves_real_sources | not applicable | classification and wrapping of Rust error types in gitoxide |
 | tests/gix/error.rs | generic_key_validation_preserves_unknown_callee_classification | not applicable | classification and wrapping of Rust error types in gitoxide |
 | tests/gix/error.rs | intrinsic_input_and_capability_failures_remain_distinct | not applicable | classification and wrapping of Rust error types in gitoxide |
@@ -374,20 +374,20 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/error.rs | opening_keeps_configuration_failure_classification_specific | not applicable | classification and wrapping of Rust error types in gitoxide |
 | tests/gix/error.rs | public_results_preserve_recovery_types | not applicable | classification and wrapping of Rust error types in gitoxide |
 | tests/gix/error.rs | worktree_and_branch_rejections_have_intrinsic_recovery_classes | not applicable | classification and wrapping of Rust error types in gitoxide |
-| tests/gix/head.rs | indirect::symbolic_chains_match_git | translate | |
-| tests/gix/head.rs | indirect::symbolic_cycles_are_not_unborn | translate | |
-| tests/gix/head.rs | into_remote::detached_is_none | translate | |
-| tests/gix/head.rs | into_remote::unborn_is_none | translate | |
-| tests/gix/head.rs | peel::a_missing_detached_head_object_is_not_an_empty_tree | translate | |
-| tests/gix/head.rs | peel::all_cases | covered | `suite/rev` special: HEAD in detached, symbolic cases |
-| tests/gix/id.rs | ancestors::all | covered | `suite/rev` small: rev-list with first-parent |
-| tests/gix/id.rs | ancestors::filtered | translate | |
-| tests/gix/id.rs | ancestors::pre_epoch | translate | |
-| tests/gix/id.rs | ancestors::prune_with_auto_cutoff | translate | |
-| tests/gix/id.rs | compares_with_text | translate | |
-| tests/gix/id.rs | display_and_debug | translate | |
-| tests/gix/id.rs | prefix | covered | `suite/rev` special: --short with core.abbrev |
-| tests/gix/id.rs | shortening_missing_object_is_not_found | translate | |
+| tests/gix/head.rs | indirect::symbolic_chains_match_git | translated | `suite/rev` gix, scene `indirect-committed`: `symbolic-ref HEAD` |
+| tests/gix/head.rs | indirect::symbolic_cycles_are_not_unborn | translated | `suite/rev` gix, scene `head-cycle`: `rev-parse HEAD` |
+| tests/gix/head.rs | into_remote::detached_is_none | not applicable | gitoxide head().into_remote() API — detached HEAD has no remote |
+| tests/gix/head.rs | into_remote::unborn_is_none | not applicable | gitoxide head().into_remote() API — unborn HEAD has no remote |
+| tests/gix/head.rs | peel::a_missing_detached_head_object_is_not_an_empty_tree | translated | `suite/rev` gix, scene `head-missing`: `rev-parse 'HEAD^{tree}'` |
+| tests/gix/head.rs | peel::all_cases | translated | `suite/rev` gix, scene `detached-tag`: `rev-parse 'HEAD^{commit}'` |
+| tests/gix/id.rs | ancestors::all | translated | `suite/rev` gix, scene `names`: `rev-list HEAD` |
+| tests/gix/id.rs | ancestors::filtered | not applicable | a callback of the walk takes single commits out; no option of git does that |
+| tests/gix/id.rs | ancestors::pre_epoch | translated | `suite/rev` reflog_edges: pre-epoch commit in log, rev-list and commit-graph |
+| tests/gix/id.rs | ancestors::prune_with_auto_cutoff | translated | `suite/rev` gix, scene `walk`: `rev-list --topo-order tip ^main` |
+| tests/gix/id.rs | compares_with_text | not applicable | Rust API: comparing Id with &str and BString |
+| tests/gix/id.rs | display_and_debug | not applicable | Rust Display and Debug trait formatting |
+| tests/gix/id.rs | prefix | translated | `suite/rev` gix, scene `names`: `-c core.abbrev=5 rev-parse --short HEAD` |
+| tests/gix/id.rs | shortening_missing_object_is_not_found | translated | `suite/rev` gix, scene `empty`: `rev-parse --short $(git hash-object /dev/null \| sed 's/./0/g')` |
 | tests/gix/init.rs | bare::init_into_empty_directory_uses_it_directly | covered | `suite/init` (no sections): --bare forms with empty dir |
 | tests/gix/init.rs | bare::init_into_non_empty_directory_is_not_allowed | not applicable | gitoxide refuses bare init into non-empty dirs; git 2.98.0 accepts it (exit 0, "Initialized") |
 | tests/gix/init.rs | bare::init_into_non_existing_directory_creates_it | covered | `suite/init` (no sections): --bare d, --bare x.git |
@@ -399,39 +399,39 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/init.rs | non_bare::init_into_empty_directory_creates_a_dot_git_dir | covered | `suite/init` (no sections): non-bare init forms |
 | tests/gix/init.rs | non_bare::init_into_non_empty_directory_is_allowed_if_option_is_none_or_false | covered | `suite/init` (no sections): re-init and init with files present |
 | tests/gix/init.rs | non_bare::init_into_non_empty_directory_is_not_allowed_if_option_is_true | not applicable | gitoxide-specific destination_must_be_empty option; git 2.98.0 accepts init (bare and non-bare) into non-empty dirs |
-| tests/gix/object/commit.rs | decode | translate | |
-| tests/gix/object/commit.rs | short_id | translate | |
-| tests/gix/object/commit.rs | tree | translate | |
-| tests/gix/object/mod.rs | failed_object_conversions_return_the_original_object | translate | |
+| tests/gix/object/commit.rs | decode | translated | `suite/rev` gix, scene `names`: `cat-file commit HEAD` |
+| tests/gix/object/commit.rs | short_id | translated | `suite/rev` gix, scene `names`: `log -1 --format=%h` |
+| tests/gix/object/commit.rs | tree | translated | `suite/rev` gix, scene `names`: `rev-parse '@^{tree}'` |
+| tests/gix/object/mod.rs | failed_object_conversions_return_the_original_object | not applicable | Rust API: recovering moved object from type conversion error |
 | tests/gix/object/mod.rs | object_ref_size_in_memory | not applicable | Rust memory size of ObjectRef |
 | tests/gix/object/mod.rs | oid_size_in_memory | not applicable | Rust memory size of ObjectId references |
-| tests/gix/object/mod.rs | public_errors_use_the_crate_result_and_preserve_diagnostics | translate | |
-| tests/gix/object/tree/diff.rs | changes_against_tree_modified | covered | `suite/diff` contents: modifications |
-| tests/gix/object/tree/diff.rs | histogram_line_counts_match_git_numstat | covered | `suite/diff` hunks: histogram |
-| tests/gix/object/tree/diff.rs | line_ending_edits_match_git_numstat_and_retain_blob_bytes | covered | `suite/diff` contents-ends: line endings |
-| tests/gix/object/tree/diff.rs | track_rewrites::jj_realistic_directory_rename | translate | |
-| tests/gix/object/tree/diff.rs | track_rewrites::jj_realistic_renames | covered | `suite/diff` renames: rename tracking |
-| tests/gix/object/tree/diff.rs | tree_diff_only_loads_attributes_for_rewrites | translate | |
-| tests/gix/object/tree/mod.rs | decode_uses_the_tree_id_hash_kind | translate | |
-| tests/gix/object/tree/mod.rs | displayed_entry_modes_match_git | covered | `suite/objects` trees: entry modes |
-| tests/gix/object/tree/mod.rs | find_entry | translate | |
-| tests/gix/object/tree/mod.rs | lookup_entry_by_path | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::by_path_has_the_same_tree_leaf_behavior | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::missing_nested_entry_moves_to_the_last_seen_tree | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::missing_top_level_entry_keeps_the_current_tree | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::nested_file_moves_to_the_last_seen_tree | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::path_continuing_past_a_nested_file_keeps_the_last_seen_tree | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::path_continuing_past_a_top_level_file_keeps_the_current_tree | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::top_level_file_keeps_the_current_tree | translate | |
-| tests/gix/object/tree/mod.rs | peel_to_entry::tree_leaf_moves_to_the_returned_tree | translate | |
-| tests/gix/reference/mod.rs | compares_with_name_representations | translate | |
-| tests/gix/reference/mod.rs | find::and_follow | covered | `suite/refs` scenarios: symbolic chains |
-| tests/gix/reference/mod.rs | find::and_peel | covered | `suite/refs` scenarios: tag peeling |
-| tests/gix/reference/mod.rs | find::invalid_reference_names_are_classified | covered | `suite/refs` refusals: invalid reference names |
-| tests/gix/reference/mod.rs | find::missing_reference_is_classified | translate | |
-| tests/gix/reference/mod.rs | log::message | covered | `suite/refs` messages: reflog format |
-| tests/gix/reference/mod.rs | remote_name | translate | |
-| tests/gix/reference/mod.rs | set_target_id | translate | |
+| tests/gix/object/mod.rs | public_errors_use_the_crate_result_and_preserve_diagnostics | translated | `suite/rev` gix, scene `bad`: `cat-file -p $(cat .git/bad-tree)` |
+| tests/gix/object/tree/diff.rs | changes_against_tree_modified | translated | `suite/rev` gix, scene `diffs`: `diff-tree -r --raw HEAD~4 HEAD~3` |
+| tests/gix/object/tree/diff.rs | histogram_line_counts_match_git_numstat | translated | `suite/rev` gix, scene `diffs`: `diff --histogram --numstat HEAD~4 HEAD~3` |
+| tests/gix/object/tree/diff.rs | line_ending_edits_match_git_numstat_and_retain_blob_bytes | translated | `suite/rev` gix, scene `diffs`: `diff HEAD~4 HEAD~3 -- crlf-to-lf gain lose append` |
+| tests/gix/object/tree/diff.rs | track_rewrites::jj_realistic_directory_rename | translated | `suite/rev` gix, scene `diffs`: `diff -M --raw HEAD~2 HEAD~1` |
+| tests/gix/object/tree/diff.rs | track_rewrites::jj_realistic_renames | translated | `suite/rev` gix, scene `diffs`: `diff -M --summary HEAD~1 HEAD` |
+| tests/gix/object/tree/diff.rs | tree_diff_only_loads_attributes_for_rewrites | not applicable | gitoxide internal attribute loading optimization for Rust |
+| tests/gix/object/tree/mod.rs | decode_uses_the_tree_id_hash_kind | not applicable | a tree whose ids have another hash than its repository; git has no such thing |
+| tests/gix/object/tree/mod.rs | displayed_entry_modes_match_git | translated | `suite/rev` gix, scene `modes`: `ls-tree $(cat .git/t140000)` |
+| tests/gix/object/tree/mod.rs | find_entry | translated | `suite/rev` gix, scene `names`: `ls-tree HEAD file` |
+| tests/gix/object/tree/mod.rs | lookup_entry_by_path | translated | `suite/rev` gix, scene `names`: `rev-parse HEAD:dir/c` |
+| tests/gix/object/tree/mod.rs | peel_to_entry::by_path_has_the_same_tree_leaf_behavior | translated | `suite/rev` gix, scene `names`: `rev-parse HEAD:file/` |
+| tests/gix/object/tree/mod.rs | peel_to_entry::missing_nested_entry_moves_to_the_last_seen_tree | translated | `suite/rev` reflog_edges: rev-parse HEAD:d/no |
+| tests/gix/object/tree/mod.rs | peel_to_entry::missing_top_level_entry_keeps_the_current_tree | translated | `suite/rev` reflog_edges: rev-parse HEAD:no |
+| tests/gix/object/tree/mod.rs | peel_to_entry::nested_file_moves_to_the_last_seen_tree | translated | `suite/rev` reflog_edges: rev-parse HEAD:d/g |
+| tests/gix/object/tree/mod.rs | peel_to_entry::path_continuing_past_a_nested_file_keeps_the_last_seen_tree | translated | `suite/rev` reflog_edges: rev-parse HEAD:d/g/x |
+| tests/gix/object/tree/mod.rs | peel_to_entry::path_continuing_past_a_top_level_file_keeps_the_current_tree | translated | `suite/rev` reflog_edges: rev-parse HEAD:f/x |
+| tests/gix/object/tree/mod.rs | peel_to_entry::top_level_file_keeps_the_current_tree | translated | `suite/rev` gix, scene `names`: `rev-parse HEAD:file` |
+| tests/gix/object/tree/mod.rs | peel_to_entry::tree_leaf_moves_to_the_returned_tree | translated | `suite/rev` gix, scene `names`: `rev-parse HEAD:link` |
+| tests/gix/reference/mod.rs | compares_with_name_representations | not applicable | Rust API: comparing Reference with name types |
+| tests/gix/reference/mod.rs | find::and_follow | translated | `suite/rev` gix, scene `refs`: `rev-parse refs/multi-link` |
+| tests/gix/reference/mod.rs | find::and_peel | translated | `suite/rev` gix, scene `refs`: `rev-parse 'dt3^{}'` |
+| tests/gix/reference/mod.rs | find::invalid_reference_names_are_classified | translated | `suite/rev` gix, scene `refs`: `update-ref refs//heads/x HEAD` |
+| tests/gix/reference/mod.rs | find::missing_reference_is_classified | translated | `suite/rev` gix, scene `remotes`: `rev-parse does-not-exist` |
+| tests/gix/reference/mod.rs | log::message | translated | `suite/rev` gix, scene `refs`: `update-ref -m 'reflog message' refs/heads/main HEAD~1` |
+| tests/gix/reference/mod.rs | remote_name | translated | `suite/rev` gix, scene `remotes`: `branch --track n with/two/slashes/main` |
+| tests/gix/reference/mod.rs | set_target_id | translated | `suite/rev` gix, scene `refs`: `update-ref -m 'reflog message' refs/heads/main HEAD~1` |
 | tests/gix/reference/remote.rs | direct_urls_resolve_to_anonymous_remotes | translate | |
 | tests/gix/reference/remote.rs | dot_remote_does_not_connect_to_the_working_directory | translate | |
 | tests/gix/reference/remote.rs | dot_remote_rewrites_match_literal_dot | translate | |
@@ -471,17 +471,17 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/attributes.rs | global_paths_include_missing_files_without_loading_them | translate | |
 | tests/gix/repository/attributes.rs | global_paths_preserve_strict_and_lenient_configuration_handling | translate | |
 | tests/gix/repository/attributes.rs | relative_core_attributes_file_resolves_against_the_worktree_root | translate | |
-| tests/gix/repository/blame.rs | simple | covered | `suite/blame` hand-made: simple |
-| tests/gix/repository/blame.rs | with_options | translate | |
-| tests/gix/repository/branch.rs | deletes_a_batch_and_all_of_its_local_config_without_inspecting_commits | translate | |
-| tests/gix/repository/branch.rs | deleting_branch_configuration_preserves_its_permissions_like_git | translate | |
-| tests/gix/repository/branch.rs | expected_targets_delete_the_branch_and_its_config | translate | |
-| tests/gix/repository/branch.rs | expected_targets_prevent_deleting_a_branch_that_moved | translate | |
-| tests/gix/repository/branch.rs | linked_worktree_branches_are_protected_and_common_config_is_updated | translate | |
-| tests/gix/repository/branch.rs | malformed_symbolic_referents_prevent_branch_deletion | translate | |
-| tests/gix/repository/branch.rs | missing_branches_are_successful_and_their_config_is_removed | translate | |
-| tests/gix/repository/branch.rs | symbolic_head_chains_protect_every_referent | translate | |
-| tests/gix/repository/branch.rs | validation_failure_leaves_the_entire_batch_unchanged | translate | |
+| tests/gix/repository/blame.rs | simple | translated | `suite/rev` gix, scene `blamed`: `blame -p simple.txt HEAD` |
+| tests/gix/repository/blame.rs | with_options | translated | `suite/rev` gix, scene `blamed`: `blame -p -L 1,2 simple.txt HEAD` |
+| tests/gix/repository/branch.rs | deletes_a_batch_and_all_of_its_local_config_without_inspecting_commits | translated | `suite/rev` gix, scene `refs`: `branch -D d1` |
+| tests/gix/repository/branch.rs | deleting_branch_configuration_preserves_its_permissions_like_git | translated | `suite/rev` gix, scene `sections`: `branch -D topic` |
+| tests/gix/repository/branch.rs | expected_targets_delete_the_branch_and_its_config | translated | `suite/rev` gix, scene `refs`: `branch -D d1` |
+| tests/gix/repository/branch.rs | expected_targets_prevent_deleting_a_branch_that_moved | translated | `suite/rev` gix, scene `sections`: `update-ref -d refs/heads/d1 $(git rev-parse HEAD)` |
+| tests/gix/repository/branch.rs | linked_worktree_branches_are_protected_and_common_config_is_updated | translated | `suite/rev` gix, scene `refs`: `-C ../refs.w branch -D main` |
+| tests/gix/repository/branch.rs | malformed_symbolic_referents_prevent_branch_deletion | translated | `suite/rev` gix, scene `indirect-malformed`: `branch -D main` |
+| tests/gix/repository/branch.rs | missing_branches_are_successful_and_their_config_is_removed | translated | `suite/rev` gix, scene `sections`: `branch -D d1 does-not-exist HEAD` |
+| tests/gix/repository/branch.rs | symbolic_head_chains_protect_every_referent | translated | `suite/rev` gix, scene `indirect-committed`: `branch -D alias` |
+| tests/gix/repository/branch.rs | validation_failure_leaves_the_entire_batch_unchanged | translated | `suite/rev` gix, scene `refs`: `branch -D d1 main free` |
 | tests/gix/repository/clean.rs | cleanup_collapses_directories_only_when_the_selected_ignored_kinds_allow_it | covered | `suite/attr` cleaning: -n -d with options |
 | tests/gix/repository/clean.rs | cleanup_collapses_mixed_ignored_directories_when_both_kinds_are_selected | covered | `suite/attr` cleaning: -n -d -x, -n -d -X |
 | tests/gix/repository/clean.rs | cleanup_fails_when_a_missing_attribute_lookup_can_change_selection | translate | |
@@ -656,35 +656,35 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/location.rs | bare_repositories_and_missing_checkouts_do_not_require_canonicalization | not applicable | gitoxide Repository.make_paths_absolute() |
 | tests/gix/repository/location.rs | linked_worktree_paths_are_anchored_independently | not applicable | gitoxide Repository.make_paths_absolute() |
 | tests/gix/repository/location.rs | relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd | not applicable | gitoxide Repository.make_paths_absolute() |
-| tests/gix/repository/mailmap.rs | empty_when_no_mailmap_present | covered | `suite/history` mailmaps: without a .mailmap |
-| tests/gix/repository/mailmap.rs | reads_existing_mailmap_from_worktree_root | covered | `suite/history` mailmaps: with a .mailmap |
-| tests/gix/repository/mailmap.rs | worktree_symlinks_are_rejected_but_configured_mailmaps_may_follow_them | translate | |
-| tests/gix/repository/merge.rs | final_index_is_independent_of_mutable_tree_and_diagnostics | translate | |
-| tests/gix/repository/merge.rs | index_wrappers_reuse_existing_metadata_without_writing | not applicable | gitoxide index File wrapper memory reuse |
-| tests/gix/repository/merge.rs | large_text_merges_ignore_the_diff_size_threshold | translate | |
-| tests/gix/repository/merge.rs | tree_merge_options | covered | `suite/merge`: diff.renames and merge defaults |
-| tests/gix/repository/merge.rs | tree_merge_options_directory_renames | translate | |
-| tests/gix/repository/mod.rs | dirwalk::basics | translate | |
-| tests/gix/repository/mod.rs | dirwalk::dirwalk_iter_does_not_collapse_a_file_glob_match | translate | |
+| tests/gix/repository/mailmap.rs | empty_when_no_mailmap_present | translated | `suite/rev` gix, scene `people`: `shortlog -se HEAD` |
+| tests/gix/repository/mailmap.rs | reads_existing_mailmap_from_worktree_root | translated | `suite/rev` gix, scene `people-mapped`: `shortlog -se HEAD` |
+| tests/gix/repository/mailmap.rs | worktree_symlinks_are_rejected_but_configured_mailmaps_may_follow_them | translated | `suite/rev` gix, scene `people-linked`: `-c mailmap.file=.mailmap shortlog -se HEAD` |
+| tests/gix/repository/merge.rs | final_index_is_independent_of_mutable_tree_and_diagnostics | not applicable | what a caller changes in the result of a merge before it asks for the index; git writes the index itself, which scene `large` of `suite/rev` gix compares |
+| tests/gix/repository/merge.rs | index_wrappers_reuse_existing_metadata_without_writing | not applicable | gitoxide index File wrapper memory reuse for Rust |
+| tests/gix/repository/merge.rs | large_text_merges_ignore_the_diff_size_threshold | translated | `suite/rev` gix, scene `large`: `merge-tree -z --write-tree A C` |
+| tests/gix/repository/merge.rs | tree_merge_options | translated | `suite/rev` gix, scene `moved`: `-c merge.renames=false merge side` |
+| tests/gix/repository/merge.rs | tree_merge_options_directory_renames | translated | `suite/rev` gix, scene `moved-settings`: `-c merge.renames=false -c merge.directoryRenames=bogus merge side` |
+| tests/gix/repository/mod.rs | dirwalk::basics | translated | `suite/rev` gix, scene `litter`: `status --porcelain` |
+| tests/gix/repository/mod.rs | dirwalk::dirwalk_iter_does_not_collapse_a_file_glob_match | translated | `suite/rev` gix, scene `litter`: `ls-files -o --directory '*/empty-file'` |
 | tests/gix/repository/mod.rs | dirwalk::dirwalk_iter_reports_a_worker_panic | not applicable | Rust panic propagation from a worker thread |
 | tests/gix/repository/mod.rs | dirwalk::dirwalk_iter_reports_caller_cancellation | not applicable | Rust cancellation pattern with Cell<bool> |
 | tests/gix/repository/mod.rs | dirwalk::dropping_dirwalk_leaves_its_caller_flag_clear | not applicable | Rust iterator drop behavior for AtomicBool |
-| tests/gix/repository/mod.rs | format_version::already_v1_does_not_repeat_upgrade_validation | not applicable | gitoxide API: FormatVersion::V0.validate_upgrade_to_v1(); git has no format upgrade command |
-| tests/gix/repository/mod.rs | format_version::upgrade_to_v1_accepts_grandfathered_extensions | not applicable | gitoxide API: validate_upgrade_to_v1(); the extensions ARE tested in `suite/where` format versions (v0-noop passes) |
-| tests/gix/repository/mod.rs | format_version::upgrade_to_v1_rejects_extension_subsections | not applicable | gitoxide API: validate_upgrade_to_v1() |
-| tests/gix/repository/mod.rs | format_version::upgrade_to_v1_rejects_unknown_and_v1_only_extensions | not applicable | gitoxide API: validate_upgrade_to_v1() |
-| tests/gix/repository/mod.rs | index::basics | covered | `suite/cli` index_paths: index reading |
-| tests/gix/repository/mod.rs | index::checksum_verification_respects_configuration_trust | translate | |
-| tests/gix/repository/mod.rs | index::missing_shared_index_is_an_error | translate | |
+| tests/gix/repository/mod.rs | format_version::already_v1_does_not_repeat_upgrade_validation | translated | `suite/cli` upgrades: already v1 |
+| tests/gix/repository/mod.rs | format_version::upgrade_to_v1_accepts_grandfathered_extensions | translated | `suite/cli` upgrades: noop, preciousObjects, worktreeConfig, partialClone |
+| tests/gix/repository/mod.rs | format_version::upgrade_to_v1_rejects_extension_subsections | translated | `suite/cli` upgrades: subsection |
+| tests/gix/repository/mod.rs | format_version::upgrade_to_v1_rejects_unknown_and_v1_only_extensions | translated | `suite/cli` upgrades: unknown |
+| tests/gix/repository/mod.rs | index::basics | translated | `suite/rev` gix, scene `empty`: `ls-files` |
+| tests/gix/repository/mod.rs | index::checksum_verification_respects_configuration_trust | translated | `suite/rev` gix, scene `index-sum`: `-c index.skipHash=false ls-files -s` |
+| tests/gix/repository/mod.rs | index::missing_shared_index_is_an_error | translated | `suite/rev` gix, scene `split`: `ls-files` |
 | tests/gix/repository/mod.rs | repository_is_send | not applicable | Rust Send trait bounds |
 | tests/gix/repository/mod.rs | size_in_memory | not applicable | Rust memory size of Repository struct |
 | tests/gix/repository/mod.rs | thread_safe_repository_is_sync | not applicable | Rust Send+Sync trait bounds |
-| tests/gix/repository/note.rs | add_to_an_exact_fully_qualified_reference | translate | |
-| tests/gix/repository/note.rs | custom_commit_message_is_used_for_mutations | translate | |
-| tests/gix/repository/note.rs | mutations_follow_symbolic_references_to_their_direct_target | translate | |
-| tests/gix/repository/note.rs | mutations_reject_non_commit_notes_ref_targets | translate | |
-| tests/gix/repository/note.rs | query_and_mutate_a_configured_notes_ref | covered | `suite/notes` notes: add, replace, remove |
-| tests/gix/repository/note.rs | query_and_mutate_multiple_notes_refs | translate | |
+| tests/gix/repository/note.rs | add_to_an_exact_fully_qualified_reference | translated | `suite/rev` gix, scene `noted`: `notes --ref=refs/worktree/tix/notes add -m x HEAD` |
+| tests/gix/repository/note.rs | custom_commit_message_is_used_for_mutations | not applicable | the message of the commit of notes is the caller's choice; git has its own fixed ones, which scene `notes` of `suite/rev` gix compares |
+| tests/gix/repository/note.rs | mutations_follow_symbolic_references_to_their_direct_target | translated | `suite/rev` gix, scene `noted`: `notes --ref=outer-alias add -f -m second HEAD` |
+| tests/gix/repository/note.rs | mutations_reject_non_commit_notes_ref_targets | translated | `suite/rev` gix, scene `noted`: `notes --ref=tree add -f -m replacement HEAD` |
+| tests/gix/repository/note.rs | query_and_mutate_a_configured_notes_ref | translated | `suite/rev` gix, scene `notes`: `notes add -f -m second HEAD:f` |
+| tests/gix/repository/note.rs | query_and_mutate_multiple_notes_refs | translated | `suite/rev` gix, scene `noted`: `log --notes='refs/notes/revie?' --notes='refs/notes/[s]ecurity'` |
 | tests/gix/repository/notify/mod.rs | all_coverage_services_a_malformed_index_without_opening_a_repository | not applicable | integration tests for gitoxide's RepositoryMonitor daemon; bgit has no daemon |
 | tests/gix/repository/notify/mod.rs | all_coverage_services_an_index_symlink_loop_without_opening_a_repository | not applicable | integration tests for gitoxide's RepositoryMonitor daemon; bgit has no daemon |
 | tests/gix/repository/notify/mod.rs | all_worktrees::deferred_registration_verifies_changes_between_discovery_and_installation | not applicable | integration tests for gitoxide's RepositoryMonitor daemon; bgit has no daemon |
@@ -746,31 +746,31 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/notify/subscriptions.rs | metadata_only_all_worktrees_retains_private_views_without_checkout_inventory | not applicable | integration tests for gitoxide's RepositoryMonitor daemon; bgit has no daemon |
 | tests/gix/repository/notify/subscriptions.rs | selection_updates_retire_and_add_checkouts_without_replacing_the_primary | not applicable | integration tests for gitoxide's RepositoryMonitor daemon; bgit has no daemon |
 | tests/gix/repository/notify/subscriptions.rs | subscription_resolution_is_atomic_and_keeps_the_original_relative_base | not applicable | integration tests for gitoxide's RepositoryMonitor daemon; bgit has no daemon |
-| tests/gix/repository/object.rs | commit::multi_line_commit_message_uses_first_line_in_ref_log_ref_nonexisting | covered | `suite/refs` messages: reflog for commit |
-| tests/gix/repository/object.rs | commit::parent_in_initial_commit_causes_failure | translate | |
-| tests/gix/repository/object.rs | commit::single_line_initial_commit_empty_tree_ref_nonexisting | covered | `suite/cli` porcelain: commit on unborn branch |
-| tests/gix/repository/object.rs | commit_as::specify_committer_and_author | translate | |
-| tests/gix/repository/object.rs | edit_tree::from_head_tree | translate | |
-| tests/gix/repository/object.rs | edit_tree::missing_objects_and_illformed_path_components_trigger_error | translate | |
-| tests/gix/repository/object.rs | edit_tree::remove_leaf_rejects_tree_entries | translate | |
-| tests/gix/repository/object.rs | edit_tree::submodules_are_not_checked_for_existence | translate | |
-| tests/gix/repository/object.rs | empty_objects_are_always_present_but_not_in_plumbing | translate | |
-| tests/gix/repository/object.rs | find::empty_blob | translate | |
-| tests/gix/repository/object.rs | find::empty_blob_can_be_found_if_it_exists | translate | |
-| tests/gix/repository/object.rs | find::empty_tree_can_always_be_found | covered | `suite/objects` lookup: the empty tree |
+| tests/gix/repository/object.rs | commit::multi_line_commit_message_uses_first_line_in_ref_log_ref_nonexisting | translated | `suite/rev` gix, scene `unborn`: `commit -q -m 'hello there \r\n\nthe body'` |
+| tests/gix/repository/object.rs | commit::parent_in_initial_commit_causes_failure | translated | `suite/rev` gix, scene `empty`: `commit-tree $(git hash-object -t tree /dev/null) -p $(git hash-object -t tree /dev/null) -m x` |
+| tests/gix/repository/object.rs | commit::single_line_initial_commit_empty_tree_ref_nonexisting | translated | `suite/rev` gix, scene `empty`: `commit -q --allow-empty -m initial` |
+| tests/gix/repository/object.rs | commit_as::specify_committer_and_author | translated | `suite/rev` gix, scene `authors`: `commit -q --allow-empty -m initial` |
+| tests/gix/repository/object.rs | edit_tree::from_head_tree | translated | `suite/rev` gix, scene `trees`: `this/subdir/that && "$0" write-tree` |
+| tests/gix/repository/object.rs | edit_tree::missing_objects_and_illformed_path_components_trigger_error | translated | `suite/rev` gix, scene `trees`: `MISSING,non-existing && "$0" write-tree` |
+| tests/gix/repository/object.rs | edit_tree::remove_leaf_rejects_tree_entries | translated | `suite/rev` gix, scene `trees`: `rm --cached A` |
+| tests/gix/repository/object.rs | edit_tree::submodules_are_not_checked_for_existence | translated | `suite/rev` gix, scene `trees`: `160000,MISSING,sub && "$0" write-tree` |
+| tests/gix/repository/object.rs | empty_objects_are_always_present_but_not_in_plumbing | translated | `suite/rev` gix, scene `empty`: `cat-file -t $(git hash-object -t tree /dev/null)` |
+| tests/gix/repository/object.rs | find::empty_blob | translated | `suite/rev` gix, scene `empty`: `cat-file -e $(git hash-object /dev/null)` |
+| tests/gix/repository/object.rs | find::empty_blob_can_be_found_if_it_exists | translated | `suite/rev` gix, scene `empty`: `hash-object -w /dev/null` |
+| tests/gix/repository/object.rs | find::empty_tree_can_always_be_found | translated | `suite/rev` gix, scene `empty`: `cat-file -p $(git hash-object -t tree /dev/null)` |
 | tests/gix/repository/object.rs | find::find_and_try_find_with_and_without_object_cache | not applicable | gitoxide object cache toggling |
-| tests/gix/repository/object.rs | new_commit | translate | |
-| tests/gix/repository/object.rs | new_commit_as | translate | |
-| tests/gix/repository/object.rs | object_checks_preserve_index_load_errors_while_writes_stay_permissive | not applicable | gitoxide index-loading error propagation |
+| tests/gix/repository/object.rs | new_commit | translated | `suite/rev` gix, scene `authors`: `commit-tree $(git hash-object -t tree /dev/null) -m initial` |
+| tests/gix/repository/object.rs | new_commit_as | translated | `suite/rev` gix, scene `authors`: `commit-tree $(git hash-object -t tree /dev/null) -m message` |
+| tests/gix/repository/object.rs | object_checks_preserve_index_load_errors_while_writes_stay_permissive | not applicable | gitoxide index-loading error propagation for Rust |
 | tests/gix/repository/object.rs | object_database_impl::empty_tree_is_always_present | not applicable | Rust Find/Exists/FindHeader trait implementations |
-| tests/gix/repository/object.rs | tag::simple | covered | `suite/objects` tags: annotated |
-| tests/gix/repository/object.rs | write_blob::from_slice | translate | |
-| tests/gix/repository/object.rs | write_blob::from_stream | translate | |
+| tests/gix/repository/object.rs | tag::simple | translated | `suite/rev` gix, scene `tags`: `tag -a -m 'a multi\nline message' v1.0.0` |
+| tests/gix/repository/object.rs | write_blob::from_slice | translated | `suite/rev` gix, scene `empty`: `hash-object -w /dev/null` |
+| tests/gix/repository/object.rs | write_blob::from_stream | translated | `suite/rev` gix, scene `empty`: `hash-object -w /dev/null` |
 | tests/gix/repository/object.rs | write_object::blob_write_to_implementation | not applicable | Rust WriteTo trait implementation |
-| tests/gix/repository/object.rs | write_object::commit_with_invalid_author | covered | `suite/objects` commits: names with < or > |
-| tests/gix/repository/object.rs | write_object::empty_tree | translate | |
-| tests/gix/repository/object.rs | writes_avoid_io_using_duplicate_check | not applicable | gitoxide ODB deduplication |
-| tests/gix/repository/object.rs | writes_of_new_objects_do_not_refresh_the_object_database | not applicable | gitoxide's internal ODB refresh avoidance for Rust |
+| tests/gix/repository/object.rs | write_object::commit_with_invalid_author | translated | `suite/rev` gix, scene `empty`: `-c user.name='1 < 0' commit-tree $(git hash-object -t tree /dev/null) -m x` |
+| tests/gix/repository/object.rs | write_object::empty_tree | translated | `suite/rev` gix, scene `empty`: `mktree </dev/null` |
+| tests/gix/repository/object.rs | writes_avoid_io_using_duplicate_check | not applicable | gitoxide ODB deduplication for Rust |
+| tests/gix/repository/object.rs | writes_of_new_objects_do_not_refresh_the_object_database | not applicable | gitoxide internal ODB refresh avoidance for Rust |
 | tests/gix/repository/open.rs | bare_repo_with_index | covered | `suite/where` places: r/bare-indexed.git |
 | tests/gix/repository/open.rs | bare_with_worktree_is_still_bare | translated | `suite/where` openings: opening link |
 | tests/gix/repository/open.rs | config_overrides_by_trust_take_precedence_and_rerun_on_reload | not applicable | gitoxide trust override + repo.reload() API |
@@ -836,17 +836,17 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/pathspec.rs | filesystem_case_folding_is_opt_in | translate | |
 | tests/gix/repository/pathspec.rs | implicit_pathspecs_use_the_requested_prefix_scope | translate | |
 | tests/gix/repository/pathspec.rs | index_entries_with_paths_selects_gitlinks_for_literal_directory_pathspecs | translate | |
-| tests/gix/repository/reference.rs | head::detached | covered | `suite/cli` porcelain: detached HEAD |
-| tests/gix/repository/reference.rs | head::symbolic | covered | `suite/cli` porcelain: symbolic-ref HEAD |
-| tests/gix/repository/reference.rs | head::symbolic_snapshot_prefers_cached_peeled_id | translate | |
-| tests/gix/repository/reference.rs | head::unborn | covered | `suite/cli` porcelain: unborn HEAD |
-| tests/gix/repository/reference.rs | iter_references::all | covered | `suite/refs` scenarios: list all |
-| tests/gix/repository/reference.rs | iter_references::prefixed | covered | `suite/refs` scenarios: prefixed |
-| tests/gix/repository/reference.rs | iter_references::prefixed_and_peeled | translate | |
-| tests/gix/repository/reference.rs | iter_references::tags | translate | |
+| tests/gix/repository/reference.rs | head::detached | translated | `suite/rev` gix, scene `detached`: `symbolic-ref HEAD` |
+| tests/gix/repository/reference.rs | head::symbolic | translated | `suite/rev` gix, scene `names`: `symbolic-ref HEAD` |
+| tests/gix/repository/reference.rs | head::symbolic_snapshot_prefers_cached_peeled_id | not applicable | gitoxide Reference snapshot caching for Rust |
+| tests/gix/repository/reference.rs | head::unborn | translated | `suite/rev` gix, scene `unborn`: `symbolic-ref HEAD` |
+| tests/gix/repository/reference.rs | iter_references::all | translated | `suite/rev` gix, scene `refs`: `for-each-ref` |
+| tests/gix/repository/reference.rs | iter_references::prefixed | translated | `suite/rev` gix, scene `refs`: `for-each-ref refs/heads/ refs/remotes/origin/` |
+| tests/gix/repository/reference.rs | iter_references::prefixed_and_peeled | translated | `suite/rev` gix, scene `refs`: `for-each-ref --format='%(refname) %(symref) %(*objectname)'` |
+| tests/gix/repository/reference.rs | iter_references::tags | translated | `suite/rev` gix, scene `refs`: `for-each-ref refs/tags` |
 | tests/gix/repository/reference.rs | reference_snapshot_comparison_matches_plumbing | not applicable | Rust snapshot equality and hashing |
-| tests/gix/repository/reference.rs | set_namespace::affects_edits_and_iteration | translate | |
-| tests/gix/repository/reference.rs | try_find_reference_with_existing_ref_as_path_prefix_returns_none | covered | `suite/refs` scenarios: file blocking deeper ref |
+| tests/gix/repository/reference.rs | set_namespace::affects_edits_and_iteration | not applicable | namespaces of refs are `unsupported:` in bgit (`--namespace` and GIT_NAMESPACE); without them git lists such refs by their whole names |
+| tests/gix/repository/reference.rs | try_find_reference_with_existing_ref_as_path_prefix_returns_none | translated | `suite/rev` gix, scene `refs`: `rev-parse refs/heads/A/new` |
 | tests/gix/repository/remote.rs | find_default_remote::works_on_detached_heads | translate | |
 | tests/gix/repository/remote.rs | find_fetch_remote::symbol_name | translate | |
 | tests/gix/repository/remote.rs | find_fetch_remote::urls | translate | |
@@ -871,34 +871,34 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/remote.rs | remote_at::url_rewrites_are_respected | translate | |
 | tests/gix/repository/remote.rs | remote_at::url_rewrites_can_be_skipped | translate | |
 | tests/gix/repository/remote.rs | remote_at::with_url_ignores_bad_push_fallback_rewrites | translate | |
-| tests/gix/repository/revision.rs | ahead_behind_counts_match_git | covered | `suite/rev` special: ahead-behind |
-| tests/gix/repository/revision.rs | contains_matches_git_for_each_ref | translate | |
-| tests/gix/repository/revision.rs | corrupt_commit_graph_parents_retry_the_current_commit | translate | |
-| tests/gix/repository/revision.rs | date | translate | |
-| tests/gix/repository/revision.rs | head_ahead_behind_counts_match_git_when_tracking_config_is_trusted | covered | `suite/rev` special: ahead-behind |
-| tests/gix/repository/revision.rs | is_ancestor_follows_parents_like_git | covered | `suite/cli` porcelain: merge-base --is-ancestor |
-| tests/gix/repository/revision.rs | merge_base_variants_find_common_ancestors | covered | `suite/cli` porcelain: merge-base |
-| tests/gix/repository/revision.rs | missing_objects_info_does_not_prevent_merge_base | translate | |
-| tests/gix/repository/revision.rs | nonmonotonic_corrected_dates_fall_back_to_topological_generations | translate | |
-| tests/gix/repository/revision.rs | replacements_disable_automatic_commit_graphs_like_git | translate | |
-| tests/gix/repository/revision.rs | shallow_boundaries_stop_ancestry_and_counting_like_git | translate | |
-| tests/gix/repository/revision.rs | unrelated_histories_have_no_merge_base | covered | `suite/cli` porcelain: merge-base with unrelated |
-| tests/gix/repository/revision.rs | unrelated_shallow_boundaries_are_not_decoded | translate | |
-| tests/gix/repository/revision.rs | upstream_tracking_ref_names_match_git | translate | |
-| tests/gix/repository/shallow.rs | dev_null_overrides_a_shallow_boundary | translate | |
-| tests/gix/repository/shallow.rs | no | covered | `suite/depth` shallow: not shallow |
-| tests/gix/repository/shallow.rs | shallow_records_match_git | translate | |
-| tests/gix/repository/shallow.rs | traverse::boundary_is_detected_triggering_no_error | covered | `suite/depth` shallow: walks stop at boundary |
-| tests/gix/repository/shallow.rs | traverse::complex_graphs_can_be_iterated_despite_multiple_shallow_boundaries | translate | |
-| tests/gix/repository/shallow.rs | yes | covered | `suite/depth` shallow: with boundary |
-| tests/gix/repository/state.rs | apply_mailbox | covered | `suite/cli` porcelain: state during am |
-| tests/gix/repository/state.rs | bisect | covered | `suite/cli` porcelain: state during bisect |
-| tests/gix/repository/state.rs | cherry_pick | covered | `suite/cli` porcelain: state during cherry-pick |
-| tests/gix/repository/state.rs | cherry_pick_sequence | covered | `suite/cli` porcelain: state during cherry-pick sequence |
-| tests/gix/repository/state.rs | merge | covered | `suite/cli` porcelain: state during merge |
-| tests/gix/repository/state.rs | rebase_interactive | covered | `suite/cli` porcelain: state during rebase -i |
-| tests/gix/repository/state.rs | revert | covered | `suite/cli` porcelain: state during revert |
-| tests/gix/repository/state.rs | revert_sequence | covered | `suite/cli` porcelain: state during revert sequence |
+| tests/gix/repository/revision.rs | ahead_behind_counts_match_git | translated | `suite/rev` gix, scene `apart`: `rev-list --left-right --count HEAD...divergent` |
+| tests/gix/repository/revision.rs | contains_matches_git_for_each_ref | translated | `suite/rev` gix, scene `apart`: `for-each-ref --contains=HEAD` |
+| tests/gix/repository/revision.rs | corrupt_commit_graph_parents_retry_the_current_commit | translated | `suite/rev` gix, scene `graph-torn`: `rev-list HEAD` |
+| tests/gix/repository/revision.rs | date | translated | `suite/rev` gix, scene `names`: `rev-parse 'HEAD@{2020-09-13 12:31:40 +0000}'` |
+| tests/gix/repository/revision.rs | head_ahead_behind_counts_match_git_when_tracking_config_is_trusted | translated | `suite/rev` gix, scene `upstream-mapped`: `rev-list --left-right --count 'HEAD...@{upstream}' --` |
+| tests/gix/repository/revision.rs | is_ancestor_follows_parents_like_git | translated | `suite/rev` gix, scene `apart`: `merge-base --is-ancestor` |
+| tests/gix/repository/revision.rs | merge_base_variants_find_common_ancestors | translated | `suite/rev` gix, scene `apart`: `merge-base --all` |
+| tests/gix/repository/revision.rs | missing_objects_info_does_not_prevent_merge_base | translated | `suite/rev` gix, scene `no-info`: `merge-base --all` |
+| tests/gix/repository/revision.rs | nonmonotonic_corrected_dates_fall_back_to_topological_generations | translated | `suite/rev` gix, scene `dates-back`: `merge-base --is-ancestor future child` |
+| tests/gix/repository/revision.rs | replacements_disable_automatic_commit_graphs_like_git | translated | `suite/rev` gix, scene `apart-replaced`: `merge-base --is-ancestor` |
+| tests/gix/repository/revision.rs | shallow_boundaries_stop_ancestry_and_counting_like_git | translated | `suite/rev` gix, scene `apart-shallow`: `merge-base --is-ancestor` |
+| tests/gix/repository/revision.rs | unrelated_histories_have_no_merge_base | translated | `suite/rev` gix, scene `apart`: `merge-base --octopus HEAD unrelated` |
+| tests/gix/repository/revision.rs | unrelated_shallow_boundaries_are_not_decoded | translated | `suite/rev` gix, scene `shallow-unseen`: `rev-list HEAD` |
+| tests/gix/repository/revision.rs | upstream_tracking_ref_names_match_git | translated | `suite/rev` gix, scene `upstream-several`: `rev-parse --symbolic-full-name --verify '@{upstream}'` |
+| tests/gix/repository/shallow.rs | dev_null_overrides_a_shallow_boundary | not applicable | another file for the shallow boundaries is `unsupported:` in bgit (GIT_SHALLOW_FILE), and git has no documented option for it |
+| tests/gix/repository/shallow.rs | no | translated | `suite/rev` gix, scene `shallow-none`: `rev-parse --is-shallow-repository` |
+| tests/gix/repository/shallow.rs | shallow_records_match_git | translated | `suite/rev` gix, scene `shallow-trailing-data`: `rev-list HEAD` |
+| tests/gix/repository/shallow.rs | traverse::boundary_is_detected_triggering_no_error | translated | `suite/rev` gix, scene `shallow-good`: `rev-list HEAD` |
+| tests/gix/repository/shallow.rs | traverse::complex_graphs_can_be_iterated_despite_multiple_shallow_boundaries | translated | `suite/rev` gix, scene `shallow-cloned`: `rev-list HEAD` |
+| tests/gix/repository/shallow.rs | yes | translated | `suite/rev` gix, scene `shallow-good`: `rev-parse --is-shallow-repository` |
+| tests/gix/repository/state.rs | apply_mailbox | translated | `suite/cli` states: status during am |
+| tests/gix/repository/state.rs | bisect | translated | `suite/cli` states: status during bisect |
+| tests/gix/repository/state.rs | cherry_pick | translated | `suite/cli` states: status during cherry-pick |
+| tests/gix/repository/state.rs | cherry_pick_sequence | translated | `suite/cli` states: status during cherry-pick sequence |
+| tests/gix/repository/state.rs | merge | translated | `suite/cli` states: status during merge |
+| tests/gix/repository/state.rs | rebase_interactive | translated | `suite/cli` states: status during rebase -i |
+| tests/gix/repository/state.rs | revert | translated | `suite/cli` states: status during revert |
+| tests/gix/repository/state.rs | revert_sequence | translated | `suite/cli` states: status during revert sequence |
 | tests/gix/repository/submodule.rs | advisory::symlinked_gitmodules_are_rejected | covered | `suite/submodule` safety: symlinked .gitmodules |
 | tests/gix/repository/submodule.rs | advisory::symlinked_gitmodules_fall_back_to_index_and_tree | translate | |
 | tests/gix/repository/submodule.rs | modules_file::is_read_from_index_if_not_in_worktree | covered | `suite/submodule` settings: modules_places from the index |
@@ -984,83 +984,83 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/worktree.rs | with_core_worktree_config::relative_from_symlinked_git_dir | translate | |
 | tests/gix/repository/worktree.rs | with_core_worktree_config::relative_through_symlinked_ancestor_keeps_callers_path_namespace | translate | |
 | tests/gix/repository/worktree.rs | worktree_listing_errors_preserve_io_errors | translate | |
-| tests/gix/revision/replacements.rs | replacements_match_git_with_default_opening_and_raw_commit_graphs | covered | `suite/rev` damage: replace refs |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | ambiguous_40hex_refs_are_ignored_and_we_prefer_the_object_of_the_same_name | covered | `suite/rev` special: full-length ids |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | ambiguous_short_refs_are_dereferenced | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | blob_and_tree_can_be_disambiguated_by_type | covered | `suite/rev` special: ^{commit}, ^{tree} |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | commits_can_be_disambiguated_with_commit_specific_transformations | covered | `suite/rev` special: ^{commit}, ~0 |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | dangling_references_do_not_win_revision_lookup | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | duplicates_are_deduplicated_across_all_odb_types | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | fully_failed_disambiguation_still_yields_an_ambiguity_error | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | malformed_commit_and_tag_candidates_retain_decode_errors | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | missing_references_survive_other_endpoint_ambiguity | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | prefix | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | ranges_are_auto_disambiguated_by_committish | covered | `suite/rev` special: ambiguous prefix in ranges |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | reference_collisions_retain_multiple_object_candidates | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | repository_local_disambiguation_hints_are_overridden_by_specific_ones | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | repository_local_disambiguation_hints_disambiguate | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | resolved_ambiguity_does_not_hide_a_missing_symbolic_referent | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | tags_can_be_disambiguated_with_commit_specific_transformations | translate | |
-| tests/gix/revision/spec/from_bytes/ambiguous.rs | trees_can_be_disambiguated_by_blob_access | covered | `suite/rev` special: :file with many objects |
-| tests/gix/revision/spec/from_bytes/mod.rs | access_blob_through_tree | covered | `suite/rev` special: tree:file |
-| tests/gix/revision/spec/from_bytes/mod.rs | bad_objects_are_valid_until_they_are_actually_read_from_the_odb | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | both_missing_symbolic_referents_are_retained | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | empty_tree_as_full_name | covered | `suite/rev` special: full id of objects |
-| tests/gix/revision/spec/from_bytes/mod.rs | index::at_stage | covered | `suite/rev` special: :0:, :1:, :2:, :3: |
-| tests/gix/revision/spec/from_bytes/mod.rs | invalid_head | covered | `suite/rev` special: HEAD with missing target |
-| tests/gix/revision/spec/from_bytes/mod.rs | missing_objects_are_classified_without_a_missing_reference | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | missing_revision_keeps_reference_lookup_error_available_for_path_fallback | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | missing_symbolic_referents_keep_their_name | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | missing_tree_and_index_paths_are_not_missing_references | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | names_are_made_available_via_references | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | non_utf8_missing_reference_names_are_preserved | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::explicit_head_uses_the_current_branch | covered | `suite/rev` special: @{u}, @{push} |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::hex_named_branch_selectors_match_git | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::missing_tracking_references_are_classified | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_and_upstream | covered | `suite/rev` special: @{u}, @{push} |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_to_mirror_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_with_separate_upstream_remote_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_without_branch_remote_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::tracking_branch_reflog_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/peel.rs | peel_to_object | covered | `suite/rev` special: ^{} |
-| tests/gix/revision/spec/from_bytes/peel.rs | trailing_colon_is_equivalent_to_peel_to_tree | covered | `suite/rev` special: : and ^{tree} |
-| tests/gix/revision/spec/from_bytes/peel.rs | tree_paths_preserve_git_components | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | by_date | covered | `suite/rev` special: @{timestamp} |
-| tests/gix/revision/spec/from_bytes/reflog.rs | by_index | covered | `suite/rev` special: @{0}, HEAD@{5} |
-| tests/gix/revision/spec/from_bytes/reflog.rs | by_index_unborn_head | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout | covered | `suite/rev` special: @{-1} |
-| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout_preserves_annotated_tag_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout_to_deleted_branch_fails_like_git | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout_to_deleted_branch_named_like_object_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_dangling_ref_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_deletion_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_expired_history_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_stale_symbolic_log_matches_git | translate | |
-| tests/gix/revision/spec/from_bytes/reflog.rs | symbolic_references_use_their_own_log_or_the_final_targets | translate | |
-| tests/gix/revision/spec/from_bytes/regex.rs | empty_pattern::matches_everything_and_peels_to_a_commit | covered | `suite/rev` special: HEAD^{/} |
-| tests/gix/revision/spec/from_bytes/regex.rs | find_youngest_matching_commit::contained_string_matches | covered | `suite/rev` special: :/pattern |
-| tests/gix/revision/spec/from_bytes/regex.rs | find_youngest_matching_commit::regex_matches | covered | `suite/rev` special: :/regex |
-| tests/gix/revision/spec/from_bytes/regex.rs | unresolved_anchors_do_not_search_other_refs | translate | |
-| tests/gix/revision/spec/from_bytes/regex.rs | with_known_revision::contained_string_matches_in_unanchored_regex_and_disambiguates_automatically | covered | `suite/rev` special: HEAD^{/pattern} |
-| tests/gix/revision/spec/from_bytes/regex.rs | with_known_revision::contained_string_matches_in_unanchored_regex_and_disambiguates_automatically | covered | `suite/rev` special: HEAD^{/pattern} |
-| tests/gix/revision/spec/from_bytes/traverse.rs | ancestors | covered | `suite/rev` special: ~1, ~3 |
-| tests/gix/revision/spec/from_bytes/traverse.rs | complex | covered | `suite/rev` special: ~N, ^N, ^^2 |
-| tests/gix/revision/spec/from_bytes/traverse.rs | freestanding_double_or_triple_dot_defaults_to_head_refs | covered | `suite/rev` special: bare .. and ... |
-| tests/gix/revision/spec/from_bytes/traverse.rs | freestanding_negation_yields_descriptive_error | covered | `suite/rev` special: bare ^ and ^^ |
-| tests/gix/revision/spec/from_bytes/traverse.rs | parent | covered | `suite/rev` special: ^, ^2, ^1 |
-| tests/gix/revision/spec/from_bytes/traverse.rs | tags_navigate_from_their_commit | covered | `suite/rev` special: tags with ^, ~ |
-| tests/gix/revision/walk.rs | empty_rejected_and_missing_tips | translate | |
-| tests/gix/revision/walk.rs | graph_controls_are_shared_with_simple_walks | translate | |
-| tests/gix/revision/walk.rs | hidden_walk_cache_is_bound_to_its_creating_handle | translate | |
-| tests/gix/revision/walk.rs | hidden_walk_cache_matches_stock_across_tips_and_bases | translate | |
-| tests/gix/revision/walk.rs | hidden_walk_cache_preserves_date_cutoff_with_preloaded_ancestry | translate | |
-| tests/gix/revision/walk.rs | hidden_walk_cache_preserves_selection_and_can_be_cleared | translate | |
-| tests/gix/revision/walk.rs | hidden_walk_cache_respects_commit_graph_overrides | translate | |
-| tests/gix/revision/walk.rs | predicates_and_boundaries_prune_paths | translate | |
-| tests/gix/revision/walk.rs | shallow_walks_skip_automatic_graphs_but_use_supplied_ones | translate | |
-| tests/gix/revision/walk.rs | shared_commit_graph_keeps_the_snapshot_alive_for_a_walk | translate | |
-| tests/gix/revision/walk.rs | topological_info_is_attached_and_respects_first_parent | translate | |
-| tests/gix/revision/walk.rs | topological_sorting_matches_git | covered | `suite/rev` small: --topo-order, --date-order |
+| tests/gix/revision/replacements.rs | replacements_match_git_with_default_opening_and_raw_commit_graphs | translated | `suite/rev` gix, scene `replaced`: `--no-replace-objects rev-list HEAD` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | ambiguous_40hex_refs_are_ignored_and_we_prefer_the_object_of_the_same_name | translated | `suite/rev` gix, scene `hex`: `rev-parse $(git rev-parse HEAD~1)` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | ambiguous_short_refs_are_dereferenced | translated | `suite/rev` gix, scene `hex`: `rev-parse $(git rev-parse HEAD~1 \| cut -c1-9)` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | blob_and_tree_can_be_disambiguated_by_type | translated | `suite/rev` short_ids: `rev-parse --verify P^{tree}` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | commits_can_be_disambiguated_with_commit_specific_transformations | translated | `suite/rev` short_ids: `rev-parse --verify P^{commit}` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | dangling_references_do_not_win_revision_lookup | translated | `suite/rev` gix, scene `dangling`: `rev-parse main` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | duplicates_are_deduplicated_across_all_odb_types | translated | `suite/rev` reflog_edges: disambig with loose+packed same object |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | fully_failed_disambiguation_still_yields_an_ambiguity_error | translated | `suite/rev` short_ids: `rev-parse --verify P^{tree}` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | malformed_commit_and_tag_candidates_retain_decode_errors | not applicable | gitoxide error retention during disambiguation for Rust |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | missing_references_survive_other_endpoint_ambiguity | translated | `suite/rev` gix, scene `names`: `rev-parse HEAD..alias` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | prefix | translated | `suite/rev` short_ids: `rev-parse P` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | ranges_are_auto_disambiguated_by_committish | translated | `suite/rev` short_ids: `log --format=%H P..HEAD` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | reference_collisions_retain_multiple_object_candidates | translated | `suite/rev` reflog_edges: disambig with a branch named like a short id |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | repository_local_disambiguation_hints_are_overridden_by_specific_ones | translated | `suite/rev` short_ids: `rev-parse --verify P^{tree}` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | repository_local_disambiguation_hints_disambiguate | translated | `suite/rev` short_ids: `rev-parse P` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | resolved_ambiguity_does_not_hide_a_missing_symbolic_referent | translated | `suite/rev` gix, scene `names`: `rev-parse 'alias^{/wip}'` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | tags_can_be_disambiguated_with_commit_specific_transformations | translated | `suite/rev` short_ids: `rev-parse --verify P^{commit}` |
+| tests/gix/revision/spec/from_bytes/ambiguous.rs | trees_can_be_disambiguated_by_blob_access | translated | `suite/rev` short_ids: `rev-parse --verify P:x` |
+| tests/gix/revision/spec/from_bytes/mod.rs | access_blob_through_tree | translated | `suite/rev` gix, scene `names`: `rev-parse 'HEAD^{tree}:file'` |
+| tests/gix/revision/spec/from_bytes/mod.rs | bad_objects_are_valid_until_they_are_actually_read_from_the_odb | translated | `suite/rev` gix, scene `bad`: `rev-parse cafea` |
+| tests/gix/revision/spec/from_bytes/mod.rs | both_missing_symbolic_referents_are_retained | translated | `suite/rev` gix, scene `names`: `rev-parse first..second` |
+| tests/gix/revision/spec/from_bytes/mod.rs | empty_tree_as_full_name | translated | `suite/rev` gix, scene `empty`: `rev-parse $(git hash-object -t tree /dev/null)` |
+| tests/gix/revision/spec/from_bytes/mod.rs | index::at_stage | translated | `suite/rev` gix, scene `names`: `rev-parse :1:file` |
+| tests/gix/revision/spec/from_bytes/mod.rs | invalid_head | translated | `suite/rev` gix, scene `head-missing`: `rev-parse 'HEAD^{commit}'` |
+| tests/gix/revision/spec/from_bytes/mod.rs | missing_objects_are_classified_without_a_missing_reference | translated | `suite/rev` gix, scene `hex`: `rev-parse 'missing-object^{object}'` |
+| tests/gix/revision/spec/from_bytes/mod.rs | missing_revision_keeps_reference_lookup_error_available_for_path_fallback | translated | `suite/rev` gix, scene `names`: `log -1 --format=%H file` |
+| tests/gix/revision/spec/from_bytes/mod.rs | missing_symbolic_referents_keep_their_name | translated | `suite/rev` gix, scene `names`: `rev-parse alias` |
+| tests/gix/revision/spec/from_bytes/mod.rs | missing_tree_and_index_paths_are_not_missing_references | translated | `suite/rev` gix, scene `names`: `rev-parse :missing` |
+| tests/gix/revision/spec/from_bytes/mod.rs | names_are_made_available_via_references | not applicable | gitoxide Spec::first_reference() API accessor |
+| tests/gix/revision/spec/from_bytes/mod.rs | non_utf8_missing_reference_names_are_preserved | translated | `suite/rev` gix, scene `names`: `rev-parse odd` |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::explicit_head_uses_the_current_branch | translated | `suite/rev` gix, scene `names`: `rev-parse 'HEAD@{upstream}'` |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::hex_named_branch_selectors_match_git | translated | `suite/rev` reflog_edges: deadbeef@{upstream} and deadbeef@{u} |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::missing_tracking_references_are_classified | translated | `suite/rev` gix, scene `upstream-gone`: `rev-parse '@{upstream}'` |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_and_upstream | translated | `suite/rev` gix, scene `names`: `rev-parse 'topic@{u}'`; `@{push}` is `unsupported:` |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_to_mirror_matches_git | not applicable | unsupported in bgit, rev/NOTES.md: @{push} |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_with_separate_upstream_remote_matches_git | not applicable | unsupported in bgit, rev/NOTES.md: @{push} |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::push_without_branch_remote_matches_git | not applicable | unsupported in bgit, rev/NOTES.md: @{push} |
+| tests/gix/revision/spec/from_bytes/mod.rs | sibling_branch::tracking_branch_reflog_matches_git | translated | `suite/rev` reflog_edges: deadbeef@{u}@{0} |
+| tests/gix/revision/spec/from_bytes/peel.rs | peel_to_object | translated | `suite/rev` gix, scene `names`: `rev-parse 'b-tag^{object}'` |
+| tests/gix/revision/spec/from_bytes/peel.rs | trailing_colon_is_equivalent_to_peel_to_tree | translated | `suite/rev` gix, scene `names`: `rev-parse @:` |
+| tests/gix/revision/spec/from_bytes/peel.rs | tree_paths_preserve_git_components | translated | `suite/rev` gix, scene `names`: `rev-parse HEAD:dir/../file` |
+| tests/gix/revision/spec/from_bytes/reflog.rs | by_date | translated | `suite/rev` gix, scene `names`: `rev-parse 'main@{1600000150 +0000}'` |
+| tests/gix/revision/spec/from_bytes/reflog.rs | by_index | translated | `suite/rev` gix, scene `names`: `rev-parse 'HEAD@{5}'` |
+| tests/gix/revision/spec/from_bytes/reflog.rs | by_index_unborn_head | translated | `suite/rev` reflog_edges: @{N} on unborn HEAD |
+| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout | translated | `suite/rev` gix, scene `names`: `rev-parse '@{-1}'` |
+| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout_preserves_annotated_tag_matches_git | translated | `suite/rev` reflog_edges: @{-1} with annotated tag |
+| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout_to_deleted_branch_fails_like_git | translated | `suite/rev` reflog_edges: @{-1} with deleted branch |
+| tests/gix/revision/spec/from_bytes/reflog.rs | nth_prior_checkout_to_deleted_branch_named_like_object_matches_git | translated | `suite/rev` reflog_edges: @{-1} after deleting hex-named branch |
+| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_dangling_ref_matches_git | translated | `suite/rev` reflog_edges: dang@{0} with hand-written reflog |
+| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_deletion_matches_git | translated | `suite/rev` reflog_edges: gone@{0} after branch -D |
+| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_expired_history_matches_git | translated | `suite/rev` reflog_edges: @{N} after reflog expire |
+| tests/gix/revision/spec/from_bytes/reflog.rs | reflog_stale_symbolic_log_matches_git | translated | `suite/rev` reflog_edges: refs/sym@{0} without own log |
+| tests/gix/revision/spec/from_bytes/reflog.rs | symbolic_references_use_their_own_log_or_the_final_targets | translated | `suite/rev` reflog_edges: symbolic ref without own log |
+| tests/gix/revision/spec/from_bytes/regex.rs | empty_pattern::matches_everything_and_peels_to_a_commit | translated | `suite/rev` gix, scene `names`: `rev-parse 'b-tag^{/}'` |
+| tests/gix/revision/spec/from_bytes/regex.rs | find_youngest_matching_commit::contained_string_matches | translated | `suite/rev` gix, scene `names`: `rev-parse :/message` |
+| tests/gix/revision/spec/from_bytes/regex.rs | find_youngest_matching_commit::regex_matches | translated | `suite/rev` gix, scene `names`: `rev-parse :/mes.age` |
+| tests/gix/revision/spec/from_bytes/regex.rs | unresolved_anchors_do_not_search_other_refs | translated | `suite/rev` gix, scene `names`: `rev-parse 'cycle^{/wip}'` |
+| tests/gix/revision/spec/from_bytes/regex.rs | with_known_revision::contained_string_matches_in_unanchored_regex_and_disambiguates_automatically | translated | `suite/rev` gix, scene `names`: `rev-parse 'main^{/c[12]}'` |
+| tests/gix/revision/spec/from_bytes/regex.rs | with_known_revision::contained_string_matches_in_unanchored_regex_and_disambiguates_automatically | translated | `suite/rev` gix, scene `names`: `rev-parse '@^{/c2}'` |
+| tests/gix/revision/spec/from_bytes/traverse.rs | ancestors | translated | `suite/rev` gix, scene `names`: `rev-parse @~1` |
+| tests/gix/revision/spec/from_bytes/traverse.rs | complex | translated | `suite/rev` gix, scene `names`: `rev-parse '@^^2~1^{tree}'` |
+| tests/gix/revision/spec/from_bytes/traverse.rs | freestanding_double_or_triple_dot_defaults_to_head_refs | translated | `suite/rev` gix, scene `names`: `rev-parse ..` |
+| tests/gix/revision/spec/from_bytes/traverse.rs | freestanding_negation_yields_descriptive_error | translated | `suite/rev` gix, scene `names`: `rev-parse ^` |
+| tests/gix/revision/spec/from_bytes/traverse.rs | parent | translated | `suite/rev` gix, scene `names`: `rev-parse @~1^2` |
+| tests/gix/revision/spec/from_bytes/traverse.rs | tags_navigate_from_their_commit | translated | `suite/rev` gix, scene `names`: `rev-parse b-tag~1` |
+| tests/gix/revision/walk.rs | empty_rejected_and_missing_tips | translated | `suite/rev` gix, scene `empty`: `rev-list $(git hash-object /dev/null \| sed 's/./0/g')` |
+| tests/gix/revision/walk.rs | graph_controls_are_shared_with_simple_walks | not applicable | gitoxide revision graph handle sharing for Rust |
+| tests/gix/revision/walk.rs | hidden_walk_cache_is_bound_to_its_creating_handle | not applicable | gitoxide walk cache handle binding for Rust |
+| tests/gix/revision/walk.rs | hidden_walk_cache_matches_stock_across_tips_and_bases | translated | `suite/rev` gix, scene `walk-graph`: `rev-list --topo-order tip ^main` |
+| tests/gix/revision/walk.rs | hidden_walk_cache_preserves_date_cutoff_with_preloaded_ancestry | not applicable | the walk ends early by dates, and git then shows a commit that is excluded (`rev/NOTES.md`, Differences); bgit gives what is really left, proven against the whole history by `rev_hidden` |
+| tests/gix/revision/walk.rs | hidden_walk_cache_preserves_selection_and_can_be_cleared | not applicable | gitoxide walk cache selection for Rust |
+| tests/gix/revision/walk.rs | hidden_walk_cache_respects_commit_graph_overrides | not applicable | gitoxide walk cache commit-graph override for Rust |
+| tests/gix/revision/walk.rs | predicates_and_boundaries_prune_paths | not applicable | a callback of the walk takes single commits out and closes paths; no option of git does that |
+| tests/gix/revision/walk.rs | shallow_walks_skip_automatic_graphs_but_use_supplied_ones | translated | `suite/rev` gix, scene `walk-shallow-graph`: `rev-list tip ^main` |
+| tests/gix/revision/walk.rs | shared_commit_graph_keeps_the_snapshot_alive_for_a_walk | not applicable | gitoxide SharedCommitGraph lifetime for Rust |
+| tests/gix/revision/walk.rs | topological_info_is_attached_and_respects_first_parent | translated | `suite/rev` gix, scene `walk`: `rev-list --topo-order --first-parent --parents tip` |
+| tests/gix/revision/walk.rs | topological_sorting_matches_git | translated | `suite/rev` gix, scene `walk`: `rev-list --topo-order main side main ^root` |
 | tests/gix/status.rs | default_thread_limit | not applicable | thread count option in Rust; the suites test with several thread counts |
 | tests/gix/status.rs | index_worktree::iter::early_drop_for_is_dirty_emulation | translate | |
 | tests/gix/status.rs | index_worktree::iter::item_size | not applicable | Rust memory size of status iterator items |

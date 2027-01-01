@@ -13,7 +13,7 @@
 split() { cat <<'END'
 indexpack damaged|hand,git
 depth bundle@3|shallow@3
-rev big
+rev big|short_ids|gix|leaving
 blame git
 merge told@4|cleanup|rebases|steps|bisect|random,gitgit,trees|patches@3|patched|octopus,hooks,subtree,folders|stash,ranges|autostash,titles,rerere,drivers
 blame-cli real|files|fuzz,blocks,filters

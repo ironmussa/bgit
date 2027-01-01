@@ -7,13 +7,15 @@ priv fn tip(id: bgit.Id, exclude: bool) -> Tip { Tip { id, exclude, path: .None 
 
 /// What `git rev-parse <spec>` prints, in its order: one object, or the ends of `a..b`, `a...b` (with the merge bases
 /// excluded), `^a`, `a^@`, `a^!` and `a^-<n>`.
-pub fn Store.expand(mut s: Store, f: bgit.Files, spec: [u8]) -> Vec<Tip> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+pub fn Store.expand(mut s: Store, f: bgit.Files, spec: [u8]) -> Vec<Tip> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } { s.expand_with(f, spec, .Any)? }
+pub fn Store.expand_commit(mut s: Store, f: bgit.Files, spec: [u8]) -> Vec<Tip> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } { s.expand_with(f, spec, .Committish)? }
+priv fn Store.expand_with(mut s: Store, f: bgit.Files, spec: [u8], hint: Hint) -> Vec<Tip> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
     let dots = std.bytes.find(spec, 0, spec.len(), b"..")
     if dots < spec.len() { if s.range(f, spec, dots)? is .Some(v) { return v } }
     if s.shorthand(f, spec)? is .Some(v) { return v }
     let exclude = spec.len() > 0 && spec[0] == '^'
     let name: [u8] = if exclude { spec[1..spec.len()] } else { spec }
-    let .Some((id, at)) = s.lookup(f, name, .Any)? else { fail unknown(spec) }
+    let .Some((id, at)) = s.lookup(f, name, hint)? else { fail unknown(spec) }
     if at is .Some((mode, path)) { return [Tip { id, exclude, path: .Some(path.clone()), mode }] }
     [tip(id, exclude)]
 }
@@ -21,13 +23,36 @@ priv fn unknown(spec: [u8]) -> bgit.Fault { bgit.fault("unknown revision: ${bgit
 
 /// The object a single expression names.
 pub fn Store.resolve(mut s: Store, f: bgit.Files, spec: [u8]) -> bgit.Id needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
-    let .Some((id, _)) = s.lookup(f, spec, .Any)? else { fail unknown(spec) }
+    s.resolve_as(f, spec, .Any)?
+}
+/// The same where the command wants a commit or a tree: that decides between several objects with a short id, whatever `core.disambiguate` says.
+pub fn Store.resolve_as(mut s: Store, f: bgit.Files, spec: [u8], hint: Hint) -> bgit.Id needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let .Some((id, _)) = s.lookup(f, spec, hint)? else { fail unknown(spec) }
     id
 }
-/// The number in `commits` of the commit that an expression names, directly or through tags.
+pub fn Store.resolve_committish(mut s: Store, f: bgit.Files, spec: [u8]) -> bgit.Id needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } { s.resolve_as(f, spec, .Committish)? }
+/// The number in `commits` of the commit that an expression names, directly or through tags. Short ids as in `resolve_committish`.
 pub fn Store.resolve_commit(mut s: Store, f: bgit.Files, spec: [u8]) -> u32 needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
-    let .Some((id, _)) = s.lookup(f, spec, .Committish)? else { fail unknown(spec) }
+    let id = s.resolve_committish(f, spec)?
     s.commit(f, id)?
+}
+/// The same for commands that take any object and only then look whether it is a commit: several objects with a short id are ambiguous unless
+/// `core.disambiguate` decides.
+pub fn Store.resolve_commit_any(mut s: Store, f: bgit.Files, spec: [u8]) -> u32 needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let id = s.resolve(f, spec)?
+    s.commit(f, id)?
+}
+/// The same where a command also takes `a...b` for the only merge base of the two: `checkout`, `branch`.
+pub fn Store.resolve_start(mut s: Store, f: bgit.Files, spec: [u8]) -> u32 needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
+    let dots = std.bytes.find(spec, 0, spec.len(), b"...")
+    if dots == spec.len() { return s.resolve_commit_any(f, spec)? }
+    let x: [u8] = if dots == 0 { b"HEAD" } else { spec[0..dots] }
+    let y: [u8] = if dots + 3 == spec.len() { b"HEAD" } else { spec[dots + 3..spec.len()] }
+    let a = s.resolve_commit(f, x)?
+    let b = s.resolve_commit(f, y)?
+    let all = s.merge_bases(f, a, [b])?
+    if all.len() != 1 { fail unknown(spec) }
+    all[0]
 }
 
 priv fn Store.range(mut s: Store, f: bgit.Files, spec: [u8], dots: u64) -> Option<Vec<Tip>> needs { std.sys.Env, std.os.Libc } fails { bgit.Fault } {
@@ -181,7 +206,7 @@ priv fn Store.object(mut s: Store, f: bgit.Files, name: [u8], first: Hint) -> Op
             .Peel { from, to } => {
                 let w = name[from..to + 1]
                 let want: u8 = if bgit.starts(w, 0, b"commit}") || w[0] == '/' { bgit.COMMIT } else if bgit.starts(w, 0, b"tree}") { bgit.TREE } else if bgit.starts(w, 0, b"blob}") { bgit.BLOB } else if bgit.starts(w, 0, b"tag}") { bgit.TAG } else if w[0] == '}' { 0 } else { 255 }
-                if want == 255 { let _ = s.odb.need(f, id.raw(), 0)?; continue }
+                if want == 255 { let _ = s.load(f, id)?; continue }
                 let .Some(x) = s.follow(f, id, want)? else { return .None }
                 id = x
                 if w[0] == '/' && to - from > 1 {
@@ -293,7 +318,7 @@ priv fn Store.named(mut s: Store, given: [u8]) -> Option<bgit.Id> needs { std.os
         let .Some((full, x)) = find_ref(s.repo, b"HEAD") else { return .None }
         id = x
         moves = reflog(s.repo, full)? ?? []
-        from = "HEAD"
+        from = if bgit.starts(full, 0, b"refs/heads/") { bgit.text(full[11..full.len()]) } else { "HEAD" }
     } else {
         let .Some(x) = logged(s.repo, name)? else { return .None }
         id = x.0

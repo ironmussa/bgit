@@ -29,14 +29,20 @@ Every function is a method of `Store`, except the walk. Results and their order 
   whole history (`rev_hidden` in suite/rev.blood) and counts the cases.
 - Dates of commits: what git takes from a line that is odd is in `bgit.date_of` (learnt by running it). git orders by unsigned numbers, so one before 1970 is later than all others; `Commit.time` ends at
   2^63-1, and beyond that all are equal. `bgit.commit_date` has the exact number, for `rev-list --timestamp`.
-- A tag whose `type` is not what its object is cannot be followed, as in git. A parent that is no commit is noticed only when it is read; git notices it when it has seen that object before.
+- A tag whose `type` is not what its object is cannot be followed, as in git. Where such a tag is only one among many (`describe`, `name-rev`, `log --decorate`, `for-each-ref`, `tag --contains`) git 2.98 fails with 128 or crashes, and which of the two
+  depends on what it read before; bgit passes over the tag, or says what is wrong with it. A parent that is no commit is noticed only when it is read; git notices it when it has seen that object before.
 - Expressions work on bytes: `.` is one byte, also in UTF-8 text. git in a UTF-8 locale takes a character.
 - Levels in a commit-graph: a file of a chain whose levels were not computed makes those of the files above it wrong too, so bgit then goes without any. git looks at the newest file alone, and with such a chain finds no merge base where there is one.
+- Corrected dates in a commit-graph that go back from one file of a chain to the next: an old git wrote them for dates after 2106. bgit then uses the levels. git 2.98 believes the dates, finds no merge base and counts commits that both sides have; `suite/gix_scenes` compares with git without the commit-graph.
 - `NAME@{1}` with a suffix that leads nowhere, as in `main@{1}^{tag}`: git takes all between the outer braces for a date and gives a commit that has nothing to do with it. Here it is an unknown revision.
 - `rev-parse --verify -q X@{u}@{1}` for a branch that follows nothing ends with 1; git ends with 128 and says why.
 - A parent that is not there: a commit can be read without it, and only a walk that goes on to it fails, with its id. git passes over it where it lies behind an excluded commit (`rev-list tip..base`) and in `for-each-ref --merged`, and then may answer
   what is not so; bgit fails there. With `--author-date-order`, and `log --graph` where only the graph has the commit, git gives more lines before it fails.
 - An id with more digits behind it, up to 64 in all: when they are zeros they are left out, as in git. With other digits git finds the object only if it is in a pack, not if it is loose; here that is an unknown revision.
+- A short id of several objects: what the command wants decides (`resolve_committish`, `resolve_as`), or else `core.disambiguate` (`resolve`, `resolve_commit_any`); which command does what was asked of git, the table is in
+  suite/short_ids.blood. `cherry` and `bisect good|bad` do not read the key at all. git first says "short object ID X is ambiguous" with a list and then fails in the words of the command; here there is one line of the two. `rev-parse X..HEAD`
+  prints the word before it fails, here only the error.
+- `--ancestry-path=TAG` with an annotated tag: git then leaves out what is behind the tag's commit, with the commit itself it does not. Here both are the same.
 - Warnings ("refname is ambiguous") are not given. `git rev-parse` prints the name of an existing file; here that is an unknown revision.
 - `^a^@` and other marks after `^` are an error, as in `git rev-parse` (`git rev-list` takes them).
 

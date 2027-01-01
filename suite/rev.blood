@@ -34,6 +34,10 @@ pub fn rev_suite(mut s: Suite) needs { std.os.Libc, std.sys.Env, std.sys.Process
         r.quiet = false
         rev_damage(mut r, mut s)?
     }
+    if s.section("reflog_edges") { rev_reflog_edges(mut r, mut s)? }
+    if s.section("short_ids") { rev_short_ids(mut s)? }
+    if s.section("gix") { rev_gix(mut s)? }
+    if s.section("leaving") { rev_leaving(mut s)? }
     if s.section("big") { rev_big(mut r, mut s)? }
     revisions(mut s)?
     rev_counts("comparisons", r.kinds)
@@ -543,4 +547,171 @@ priv fn rev_damage(mut r: Rev, mut s: Suite) needs { std.os.Libc, std.sys.Proces
             s.check("damage $i, ${p[c.len() + 1..p.len()]}, way $k [$a]", ok, "exit ${o.code} ${brief(o.err)}")
         }
     }
+}
+
+/// Reflog edge cases: expired history, deleted branches, @{N} on an unborn HEAD,
+/// symbolic refs that fall back to the target's reflog, and @{-1} when the prior
+/// checkout branch has been deleted.
+priv fn rev_reflog_edges(mut r: Rev, mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.no_upkeep()
+    // @{N} on an unborn HEAD (no commits).
+    let d = "${s.work}/unborn"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    for x in ["@{0}", "HEAD@{0}", "main@{0}"] { r.parse(mut s, "unborn", d, x)? }
+
+    // Expired reflog: a branch with entries, then expire, then @{N}.
+    let d = "${s.work}/expired"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    for i in 0..4u64 {
+        let t = 1700000000 + i * 100
+        write("$d/f", bytes("$i\n"))?
+        let _ = s.git(d, ["add", "f"])?
+        let r2 = s.theirs(d, ["commit", "-qm", "c$i"], ["GIT_COMMITTER_DATE=$t +0000", "GIT_AUTHOR_DATE=$t +0000"], [])?
+        if r2.code != 0 { fail bgit.fault("setup expired: ${bgit.text(r2.err)}") }
+    }
+    let _ = s.git(d, ["reflog", "expire", "--expire=all", "--expire-unreachable=all", "refs/heads/main"])?
+    for x in ["main@{0}", "main@{1}", "HEAD@{0}", "HEAD@{1}"] { r.parse(mut s, "expired", d, x)? }
+
+    // Deleted prior checkout: @{-1} when the branch was deleted.
+    let d = "${s.work}/deleted_prior"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"base\n")?
+    for a in ["add f", "commit -qm base", "checkout -qb gone", "commit --allow-empty -qm gone", "checkout -q main", "branch -D gone"] { let _ = s.git(d, cut(a))? }
+    for x in ["@{-1}", "@{-1}^{commit}"] { r.parse(mut s, "deleted prior", d, x)? }
+
+    // Symbolic ref that has no log of its own: falls back to the target's reflog.
+    let d = "${s.work}/sym_reflog"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    for i in 0..3u64 {
+        write("$d/f", bytes("$i\n"))?
+        let _ = s.git(d, ["add", "f"])?
+        let _ = s.git(d, ["commit", "-qm", "c$i"])?
+    }
+    let _ = s.git(d, ["symbolic-ref", "refs/sym", "refs/heads/main"])?
+    let _ = (remove("$d/.git/logs/refs/sym") catch { _ => {} })
+    for x in ["refs/sym@{0}", "refs/sym@{1}"] { r.parse(mut s, "sym fallback", d, x)? }
+
+    // @{-1} with an annotated tag: the prior checkout resolves through it.
+    let d = "${s.work}/prior_tag"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"base\n")?
+    for a in ["add f", "commit -qm base", "tag -am t v1", "checkout -q v1", "checkout -q main"] { let _ = s.git(d, cut(a))? }
+    for x in ["@{-1}", "@{-1}^{}", "@{-1}^{commit}"] { r.parse(mut s, "prior tag", d, x)? }
+
+    // Pre-epoch commit: a date before 1970.
+    let d = "${s.work}/pre_epoch"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    let tree = s.git(d, ["hash-object", "-t", "tree", "--literally", "-w", "/dev/null"])?
+    let obj = s.git_with(d, ["hash-object", "-t", "commit", "-w", "--literally", "--stdin"], bytes("tree $tree\nauthor a <a> -100 +0000\ncommitter a <a> -100 +0000\n\npre-epoch\n"))?
+    let _ = s.git(d, ["update-ref", "refs/heads/main", obj.clone()])?
+    let normal = s.git_with(d, ["hash-object", "-t", "commit", "-w", "--literally", "--stdin"], bytes("tree $tree\nparent $obj\nauthor a <a> 100 +0000\ncommitter a <a> 100 +0000\n\nnormal\n"))?
+    let _ = s.git(d, ["update-ref", "refs/heads/main", normal])?
+    for x in ["list main", "list --topo-order main", "list --date-order main", "list --count main"] { r.list(mut s, d, [], cut(x))? }
+    r.parse(mut s, "pre-epoch", d, "main~1")?
+    let _ = s.git(d, ["commit-graph", "write", "--reachable"])?
+    for x in ["list main", "list --topo-order main"] { r.list(mut s, d, [], cut(x))? }
+
+    // Tree path resolution: missing, through a file, trailing slash, double slash.
+    let d = "${s.work}/tree_paths"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    folder("$d/d")?
+    write("$d/f", b"x\n")?
+    write("$d/d/g", b"y\n")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-qm", "c"])?
+    for x in ["HEAD:no", "HEAD:d/no", "HEAD:f/x", "HEAD:d/g/x", "HEAD:d/", "HEAD:d//g", "HEAD:f", "HEAD:d/g"] { r.parse(mut s, "tree paths", d, x)? }
+
+    // Malformed nested tag: describe skips it.
+    let d = "${s.work}/malformed_tag"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"x\n")?
+    for a in ["add f", "commit -qm c1", "commit -q --allow-empty -m c2", "tag -am good v1 HEAD"] { let _ = s.git(d, cut(a))? }
+    let bad = s.git_with(d, ["hash-object", "-t", "tag", "-w", "--literally", "--stdin"], bytes("object ${many("0", s.digits() - 1)}1\ntype tag\ntag bad-inner\ntagger a <a@b> 1700000000 +0000\n\nbad\n"))?
+    let _ = s.git(d, ["update-ref", "refs/tags/v2", bad])?
+    r.describe(mut s, d, [], ["HEAD"])?
+    r.describe(mut s, d, [], ["--tags", "HEAD"])?
+
+    // Disambiguation: many objects with colliding short prefixes, packed and loose, a branch named like a short id.
+    let d = "${s.work}/disambig"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    for i in 0..900u64 { let _ = s.git_with(d, ["hash-object", "-w", "--stdin"], bytes("blob $i\n"))? }
+    write("$d/f", b"x\n")?
+    let _ = s.git(d, ["add", "f"])?
+    for i in 0..20u64 {
+        let t = 1700000000 + i * 100
+        let r2 = s.theirs(d, ["commit", "--allow-empty", "-qm", "c$i"], ["GIT_COMMITTER_DATE=$t +0000", "GIT_AUTHOR_DATE=$t +0000"], [])?
+        if r2.code != 0 { fail bgit.fault("setup disambig: ${bgit.text(r2.err)}") }
+        if i % 5 == 0 { let _ = s.theirs(d, ["tag", "-am", "t$i", "HEAD"], ["GIT_COMMITTER_DATE=$t +0000"], [])? }
+    }
+    let _ = s.git(d, ["repack", "-adq"])?
+    // Add a few loose copies so the same object is both packed and loose.
+    for i in 0..5u64 { let _ = s.git_with(d, ["hash-object", "-w", "--stdin"], bytes("blob $i\n"))? }
+    // A branch named like a 4-char hex prefix of an existing object.
+    let head4 = s.git(d, ["rev-parse", "--short=4", "HEAD"])?
+    let _ = s.git(d, ["branch", head4.clone(), "HEAD~5"])?
+    for x in ["$head4", "${head4}^{commit}", "${head4}~0", "${head4}:", "${head4}^{}", "HEAD^{tree}", "HEAD^{commit}", "HEAD^{blob}"] { r.parse(mut s, "disambig", d, x)? }
+    // The same with --disambiguate.
+    let (p, q) = s.both("disambig --disambiguate", d, cut("rev-parse --disambiguate=${head4}"), [], [])?
+    s.check("disambig --disambiguate code", p.code == q.code, "git ${p.code} bgit ${q.code}")
+
+    // Dangling ref with a hand-written reflog entry.
+    let d = "${s.work}/dangling"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"x\n")?
+    for a in ["add f", "commit -qm c1"] { let _ = s.git(d, cut(a))? }
+    let _ = s.git(d, ["commit", "-q", "--allow-empty", "-m", "c2"])?
+    let _ = s.git(d, ["update-ref", "refs/heads/dang", "HEAD"])?
+    folder("$d/.git/logs/refs/heads")?
+    write("$d/.git/logs/refs/heads/dang", bytes("${many("0", s.digits())} ${many("a", s.digits())} a <a@b> 1700000000 +0000\tinit\n"))?
+    for x in ["dang@{0}"] { r.parse(mut s, "dangling reflog", d, x)? }
+
+    // Deleted ref: branch -D removes the ref, reflog may remain; gone@{0} fails like git.
+    let d = "${s.work}/deleted_ref"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"x\n")?
+    for a in ["add f", "commit -qm c1", "checkout -qb gone", "commit -q --allow-empty -m c2", "checkout -q main", "branch -D gone"] { let _ = s.git(d, cut(a))? }
+    for x in ["gone@{0}", "gone@{1}"] { r.parse(mut s, "deleted ref", d, x)? }
+
+    // Stale symbolic ref: refs/sym → refs/heads/main, but no log for refs/sym.
+    let d = "${s.work}/stale_sym"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"x\n")?
+    for a in ["add f", "commit -qm c1", "commit -q --allow-empty -m c2"] { let _ = s.git(d, cut(a))? }
+    let _ = s.git(d, ["symbolic-ref", "refs/sym", "refs/heads/main"])?
+    let _ = (remove("$d/.git/logs/refs/sym") catch { _ => {} })
+    for x in ["refs/sym@{0}", "refs/sym@{1}"] { r.parse(mut s, "stale sym", d, x)? }
+
+    // @{-1} with a deleted branch whose name is a full hex object id.
+    let d = "${s.work}/prior_hex"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"x\n")?
+    let hex = many("0123456789abcdef", 3)[0..s.digits()].clone()
+    for a in ["add f", "commit -qm c1"] { let _ = s.git(d, cut(a))? }
+    let _ = s.git(d, ["checkout", "-qb", hex.clone()])?
+    let _ = s.git(d, ["commit", "-q", "--allow-empty", "-m", "hex"])?
+    let _ = s.git(d, ["checkout", "-q", "main"])?
+    let _ = s.git(d, ["branch", "-D", hex.clone()])?
+    r.parse(mut s, "prior hex", d, "@{-1}")?
+
+    // Hex-named branch with @{upstream} and tracking reflog.
+    let d = "${s.work}/hex_track"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/f", b"x\n")?
+    for a in ["add f", "commit -qm c1", "commit -q --allow-empty -m c2", "checkout -qb deadbeef HEAD~1",
+        "config branch.deadbeef.remote .", "config branch.deadbeef.merge refs/heads/main"] { let _ = s.git(d, cut(a))? }
+    for x in ["deadbeef@{upstream}", "deadbeef@{u}", "deadbeef@{u}@{0}"] { r.parse(mut s, "hex track", d, x)? }
 }
