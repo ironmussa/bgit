@@ -22,13 +22,13 @@ A crate is finished when its list passes, no line says `translate`, and all its 
 
 ## Crates in scope
 
-Finished: `gix-object`, `gix-hash`, `gix-validate`, `gix-actor`, `gix-commitgraph`, `gix-chunk`, `gix-shallow`, `gix-fsck`, `gix-bitmap`, `gix-pack`, `gix-odb`, `gix-lock`, `gix-ref`, `gix-index`, `gix-config`, `gix-config-value`, `gix-url`, `gix-refspec`, `gix-date`, `gix-revision`, `gix-revwalk`, `gix-traverse`, `gix-pathspec`, `gix-glob`, `gix-ignore`, `gix-attributes`, `gix-quote`, `gix-mailmap`, `gix-submodule`, `gix-note`, `gix-diff`, `gix-imara-diff`, `gix-merge`, `gix-discover`, `gix-dir`, `gix-status`, `gix-filter`, `gix-blame`.
+Finished: `gix-object`, `gix-hash`, `gix-validate`, `gix-actor`, `gix-commitgraph`, `gix-chunk`, `gix-shallow`, `gix-fsck`, `gix-bitmap`, `gix-pack`, `gix-odb`, `gix-lock`, `gix-ref`, `gix-index`, `gix-config`, `gix-config-value`, `gix-url`, `gix-refspec`, `gix-date`, `gix-revision`, `gix-revwalk`, `gix-traverse`, `gix-pathspec`, `gix-glob`, `gix-ignore`, `gix-attributes`, `gix-quote`, `gix-mailmap`, `gix-submodule`, `gix-note`, `gix-diff`, `gix-imara-diff`, `gix-merge`, `gix-discover`, `gix-dir`, `gix-status`, `gix-filter`, `gix-blame`, `gix-worktree`, `gix-worktree-state`, `gix-worktree-stream`, `gix-archive`.
 
 To do, with the number of tests, in the order of the work:
 
 1. Foreign or damaged data: finished.
 2. Text that is interpreted: finished.
-3. Operations: `gix-worktree` 72, `gix-worktree-state` 37, `gix-worktree-stream` 7, `gix-archive` 4.
+3. Operations: finished.
 4. The network: `gix-packetline` 16, `gix-transport` 138, `gix-protocol` 30, `gix-negotiate` 6, `gix-credentials` 91. Then `gix` 1,229, which uses all others.
 
 ## Crates out of scope

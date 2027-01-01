@@ -5,8 +5,8 @@ The tests of the crate `gix-worktree` of gitoxide, commit 5fde445, and where bgi
 `adds`, `locks`, `moves`, `removes` are sections of `suite/worktree` in `suite/worktree_trees.blood`; `cones` and `obstacles` are in `suite/worktree_state.blood`, `rules` in `suite/worktree_rules.blood`.
 Each case has a repository of its own, and all files that are left behind are compared, those in `.git` too.
 
-Open: an ignore file that is only in the index (its entry has skip-worktree, as in a sparse checkout, and on the disk there is none or a link) is read by git and not by bgit.
-It is a matter of `bgit.attr` and all its users (`status`, `ls-files -o`, `clean`, `add`, `check-ignore`), and has no case yet.
+An ignore file that is only in the index (its entry has skip-worktree, as in a sparse checkout, and on the disk there is none or a link) is a matter of `bgit.attr` and all its users
+(`status`, `ls-files -o`, `clean`, `add`, `check-ignore`): `bin/suite attr "ignored from the index"`, in `suite/unread.blood`.
 
 | File | Test | Verdict | Case or reason |
 |---|---|---|---|
@@ -75,10 +75,10 @@ It is a matter of `bgit.attr` and all its users (`status`, `ls-files -o`, `clean
 | tests/worktree/stack/create_directory.rs | symlinks_or_files_in_path_are_forbidden_or_unlinked_when_forced | translated | `suite/worktree` obstacles: a file for a folder, a linked folder, with and without `-f` |
 | tests/worktree/stack/create_directory.rs | terminal_symlinks_are_forbidden_without_force | translated | `suite/worktree` obstacles: a link to a file, a link to nothing |
 | tests/worktree/stack/create_directory.rs | validation_to_each_component | translated | `suite/worktree` obstacles: x/.git/y, .GIT/hooks/pre-commit and the other paths that no command puts into an index |
-| tests/worktree/stack/ignore.rs | check_against_baseline | translated | `suite/worktree` rules: ignored. Open: an ignore file that is only in the index is not read (see above) |
+| tests/worktree/stack/ignore.rs | check_against_baseline | translated | `suite/worktree` rules: ignored. Only in the index: `suite/attr` ignored from the index |
 | tests/worktree/stack/ignore.rs | exclude_by_dir_is_handled_just_like_git | translated | `suite/worktree` rules: ignored folder |
-| tests/worktree/stack/ignore.rs | index_backed_ignore_paths_and_patterns_match_git_case_rules | not applicable | `core.ignoreCase` is refused as `unsupported:` where a worktree is read. Without it the files are only in the index: open (see above) |
-| tests/worktree/stack/ignore.rs | symlinked_ignore_files_are_skipped_with_index_fallback | translated | `suite/worktree` rules: ignore file is a link. Open: the version in the index in its place (see above) |
+| tests/worktree/stack/ignore.rs | index_backed_ignore_paths_and_patterns_match_git_case_rules | not applicable | `core.ignoreCase` is refused as `unsupported:` where a worktree is read. Without it: `suite/attr` ignored from the index |
+| tests/worktree/stack/ignore.rs | symlinked_ignore_files_are_skipped_with_index_fallback | translated | `suite/worktree` rules: ignore file is a link. The version in the index in its place: `suite/attr` ignored from the index: left out, a link there |
 | tests/worktree/stack/recovery.rs | combined_stack_recovers_from_either_pattern_read_failure | not applicable | that a stack of gitoxide can be used again after a failure; in git an unreadable file is told and the next question goes on: `suite/worktree` rules: ignore file is a folder |
 | tests/worktree/stack/recovery.rs | failed_ignore_load_does_not_leave_an_excluded_ancestor | not applicable | as above |
 | tests/worktree/stack/recovery.rs | failed_info_attributes_load_leaves_root_unregistered | not applicable | as above; an unreadable `info/attributes`: `suite/worktree` rules: attributes, one unreadable |

@@ -41,7 +41,7 @@
 - [x] 5.2 Do `gix-merge` (116)
 - [x] 5.3 Do `gix-discover` (82) and `gix-dir` (105)
 - [x] 5.4 Do `gix-status` (65) and `gix-filter` (80)
-- [ ] 5.5 Do `gix-worktree` (72), `gix-worktree-state` (37), `gix-worktree-stream` (7) and `gix-archive` (4)
+- [x] 5.5 Do `gix-worktree` (72), `gix-worktree-state` (37), `gix-worktree-stream` (7) and `gix-archive` (4)
 - [x] 5.6 Do `gix-blame` (84)
 
 ## 6. Network and the whole library
