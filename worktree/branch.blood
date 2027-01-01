@@ -117,101 +117,122 @@ priv fn section_of(short: [u8]) -> Vec<u8> { let v = b"branch.".to_vec(); v.push
 
 /// Renames branch `old` to `new`, or copies it: the ref, its reflog, the HEADs that are on it, and its configuration.
 /// `replace` allows an existing `new`.
+/// All that can be locked is locked, and the hook asked, before anything changes; a failure leaves everything as it was. Then the new name comes first, then the HEADs, then the old name goes, and the
+/// configuration comes last: whoever stops this in between finds the commit under one of the names, or under both.
 pub fn Site.move_branch(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, old: [u8], new: [u8], copy: bool, replace: bool) needs { std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     let a = bgit.join(b"refs/heads", old)
     let b = bgit.join(b"refs/heads", new)
-    let from = t.refs.id(a)?
+    let same = a.eq(b)
     let was = t.refs.id(b)?
-    if was.is_some() && !replace && !a.eq(b) { fail bgit.fault("a branch named '${bgit.text(new)}' already exists") }
-    let note = b"Branch: ".to_vec()
-    note.push_bytes(if copy { "copied " } else { "renamed " })
-    note.push_bytes(a)
-    note.push_bytes(b" to ")
-    note.push_bytes(b)
-    if a.eq(b) {
-        // Only the reflogs show it, and the hook hears of it.
-        let .Some(id) = from else { if copy { fail bgit.fault("no branch named '${bgit.text(old)}'") }; return }
-        if !copy {
-            if t.hooks is .Some(h) {
-                let k = h.clone()
-                let v = gone_line(id, a)
-                let inner = gone_line(t.repo.hash.null(), a)
-                k.announce_start(v, mut inner, t.refs.is_packed(a)?)?
-                k.announce_done(v, inner)
-                for x in trees(t.repo, t.cfg)? { if x.branch == .Some(b.clone()) { k.announce_all(head_to(t.repo.hash, b))? } }
-            }
-        }
-        let sign = bgit.refs.Note { who: t.who.clone(), message: .Some(note.clone()) }
-        t.refs.log(b, id, id, sign)?
-        if t.head()?.branch == .Some(b.clone()) {
-            if !copy { t.refs.log(b"HEAD", id, t.repo.hash.null(), sign)? }
-            t.refs.log(b"HEAD", id, id, sign)?
-        }
-        if copy { copy_section(config_file(t), old, new)?; return }
-        for x in trees(t.repo, t.cfg)? { if x.branch == .Some(b.clone()) && !bgit.same_place(x.git_dir, t.repo.git_dir) { t.log_elsewhere(x, id, id, sign)? } }
-        return
+    if was.is_some() && !replace && !same { fail bgit.fault("a branch named '${bgit.text(new)}' already exists") }
+    let .Some(id) = t.refs.id(a)? else { return t.move_unborn(mut s, f, old, new, copy)? }
+    if t.refs.read(a)? is .Some(.Symbolic(_)) { fail not_moved("refname ${bgit.text(a)} is a symbolic ref, ${if copy { "copying" } else { "renaming" }} it is not supported", copy) }
+    if was.is_none() { if t.in_the_way(a, b)? is .Some(x) { fail not_moved("'${bgit.text(x)}' exists; cannot create '${bgit.text(b)}'", copy) } }
+    // The HEADs that go along, here and in other worktrees.
+    let on = t.head()?.branch == .Some(a.clone())
+    let others = [x.clone() for x in trees(t.repo, t.cfg)? if !copy && x.branch == .Some(a.clone()) && !bgit.same_place(x.git_dir, t.repo.git_dir)]
+    let packed = t.refs.is_packed(b)?
+    let sign = bgit.refs.Note { who: t.who.clone(), message: .Some(moved_text(a, b, copy)) }
+    let log = t.moved_log(a, b, id, sign, copy)?
+    let done = try t.move_refs(mut s, f, id, old, new, copy, on, others, log)
+    if log is .Some(p) { std.os.unlink_bytes_quiet(p) }
+    done?
+    let none = t.repo.hash.null()
+    if on && !copy { t.refs.log(b"HEAD", id, none, sign)? }
+    if on && (!copy || same) { t.refs.log(b"HEAD", if same { id } else { none }, id, sign)? }
+    for x in others { t.log_elsewhere(x, if same { id } else { none }, id, sign)? }
+    // These two names can't have files at the same time, so the new one was put into `packed-refs`. It is as good there if this fails.
+    if !copy && nested(a, b) { let _ = try t.silent([bgit.refs.Edit { name: b.clone(), change: .Set { id }, expect: .Is { id }, deref: false, moves: .Some(bgit.refs.Moves { keep: true, unpack: true }) }], b"", false, mut s, f) }
+    // Git makes these as changes of their own, after the first one. A hook that is against them comes too late.
+    if copy { return }
+    if t.hooks is .Some(h) {
+        let k = h.clone()
+        let over = bgit.hooks.gone_line(none, b)
+        if was.is_some() && !same { let v = over.clone(); k.announce_start(v, mut over, packed)?; k.announce_done(v, over) }
+        for x in trees(t.repo, t.cfg)? { if x.branch == .Some(b.clone()) { k.announce_all(head_to(t.repo.hash, b))? } }
     }
-    if from is .Some(id) {
-        if was.is_none() {
-            if t.in_the_way(a, b)? is .Some(x) { fail bgit.fault("error: '${bgit.text(x)}' exists; cannot create '${bgit.text(b)}'\nfatal: branch ${if copy { "copy" } else { "rename" }} failed") }
-        }
-        let log = t.refs.reflog(a)?
-        // The new name first, so that a stop in between loses nothing; only `a` and `a/b` need it the other way round.
-        let nested = !copy && (bgit.starts(b, 0, a) && b[a.len()] == '/' || bgit.starts(a, 0, b) && a[b.len()] == '/')
-        let head = t.head()?
-        let on = if head.branch is .Some(x) { x.eq(a) } else { false }
-        // Deleting the branch that HEAD is on puts a line into the reflog of HEAD, too.
-        // The hook hears of the deletion only, as from git, and then of each HEAD that follows.
-        let said = gone_line(id, a)
-        let none = t.repo.hash.null()
-        let (inner, over) = (gone_line(none, a), gone_line(none, b))
-        let packed = t.refs.is_packed(b)?
-        let hooks = if copy { Option<bgit.hooks.Hooks>.None } else { t.hooks.clone() }
-        if hooks is .Some(h) { let k = h.clone(); k.announce_start(said, mut inner, t.refs.is_packed(a)?)? }
-        if nested { t.silent([bgit.refs.Edit { name: a.clone(), change: .Delete, expect: .Is { id }, deref: false }], note, false, mut s, f)? }
-        // As in git, nothing is left of a branch that is replaced, neither in packed-refs nor in its reflog.
-        if !copy && was.is_some() { t.silent([bgit.refs.Edit { name: b.clone(), change: .Delete, expect: .Any, deref: false }], b"", false, mut s, f)? }
-        let to = bgit.join(bgit.join(t.repo.common, "logs"), b)
-        if log is .Some(l) { small_file(to, l.data)? }
-        t.silent([bgit.refs.Edit.set(b, id, .Any)], note, log.is_some(), mut s, f)?
-        let sign = bgit.refs.Note { who: t.who.clone(), message: .Some(note.clone()) }
-        if copy && was == .Some(id) { t.refs.log(b, id, id, sign)? } else { fix_last(to, id)? }
-        if !copy {
-            if on {
-                // git tells of this as a delete and a create.
-                small_file(bgit.join(t.repo.git_dir, "HEAD"), ref_line(b))?
-                if !nested { t.refs.log(b"HEAD", id, t.repo.hash.null(), sign)? }
-                t.refs.log(b"HEAD", t.repo.hash.null(), id, sign)?
-            }
-            for x in trees(t.repo, t.cfg)? {
-                let at = if x.branch is .Some(n) { n.eq(a) } else { false }
-                if !at || bgit.same_place(x.git_dir, t.repo.git_dir) { continue }
-                small_file(bgit.join(x.git_dir, "HEAD"), ref_line(b))?
-                t.log_elsewhere(x, t.repo.hash.null(), id, sign)?
-            }
-            if !nested { t.silent([bgit.refs.Edit { name: a.clone(), change: .Delete, expect: .Is { id }, deref: false }], b"", false, mut s, f)? }
-            if hooks is .Some(h) {
-                let k = h.clone()
-                k.announce_done(said, inner)
-                if was.is_some() { let v = over.clone(); k.announce_start(v, mut over, packed)?; k.announce_done(v, over) }
-                for x in trees(t.repo, t.cfg)? { if x.branch == .Some(b.clone()) { k.announce_all(head_to(t.repo.hash, b))? } }
-            }
-        }
-    } else {
-        let head = t.head()?
-        let on = if head.branch is .Some(x) { x.eq(a) } else { false }
-        if !on || copy { fail bgit.fault("no branch named '${bgit.text(old)}'") }
-        t.apply([bgit.refs.Edit.point(b"HEAD", b)], b"", false, mut s, f)?
+}
+/// Git's words where `branch -m` or `-c` stops for a ref.
+priv fn not_moved(why: str, copy: bool) -> bgit.Fault { bgit.fault("error: $why\nfatal: branch ${if copy { "copy" } else { "rename" }} failed") }
+/// The text for the reflogs.
+priv fn moved_text(a: [u8], b: [u8], copy: bool) -> Vec<u8> {
+    let v = b"Branch: ".to_vec()
+    v.push_bytes(if copy { "copied " } else { "renamed " })
+    v.push_bytes(a)
+    v.push_bytes(b" to ")
+    v.push_bytes(b)
+    v
+}
+/// Whether one of the names is a folder of the other.
+priv fn nested(a: [u8], b: [u8]) -> bool { below(a, b) || below(b, a) }
+priv fn below(up: [u8], n: [u8]) -> bool { n.len() > up.len() && n[up.len()] == '/' && bgit.starts(n, 0, up) }
+/// The same for the branch that HEAD is on before its first commit: only HEAD and the configuration know it.
+priv fn Site.move_unborn(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, old: [u8], new: [u8], copy: bool) needs { std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let a = bgit.join(b"refs/heads", old)
+    if !copy && std.bytes.eq(old, new) { return }
+    if copy || t.head()?.branch != .Some(a) { fail bgit.fault("no branch named '${bgit.text(old)}'") }
+    let c = t.held_section(old, new, false)?
+    let done = try t.apply([bgit.refs.Edit.point(b"HEAD", bgit.join(b"refs/heads", new))], b"", false, mut s, f)
+    if done is .Err(e) { bgit.config.Held.drop(move c); fail e.clone() }
+    bgit.config.Held.commit(move c)?
+}
+/// Writes the reflog that branch `b` is to have into a file beside the others: that of `a` and a line about the move. A copy of a branch without a reflog goes on with the one that `b` has. `.None` if it is to have none.
+priv fn Site.moved_log(t: Site, a: [u8], b: [u8], id: bgit.Id, sign: bgit.refs.Note, copy: bool) -> Option<Vec<u8>> needs { std.os.Libc } fails { bgit.Fault } {
+    let logs = bgit.join(t.repo.common, "logs")
+    if below(b, a) && !clear_but(bgit.join(logs, b), bgit.join(logs, a)) { fail bgit.fault("there are still logs under '${bgit.text(bgit.join(logs, b))}'") }
+    let was = t.refs.reflog(a)?
+    if was.is_none() && copy { was = t.refs.reflog(b)? }
+    if was.is_none() && !t.refs.logs(b) { return .None }
+    let d: Vec<u8> = if was is .Some(l) { l.data.clone() } else { [] }
+    d.push_bytes(bgit.refs.log_line(id, id, sign))
+    let p = bgit.join(logs, "refs/.renamed-log-${std.perf.now_ns()}")
+    small_file(p, d)?
+    .Some(p)
+}
+/// Whether there is nothing at `p` but folders and the file `but`.
+priv fn clear_but(p: [u8], but: [u8]) -> bool needs { std.os.Libc } {
+    if p.eq(but) || bgit.stat(p).is_none() { return true }
+    let names = bgit.list_names(p) catch { _ => return false }
+    names.all({ n => clear_but(bgit.join(p, n), but) })
+}
+/// The part of `move_branch` that is done as a whole or not at all: refs, HEADs, the reflog of the branch, which `log` has, and the configuration.
+priv fn Site.move_refs(mut t: Site, mut s: bgit.write.Store, f: bgit.Files, id: bgit.Id, old: [u8], new: [u8], copy: bool, on: bool, others: [Tree], log: Option<Vec<u8>>) needs { std.sys.Process, std.os.Libc, std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
+    let a = bgit.join(b"refs/heads", old)
+    let b = bgit.join(b"refs/heads", new)
+    let edits: Vec<bgit.refs.Edit> = []
+    let two = !copy && nested(a, b)
+    if !copy && !a.eq(b) { edits.push(bgit.refs.Edit { name: a.clone(), change: .Delete, expect: .Is { id }, deref: false, moves: .Some(if two { bgit.refs.Moves { log: log.clone(), to: .Some(b.clone()) } } else { bgit.refs.Moves {} }) }) }
+    if !two { edits.push(bgit.refs.Edit { name: b.clone(), change: .Set { id }, expect: .Any, deref: false, moves: .Some(bgit.refs.Moves { log: log.clone(), unpack: !copy }) }) }
+    if !copy {
+        let heads: Vec<Vec<u8>> = if on { [b"HEAD".to_vec()] } else { [] }
+        for x in others { heads.push(if x.id.len() == 0 { b"main-worktree/HEAD".to_vec() } else { bgit.join(bgit.join(b"worktrees", x.id), "HEAD") }) }
+        for n in heads { let e = bgit.refs.Edit.point(n, b); e.expect = .Leads { target: a.clone() }; e.moves = .Some(bgit.refs.Moves {}); edits.push(move e) }
     }
-    if copy { copy_section(config_file(t), old, new)? } else { t.move_section(old, new, was.is_some())? }
+    let note = bgit.refs.Note { who: t.who.clone(), force: log.is_some() }
+    if !copy { if t.hooks is .Some(h) {
+        let k = h.clone()
+        let p = bgit.hooks.begin_as(mut t.refs, mut k, edits, note, mut s.odb, f, mut s.cache, a, id)?
+        let c = match try t.held_section(old, new, false) { .Ok(c) => c, .Err(e) => { bgit.hooks.give_up(mut t.refs, mut k, mut p)?; fail e } }
+        let done = try bgit.hooks.finish(mut t.refs, mut k, mut p)
+        if done is .Err(e) { bgit.config.Held.drop(move c); fail e.clone() }
+        return bgit.config.Held.commit(move c)?
+    } }
+    let p = t.refs.begin(edits, note, mut s.odb, f, mut s.cache)?
+    let c = match try t.held_section(old, new, copy) { .Ok(c) => c, .Err(e) => { t.refs.abort(mut p); fail e } }
+    let done = try t.refs.commit(mut p)
+    if done is .Err(e) { bgit.config.Held.drop(move c); fail e.clone() }
+    bgit.config.Held.commit(move c)?
 }
-/// The part of `move_branch` about the configuration; `clear` takes away what is there for `new`.
-priv fn Site.move_section(t: Site, old: [u8], new: [u8], clear: bool) needs { std.os.Libc } fails { bgit.Fault } {
-    if clear { let _ = bgit.config.remove_section(config_file(t), section_of(new))? }
-    let _ = bgit.config.rename_section(config_file(t), section_of(old), section_of(new))?
+/// The configuration, locked, with the new text already in the lock file: the section of branch `old` is that of `new`, or has a copy for it.
+priv fn Site.held_section(t: Site, old: [u8], new: [u8], copy: bool) -> bgit.config.Held needs { std.os.Libc } fails { bgit.Fault } {
+    let c = bgit.config.hold(config_file(t))?
+    let done = try {
+        let d = if copy { copied_section(c.old, old, new)? } else { bgit.config.resectioned(c.old, section_of(old), .Some(section_of(new)))? }
+        if d is .Some(n) { c.write(n)? }
+    }
+    if done is .Err(e) { bgit.config.Held.drop(move c); fail e.clone() }
+    c
 }
-/// What the hook reads where the ref `n` is deleted.
-priv fn gone_line(old: bgit.Id, n: [u8]) -> Vec<u8> { let v = std.bytes.of_str("${old.hex()} ${old.hash().null().hex()} "); v.push_bytes(n); v.push('\n'); v }
 /// What the hook reads where HEAD comes to lead to `b`.
 fn head_to(hash: bgit.Hash, b: [u8]) -> Vec<u8> { let v = std.bytes.of_str("${hash.null().hex()} ref:"); v.push_bytes(b); v.push_bytes(b" HEAD\n"); v }
 /// A ref that is a folder of `b` or lies in it, but for `a`.
@@ -232,20 +253,8 @@ priv fn Site.log_elsewhere(t: Site, x: Tree, old: bgit.Id, new: bgit.Id, sign: b
     let refs = bgit.refs.Refs.open(bgit.Repo { git_dir: x.git_dir.clone(), common: t.repo.common.clone(), workdir: .None, hash: t.repo.hash }, t.cfg)?
     refs.log(b"HEAD", old, new, sign)?
 }
-priv fn ref_line(b: [u8]) -> Vec<u8> { let v = b"ref: ".to_vec(); v.push_bytes(b); v.push('\n'); v }
-/// The line that was just added says that the branch was new; git keeps the id it had.
-priv fn fix_last(log: [u8], id: bgit.Id) needs { std.os.Libc } fails { bgit.Fault } {
-    let .Some(d) = bgit.read_optional(log)? else { return }
-    if d.len() < 2 * id.hash().digits() + 2 { return }
-    let at = match std.bytes.rfind_byte(d[0..d.len() - 1], '\n') { .Some(i) => i + 1, .None => 0 }
-    let v = d[0..at].to_vec()
-    v.push_bytes(std.bytes.of_str(id.hex()))
-    v.push_bytes(d[at + id.hash().digits()..d.len()])
-    small_file(log, v)?
-}
-/// Puts a copy of the section of branch `old` behind it, for `new`.
-priv fn copy_section(file: [u8], old: [u8], new: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
-    let d = bgit.read_optional(file)? ?? []
+/// `d` with a copy of the section of branch `old` behind it, for `new`; `.None` if there is no such section.
+priv fn copied_section(d: [u8], old: [u8], new: [u8]) -> Option<Vec<u8>> fails { bgit.Fault } {
     let out: Vec<u8> = []
     let held: Vec<u8> = []
     let inside = false
@@ -267,5 +276,5 @@ priv fn copy_section(file: [u8], old: [u8], new: [u8]) needs { std.os.Libc } fai
     }
     if held.len() > 0 && out.len() > 0 && out[out.len() - 1] != '\n' { out.push('\n') }
     out.push_bytes(held)
-    if out.len() > d.len() { small_file(file, out)? }
+    if out.len() > d.len() { .Some(out) } else { .None }
 }

@@ -33,8 +33,8 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - Stat-dirty files with equal content are left out by diff-files and diff-index with `-p`, `--stat` or `-M`.
 - The file of a path with a conflict counts as a new one in the search for renames of `diff` and `status`, as in git: a deleted file can hide behind the name of one.
 - `diff -U0` of a deleted file with a conflict: git counts 18446744073709551615 lines.
-- `branch -m` of a branch to its own name leaves a packed ref packed; git writes a file for it.
-- `branch -m` of a branch that HEAD is on is several steps (refs, HEAD, reflogs, config), as in git; a kill in between can leave both names, and so can a `packed-refs.lock` of someone else.
+- `branch -m` and `-C` take all locks (both names, `packed-refs`, the HEADs that go along, the configuration) and ask the hook before anything changes, so a failure leaves all as it was. git has renamed the branch by the time it finds the configuration or the HEAD of another worktree locked, and loses the reflog where the hook refuses. A kill in between can leave both names, never none; what it leaves of the reflog is in `logs/refs/.renamed-log-*`.
+  The hook hears of a replaced branch and of the HEADs in changes of their own after the rename, as from git: it can't stop it any more there, the command ends with 128 all the same. The test is `bin/suite stores "branch moves"`.
 
 ## Refused with "unsupported:"
 core.ignoreCase (but for `mv`, `add`, `rm`); sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,

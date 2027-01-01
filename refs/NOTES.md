@@ -4,6 +4,8 @@ Differences from git: `verify` of the branch of a symbolic ref writes no reflog 
 file is only deleted if `packed-refs` still has the ref (git can lose a ref that was deleted and made again with the same id meanwhile);
 `show-ref` passes over broken refs; a failed transaction leaves no empty folders except new ones directly below `refs/`.
 `Refs.begin`, `commit` and `abort` are the two halves of `apply`; `Pending.lines` is what the reference-transaction hook reads (`bgit.hooks.apply` runs it).
+`Edit.moves` is for giving a branch another name (`Site.move_branch`): the caller prepares the reflog in a file, and the transaction puts it in place with the ref and writes no lines itself. `a` and `a/b` can't both have files, so there the new name
+gets its id in `packed-refs` in the write that takes the old one out.
 edit.blood: requests are followed to the refs they end at (`Goal`), all names are sorted and checked together (`Claim`), locked in that order, read again under the locks, and written. The order of the steps from the
 locks on (check, write the lock files, then on commit new values with the reflog before the ref, then deletions) follows gitoxide's gix-ref/src/store/file/transaction/{prepare,commit}.rs (MIT/Apache-2.0); there the entry in
 `packed-refs` goes after the reflog, here first. If two refs of one request are in each other's way, bgit always says so; git names the existing one if it is to be deleted in the same request. A symbolic ref that names something
