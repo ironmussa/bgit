@@ -9,7 +9,7 @@ pub fn Scope.name(s: Scope) -> str { match s { .System => "system", .Global => "
 pub struct Origin { pub scope: Scope, pub file: Vec<u8> }
 
 /// What the repository's own file says about its format, which includes can't change.
-pub struct Format { pub version: i64, pub worktree_config: bool, pub object_format: Vec<u8>, pub versioned: bool = false, pub object_format_given: bool = false, pub ref_storage: Vec<u8>, pub unknown: Vec<Vec<u8>> }
+pub struct Format { pub version: i64, pub worktree_config: bool, pub object_format: Vec<u8>, pub versioned: bool = false, pub object_format_given: bool = false, pub ref_storage: Vec<u8>, pub unknown: Vec<Vec<u8>>, pub v1_only: Vec<Vec<u8>> }
 
 /// All variables in the order git reads them: the last one of a name wins. `base` is where git stands, from where paths in it count. `own` are the files of the repository itself.
 pub struct Config { pub vars: Vec<Var>, pub origins: Vec<Origin>, pub home: Option<Vec<u8>>, pub xdg: Option<Vec<u8>>, pub format: Format, pub hash: bgit.Hash = .Sha1, pub base: Vec<u8> = [], own: Vec<Vec<u8>> = [] }
@@ -23,7 +23,7 @@ priv fn env(name: str) -> Option<Vec<u8>> needs { std.sys.Env } { match std.sys.
 priv fn empty() -> Config needs { std.sys.Env } {
     let x = env("XDG_CONFIG_HOME")
     if x is .Some(p) { if p.len() == 0 { x = .None } }
-    Config { vars: [], origins: [], home: env("HOME"), xdg: x, format: Format { version: 0, worktree_config: false, object_format: b"sha1".to_vec(), ref_storage: b"files".to_vec(), unknown: [] } }
+    Config { vars: [], origins: [], home: env("HOME"), xdg: x, format: Format { version: 0, worktree_config: false, object_format: b"sha1".to_vec(), ref_storage: b"files".to_vec(), unknown: [], v1_only: [] } }
 }
 
 /// `name` in the user's git folder: `$XDG_CONFIG_HOME/git/<name>` or `~/.config/git/<name>`. The defaults of `core.excludesFile`
@@ -50,7 +50,7 @@ pub fn Config.of_repo(r: bgit.Repo, follow: bool) -> Config needs { std.os.Libc,
     let own = bgit.join(r.common, "config")
     let own_raw = bgit.read_optional(own)?
     let own_vars: Option<Vec<Var>> = match own_raw { .Some(d) => .Some(parse_file(d, own)?), .None => .None }
-    c.format = match own_vars { .Some(vs) => Format.of(vs)?, .None => Format { version: 0, worktree_config: false, object_format: b"sha1".to_vec(), ref_storage: b"files".to_vec(), unknown: [] } }
+    c.format = match own_vars { .Some(vs) => Format.of(vs, own)?, .None => Format { version: 0, worktree_config: false, object_format: b"sha1".to_vec(), ref_storage: b"files".to_vec(), unknown: [], v1_only: [] } }
     let roots = user_files(c)?
     let own_idx = roots.len()
     roots.push(Origin { scope: .Local, file: own })
@@ -158,29 +158,65 @@ priv fn dequote(s: [u8], mut at: u64) -> Vec<u8> fails { bgit.Fault } {
     fail bgit.fault("bogus format in GIT_CONFIG_PARAMETERS")
 }
 
-priv fn Format.of(vars: [Var]) -> Format fails { bgit.Fault } {
-    let f = Format { version: 0, worktree_config: false, object_format: b"sha1".to_vec(), ref_storage: b"files".to_vec(), unknown: [] }
+/// What `vars`, which come from `file`, say of the format. A kind of refs that nobody knows is an error at its line.
+priv fn Format.of(vars: [Var], file: [u8]) -> Format fails { bgit.Fault } {
+    let f = Format { version: 0, worktree_config: false, object_format: b"sha1".to_vec(), ref_storage: b"files".to_vec(), unknown: [], v1_only: [] }
     for v in vars {
         if std.bytes.eq(v.name, "core.repositoryformatversion") { f.version = v.int()?; f.versioned = true; continue }
-        if !std.bytes.eq(v.section(), "extensions") || v.sub().is_some() { continue }
+        if !std.bytes.eq(v.section(), "extensions") { continue }
+        let sub = v.sub()
+        if sub.is_some() {
+            let s = sub ?? b""
+            let name: Vec<u8> = s.to_vec()
+            name.push('.')
+            name.push_bytes(v.key())
+            f.unknown.push(name)
+            continue
+        }
         let k = v.key()
         if std.bytes.eq(k, "worktreeconfig") { f.worktree_config = v.bool()? }
-        else if std.bytes.eq(k, "objectformat") { f.object_format = v.string()?; f.object_format_given = true }
-        else if std.bytes.eq(k, "refstorage") { f.ref_storage = v.string()? }
-        else if !std.bytes.eq(k, "noop") && !std.bytes.eq(k, "noop-v1") && !std.bytes.eq(k, "preciousobjects") && !std.bytes.eq(k, "partialclone") && !std.bytes.eq(k, "relativeworktrees") { f.unknown.push(k.to_vec()) }
+        else if std.bytes.eq(k, "objectformat") { f.object_format = v.string()?; f.object_format_given = true; f.v1_only.push(k.to_vec()) }
+        else if std.bytes.eq(k, "refstorage") {
+            f.ref_storage = v.string()?
+            if !f.ref_storage.eq(b"files") && !f.ref_storage.eq(b"reftable") { fail bgit.fault("error: invalid value for 'extensions.refstorage': '${bgit.text(f.ref_storage)}'\nfatal: bad config line ${v.line} in file ${bgit.text(as_at_top(file))}") }
+            f.v1_only.push(k.to_vec())
+        }
+        else if std.bytes.eq(k, "relativeworktrees") || std.bytes.eq(k, "compatobjectformat") || std.bytes.eq(k, "noop-v1") { f.v1_only.push(k.to_vec()) }
+        else if !std.bytes.eq(k, "noop") && !std.bytes.eq(k, "preciousobjects") && !std.bytes.eq(k, "partialclone") { f.unknown.push(k.to_vec()) }
     }
     f
 }
-/// Fails with "unsupported:" unless the repository keeps its refs in files, in a known version of the format.
+/// git stands at the top of the worktree when it reads this file.
+priv fn as_at_top(file: [u8]) -> Vec<u8> { if !bgit.starts(file, 0, b"/") && std.bytes.ends_with(file, "/.git/config") { b".git/config".to_vec() } else { file.to_vec() } }
+/// Fails if the version or extensions of the format are not allowed. git accepts negative versions.
+pub fn Format.check(f: Format) fails { bgit.Fault } {
+    if f.version > 1 { fail bgit.fault("Expected git repo version <= 1, found ${f.version}") }
+    if f.versioned && f.version == 0 && f.v1_only.len() > 0 {
+        let word = if f.v1_only.len() == 1 { "extension" } else { "extensions" }
+        let msg = "repo version is 0, but v1-only $word found:"
+        for x in f.v1_only { msg.push("\n\t${bgit.text(x)}") }
+        fail bgit.fault(msg)
+    }
+    if f.version == 1 && f.unknown.len() > 0 {
+        let word = if f.unknown.len() == 1 { "extension" } else { "extensions" }
+        let msg = "unknown repository $word found:"
+        for x in f.unknown { msg.push("\n\t${bgit.text(x)}") }
+        fail bgit.fault(msg)
+    }
+}
+/// Reads the format from the repository's own config and checks it without loading the full configuration.
+pub fn Config.check_repo_format(r: bgit.Repo) needs { std.os.Libc } fails { bgit.Fault } {
+    let own = bgit.join(r.common, "config")
+    let .Some(d) = bgit.read_optional(own)? else { return }
+    Format.of(parse_file(d, own)?, own).check()?
+}
+/// Fails unless the repository keeps its refs in files, in a known version of the format, with only extensions that its version allows.
 pub fn Config.check_format(c: Config) fails { bgit.Fault } {
     let f = c.format
+    f.check()?
     let .Some(named) = bgit.Hash.of_name(f.object_format) else { fail bgit.fault("unsupported: object format ${bgit.text(f.object_format)}") }
-    if f.versioned && f.version == 0 && f.object_format_given { fail bgit.fault("repo version is 0, but v1-only extension found:\n\tobjectformat") }
-    // What the package bgit read by itself has to be the same.
     if (if f.versioned { named } else { bgit.Hash.Sha1 }) != c.hash { fail bgit.fault("unsupported: this way to write extensions.objectFormat") }
     if !f.ref_storage.eq(b"files") { fail bgit.fault("unsupported: ref storage ${bgit.text(f.ref_storage)}") }
-    if f.version > 1 || f.version < 0 { fail bgit.fault("unsupported: repository format version ${f.version}") }
-    if f.version == 1 && f.unknown.len() > 0 { fail bgit.fault("unsupported: repository extension ${bgit.text(f.unknown[0])}") }
 }
 
 priv fn Reader.run(mut x: Reader, mut c: Config) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
@@ -452,6 +488,8 @@ pub fn Config.place(c: Config, v: Var) -> Option<str> {
 }
 /// Git's words for a setting whose value it cannot use.
 pub fn Config.wrong(c: Config, v: Var) -> str { if c.place(v) is .Some(f) { "bad config variable '${bgit.text(v.name)}' in file '$f' at line ${v.line}" } else { "unable to parse '${bgit.text(v.name)}' from command-line config" } }
+/// The same for a setting that is read while the repository is looked for; git names its file as it found it.
+pub fn Config.bad_line(c: Config, v: Var) -> str { let f = c.origin(v).file.clone(); if f.len() > 0 { "bad config line ${v.line} in file ${bgit.text(as_at_top(f))}" } else { c.wrong(v) } }
 pub fn Config.string(c: Config, name: [u8]) -> Option<Vec<u8>> fails { bgit.Fault } {
     let .Some(v) = c.var(name) else { return .None }
     if v.value is .None { fail bgit.fault("error: missing value for '${bgit.text(v.name)}'\nfatal: ${c.wrong(v)}") }
@@ -507,8 +545,68 @@ pub fn hinted(text: str) -> str {
 }
 pub fn Config.int(c: Config, name: [u8]) -> Option<i64> fails { bgit.Fault } { 
     let .Some(v) = c.var(name) else { return .None }
-    match parse_int(v.value ?? []) { .Ok(n) => .Some(n), .Err(why) => fail bgit.fault("bad numeric config value '${bgit.text(v.value ?? [])}' for '${bgit.text(v.name)}'${if c.place(v) is .Some(f) { " in file $f" } else { "" }}: $why") }
+    .Some(c.number(v)?)
 }
+priv fn Config.number(c: Config, v: Var) -> i64 fails { bgit.Fault } { match parse_int(v.value ?? []) { .Ok(n) => n, .Err(why) => fail c.no_number(v, why) } }
+priv fn Config.no_number(c: Config, v: Var, why: str) -> bgit.Fault { bgit.fault("bad numeric config value '${bgit.text(v.value ?? [])}' for '${bgit.text(v.name)}'${if c.place(v) is .Some(f) { " in file $f" } else { "" }}: $why") }
+/// A number that can't be below 0, like a size.
+pub fn Config.size(c: Config, name: [u8]) -> Option<u64> fails { bgit.Fault } {
+    let .Some(n) = c.int(name)? else { return .None }
+    if n < 0 { let v = c.var(name) ?? return .None; fail c.no_number(v, "invalid unit") }
+    .Some(n.to_u64())
+}
+/// Fails with `why` if `v` has none of `words`, in any case.
+priv fn Config.check_word(c: Config, v: Var, words: [str], why: str) fails { bgit.Fault } {
+    let .Some(x) = v.value else { fail bgit.fault("error: missing value for '${bgit.text(v.name)}'\nfatal: ${c.wrong(v)}") }
+    let w = lower(x)
+    if !words.any({ k => std.bytes.eq(w, k) }) { fail bgit.fault("$why\nfatal: ${c.wrong(v)}") }
+}
+priv fn Config.check_level(c: Config, v: Var, kind: str) fails { bgit.Fault } {
+    let n = c.number(v)?
+    if n < -1 || n > 9 { fail bgit.fault("bad $kind compression level $n") }
+}
+/// Fails for the settings that git refuses in every command that opens a repository, whether it needs them or not.
+pub fn Config.check_values(c: Config) fails { bgit.Fault } {
+    c.check_usual()?
+    let _ = c.size(b"core.deltabasecachelimit")?
+    if c.string(b"fetch.negotiationalgorithm")? is .Some(x) {
+        let w = lower(x)
+        if !["noop", "skipping", "consecutive", "default"].any({ k => std.bytes.eq(w, k) }) { fail bgit.fault("unknown fetch negotiation algorithm '${bgit.text(x)}'") }
+    }
+}
+/// Those of them that count without a repository too.
+pub fn Config.check_usual(c: Config) fails { bgit.Fault } {
+    // Of these each value counts, not only the last.
+    for v in c.vars {
+        match bgit.text(v.name) {
+            "core.checkstat" => c.check_word(v, ["default", "minimal"], "error: invalid value for 'core.checkstat': '${bgit.text(v.value ?? [])}'")?,
+            "core.compression" | "core.loosecompression" => c.check_level(v, "zlib")?,
+            "core.trustctime" | "core.filemode" | "core.symlinks" | "core.ignorecase" => { let _ = v.bool()? },
+            "pack.compression" => c.check_level(v, "pack")?,
+            "core.autocrlf" => if !lower(v.value ?? b"true").eq(b"input") { let _ = v.bool()? },
+            "core.safecrlf" => if !lower(v.value ?? b"true").eq(b"warn") { let _ = v.bool()? },
+            "push.default" => if !["nothing", "matching", "simple", "upstream", "tracking", "current"].any({ k => std.bytes.eq(v.value ?? [], k) }) {
+                c.check_word(v, [], "error: malformed value for push.default: ${bgit.text(v.value ?? [])}\nerror: must be one of nothing, matching, simple, upstream or current")?
+            },
+            _ => {},
+        }
+    }
+}
+/// Fails for the settings that git refuses where it reads the index.
+pub fn Config.check_index_values(c: Config) fails { bgit.Fault } {
+    if c.var(b"index.threads") is .Some(v) { if parse_bool(v.value ?? b"true") is .None { let _ = c.int(b"index.threads")? } }
+}
+/// Fails for a `core.sharedRepository` that says nothing, or that would lock the owner out.
+pub fn Config.check_shared(c: Config) fails { bgit.Fault } {
+    let .Some(v) = c.var(b"core.sharedrepository") else { return }
+    let w = lower(v.value ?? b"true")
+    if ["umask", "group", "all", "world", "everybody"].any({ k => std.bytes.eq(w, k) }) { return }
+    if w.len() == 0 || w.len() > 9 || w.any({ x => x < '0' || x > '7' }) { let _ = v.bool()?; return }
+    let n: u64 = 0
+    for x in w { n = n * 8 + (x - '0').to_u64() }
+    if n > 2 && n & 0o600 != 0o600 { fail bgit.fault("problem with core.sharedRepository filemode value (0${octal(n)}).\nThe owner of files must always have read and write permissions.") }
+}
+priv fn octal(n: u64) -> str { "${n >> 6 & 7}${n >> 3 & 7}${n & 7}" }
 /// `core.abbrev`, as `bgit.Repo` has it.
 pub fn Config.digits(c: Config) -> Option<u64> fails { bgit.Fault } {
     let .Some(v) = c.string(b"core.abbrev")? else { return .None }

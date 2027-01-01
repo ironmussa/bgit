@@ -33,3 +33,23 @@ comes from git, which does not always do what gitoxide does.
 - `extra.blood`: `wildmatch` (`bgit.wildmatch` with `PATHNAME`, and `FOLD` if wanted), `link_target`, `absolute`, `real_path`.
 - `Lock`: a way to keep the mode of the replaced file (config does `fchmod` on `l.fd`).
 - `is_git_dir` does not look into HEAD: git takes a folder with a damaged HEAD for no repository. `Repo.discover` ignores GIT_DIR and GIT_CEILING_DIRECTORIES.
+- `format_of` in `core/repo.blood`: mended (was a substring match of "objectformat" inside "compatobjectformat"). Git accepts `compatObjectFormat` on v1; bgit says `unsupported: compatObjectFormat` because it cannot keep the two kinds of ids.
+
+Values that git refuses. `Config.check_values` has those that stop every command that opens a repository. `index.threads`, `core.bigFileThreshold` and `checkout.workers` stop only some commands;
+`cli/reads.blood` has the list, found by running each command of git with a bad value. What differs (suite `where`, section "refused values", has the rest):
+- `core.disambiguate=bad`: git 128, bgit does not look at it.
+- `core.deltaBaseCacheLimit` and `fetch.negotiationAlgorithm`: git passes over a bad one where it lists or renames branches, in `hash-object`, `count-objects`, `rerere`, `config -l` and `notes list` where there are no notes; of these bgit does so only in `config`.
+- `core.bigFileThreshold=bad` counts once git looks into a file (`Index.right_size`, `Place.right_content`; suite `where`, section "looked into"). It stops `bisect start`, `rerere`, `checkout FILE` without `--`, and a merge, cherry-pick or rebase that has nothing to do or is refused, in bgit alone. `stash` of a file of another size gives 128, and 1 in git; `mv` moves the file in git before it stops, and bgit moves nothing. `diff-tree -p` prints the commit in only one of the two before it stops.
+- `index.threads=bad` stops `rev-parse :FILE` and `cat-file :FILE` in git alone, and `grep` with a revision in bgit alone.
+- `core.logAllRefUpdates=bad` stops `bisect start`, `checkout HEAD`, a rebase that has nothing to do, and `push` after it has written the ref of the remote, in git alone. `worktree add` gives 255 in git, and leaves the new branch; bgit gives 128. `gc` goes on in git. After a `cherry-pick` that it stops, the index has the change in bgit and not in git.
+- `checkout.workers=bad` stops a `checkout` that is refused for changed files with 128 in bgit; git tells of the files, with 1.
+- `merge.conflictStyle=bad`: git refuses it in every `checkout`, bgit only where it merges; `stash` refuses it in bgit alone.
+- `core.packedRefsTimeout` and `core.filesRefLockTimeout`: bgit refuses a bad one also where it only reads refs.
+- `core.bare` together with `core.worktree`: git tells that they make no sense once more in programs that it starts (`fetch`, `ls-remote`), bgit does so in `diff`.
+- `ls-remote` inside `.git` of a repository with `core.worktree` takes a relative path from that folder; git takes it from the worktree.
+- A bad `pack.indexVersion` or `core.bigFileThreshold` gives 1 in git's `push` and `bundle create`; bgit's `bundle create` gives 128, and its `push` looks at neither.
+
+Differences from git in format version validation:
+- `repositoryformatversion = x`, `objectFormat = zz`: both refuse (128), also in commands that need no repository; git names the file and the line, bgit does not, and calls the latter `unsupported:`.
+- `help` and an unknown command look at the repository in git, and say something about its format; in bgit they do not.
+- `compatObjectFormat` on v1: git accepts, bgit says `unsupported:` (bgit cannot keep two object formats).

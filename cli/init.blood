@@ -88,6 +88,9 @@ fn files_for_refs(mut c: Cx, o: Opts, cfg: bgit.config.Config) needs { std.sys.E
     }
     if (word ?? []).eq(b"reftable") { fail unsupported("refs in the format reftable") }
 }
+priv fn check_existing_format(dir: [u8], old: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if old { bgit.config.Config.check_repo_format(bgit.Repo.at(bgit.config.real_path(dir)?, .None)?)? }
+}
 /// The format of the repository `dir`. Fails if it can't have the one that the option or, for a new one, the environment or `usual` names.
 priv fn check_format(wanted: Option<Vec<u8>>, usual: bgit.Hash, dir: [u8], old: bool) -> bgit.Hash needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     let format = wanted ?? std.bytes.of_str(if env("GIT_DEFAULT_HASH").len() > 0 { bgit.net.usual_hash()? } else { usual }.name())
@@ -140,8 +143,12 @@ fn init(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault }
     refuse(o, ["--shared"])?
     if o.get("--template") is .Some(d) { if d.len() > 0 { fail unsupported("init --template") } }
     let cfg = bgit.config.Config.load_global()?
+    cfg.check_shared()?
     for x in cfg.vars { if x.name.eq(b"init.templatedir") || x.name.eq(b"core.sharedrepository") { fail unsupported("the setting ${t(x.name)}") } }
     plain_init()?
+    cfg.check_values()?
+    let _ = cfg.digits()?
+    let _ = cfg.string(b"core.logallrefupdates")?
     let usual = default_format(mut c, cfg)?
     files_for_refs(mut c, o, cfg)?
 
@@ -155,6 +162,7 @@ fn init(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault }
     let was: Option<Vec<u8>> = .None
     if apart is .Some(d) { was = git_dir_to_move(top)?; dir = (was ?? d).clone() }
     let old = bgit.exists(bgit.join(dir, "HEAD"))
+    check_existing_format(dir, old)?
     let hash = check_format(o.get("--object-format"), usual, dir, old)?
     // The name is checked before anything is written.
     let name = o.get("-b")
@@ -172,7 +180,7 @@ fn init(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault }
         h.push('\n')
         // Last, as this is what makes it a repository.
         whole_file(bgit.join(dir, "HEAD"), h)?
-    }
+    } else { config_again(common, bare, dir.eq(common))? }
     if told.is_some() { told_config(c, dir, bare)? }
     if !o.has("-q") {
         c.out.push_str(if old { "Reinitialized existing Git repository in " } else { "Initialized empty Git repository in " })
@@ -222,6 +230,42 @@ priv fn first_config(dir: [u8], hash: bgit.Hash, bare: bool) needs { std.os.Libc
     }
     whole_file(bgit.join(dir, "config"), d)?
 }
+/// Writes what belongs to every repository into the configuration in `common` once more, as git does, and takes out the extensions that say what holds anyway.
+/// `main` is false in a linked worktree, for which `core.worktree` does not count.
+priv fn config_again(common: [u8], bare: bool, main: bool) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let at = bgit.join(common, "config")
+    let was = bgit.read_optional(at)? ?? []
+    let (vars, _) = bgit.config.parse_text(was)
+    let all = checked_config(common, main)?
+    let logs = try all.string(b"core.logallrefupdates")
+    let long = bgit.format_of(common)? != .Sha1
+    let d = was.clone()
+    for x in if long { ["extensions.refstorage"].to_vec() } else { ["extensions.refstorage", "extensions.objectformat"].to_vec() } { if said(vars, x) { if bgit.config.edited(d, std.bytes.of_str(x), .None, .Any, true)? is .Some(y) { d = y } } }
+    let set: Vec<(str, str)> = [("core.repositoryformatversion", if long || said(vars, "extensions.relativeworktrees") || said(vars, "extensions.noop-v1") { "1" } else { "0" }), ("core.filemode", "true"), ("core.bare", "$bare")]
+    if !bare && logs is .Ok(.None) { set.push(("core.logallrefupdates", "true")) }
+    if long { set.push(("extensions.objectformat", "sha256")) }
+    // git writes one after the other: what came before a fault stays.
+    for x in set {
+        let r = bgit.config.edited(d, std.bytes.of_str(x.0), .Some(std.bytes.of_str(x.1)), .Any, false) catch { _ => {
+            whole_file(at, d)?
+            fail bgit.fault("warning: ${x.0} has multiple values\nfatal: could not set '${x.0}' to '${x.1}'")
+        } }
+        if r is .Some(y) { d = y }
+    }
+    if !d.eq(was) || !bgit.exists(at) { whole_file(at, d)? }
+    if !bare { let _ = logs? }
+}
+/// The settings of the repository whose files are in `common`, with its own, if git would go on with them.
+priv fn checked_config(common: [u8], main: bool) -> bgit.config.Config needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let all = bgit.config.Config.load(bgit.Repo.at(bgit.config.real_path(common)?, .None)?)?
+    all.check_values()?
+    if all.own_var(b"core.worktree") is .Some(v) {
+        if v.value.is_none() { fail bgit.fault("error: missing value for 'core.worktree'\nfatal: ${all.bad_line(v)}") }
+        if main && all.bool(b"core.bare")? == .Some(true) { tell_senseless() }
+    }
+    all
+}
+priv fn said(vars: [bgit.config.Var], name: str) -> bool { vars.any({ v => std.bytes.eq(v.name, name) }) }
 /// Writes a whole file under a lock. One that was there keeps its mode.
 priv fn whole_file(p: [u8], d: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
     let l = bgit.Lock.take(p)?

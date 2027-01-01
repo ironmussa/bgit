@@ -21,7 +21,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   Not like git: the warning that the limit of `-l` or `diff.renameLimit` kept renames from being looked for is not given, and `--quiet` with `--find-copies-harder` ends with 1 if something differs (git ends with 0 when an unchanged file comes first).
   `--stat`, `--numstat` and `--shortstat` of `diff-files` and `diff-index`, and `-c` and `--cc`, leave out a file that was only touched; git names it, a binary one in the numbers and any one with `--cc`, until the index is refreshed.
   settings `diff.*` that would change the output and are not known are refused. Wrong values of options and settings are refused before the short way for a clean worktree (`local_ask`); the test is `bin/suite diff refused`.
-  Git refuses wrong `diff.*`, `color.diff.*` and some of `core.*` in every command that could compare, also where it does not (`log`, `status`, `commit`, `stash list`); so does `right_settings`, which each of these calls first. Git looks at `core.*` in nearly all other commands too; bgit does not.
+  Git refuses wrong `diff.*`, `color.diff.*` and some of `core.*` in every command that could compare, also where it does not (`log`, `status`, `commit`, `stash list`); so does `right_settings`, which each of these calls first. `core.*`: see config/NOTES.md.
   `--follow` of `diff` with two revisions is refused where the path is new in the second, as git then looks for its old name.
 - `merge`, `rebase`, `cherry-pick`, `revert`, `fmt-merge-msg`, `stash`, `rerere`, `bisect`, `cherry`, `range-diff`: see merge/NOTES.md. `range-diff` has no colours.
 - `add`: complete but for what is below. `-p`, `-i`, `-e` and `-p` of other commands: see "Choosing by hand". `mv`, `rm`: complete.
