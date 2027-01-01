@@ -28,6 +28,13 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
   loses the entry. Sparse patterns that are no cone: git leaves entries without files there, or files without entries; here index and files agree afterwards.
 - `checkout -- X` and `restore X` where `X` is only announced (`add -N`): git writes an empty file over it, and its content is lost; here the file stays as it is.
 - A file with assume-unchanged that the user wrote to: where a merge that has to write it refuses, git overwrites it with the text of HEAD all the same; here it stays as the user left it.
+- A file with skip-worktree that stands where `stash pop`, `apply` or `branch` writes: git puts a copy named `f.stash.XXXXXX` beside it and warns; here there is no copy, the file and the index are as in git.
+- `stash -u` in a sparse checkout: a folder of new files where the patterns have left out a file goes into the stash and away; git leaves it there as well.
+- `checkout-index` without `-f`, `sparse-checkout reapply`, `read-tree -m` and `apply --index` on a file with the right content but other stat data: git calls it changed, bgit looks at the content and goes on.
+- `stash push -k PATH` without anything staged overwrites a changed file with assume-unchanged in git; here it stays, as it does without `-k`. Plain `stash` overwrites it in both.
+- `stash push` that fails on a path with such a mark leaves the index as it was; git has staged other changed files by then.
+- The marks skip-worktree of the user, without a sparse checkout, are heeded as in git: such a file is moved, written and removed like others, and keeps its mark.
+  With a sparse checkout on, a marked entry is one without a file (`has_no_file`); `show_present` takes the mark from those that have one, and has to run before the index is asked.
 - No advice text for a detached HEAD, no warning about commits left behind.
 - A pipe, a socket or a device in place of a file is a changed file without an id. git's `diff` takes it for an empty file where the index has one, its plumbing does not; so here.
 - An empty file of which a filter makes something: `diff` compares it as empty, `status` asks the filter. So does git, but its `status` tells the file now and then as `diff` does; here never. In the text of that `diff` git leaves out the line `index`.
@@ -57,7 +64,6 @@ core.ignoreCase (but for `mv`, `add`, `rm`); core.sharedRepository and `repair` 
 - write: public `modified`, `content_of`, `see`, `sub_head`, `is_real` would replace most of `extra.blood`.
 - refs: a message per edit, and moving a ref with its reflog in one step; `move_branch` writes some log lines itself.
 - config: copying a section (`copy_section` in `branch.blood`).
-- An entry with skip-worktree that gets other content from a commit loses the bit; in git it keeps it, also where no sparse checkout is in use.
-- merge: `plan` knows no sparse patterns and refuses where the index has skip-worktree entries; `plan_with(.., k.t.sparse)` takes them, and `p.left.text()` is what to tell.
+- merge: `plan` knows no sparse patterns; `plan_with(.., k.t.sparse)` takes them.
 - merge, stash with a sparse checkout: refused where they meet an entry without a file.
 - write: `Edit.save` checks racy files without filters and then marks them with size 0; the next refresh repairs that, only `diff-files` right after shows it.
