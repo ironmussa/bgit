@@ -63,6 +63,10 @@ submodule's own status (run recursively) is not empty. Linked worktrees and alte
   `in_place_of_module` if one of them is asked for.
 - What is to be ignored as a whole (`all` in the settings) is not told when it is gone or a file either. Staged changes and conflicts are.
 
+## Paths in the index that no folder holds
+git never writes them, but reads them, and asks the system for them as they are. Here entries are met by the names in folders, so a path with an empty part (`a//b`, `/a`, `x/`) is "unsupported:", as is one with
+`.` or `..` in it if the system finds a file there; otherwise it counts as deleted, as in git. The commands that read the index with `bgit.write` refuse only a slash at either end.
+
 ## Not handled, without a warning
 - `GIT_*` variables and the owner of the repository, which `bgit.cli` checks before (`Cx.repo`); fsmonitor and the untracked cache are ignored (same output, no speedup)
 - Blood gets the worktree path and HOME as text, so these two must be UTF-8
