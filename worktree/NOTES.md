@@ -56,6 +56,7 @@ core.ignoreCase (but for `mv`, `add`, `rm`); core.sharedRepository and `repair` 
 - write: public `modified`, `content_of`, `see`, `sub_head`, `is_real` would replace most of `extra.blood`.
 - refs: a message per edit, and moving a ref with its reflog in one step; `move_branch` writes some log lines itself.
 - config: copying a section (`copy_section` in `branch.blood`).
+- An entry with skip-worktree that gets other content from a commit loses the bit; in git it keeps it, also where no sparse checkout is in use.
 - merge: `plan` knows no sparse patterns and refuses where the index has skip-worktree entries; `plan_with(.., k.t.sparse)` takes them, and `p.left.text()` is what to tell.
 - merge, stash with a sparse checkout: refused where they meet an entry without a file.
 - write: `Edit.save` checks racy files without filters and then marks them with size 0; the next refresh repairs that, only `diff-files` right after shows it.

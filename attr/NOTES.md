@@ -18,6 +18,9 @@ no pattern takes longer than the product of the two lengths.
   `c.finish(v, path, x, keep, write)`. `write` is whether an object gets written: only then do `core.safecrlf` and wrong encodings count.
 - Into the worktree: `c.to_worktree(v, path, blob, Origin { ref_, treeish, blob })`. Files without `v.none()` keep their size, others not.
 - `Converter` is linear, as it owns the running `process` filters: `close` it. `c.notes` has warnings and errors for the user, ready to print.
+- `Rules` reads the worktree. An ignore file with the skip-worktree bit counts from the index where the worktree has none that can be read: `hold` gives `Rules` its text beforehand, and
+  `bgit.write` has `rules_with` (for a walk), `hold_rules` and `hold_way` (for one path) to do so. git does this for all commands but `grep --untracked` and `check-ignore --no-index`, and for `ls-files` only
+  below the folder that all pathspecs share. bgit fails when such an object is missing; git goes on without those rules.
 - `Options.runs(v)` says whether a program would run, for code that must not (threads of status).
 - Pathspecs: `Specs.parse(words, folder of the user, real top, near)`; `matches(path, is_dir, attributes if wants_attributes())` marks `seen`.
   With `sated` a pathspec without wildcards that is the very name of a path takes no other. One with wildcards still takes the others too.
