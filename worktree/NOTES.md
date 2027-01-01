@@ -29,7 +29,8 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - `checkout -- X` and `restore X` where `X` is only announced (`add -N`): git writes an empty file over it, and its content is lost; here the file stays as it is.
 - A file with assume-unchanged that the user wrote to: where a merge that has to write it refuses, git overwrites it with the text of HEAD all the same; here it stays as the user left it.
 - A file with skip-worktree that stands where `stash pop`, `apply` or `branch` writes: git puts a copy named `f.stash.XXXXXX` beside it and warns; here there is no copy, the file and the index are as in git.
-- `stash -u` in a sparse checkout: a folder of new files where the patterns have left out a file goes into the stash and away; git leaves it there as well.
+- `stash -u` where a folder of new files stands in the place of a file without one (left out by the patterns of a sparse checkout, or with skip-worktree): with `-k` git puts the file in the place of the folder, also without `-u`, when its files are in no stash; here the folder stays. With pathspecs that name it git refuses in a sparse checkout, with its changes half undone, and bgit does it; with the mark alone it is the other way round: git does it, bgit refuses and leaves the files, and the stash is made.
+- `stash -u` that a file with a mark stops: git has removed the new files by then, here they stay. They are in the stash in both.
 - `sparse-checkout reapply`, `read-tree -m` and `apply --index` on a file with the right content but other stat data: git calls it changed, bgit looks at the content and goes on.
 - `stash push -k PATH` without anything staged overwrites a changed file with assume-unchanged in git; here it stays, as it does without `-k`. Plain `stash` overwrites it in both.
 - `stash push` that fails on a path with such a mark leaves the index as it was; git has staged other changed files by then.
