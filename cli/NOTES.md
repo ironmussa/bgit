@@ -46,7 +46,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   Where a tree of HEAD is replaced, git trusts the ids that the index has of folders and tells of no change in `diff --cached` or `reset`; bgit reads the replacement. `status` does as git: it reads the root, and trusts the ids below it. `GIT_REPLACE_REF_BASE` has to end in a slash.
 - Before the command: no `--namespace`, no `--attr-source`; the `--*-pathspecs` work in all commands but `bisect`.
 
-- Not there of what came after git 2.43: the commands `backfill`, `diff-pairs`, `history`, `last-modified`, `replay`, `repo` and `maintenance is-needed`, `config set`, `get`, `list` and the like as subcommands (hints name them, as git's do), `refs`, `update-ref --batch-updates`, `rebase --trailer`, `--remerge-diff` in `range-diff` and `diff-tree`, `core.commentString` beyond what `core.commentChar` takes in `merge` and its like.
+- Not there of what came after git 2.43: the commands `backfill`, `diff-pairs`, `history`, `last-modified`, `replay`, `repo` and `maintenance is-needed`, `config set`, `get`, `list` and the like as subcommands, which are refused (hints name them, as git's do), `refs`, `update-ref --batch-updates`, `rebase --trailer`, `--remerge-diff` in `range-diff` and `diff-tree`, `core.commentString` beyond what `core.commentChar` takes in `merge` and its like.
 
 ## Differences
 - Objects whose header does not fit what follows (`docs/gitoxide-tests/gix-object.md`): `cat-file -t` and `-s` refuse a loose object of another size than its header says, `--batch-check` calls it missing; git

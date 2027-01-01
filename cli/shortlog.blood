@@ -17,11 +17,66 @@ priv fn person_name(m: bgit.pretty.Mailmap, line: [u8], mail: bool) -> Option<Ve
     .Some(n)
 }
 
+/// By what the commits are put together: people, trailers with these keys, and formats.
+priv struct Groups { authors: bool, committers: bool, keys: Vec<Vec<u8>>, forms: Vec<Vec<u8>> }
+priv fn Groups.of(o: Opts) -> Groups fails { bgit.Fault } {
+    let v = Groups { authors: false, committers: false, keys: [], forms: [] }
+    for g in o.got {
+        if g.0 == "-c" { v.committers = true }
+        if g.0 == "--no-group" { v = Groups { authors: false, committers: false, keys: [], forms: [] } }
+        if g.0 != "--group" { continue }
+        let w = bgit.config.lower(g.1)
+        if w.eq(b"author") { v.authors = true } else if w.eq(b"committer") { v.committers = true } else if bgit.starts(g.1, 0, b"trailer:") { v.keys.push(g.1[8..g.1.len()].to_vec()) } else if bgit.starts(g.1, 0, b"format:") { v.forms.push(g.1[7..g.1.len()].to_vec()) } else if g.1.any({ x => x == '%' }) { v.forms.push(g.1.clone()) } else { fail bad_usage("unknown group type: ${t(g.1)}") }
+    }
+    if !v.authors && !v.committers && v.keys.len() == 0 && v.forms.len() == 0 { v.authors = true }
+    v
+}
+/// Refuses what a log that is read cannot be put together by.
+priv fn Groups.for_input(g: Groups) fails { bgit.Fault } {
+    let (k, f) = (g.keys.len() > 0, g.forms.len() > 0)
+    if !k && !f && !(g.authors && g.committers) { return }
+    if g.authors || g.committers || (k && f) { fail bgit.fault("using multiple --group options with stdin is not supported") }
+    fail bgit.fault("using --group=${if k { "trailer" } else { "format" }} with stdin is not supported")
+}
+/// Sums up a log that comes from the input.
+priv fn from_log(mut c: Cx, o: Opts, g: Groups, map: bgit.pretty.Mailmap) -> u8 needs { std.sys.Stdio } fails { bgit.Fault } {
+    let wrap: Option<(i64, i64, i64)> = .None
+    if o.get("-w") is .Some(d) { wrap = .Some(wrapping(d)?) }
+    g.for_input()?
+    let r = bgit.history.Shortlog.new()
+    let mark = std.bytes.of_str(if g.authors { "Author: " } else { "Commit: " })
+    let raw = std.bytes.of_str(if g.authors { "author " } else { "committer " })
+    let v = lines_of(stdin()?, '\n')
+    let i: u64 = 0
+    while i < v.len() {
+        let l = v[i].clone()
+        i += 1
+        let from: u64 = if bgit.starts(l, 0, mark) { 8 } else if bgit.starts(l, 0, raw) { raw.len() } else { continue }
+        while i < v.len() && v[i].len() > 0 { i += 1 }
+        while i < v.len() && v[i].len() == 0 { i += 1 }
+        let title: Vec<u8> = if i < v.len() { v[i].clone() } else { [] }
+        i += 1
+        if person_name(map, l[from..l.len()], o.has("-e")) is .Some(n) { r.add(n, title) }
+    }
+    r.write(o.has("-s"), o.has("-n"), wrap, mut c.out)
+    0
+}
+/// Without a repository there is only the input, and `.mailmap` is that of the folder.
+priv fn log_outside(mut c: Cx, o: Opts, tips: bool) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } fails { bgit.Fault } {
+    let g = Groups.of(o)?
+    if tips || o.words.len() > 0 || o.dash.is_some() { fail bad_usage("too many arguments given outside repository") }
+    let map = bgit.pretty.Mailmap.new()
+    if (try bgit.write.plain_file(c.path(b".mailmap"))) is .Ok(d) { map.add(d) }
+    if c.settings()?.file(b"mailmap.file")? is .Some(p) { if bgit.read_optional(c.path(p))? is .Some(d) { map.add(d) } }
+    from_log(mut c, o, g, map)?
+}
+
 /// shortlog [-n] [-s] [-e] [-c] [-w[W[,I1[,I2]]]] [--group=TYPE]... [REVISION...] [--] [PATH...]; without revisions it reads a log.
 fn shortlog(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     // Here -n and -c have other meanings than in log.
     let o = Opts.parse(c.args, "$TIPS${LIMITS.replace(" -n|--max-count:", " --max-count:")} -n|--numbered -s|--summary -e|--email -c|--committer -w? --group: --no-group --format|--pretty? --date: --encoding: --abbrev?")?
-    let p = Place.open(c)?
+    let named = ["--all", "--branches", "--tags", "--remotes", "--glob", "--bisect"].any({ x => o.has(x) })
+    let .Some(p) = Place.if_any(c)? else { return log_outside(mut c, o, named)? }
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let s = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
@@ -30,39 +85,10 @@ fn shortlog(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Env, 
     let count = o.has("-s")
     let wrap: Option<(i64, i64, i64)> = .None
     if o.get("-w") is .Some(d) { wrap = .Some(wrapping(d)?) }
-    let (authors, committers) = (false, false)
-    let keys: Vec<Vec<u8>> = []
-    let forms: Vec<Vec<u8>> = []
-    for g in o.got {
-        if g.0 == "-c" { committers = true }
-        if g.0 == "--no-group" { authors = false; committers = false; keys.clear(); forms.clear() }
-        if g.0 != "--group" { continue }
-        let w = bgit.config.lower(g.1)
-        if w.eq(b"author") { authors = true } else if w.eq(b"committer") { committers = true } else if bgit.starts(g.1, 0, b"trailer:") { keys.push(g.1[8..g.1.len()].to_vec()) } else if bgit.starts(g.1, 0, b"format:") { forms.push(g.1[7..g.1.len()].to_vec()) } else if g.1.any({ x => x == '%' }) { forms.push(g.1.clone()) } else { fail bad_usage("unknown group type: ${t(g.1)}") }
-    }
-    if !authors && !committers && keys.len() == 0 && forms.len() == 0 { authors = true }
+    let by = Groups.of(o)?
+    if !named && (o.dash == .Some(0) || o.words.len() == 0) && !std.sys.Stdio.is_tty(0) { return from_log(mut c, o, by, map)? }
+    let Groups { authors, committers, keys, forms } = move by
     let r = bgit.history.Shortlog.new()
-    let tips = o.dash != .Some(0) && o.words.len() > 0
-    for x in ["--all", "--branches", "--tags", "--remotes", "--glob", "--bisect"] { tips = tips || o.has(x) }
-    if !tips && !std.sys.Stdio.is_tty(0) {
-        if keys.len() > 0 || forms.len() > 0 || (authors && committers) { fail bgit.fault(if keys.len() > 0 && !authors && !committers && forms.len() == 0 { "using --group=trailer with stdin is not supported" } else if forms.len() > 0 && !authors && !committers && keys.len() == 0 { "using --group=format with stdin is not supported" } else { "using multiple --group options with stdin is not supported" }) }
-        let mark = std.bytes.of_str(if authors { "Author: " } else { "Commit: " })
-        let raw = std.bytes.of_str(if authors { "author " } else { "committer " })
-        let v = lines_of(stdin()?, '\n')
-        let i: u64 = 0
-        while i < v.len() {
-            let l = v[i].clone()
-            i += 1
-            let from: u64 = if bgit.starts(l, 0, mark) { 8 } else if bgit.starts(l, 0, raw) { raw.len() } else { continue }
-            while i < v.len() && v[i].len() > 0 { i += 1 }
-            while i < v.len() && v[i].len() == 0 { i += 1 }
-            let title: Vec<u8> = if i < v.len() { v[i].clone() } else { [] }
-            i += 1
-            if person_name(map, l[from..l.len()], mail) is .Some(n) { r.add(n, title) }
-        }
-        r.write(count, o.has("-n"), wrap, mut c.out)
-        return 0
-    }
     let b = tips_and_paths(c, p, mut s, f, o)?
     let rest = o.clone()
     rest.got.retain { g => g.0 != "-n" && g.0 != "-c" && g.0 != "-s" }
