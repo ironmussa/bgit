@@ -5,7 +5,7 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 
 ## Files
 - `checkout.blood` writes entries of an index as files. `checkout` is what `net` uses for a clone. Conversions (ident, line ends, encoding) are those of bgit.attr;
-  attribute files come from the index first. `prepare` finds out what can't be done before the first file is written.
+  attribute files come from the index first; for `restore`, `checkout -- PATH` and `checkout-index` from the worktree first (`Rules.by_path`). `prepare` finds out what can't be done before the first file is written.
   Filters run through a `bgit.attr.Converter`: one for each piece of work (`Site.filters`, `Site.close`), so that a `process` filter starts once. They get ref, treeish
   and blob as from git. Their messages end up in `Site.w.notes`, which the caller shows.
 - `Site.hooks` runs post-index-change where git does; without it (the default) no hook runs and the caller has to refuse where there is one.
@@ -30,9 +30,13 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - A file with assume-unchanged that the user wrote to: where a merge that has to write it refuses, git overwrites it with the text of HEAD all the same; here it stays as the user left it.
 - A file with skip-worktree that stands where `stash pop`, `apply` or `branch` writes: git puts a copy named `f.stash.XXXXXX` beside it and warns; here there is no copy, the file and the index are as in git.
 - `stash -u` in a sparse checkout: a folder of new files where the patterns have left out a file goes into the stash and away; git leaves it there as well.
-- `checkout-index` without `-f`, `sparse-checkout reapply`, `read-tree -m` and `apply --index` on a file with the right content but other stat data: git calls it changed, bgit looks at the content and goes on.
+- `sparse-checkout reapply`, `read-tree -m` and `apply --index` on a file with the right content but other stat data: git calls it changed, bgit looks at the content and goes on.
 - `stash push -k PATH` without anything staged overwrites a changed file with assume-unchanged in git; here it stays, as it does without `-k`. Plain `stash` overwrites it in both.
 - `stash push` that fails on a path with such a mark leaves the index as it was; git has staged other changed files by then.
+- A nested directory with a broken .git file (e.g. `echo "gitdir: nowhere" >n/.git`): `status -s` and `clean -nd` list `n/` and `n/.git` in bgit; git does the same for status. `clean -ffdx` removes the directory in git but bgit keeps `n/` and `n/.git`.
+- `grep --recurse-submodules` with a broken submodule gitfile: git exits 0 (skips the submodule), bgit exits 1.
+- `rm --cached f` with HEAD's tree missing: git exits 1 ("staged content different from ... the HEAD"), bgit exits 128 ("object ... not found").
+- Messages when HEAD's tree is missing: git says "error: bad tree object HEAD" for status, diff HEAD, stash, commit -am, describe; bgit says the same for status, but "object ... not found" or "fatal:" for some of the others where the tree is read in a different path.
 - The marks skip-worktree of the user, without a sparse checkout, are heeded as in git: such a file is moved, written and removed like others, and keeps its mark.
   With a sparse checkout on, a marked entry is one without a file (`has_no_file`); `show_present` takes the mark from those that have one, and has to run before the index is asked.
 - `branch -m` with a locked configuration: git renames the ref first and then tries the configuration, reporting "fatal: branch is renamed, but update of config-file failed"; bgit locks both before it begins and changes nothing when the lock fails.
@@ -44,12 +48,15 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - `diff -U0` of a deleted file with a conflict: git counts 18446744073709551615 lines.
 - `branch -m` and `-C` take all locks (both names, `packed-refs`, the HEADs that go along, the configuration) and ask the hook before anything changes, so a failure leaves all as it was. git has renamed the branch by the time it finds the configuration or the HEAD of another worktree locked, and loses the reflog where the hook refuses. A kill in between can leave both names, never none; what it leaves of the reflog is in `logs/refs/.renamed-log-*`.
   The hook hears of a replaced branch and of the HEADs in changes of their own after the rename, as from git: it can't stop it any more there, the command ends with 128 all the same. The test is `bin/suite stores "branch moves"`.
-- Linked worktrees: one may be named `@` (git makes a part of it and fails). A move that cannot write its links is taken back. An `info/sparse-checkout` that cannot be read stops `worktree add`; git goes on without.
+- `worktree add --relative-paths` with the configuration locked, and a `config.worktree` that cannot be read: git has other words ("could not lock config file", "could not set ...", "unable to access"); both end with 128.
+- HEAD in a cycle of symbolic refs, or through more than five: git shows a branch without commits in `status` ("## " without a name) and `diff --cached`; bgit says "symbolic refs nest too deeply", 128. `log` and `branch` fail in both, with other words.
+- Linked worktrees: one may be named `@` (git makes a part of it and fails). A move that cannot write its links is taken back.
   Of a reason with a zero byte git shows the part before it.
 - `checkout-index` with a path in the index that no command puts there (`../x`, `.git/hooks/x`, `.`): git writes it, also outside of the worktree, and with `-f` can delete the repository; bgit says "invalid path"
   and writes nothing (`must_be_inside`). Its messages with `--prefix` show the path with the prefix.
 - A filter that is `required` and has neither `smudge` nor `process` nor `clean`: git's checkout writes the file as it is, here it fails as everywhere else in git.
-- Bad patterns in a sparse checkout are told once; git tells them each time that it reads them, up to three times.
+- Bad patterns in a sparse checkout are told once, and by `worktree add` as often as git tells them; git tells them each time that it reads them, in `reset --hard` up to three times.
+- `checkout-index -a` on a file of the same size that was written in the second of the index: git takes it for the one of the index and says nothing, bgit looks inside and says "already exists, no checkout". Neither writes it.
 - No warnings about a `.gitattributes` that cannot be read. No `capability=delay` for filters: they answer at once, with the same files.
 - With `core.logAllRefUpdates=always` the logs of ORIG_HEAD and AUTO_MERGE after merge, rebase and am have other texts.
 

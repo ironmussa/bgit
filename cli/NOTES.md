@@ -82,6 +82,8 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   ask `bgit.config.no_repository(fault)`, never the words. Git asks only for the repository that the user stands in: for the submodules and worktrees that a command goes on to, make the `Cx` with `Cx.inside`. A named one (GIT_DIR, `--git-dir`) is not checked.
 - `core.untrackedCache`, `core.fsmonitor`, `core.splitIndex`: the index is written without them. An index in two parts (`config/split.blood`) is read by all commands and written whole; only `update-index --split-index` parts it, always with all entries in the shared file.
   git too writes it whole in most commands (`commit`, `checkout`, `reset`, `rm`, `read-tree`), but not in `add`. Shared files that nothing needs any more stay where they are. `tag -d` leaves no empty `packed-refs`.
+- `cat-file --filters` does not fall back to the `.gitattributes` of the index where the worktree has none.
+- A clean filter that fails: `diff -p` of git runs it twice and tells it twice, here once; if it is `required`, git also tells how it failed before the line `clean filter ... failed`.
 - `add -N -v` tells all files that are tracked, git only some of them; `rm -n` of a submodule moves nothing, git moves its git dir even then. `mv -n` runs no hook. A wrong option of `submodule summary` ends with 129, in git with 1.
 - `grep -W '^$'` with `-o` or `-B1`: rarely a line of context or a `--` differs. `interpret-trailers` with `trailer.*.command` and several files: git runs the command on the value of the file before.
 - Trailers of a message whose first line is `Conflicts:`, with indented lines further on: git can end the text elsewhere. 7 of 8000 random messages.

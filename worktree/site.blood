@@ -2,8 +2,8 @@
 namespace bgit.worktree
 
 /// `sparse` are the patterns of a sparse checkout. `hooks` runs post-index-change after the index was written; without it no hook runs, and the caller refuses where one is. `last` is the index that `update` left, with its knowledge of which files are as it says. `failed` is how many files the last change could not write; with `strict` that is a fault, before index and refs change. With `intend`, what `set_index` takes out of the index stays there as a file to be added (`reset -N`). `who` signs the reflogs, as `bgit.refs.committer` gives it. `action` replaces the command in them (GIT_REFLOG_ACTION).
-/// `brief`: `index_to_files` with contents only has to tell that there is a difference.
-pub struct Site { pub repo: bgit.Repo, pub cfg: bgit.config.Config, pub w: bgit.write.Worktree, pub opt: CheckoutOptions, pub refs: bgit.refs.Refs, pub who: Vec<u8>, pub action: Option<Vec<u8>>, pub from: bgit.attr.Origin, pub last: Option<bgit.write.Index>, pub hooks: Option<bgit.hooks.Hooks>, pub sparse: Option<Sparse>, pub failed: u64 = 0, pub strict: bool = false, pub intend: bool = false, pub brief: bool = false }
+/// `brief`: `index_to_files` with contents only has to tell that there is a difference. `outside`: what is in a file does not matter once its mode changed.
+pub struct Site { pub repo: bgit.Repo, pub cfg: bgit.config.Config, pub w: bgit.write.Worktree, pub opt: CheckoutOptions, pub refs: bgit.refs.Refs, pub who: Vec<u8>, pub action: Option<Vec<u8>>, pub from: bgit.attr.Origin, pub last: Option<bgit.write.Index>, pub hooks: Option<bgit.hooks.Hooks>, pub sparse: Option<Sparse>, pub failed: u64 = 0, pub strict: bool = false, pub intend: bool = false, pub brief: bool = false, pub outside: bool = false }
 
 pub fn Site.open(repo: bgit.Repo, cfg: bgit.config.Config, w: bgit.write.Worktree, who: [u8]) -> Site needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     Site { repo: repo.clone(), cfg: cfg.clone(), w: w.clone(), opt: CheckoutOptions.of(cfg)?, refs: bgit.refs.Refs.open(repo, cfg)?, who: who.to_vec(), action: .None, from: bgit.attr.Origin {}, last: .None, hooks: .None, sparse: Sparse.load(repo.git_dir, cfg)? }
@@ -43,7 +43,20 @@ pub fn Site.head(mut t: Site) -> Head needs { std.os.Libc } fails { bgit.Fault }
 }
 pub fn short_branch(full: [u8]) -> Vec<u8> { if bgit.starts(full, 0, b"refs/heads/") { full[11..full.len()].to_vec() } else { full.to_vec() } }
 
-pub fn tree_of(mut s: bgit.write.Store, f: bgit.Files, commit: bgit.Id) -> bgit.Id needs { std.os.Libc } fails { bgit.Fault } { bgit.write.Commit.parse(s.odb.hash, s.read(f, commit, bgit.COMMIT)?)?.tree()? }
+pub fn tree_of(mut s: bgit.write.Store, f: bgit.Files, commit: bgit.Id) -> bgit.Id needs { std.os.Libc } fails { bgit.Fault } {
+    let at = commit
+    loop {
+        match try s.read(f, at, bgit.COMMIT) {
+            .Ok(d) => return bgit.write.Commit.parse(s.odb.hash, d)?.tree()?,
+            // HEAD can be at a tag.
+            .Err(e) => {
+                let .Ok(d) = try s.read(f, at, bgit.TAG) else { fail e.clone() }
+                if !bgit.starts(d, 0, b"object ") { fail e.clone() }
+                at = s.odb.hash.parse_id(d, 7)?
+            },
+        }
+    }
+}
 
 /// Applies ref edits with one text for the reflogs.
 pub fn Site.apply(mut t: Site, edits: Vec<bgit.refs.Edit>, message: [u8], force_log: bool, mut s: bgit.write.Store, f: bgit.Files) needs { std.os.Libc, std.sys.Clock } fails { bgit.Fault } {
@@ -89,10 +102,14 @@ pub fn Tree.reason(t: Tree) -> Option<Vec<u8>> fails { bgit.Fault } {
     t.locked.clone()
 }
 
+priv fn blank(x: u8) -> bool { x == ' ' || x == '\t' || x == '\r' || x == '\n' }
+/// Without the blanks at both ends; other signs without a shape, as a form feed, stay.
 priv fn trimmed(d: [u8]) -> [u8] from { d } {
     let n = d.len()
-    while n > 0 && d[n - 1] <= ' ' { n -= 1 }
-    d[0..n]
+    while n > 0 && blank(d[n - 1]) { n -= 1 }
+    let k: u64 = 0
+    while k < n && blank(d[k]) { k += 1 }
+    d[k..n]
 }
 /// What the file `gitdir` of the linked worktree with the folder `g` says: the `.git` there, and the worktree. A relative path counts from `g`. `None` without that
 /// file, or with nothing in it.
@@ -147,7 +164,7 @@ priv fn Tree.read_lock(mut t: Tree) needs { std.os.Libc } {
     let r = try { bgit.read_file(p)? }
     match r {
         .Err(e) => { t.bad_lock = .Some(bgit.reason(e.code)) },
-        .Ok(d) => { let w = trimmed(d); let k: u64 = 0; while k < w.len() && w[k] <= ' ' { k += 1 }; t.locked = .Some(w[k..w.len()].to_vec()) },
+        .Ok(d) => { t.locked = .Some(trimmed(d).to_vec()) },
     }
 }
 priv fn one_tree(r: bgit.Repo, cfg: bgit.config.Config, path: [u8], id: [u8], bare: bool) -> Tree needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
@@ -180,6 +197,8 @@ pub fn held_refs(git: [u8]) -> Vec<(Vec<u8>, str)> needs { std.os.Libc } {
         if short.len() > 0 { let full = b"refs/heads/".to_vec(); full.push_bytes(short); out.push((full, "bisect")) }
     }
     for name in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        // `am` has the same folder, and moves no branch in the end.
+        if name == "rebase-apply/head-name" && bgit.exists(bgit.join(git, "rebase-apply/applying")) { continue }
         if (bgit.read_optional(bgit.join(git, name)) catch { _ => .None }) is .Some(d) { let v = bgit.one_path(d); if v.len() > 0 { out.push((v.to_vec(), "rebase")) } }
     }
     if (bgit.read_optional(bgit.join(git, "rebase-merge/update-refs")) catch { _ => .None }) is .Some(d) {

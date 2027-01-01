@@ -188,8 +188,8 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | src/status/monitor/tests.rs | submodule_monitors_do_not_inherit_root_checkout_selection_or_application_dependencies | not applicable | gitoxide's incremental status monitoring cache; bgit computes status on demand |
 | src/status/monitor/tests.rs | symbolic_submodule_aliases_are_rejected | not applicable | gitoxide's incremental status monitoring cache; bgit computes status on demand |
 | src/status/monitor/tests.rs | unrelated_refs_do_not_recompute_staged_or_worktree_status | not applicable | gitoxide's incremental status monitoring cache; bgit computes status on demand |
-| src/submodule/mod.rs | tests::git_dir_from_name_keeps_git_compatible_names_below_modules | translate | |
-| src/submodule/url.rs | tests::virtual_drive_upstreams_remain_local | translate | |
+| src/submodule/mod.rs | tests::git_dir_from_name_keeps_git_compatible_names_below_modules | covered | `suite/names` modules: names `/a`, `hi\..\ho`, `a\0b` through submodule init/update/add --name, modules/ compared |
+| src/submodule/url.rs | tests::virtual_drive_upstreams_remain_local | not applicable | Windows virtual drive letter URL resolution |
 | tests/freelist.rs | buffered_writes_do_not_allocate_for_duplicate_objects | not applicable | gitoxide's internal buffer freelist for Rust memory reuse |
 | tests/freelist.rs | loose_reference_iteration_reuses_directory_storage | not applicable | gitoxide's internal buffer freelist for Rust memory reuse |
 | tests/freelist.rs | loose_symbolic_reference_iteration_reuses_target_storage | not applicable | gitoxide's internal buffer freelist for Rust memory reuse |
@@ -468,9 +468,9 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/remote/save.rs | save_as_to::saved_names_are_exact_symbolic_names | translate | |
 | tests/gix/remote/save.rs | save_to::legacy_sections_are_cleared_before_saving | translate | |
 | tests/gix/remote/save.rs | save_to::named_remotes_save_as_is | translate | |
-| tests/gix/repository/attributes.rs | global_paths_include_missing_files_without_loading_them | translate | |
-| tests/gix/repository/attributes.rs | global_paths_preserve_strict_and_lenient_configuration_handling | translate | |
-| tests/gix/repository/attributes.rs | relative_core_attributes_file_resolves_against_the_worktree_root | translate | |
+| tests/gix/repository/attributes.rs | global_paths_include_missing_files_without_loading_them | covered | `suite/configfile` places: core.attributesFile=/none |
+| tests/gix/repository/attributes.rs | global_paths_preserve_strict_and_lenient_configuration_handling | not applicable | gitoxide strict/lenient configuration mode |
+| tests/gix/repository/attributes.rs | relative_core_attributes_file_resolves_against_the_worktree_root | covered | `suite/configfile` own ways: relative core.attributesFile `at`, asked from the top and from sub |
 | tests/gix/repository/blame.rs | simple | translated | `suite/rev` gix, scene `blamed`: `blame -p simple.txt HEAD` |
 | tests/gix/repository/blame.rs | with_options | translated | `suite/rev` gix, scene `blamed`: `blame -p -L 1,2 simple.txt HEAD` |
 | tests/gix/repository/branch.rs | deletes_a_batch_and_all_of_its_local_config_without_inspecting_commits | translated | `suite/rev` gix, scene `refs`: `branch -D d1` |
@@ -483,36 +483,36 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/branch.rs | symbolic_head_chains_protect_every_referent | translated | `suite/rev` gix, scene `indirect-committed`: `branch -D alias` |
 | tests/gix/repository/branch.rs | validation_failure_leaves_the_entire_batch_unchanged | translated | `suite/rev` gix, scene `refs`: `branch -D d1 main free` |
 | tests/gix/repository/clean.rs | cleanup_collapses_directories_only_when_the_selected_ignored_kinds_allow_it | covered | `suite/attr` cleaning: -n -d with options |
-| tests/gix/repository/clean.rs | cleanup_collapses_mixed_ignored_directories_when_both_kinds_are_selected | covered | `suite/attr` cleaning: -n -d -x, -n -d -X |
-| tests/gix/repository/clean.rs | cleanup_fails_when_a_missing_attribute_lookup_can_change_selection | translate | |
-| tests/gix/repository/clean.rs | cleanup_honors_exclusions_for_unspecified_attributes | translate | |
-| tests/gix/repository/clean.rs | cleanup_pathspecs_use_a_shared_traversal_root | covered | `suite/attr` cleaning: patterns with pathspecs |
-| tests/gix/repository/clean.rs | cleanup_preserves_the_current_directory_inside_an_opaque_repository | translate | |
-| tests/gix/repository/clean.rs | cleanup_protects_an_alternate_index_and_its_existing_lock_in_an_ignored_directory | translate | |
-| tests/gix/repository/clean.rs | cleanup_protects_linked_worktrees_inside_opaque_repositories | translate | |
-| tests/gix/repository/clean.rs | cleanup_protects_the_active_git_directory | covered | `suite/attr` cleaning: clean -f in random trees |
-| tests/gix/repository/clean.rs | cleanup_protects_the_index_under_an_alternate_spelling_of_its_ancestor | translate | |
-| tests/gix/repository/clean.rs | cleanup_protects_the_main_worktree_inside_a_linked_checkout | translate | |
-| tests/gix/repository/clean.rs | cleanup_protects_the_resolved_location_of_linked_worktrees | translate | |
-| tests/gix/repository/clean.rs | cleanup_protects_the_symlinks_that_reach_the_active_index | translate | |
-| tests/gix/repository/clean.rs | cleanup_uses_repository_case_rules_for_attributes | translate | |
+| tests/gix/repository/clean.rs | cleanup_collapses_mixed_ignored_directories_when_both_kinds_are_selected | not applicable | parsePrecious is gitoxide's own |
+| tests/gix/repository/clean.rs | cleanup_fails_when_a_missing_attribute_lookup_can_change_selection | not applicable | gitoxide strict mode: fail on missing attribute file |
+| tests/gix/repository/clean.rs | cleanup_honors_exclusions_for_unspecified_attributes | translated | `suite/attr` cleaned: attribute not given |
+| tests/gix/repository/clean.rs | cleanup_pathspecs_use_a_shared_traversal_root | translated | `suite/attr` cleaned: pattern for folders, folder with brackets |
+| tests/gix/repository/clean.rs | cleanup_preserves_the_current_directory_inside_an_opaque_repository | translated | `suite/attr` cleaned: in a bare repository, deep in a bare repository; git empties it and keeps the folder alone |
+| tests/gix/repository/clean.rs | cleanup_protects_an_alternate_index_and_its_existing_lock_in_an_ignored_directory | translated | `suite/attr` cleaned: another index; git removes it |
+| tests/gix/repository/clean.rs | cleanup_protects_linked_worktrees_inside_opaque_repositories | translated | `suite/attr` cleaned: linked worktree in a repository; git removes it with `-f -f` |
+| tests/gix/repository/clean.rs | cleanup_protects_the_active_git_directory | translated | `suite/attr` cleaned: own git directory; git removes it |
+| tests/gix/repository/clean.rs | cleanup_protects_the_index_under_an_alternate_spelling_of_its_ancestor | not applicable | only on a file system that does not tell case apart; elsewhere the test ends at once |
+| tests/gix/repository/clean.rs | cleanup_protects_the_main_worktree_inside_a_linked_checkout | translated | `suite/attr` cleaning: main inside |
+| tests/gix/repository/clean.rs | cleanup_protects_the_resolved_location_of_linked_worktrees | translated | `suite/attr` cleaned: linked worktree by another name; git removes it with `-f -f` |
+| tests/gix/repository/clean.rs | cleanup_protects_the_symlinks_that_reach_the_active_index | translated | `suite/attr` cleaned: another index through links; git removes them |
+| tests/gix/repository/clean.rs | cleanup_uses_repository_case_rules_for_attributes | translated | `suite/attr` cleaned: attribute in another case, attribute without case |
 | tests/gix/repository/clean.rs | default_cleanup_keeps_untracked_directories_outside_its_scope | covered | `suite/attr` cleaning: -n without -d |
-| tests/gix/repository/clean.rs | directory_globs_do_not_inherit_through_tracked_directories | translate | |
+| tests/gix/repository/clean.rs | directory_globs_do_not_inherit_through_tracked_directories | translated | `suite/attr` cleaned: pattern for folders |
 | tests/gix/repository/clean.rs | execute::cancellation_and_callback_errors_stop_execution | not applicable | Rust cancellation callback |
-| tests/gix/repository/clean.rs | execute::execute_protects_linked_worktrees_created_after_a_preview | translate | |
-| tests/gix/repository/clean.rs | execute::execute_selects_entries_using_the_current_index_and_ignore_rules | covered | `suite/attr` cleaning: clean -f with real execution |
-| tests/gix/repository/clean.rs | execute::preserves_non_utf8_paths_through_execution | translate | |
-| tests/gix/repository/clean.rs | execute::preserves_the_current_directory_during_selection_and_execution | translate | |
-| tests/gix/repository/clean.rs | execute::rejects_bare_repositories | translate | |
+| tests/gix/repository/clean.rs | execute::execute_protects_linked_worktrees_created_after_a_preview | not applicable | gitoxide two-step clean API: preview then execute |
+| tests/gix/repository/clean.rs | execute::execute_selects_entries_using_the_current_index_and_ignore_rules | covered | `suite/attr` walked: rooms slash-in-sub and star-in-sub cleaned with -fd |
+| tests/gix/repository/clean.rs | execute::preserves_non_utf8_paths_through_execution | translated | `suite/attr` cleaned: not UTF-8 |
+| tests/gix/repository/clean.rs | execute::preserves_the_current_directory_during_selection_and_execution | not applicable | gitoxide two-step clean API: selection vs execution |
+| tests/gix/repository/clean.rs | execute::rejects_bare_repositories | translated | `suite/attr` cleaning: clean refuses bare |
 | tests/gix/repository/clean.rs | execute::removes_symlinks_without_following_links | covered | `suite/attr` cleaning: clean -f in trees with symlinks |
 | tests/gix/repository/clean.rs | execute::reports_the_same_selection_in_preview_and_execution | covered | `suite/attr` cleaning: -n and -f same trees |
-| tests/gix/repository/clean.rs | filtering_results_preserves_descendant_exclusions | translate | |
-| tests/gix/repository/clean.rs | precious_protection_survives_nested_ignore_rules | translate | |
-| tests/gix/repository/clean.rs | rejects_sparse_indexes_before_previewing_or_removing_files | translate | |
-| tests/gix/repository/clean.rs | repository_cleanup_requires_the_whole_repository_to_be_selected | translate | |
-| tests/gix/repository/clean.rs | repository_cleanup_respects_ignored_descendants | translate | |
-| tests/gix/repository/clean.rs | special_files_prevent_directory_cleanup | translate | |
-| tests/gix/repository/clean.rs | whole_ignored_directories_is_opt_in_and_respects_candidate_boundaries | covered | `suite/attr` cleaning: -n -x, -n -X |
+| tests/gix/repository/clean.rs | filtering_results_preserves_descendant_exclusions | covered | `suite/attr` cleaning and beside_exclusions: pathspec exclusions |
+| tests/gix/repository/clean.rs | precious_protection_survives_nested_ignore_rules | not applicable | gitoxide precious pattern concept; no git equivalent |
+| tests/gix/repository/clean.rs | rejects_sparse_indexes_before_previewing_or_removing_files | translated | `suite/attr` cleaned: sparse index; git cleans, bgit says `unsupported:` and removes nothing |
+| tests/gix/repository/clean.rs | repository_cleanup_requires_the_whole_repository_to_be_selected | translated | `suite/attr` cleaned: part of a repository |
+| tests/gix/repository/clean.rs | repository_cleanup_respects_ignored_descendants | not applicable | gitoxide parsePrecious option for repository cleanup |
+| tests/gix/repository/clean.rs | special_files_prevent_directory_cleanup | translated | `suite/attr` cleaned: pipes; git removes them |
+| tests/gix/repository/clean.rs | whole_ignored_directories_is_opt_in_and_respects_candidate_boundaries | covered | `suite/attr` walked: rooms nested-in-ignored, ignored-repository, worktree-hidden with clean -ffdx and -ffdX |
 | tests/gix/repository/config/config_snapshot/credential_helpers.rs | any_url_calls_global | translate | |
 | tests/gix/repository/config/config_snapshot/credential_helpers.rs | baseline::ext_credential_matching_distinguishes_url_and_helper_spelling | translate | |
 | tests/gix/repository/config/config_snapshot/credential_helpers.rs | baseline::partial_credential_patterns_use_original_url_spelling | translate | |
@@ -621,33 +621,33 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/config/transport_options.rs | http::ssl_no_verify_takes_precedence | translate | |
 | tests/gix/repository/config/transport_options.rs | http::ssl_verify_disabled | translate | |
 | tests/gix/repository/config/transport_options.rs | http::url_scoped_configuration_is_ranked_per_key | translate | |
-| tests/gix/repository/discard.rs | discard_removes_an_index_entry_below_a_non_directory_parent | translate | |
-| tests/gix/repository/discard.rs | discard_uses_attributes_that_survive_untracked_cleanup | translate | |
-| tests/gix/repository/discard.rs | discard_uses_the_lock_and_target_of_a_symlinked_index | translate | |
-| tests/gix/repository/discard.rs | discard_uses_worktree_attributes_for_unselected_attribute_files | translate | |
-| tests/gix/repository/discard.rs | discarding_another_path_preserves_resolve_undo | translate | |
-| tests/gix/repository/discard.rs | discards_paths_outside_collapsed_directories_and_writes_the_expected_tree | translate | |
-| tests/gix/repository/discard.rs | keeps_racy_unselected_edits_visible_after_rewriting_the_index | translate | |
-| tests/gix/repository/discard.rs | preserves_the_active_alternate_index_during_cleanup | translate | |
-| tests/gix/repository/discard.rs | rejects_overlapping_sparse_paths_before_discarding_any_path | translate | |
-| tests/gix/repository/discard.rs | restoring_ignore_rules_protects_selected_untracked_files | translate | |
-| tests/gix/repository/discard.rs | untracked_paths_are_literal_regardless_of_pathspec_configuration | translate | |
-| tests/gix/repository/discard.rs | validates_every_restore_before_replacing_files | translate | |
-| tests/gix/repository/excludes.rs | at_entry_infers_directories_only_without_a_mode | covered | `suite/attr` ignoring: directory-only patterns |
-| tests/gix/repository/excludes.rs | empty_core_excludes | translate | |
-| tests/gix/repository/excludes.rs | missing_core_excludes_is_ignored | translate | |
-| tests/gix/repository/excludes.rs | relative_core_excludes_file_resolves_against_the_worktree_root | translate | |
-| tests/gix/repository/excludes.rs | worktree_info_exclude_from_common_dir | covered | `suite/worktree` worktree: linked info/exclude |
-| tests/gix/repository/filter.rs | conversion_safety_respects_configuration_trust | translate | |
-| tests/gix/repository/filter.rs | encoding_feature_groups | translate | |
-| tests/gix/repository/filter.rs | legacy_driver_names_are_canonical | translate | |
-| tests/gix/repository/filter.rs | pipeline_in_nonbare_repo_without_index | translate | |
-| tests/gix/repository/filter.rs | pipeline_in_repo_without_special_options | translate | |
-| tests/gix/repository/filter.rs | pipeline_with_autocrlf | covered | `suite/attr` changed and filtered: autocrlf |
-| tests/gix/repository/filter.rs | pipeline_worktree_file_to_object | translate | |
-| tests/gix/repository/filter.rs | repo_local_filter_driver_configuration_overrides_global_configuration | translate | |
-| tests/gix/repository/filter.rs | worktree_file_to_object_opens_submodules_after_path_options_were_consumed | translate | |
-| tests/gix/repository/filter.rs | worktree_file_to_object_recomputes_submodule_trust | translate | |
+| tests/gix/repository/discard.rs | discard_removes_an_index_entry_below_a_non_directory_parent | translated | `suite/worktree` restored: file in place of the folder |
+| tests/gix/repository/discard.rs | discard_uses_attributes_that_survive_untracked_cleanup | covered | `suite/attr` line_ends_out: .gitattributes only in the worktree |
+| tests/gix/repository/discard.rs | discard_uses_the_lock_and_target_of_a_symlinked_index | not applicable | gitoxide.core.indexFile: symlinked alternate index |
+| tests/gix/repository/discard.rs | discard_uses_worktree_attributes_for_unselected_attribute_files | translated | `suite/worktree` restored: rules changed, rules gone, rules new, rules of a folder |
+| tests/gix/repository/discard.rs | discarding_another_path_preserves_resolve_undo | translated | `suite/worktree` restored: solved conflict |
+| tests/gix/repository/discard.rs | discards_paths_outside_collapsed_directories_and_writes_the_expected_tree | translated | `suite/worktree` restored: index of folders, where bgit says `unsupported:`, and index of files |
+| tests/gix/repository/discard.rs | keeps_racy_unselected_edits_visible_after_rewriting_the_index | translated | `suite/worktree` restored: edits as old as the index |
+| tests/gix/repository/discard.rs | preserves_the_active_alternate_index_during_cleanup | not applicable | gitoxide.core.indexFile: alternate index during discard |
+| tests/gix/repository/discard.rs | rejects_overlapping_sparse_paths_before_discarding_any_path | translated | `suite/worktree` restored: index of folders; bgit says `unsupported:` |
+| tests/gix/repository/discard.rs | restoring_ignore_rules_protects_selected_untracked_files | translated | `suite/worktree` restored: rule of names to leave out comes back |
+| tests/gix/repository/discard.rs | untracked_paths_are_literal_regardless_of_pathspec_configuration | translated | `suite/worktree` cleaned by words: signs of patterns, signs taken as they are |
+| tests/gix/repository/discard.rs | validates_every_restore_before_replacing_files | covered | `suite/worktree` selected: eol rule only in the index, restore directory and paths: `d a/q`, `checkout -- a` |
+| tests/gix/repository/excludes.rs | at_entry_infers_directories_only_without_a_mode | covered | `suite/worktree` rules: ignored, `sub/sub-Dir/` that is not there and `suite/attr` ignore files |
+| tests/gix/repository/excludes.rs | empty_core_excludes | not applicable | gitoxide strict/lenient mode for empty core.excludesFile; git ignores it |
+| tests/gix/repository/excludes.rs | missing_core_excludes_is_ignored | covered | `suite/configfile` places: core.excludesFile=/none |
+| tests/gix/repository/excludes.rs | relative_core_excludes_file_resolves_against_the_worktree_root | covered | `suite/configfile` own ways: relative core.excludesFile `ign` asked from sub |
+| tests/gix/repository/excludes.rs | worktree_info_exclude_from_common_dir | covered | `suite/status` scenarios: linked_worktree, `excl` by the common info/exclude |
+| tests/gix/repository/filter.rs | conversion_safety_respects_configuration_trust | not applicable | gitoxide trust model for configuration section filtering |
+| tests/gix/repository/filter.rs | encoding_feature_groups | covered | `suite/attr` contents encoded: encoding conversions |
+| tests/gix/repository/filter.rs | legacy_driver_names_are_canonical | translated | `suite/worktree` drivers of old names |
+| tests/gix/repository/filter.rs | pipeline_in_nonbare_repo_without_index | not applicable | gitoxide API: filter pipeline construction without an index |
+| tests/gix/repository/filter.rs | pipeline_in_repo_without_special_options | not applicable | gitoxide API: filter pipeline construction |
+| tests/gix/repository/filter.rs | pipeline_with_autocrlf | covered | `suite/attr` conversions and line_ends_out, contents converted |
+| tests/gix/repository/filter.rs | pipeline_worktree_file_to_object | covered | `suite/write` repositories_inside_v2/_v4: embedded, hollow, through a link and `suite/attr` changed: pipes |
+| tests/gix/repository/filter.rs | repo_local_filter_driver_configuration_overrides_global_configuration | covered | `suite/configfile` places: local over global for each key |
+| tests/gix/repository/filter.rs | worktree_file_to_object_opens_submodules_after_path_options_were_consumed | not applicable | gitoxide API: submodule open ordering in filter pipeline |
+| tests/gix/repository/filter.rs | worktree_file_to_object_recomputes_submodule_trust | not applicable | gitoxide trust model recomputation in filter pipeline |
 | tests/gix/repository/fsmonitor.rs | async_repository_server_preserves_linked_worktree_context_and_shutdown | not applicable | gitoxide's built-in fsmonitor server with IPC; bgit has no fsmonitor daemon |
 | tests/gix/repository/fsmonitor.rs | bare_repositories_cannot_start_a_worktree_monitor | not applicable | gitoxide's built-in fsmonitor server with IPC; bgit has no fsmonitor daemon |
 | tests/gix/repository/fsmonitor.rs | daemon_commands_use_the_server_context | not applicable | gitoxide's built-in fsmonitor server with IPC; bgit has no fsmonitor daemon |
@@ -824,18 +824,18 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/open.rs | relative_worktrees_extension::requires_v1_and_a_valid_boolean | translated | `suite/where` format versions: v0-relwt (rejected as v1-only on v0) |
 | tests/gix/repository/open.rs | reload_preserves_the_gitfile_checkout_as_a_fallback | not applicable | gitoxide repo.reload() API preserving gitfile-inferred worktree |
 | tests/gix/repository/open.rs | safe_directory_matches_the_discovered_checkout_or_bare_git_directory | covered | `suite/where` owner: matches path |
-| tests/gix/repository/open.rs | safe_directory_promotion_applies_to_worktree_and_namespace | covered | `suite/where` owner: worktrees |
+| tests/gix/repository/open.rs | safe_directory_promotion_applies_to_worktree_and_namespace | translated | `suite/where` owner, folder `moved`: `rev-parse --show-toplevel` and `status -s` by `safe.directory`; the namespace by configuration is gitoxide's own, git has only GIT_NAMESPACE, which is `unsupported:` here |
 | tests/gix/repository/open.rs | size_limits_accept_only_trusted_configuration | not applicable | gitoxide decode size limits under trust levels |
 | tests/gix/repository/open.rs | submodules::by_their_worktree_checkout_and_git_modules_dir | covered | `suite/where` places: sub/with/m1 |
 | tests/gix/repository/open.rs | worktree::with_worktree_configs | translated | `suite/where` openings: configuration of configs, one, two |
 | tests/gix/repository/open.rs | worktree_of_bare_repo | covered | `suite/where` places: r/worktrees/from-bare/c |
 | tests/gix/repository/open.rs | worktree_of_bare_repo_with_uppercase_admin_directory | not applicable | .GIT uppercase admin directory is not the same as .git on Linux; macOS/Windows specific |
 | tests/gix/repository/open.rs | worktree_of_natively_bare_repo | covered | `suite/where` places: r/worktrees/from-bare/c (worktrees created from bare repos) |
-| tests/gix/repository/pathspec.rs | cleanup_keeps_unselected_ignored_directories_opaque | translate | |
-| tests/gix/repository/pathspec.rs | defaults_are_taken_from_repo_config | translate | |
-| tests/gix/repository/pathspec.rs | filesystem_case_folding_is_opt_in | translate | |
-| tests/gix/repository/pathspec.rs | implicit_pathspecs_use_the_requested_prefix_scope | translate | |
-| tests/gix/repository/pathspec.rs | index_entries_with_paths_selects_gitlinks_for_literal_directory_pathspecs | translate | |
+| tests/gix/repository/pathspec.rs | cleanup_keeps_unselected_ignored_directories_opaque | translated | `suite/worktree` cleaned by words: folder left out |
+| tests/gix/repository/pathspec.rs | defaults_are_taken_from_repo_config | not applicable | gitoxide-specific config key `gitoxide.pathspec.icase` |
+| tests/gix/repository/pathspec.rs | filesystem_case_folding_is_opt_in | not applicable | gitoxide API: pathspec inherit_ignore_case option |
+| tests/gix/repository/pathspec.rs | implicit_pathspecs_use_the_requested_prefix_scope | not applicable | gitoxide API: pathspec prefix scope |
+| tests/gix/repository/pathspec.rs | index_entries_with_paths_selects_gitlinks_for_literal_directory_pathspecs | translated | `suite/worktree` cleaned by words: words with a slash at the end |
 | tests/gix/repository/reference.rs | head::detached | translated | `suite/rev` gix, scene `detached`: `symbolic-ref HEAD` |
 | tests/gix/repository/reference.rs | head::symbolic | translated | `suite/rev` gix, scene `names`: `symbolic-ref HEAD` |
 | tests/gix/repository/reference.rs | head::symbolic_snapshot_prefers_cached_peeled_id | not applicable | gitoxide Reference snapshot caching for Rust |
@@ -900,90 +900,90 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/state.rs | revert | translated | `suite/cli` states: status during revert |
 | tests/gix/repository/state.rs | revert_sequence | translated | `suite/cli` states: status during revert sequence |
 | tests/gix/repository/submodule.rs | advisory::symlinked_gitmodules_are_rejected | covered | `suite/submodule` safety: symlinked .gitmodules |
-| tests/gix/repository/submodule.rs | advisory::symlinked_gitmodules_fall_back_to_index_and_tree | translate | |
+| tests/gix/repository/submodule.rs | advisory::symlinked_gitmodules_fall_back_to_index_and_tree | not applicable | bgit refuses symlinked .gitmodules (safety, submodule/NOTES.md); git reads through it; gitoxide ignores it and falls back to index/tree |
 | tests/gix/repository/submodule.rs | modules_file::is_read_from_index_if_not_in_worktree | covered | `suite/submodule` settings: modules_places from the index |
 | tests/gix/repository/submodule.rs | modules_file::is_read_from_tree_if_not_in_index | covered | `suite/submodule` settings: modules_places from HEAD |
 | tests/gix/repository/submodule.rs | modules_file::is_read_from_worktree | covered | `suite/submodule` settings: the normal case |
-| tests/gix/repository/submodule.rs | modules_file::none_if_not_present | covered | `suite/submodule` settings: no settings |
-| tests/gix/repository/submodule.rs | modules_file::overrides_respect_section_trust_for_every_modules_source | translate | |
+| tests/gix/repository/submodule.rs | modules_file::none_if_not_present | covered | `suite/small` name-rev: `submodule status` in a repository without submodules |
+| tests/gix/repository/submodule.rs | modules_file::overrides_respect_section_trust_for_every_modules_source | not applicable | gitoxide trust model for .gitmodules configuration overrides |
 | tests/gix/repository/submodule.rs | submodules::all_modules_are_active_by_default | covered | `suite/submodule` settings: no settings |
 | tests/gix/repository/submodule.rs | submodules::try_path_distinguishes_missing_and_invalid_fields | covered | `suite/submodule` settings: path ..., no path |
-| tests/gix/repository/submodule_merge.rs | required_submodule_discovery_and_ancestry_errors_match_git | translate | |
-| tests/gix/repository/submodule_merge.rs | submodule_history_matches_git_trees_and_index_stages | translate | |
-| tests/gix/repository/submodule_merge_provider.rs | configure_related_repository_skip_prevents_merge_fallback | translate | |
-| tests/gix/repository/submodule_merge_provider.rs | corrupt_submodule_repository_is_an_error | translate | |
-| tests/gix/repository/submodule_merge_provider.rs | local_submodule_history_respects_modified_graphs_and_linked_repositories | translate | |
-| tests/gix/repository/worktree.rs | add::adds_a_worktree_from_a_bare_parent | covered | `suite/worktree` adds: from a bare one |
-| tests/gix/repository/worktree.rs | add::attached_and_detached_worktrees_are_checked_out_and_recognized_by_git | covered | `suite/worktree` adds: from a bare one |
-| tests/gix/repository/worktree.rs | add::attached_worktrees_ignore_reference_namespaces_like_git | translate | |
-| tests/gix/repository/worktree.rs | add::bisect_and_rebase_reserve_branches_in_main_and_linked_worktrees | translate | |
-| tests/gix/repository/worktree.rs | add::common_attributes_are_applied_during_checkout | translate | |
-| tests/gix/repository/worktree.rs | add::configure_related_repository_skip_rolls_back_worktree_registration | not applicable | gitoxide configure_related_repository Rust callback |
-| tests/gix/repository/worktree.rs | add::failed_relative_config_update_rolls_back_worktree_addition | translate | |
+| tests/gix/repository/submodule_merge.rs | required_submodule_discovery_and_ancestry_errors_match_git | covered | `suite/merge` links: "orphan" is the corrupt parent, and state "no lines of a configuration" the broken .gitmodules |
+| tests/gix/repository/submodule_merge.rs | submodule_history_matches_git_trees_and_index_stages | covered | `suite/merge` links: nine commits with each other from nine bases, renamed, file or link before, two bases, and in every state of the repository, both ways round |
+| tests/gix/repository/submodule_merge_provider.rs | configure_related_repository_skip_prevents_merge_fallback | not applicable | gitoxide configure_related_repository callback |
+| tests/gix/repository/submodule_merge_provider.rs | corrupt_submodule_repository_is_an_error | translated | `suite/submodule` modules to merge: broken settings |
+| tests/gix/repository/submodule_merge_provider.rs | local_submodule_history_respects_modified_graphs_and_linked_repositories | translated | `suite/submodule` modules to merge: shallow, replaced, linked from elsewhere, looked at from elsewhere |
+| tests/gix/repository/worktree.rs | add::adds_a_worktree_from_a_bare_parent | translated | `suite/worktree` trees in disorder: from a bare one with settings |
+| tests/gix/repository/worktree.rs | add::attached_and_detached_worktrees_are_checked_out_and_recognized_by_git | covered | `suite/worktree` worktree: `add ../w2 side` and `add -d ../w4 v1` |
+| tests/gix/repository/worktree.rs | add::attached_worktrees_ignore_reference_namespaces_like_git | translated | `suite/worktree` worktrees to add: namespace foo, namespace foo/bar; bgit says `unsupported:` |
+| tests/gix/repository/worktree.rs | add::bisect_and_rebase_reserve_branches_in_main_and_linked_worktrees | translated | `suite/worktree` worktrees to add: bisect, merge, apply, interactive in r and in l |
+| tests/gix/repository/worktree.rs | add::common_attributes_are_applied_during_checkout | translated | `suite/worktree` worktrees to add: rules of all worktrees |
+| tests/gix/repository/worktree.rs | add::configure_related_repository_skip_rolls_back_worktree_registration | not applicable | gitoxide configure_related_repository callback |
+| tests/gix/repository/worktree.rs | add::failed_relative_config_update_rolls_back_worktree_addition | not applicable | gitoxide API: rollback on config update error |
 | tests/gix/repository/worktree.rs | add::initial_head_reflog_respects_configuration_like_git | covered | `suite/worktree` adds: without logs |
-| tests/gix/repository/worktree.rs | add::interruption_during_checkout_never_writes_an_index | translate | |
-| tests/gix/repository/worktree.rs | add::invalid_repository_format_versions_reject_relative_worktrees | translate | |
-| tests/gix/repository/worktree.rs | add::later_checkout_refuses_a_foreign_link | translate | |
-| tests/gix/repository/worktree.rs | add::later_checkout_refuses_a_link_to_an_invalid_git_directory | translate | |
-| tests/gix/repository/worktree.rs | add::later_checkout_refuses_existing_data_and_retains_persisted_registration | translate | |
-| tests/gix/repository/worktree.rs | add::later_checkout_refuses_symlink_destinations_and_links | translate | |
-| tests/gix/repository/worktree.rs | add::later_checkout_refuses_the_main_worktree | translate | |
-| tests/gix/repository/worktree.rs | add::linked_worktree_cannot_check_out_a_branch_occupied_in_any_worktree | covered | `suite/worktree` adds: occupied |
+| tests/gix/repository/worktree.rs | add::interruption_during_checkout_never_writes_an_index | not applicable | Rust cancellation during checkout |
+| tests/gix/repository/worktree.rs | add::invalid_repository_format_versions_reject_relative_worktrees | translated | `suite/worktree` worktrees to add: format -1, 2, bogus, 0, 1 and relative paths; for -1 and 2 bgit says `unsupported:` |
+| tests/gix/repository/worktree.rs | add::later_checkout_refuses_a_foreign_link | not applicable | gitoxide staged registration: deferred checkout validation |
+| tests/gix/repository/worktree.rs | add::later_checkout_refuses_a_link_to_an_invalid_git_directory | not applicable | gitoxide staged registration: deferred checkout validation |
+| tests/gix/repository/worktree.rs | add::later_checkout_refuses_existing_data_and_retains_persisted_registration | not applicable | gitoxide staged registration: deferred checkout validation |
+| tests/gix/repository/worktree.rs | add::later_checkout_refuses_symlink_destinations_and_links | not applicable | gitoxide staged registration: deferred checkout validation |
+| tests/gix/repository/worktree.rs | add::later_checkout_refuses_the_main_worktree | not applicable | gitoxide staged registration: deferred checkout validation |
+| tests/gix/repository/worktree.rs | add::linked_worktree_cannot_check_out_a_branch_occupied_in_any_worktree | translated | `suite/worktree` trees in disorder: add a branch in use |
 | tests/gix/repository/worktree.rs | add::lock_suffix_only_destination_names_match_git | covered | `suite/worktree` adds: names |
-| tests/gix/repository/worktree.rs | add::mailbox_application_does_not_reserve_a_rebase_branch | translate | |
-| tests/gix/repository/worktree.rs | add::registered_destinations_are_matched_through_symlinked_parents | covered | `suite/worktree` adds: behind a link |
-| tests/gix/repository/worktree.rs | add::registered_destinations_are_rejected_even_when_missing_or_empty | covered | `suite/worktree` adds: missing but known, occupied |
-| tests/gix/repository/worktree.rs | add::relative_links_survive_moving_the_repository_and_worktrees_together | covered | `suite/worktree` adds: relative links |
-| tests/gix/repository/worktree.rs | add::relative_worktrees_extension_does_not_enable_relative_links_by_itself | translate | |
+| tests/gix/repository/worktree.rs | add::mailbox_application_does_not_reserve_a_rebase_branch | translated | `suite/worktree` worktrees to add: mail in place of a rebase |
+| tests/gix/repository/worktree.rs | add::registered_destinations_are_matched_through_symlinked_parents | translated | `suite/worktree` trees in disorder: add behind a link |
+| tests/gix/repository/worktree.rs | add::registered_destinations_are_rejected_even_when_missing_or_empty | translated | `suite/worktree` trees in disorder: add in place of an empty one |
+| tests/gix/repository/worktree.rs | add::relative_links_survive_moving_the_repository_and_worktrees_together | translated | `suite/worktree` trees in disorder: tied by relative paths |
+| tests/gix/repository/worktree.rs | add::relative_worktrees_extension_does_not_enable_relative_links_by_itself | translated | `suite/worktree` worktrees to add: relative paths known |
 | tests/gix/repository/worktree.rs | add::returned_repositories_and_preparation_have_absolute_paths | not applicable | gitoxide Rust API path absoluteness |
-| tests/gix/repository/worktree.rs | add::separate_git_dir_preserves_main_worktree_and_its_occupied_branch | translate | |
-| tests/gix/repository/worktree.rs | add::shared_repository_permissions_match_git_with_shared_linking_files | translate | |
-| tests/gix/repository/worktree.rs | add::sparse_checkout_directory_patterns_include_gitlinks_on_every_host | translate | |
-| tests/gix/repository/worktree.rs | add::sparse_checkout_empty_missing_disabled_and_custom_cone_patterns_match_git | covered | `suite/worktree` adds: empty patterns, no patterns, patterns that are off |
+| tests/gix/repository/worktree.rs | add::separate_git_dir_preserves_main_worktree_and_its_occupied_branch | translated | `suite/worktree` worktrees to add: git folder elsewhere |
+| tests/gix/repository/worktree.rs | add::shared_repository_permissions_match_git_with_shared_linking_files | translated | `suite/worktree` worktrees to add: modes, none, false, umask, own; for group and 0640 bgit says `unsupported:` |
+| tests/gix/repository/worktree.rs | add::sparse_checkout_directory_patterns_include_gitlinks_on_every_host | translated | `suite/worktree` sparse worktrees: a submodule by a pattern of folders |
+| tests/gix/repository/worktree.rs | add::sparse_checkout_empty_missing_disabled_and_custom_cone_patterns_match_git | translated | `suite/worktree` sparse worktrees: nothing changed, no patterns, empty, off, a folder, a file, parts |
 | tests/gix/repository/worktree.rs | add::sparse_checkout_inherits_main_and_linked_patterns_like_git | covered | `suite/worktree` adds: patterns go along |
-| tests/gix/repository/worktree.rs | add::sparse_checkout_pattern_copy_errors_roll_back | translate | |
-| tests/gix/repository/worktree.rs | add::sparse_checkout_preparation_copies_patterns_and_deferred_checkout_reads_destination | translate | |
-| tests/gix/repository/worktree.rs | add::staged_drop_and_failed_checkout_clean_unpersisted_roots | translate | |
-| tests/gix/repository/worktree.rs | add::staged_registration_persists_without_checkout_and_checks_out_later | translate | |
+| tests/gix/repository/worktree.rs | add::sparse_checkout_pattern_copy_errors_roll_back | not applicable | gitoxide API: rollback on sparse pattern copy error |
+| tests/gix/repository/worktree.rs | add::sparse_checkout_preparation_copies_patterns_and_deferred_checkout_reads_destination | not applicable | gitoxide staged registration: deferred checkout reads destination |
+| tests/gix/repository/worktree.rs | add::staged_drop_and_failed_checkout_clean_unpersisted_roots | not applicable | Rust drop/cleanup for staged worktree registration |
+| tests/gix/repository/worktree.rs | add::staged_registration_persists_without_checkout_and_checks_out_later | not applicable | gitoxide staged registration API |
 | tests/gix/repository/worktree.rs | add::validation_failures_leave_the_destination_absent | covered | `suite/worktree` adds: occupied, taken back |
-| tests/gix/repository/worktree.rs | add::worktree_config_is_inherited_before_checkout | covered | `suite/worktree` adds: settings of a worktree |
-| tests/gix/repository/worktree.rs | add::worktree_config_is_optional_but_copy_errors_roll_back | translate | |
-| tests/gix/repository/worktree.rs | archive | covered | `suite/archive` |
+| tests/gix/repository/worktree.rs | add::worktree_config_is_inherited_before_checkout | translated | `suite/worktree` trees in disorder: settings of a worktree |
+| tests/gix/repository/worktree.rs | add::worktree_config_is_optional_but_copy_errors_roll_back | not applicable | gitoxide API: rollback on config copy error |
+| tests/gix/repository/worktree.rs | archive | not applicable | only checks the size of gitoxide's internal stream format (worktree.rs:2979) |
 | tests/gix/repository/worktree.rs | configure_related_repository_applies_to_linked_and_main_opens | not applicable | gitoxide configure_related_repository callback |
-| tests/gix/repository/worktree.rs | from_bare_parent_repo | translate | |
-| tests/gix/repository/worktree.rs | from_nonbare_parent_repo | translate | |
-| tests/gix/repository/worktree.rs | from_nonbare_parent_repo_set_workdir | translate | |
-| tests/gix/repository/worktree.rs | linked_worktree_proxy_base_with_relative_linking_files | translate | |
-| tests/gix/repository/worktree.rs | linked_worktree_proxy_base_with_symlinked_main_repo | translate | |
-| tests/gix/repository/worktree.rs | linked_worktree_removal_notifies_through_shared_metadata | translate | |
+| tests/gix/repository/worktree.rs | from_bare_parent_repo | covered | `suite/where` linked places and `suite/worktree` adds: from a bare one |
+| tests/gix/repository/worktree.rs | from_nonbare_parent_repo | translated | `suite/worktree` trees in disorder: lock for a reason with |
+| tests/gix/repository/worktree.rs | from_nonbare_parent_repo_set_workdir | not applicable | gitoxide Repository.set_workdir() API |
+| tests/gix/repository/worktree.rs | linked_worktree_proxy_base_with_relative_linking_files | translated | `suite/worktree` worktrees to remove: tied by relative paths, from elsewhere |
+| tests/gix/repository/worktree.rs | linked_worktree_proxy_base_with_symlinked_main_repo | translated | `suite/worktree` worktrees to remove: seen through a link |
+| tests/gix/repository/worktree.rs | linked_worktree_removal_notifies_through_shared_metadata | not applicable | gitoxide RepositoryMonitor notification on worktree removal |
 | tests/gix/repository/worktree.rs | lock::set_lock_rejects_the_main_worktree_without_changing_files | covered | `suite/worktree` locks: reasons |
 | tests/gix/repository/worktree.rs | lock::set_lock_through_worktree_and_proxy_interoperates_with_git | covered | `suite/worktree` locks: reasons |
-| tests/gix/repository/worktree.rs | relocate::moves_a_nested_linked_checkout_but_not_its_parent | covered | `suite/worktree` moves: from inside |
-| tests/gix/repository/worktree.rs | relocate::moves_main_and_bare_repositories_and_reconnects_linked_checkouts | covered | `suite/worktree` moves: moved |
-| tests/gix/repository/worktree.rs | relocate::refuses_a_separate_git_directory | translate | |
+| tests/gix/repository/worktree.rs | relocate::moves_a_nested_linked_checkout_but_not_its_parent | translated | `suite/worktree` trees in disorder: one in the main worktree |
+| tests/gix/repository/worktree.rs | relocate::moves_main_and_bare_repositories_and_reconnects_linked_checkouts | covered | `suite/worktree` moves: the first one: git refuses |
+| tests/gix/repository/worktree.rs | relocate::refuses_a_separate_git_directory | translated | `suite/worktree` worktrees to add: git folder elsewhere |
 | tests/gix/repository/worktree.rs | relocate::refuses_occupied_nested_and_missing_parent_destinations | covered | `suite/worktree` moves: a folder there, below nothing |
-| tests/gix/repository/worktree.rs | remove::ambiguous_suffixes_can_be_disambiguated_with_an_exact_path | covered | `suite/worktree` removes: both, slashes |
-| tests/gix/repository/worktree.rs | remove::backlink_validation_is_never_forced_and_missing_checkouts_are_unregistered | covered | `suite/worktree` removes: gone, a bad .git |
-| tests/gix/repository/worktree.rs | remove::canonical_paths_resolve_git_registered_worktrees | translate | |
+| tests/gix/repository/worktree.rs | remove::ambiguous_suffixes_can_be_disambiguated_with_an_exact_path | translated | `suite/worktree` trees in disorder: one of two names |
+| tests/gix/repository/worktree.rs | remove::backlink_validation_is_never_forced_and_missing_checkouts_are_unregistered | translated | `suite/worktree` trees in disorder: remove with damaged HEAD, the folder above is a file |
+| tests/gix/repository/worktree.rs | remove::canonical_paths_resolve_git_registered_worktrees | translated | `suite/worktree` worktrees to remove: another way to the place, through a folder that is not there, a link to it |
 | tests/gix/repository/worktree.rs | remove::dirty_and_locked_worktrees_require_the_corresponding_force_level | covered | `suite/worktree` removes: changed, locked |
-| tests/gix/repository/worktree.rs | remove::initialized_submodules_require_force | covered | `suite/worktree` moves: with a submodule |
-| tests/gix/repository/worktree.rs | remove::late_writes_to_both_roots_require_and_succeed_with_default_retries | translate | |
-| tests/gix/repository/worktree.rs | remove::permits_removing_the_current_linked_worktree_but_not_the_main_worktree | covered | `suite/worktree` removes: another from inside, none of ours |
-| tests/gix/repository/worktree.rs | remove::rejects_empty_targets | translate | |
-| tests/gix/repository/worktree.rs | remove::removes_a_clean_worktree_by_suffix_without_deleting_its_branch | covered | `suite/worktree` removes: both |
-| tests/gix/repository/worktree.rs | remove::removes_worktrees_from_a_repository_opened_with_a_relative_path | translate | |
-| tests/gix/repository/worktree.rs | remove::resolves_registered_paths_after_changing_current_directory | translate | |
-| tests/gix/repository/worktree.rs | remove::submodule_safety_check_does_not_follow_symlinks | translate | |
-| tests/gix/repository/worktree.rs | remove::untracked_files_hidden_by_status_configuration_require_force | translate | |
-| tests/gix/repository/worktree.rs | stream | covered | `suite/stream` |
-| tests/gix/repository/worktree.rs | stream_resolves_relative_attributes_file_like_git_archive | covered | `suite/archive` |
-| tests/gix/repository/worktree.rs | with_core_worktree_config::bare_relative | translate | |
-| tests/gix/repository/worktree.rs | with_core_worktree_config::non_existing_relative | translate | |
-| tests/gix/repository/worktree.rs | with_core_worktree_config::relative | translate | |
-| tests/gix/repository/worktree.rs | with_core_worktree_config::relative_file | translate | |
-| tests/gix/repository/worktree.rs | with_core_worktree_config::relative_from_symlinked_git_dir | translate | |
-| tests/gix/repository/worktree.rs | with_core_worktree_config::relative_through_symlinked_ancestor_keeps_callers_path_namespace | translate | |
-| tests/gix/repository/worktree.rs | worktree_listing_errors_preserve_io_errors | translate | |
+| tests/gix/repository/worktree.rs | remove::initialized_submodules_require_force | translated | `suite/worktree` trees in disorder: move and remove with empty modules |
+| tests/gix/repository/worktree.rs | remove::late_writes_to_both_roots_require_and_succeed_with_default_retries | not applicable | gitoxide API: retry logic for concurrent writes during removal |
+| tests/gix/repository/worktree.rs | remove::permits_removing_the_current_linked_worktree_but_not_the_main_worktree | translated | `suite/worktree` trees in disorder: remove from inside |
+| tests/gix/repository/worktree.rs | remove::rejects_empty_targets | translated | `suite/worktree` removes: empty target |
+| tests/gix/repository/worktree.rs | remove::removes_a_clean_worktree_by_suffix_without_deleting_its_branch | translated | `suite/worktree` trees in disorder: remove beside a damaged one |
+| tests/gix/repository/worktree.rs | remove::removes_worktrees_from_a_repository_opened_with_a_relative_path | translated | `suite/worktree` worktrees to remove: repository by a relative path |
+| tests/gix/repository/worktree.rs | remove::resolves_registered_paths_after_changing_current_directory | translated | `suite/worktree` worktrees to remove: two of one name |
+| tests/gix/repository/worktree.rs | remove::submodule_safety_check_does_not_follow_symlinks | translated | `suite/worktree` worktrees to remove: a link where a submodule should be |
+| tests/gix/repository/worktree.rs | remove::untracked_files_hidden_by_status_configuration_require_force | translated | `suite/worktree` worktrees to remove: new files hidden; git removes such a worktree without force, and so does bgit |
+| tests/gix/repository/worktree.rs | stream | not applicable | gitoxide's own stream of entries (worktree.rs:2933) |
+| tests/gix/repository/worktree.rs | stream_resolves_relative_attributes_file_like_git_archive | translated | `suite/worktree` attributes of archives |
+| tests/gix/repository/worktree.rs | with_core_worktree_config::bare_relative | translated | `suite/worktree` worktree by the settings: bare and a worktree |
+| tests/gix/repository/worktree.rs | with_core_worktree_config::non_existing_relative | translated | `suite/worktree` worktree by the settings: worktree gone |
+| tests/gix/repository/worktree.rs | with_core_worktree_config::relative | covered | `suite/where` where: core.worktree relative and absolute and places |
+| tests/gix/repository/worktree.rs | with_core_worktree_config::relative_file | translated | `suite/worktree` worktree by the settings: worktree a file |
+| tests/gix/repository/worktree.rs | with_core_worktree_config::relative_from_symlinked_git_dir | translated | `suite/worktree` worktree by the settings: git folder behind a link |
+| tests/gix/repository/worktree.rs | with_core_worktree_config::relative_through_symlinked_ancestor_keeps_callers_path_namespace | translated | `suite/worktree` worktree by the settings: repository behind a link |
+| tests/gix/repository/worktree.rs | worktree_listing_errors_preserve_io_errors | not applicable | Rust IO error propagation |
 | tests/gix/revision/replacements.rs | replacements_match_git_with_default_opening_and_raw_commit_graphs | translated | `suite/rev` gix, scene `replaced`: `--no-replace-objects rev-list HEAD` |
 | tests/gix/revision/spec/from_bytes/ambiguous.rs | ambiguous_40hex_refs_are_ignored_and_we_prefer_the_object_of_the_same_name | translated | `suite/rev` gix, scene `hex`: `rev-parse $(git rev-parse HEAD~1)` |
 | tests/gix/revision/spec/from_bytes/ambiguous.rs | ambiguous_short_refs_are_dereferenced | translated | `suite/rev` gix, scene `hex`: `rev-parse $(git rev-parse HEAD~1 \| cut -c1-9)` |
@@ -1062,27 +1062,27 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/revision/walk.rs | topological_info_is_attached_and_respects_first_parent | translated | `suite/rev` gix, scene `walk`: `rev-list --topo-order --first-parent --parents tip` |
 | tests/gix/revision/walk.rs | topological_sorting_matches_git | translated | `suite/rev` gix, scene `walk`: `rev-list --topo-order main side main ^root` |
 | tests/gix/status.rs | default_thread_limit | not applicable | thread count option in Rust; the suites test with several thread counts |
-| tests/gix/status.rs | index_worktree::iter::early_drop_for_is_dirty_emulation | translate | |
+| tests/gix/status.rs | index_worktree::iter::early_drop_for_is_dirty_emulation | not applicable | Rust iterator early-drop for is_dirty emulation |
 | tests/gix/status.rs | index_worktree::iter::item_size | not applicable | Rust memory size of status iterator items |
-| tests/gix/status.rs | index_worktree::iter::status_reads_only_required_attribute_and_ignore_files | translate | |
+| tests/gix/status.rs | index_worktree::iter::status_reads_only_required_attribute_and_ignore_files | not applicable | internal optimization: lazy attribute file reading |
 | tests/gix/status.rs | index_worktree::iter::submodule_modification | covered | `suite/status` scenarios: submodule_modified |
-| tests/gix/status.rs | index_worktree::iter::tracked_entries_under_a_symlinked_directory_are_reported_as_removed | covered | `suite/attr` changed through links |
+| tests/gix/status.rs | index_worktree::iter::tracked_entries_under_a_symlinked_directory_are_reported_as_removed | covered | `suite/attr` changed: room dir-is-link |
 | tests/gix/status.rs | index_worktree::iter::untracked_files_collapse_by_default | covered | `suite/status` scenarios: untracked_dirs |
-| tests/gix/status.rs | index_worktree::iter::untracked_files_settings_none_can_be_overridden | covered | `suite/status` scenarios: untracked_no |
+| tests/gix/status.rs | index_worktree::iter::untracked_files_settings_none_can_be_overridden | covered | `suite/report` random_states: showUntrackedFiles=no with -uall and -unormal |
 | tests/gix/status.rs | into_iter::added_unborn | covered | `suite/status` scenarios: no_commit_staged |
-| tests/gix/status.rs | into_iter::an_unrepresentable_name_and_its_replacement_are_distinct | translate | |
-| tests/gix/status.rs | into_iter::clean_filter_failure_takes_precedence_over_executable_change | translate | |
-| tests/gix/status.rs | into_iter::conflict_paths_are_reported_once_like_git | covered | `suite/status` scenarios: unmerged; `suite/attr` changed: conflict |
-| tests/gix/status.rs | into_iter::core_use_nanosec | translate | |
-| tests/gix/status.rs | into_iter::emoji_with_decomposed_unicode_matches_git | covered | `suite/status` scenarios: odd_names |
-| tests/gix/status.rs | into_iter::error_during_tree_traversal_causes_failure | translate | |
-| tests/gix/status.rs | into_iter::filter_failure_during_similarity_scoring_only_skips_the_candidate | translate | |
-| tests/gix/status.rs | into_iter::gitfile_dot_dot_target_configured_worktree_matches_git | translate | |
-| tests/gix/status.rs | into_iter::gitfile_dot_dot_target_empty_worktree_config_is_reported | translate | |
+| tests/gix/status.rs | into_iter::an_unrepresentable_name_and_its_replacement_are_distinct | not applicable | Windows-only |
+| tests/gix/status.rs | into_iter::clean_filter_failure_takes_precedence_over_executable_change | translated | `suite/submodule` states hard to read: filter that fails on a new mode |
+| tests/gix/status.rs | into_iter::conflict_paths_are_reported_once_like_git | covered | `suite/status` scenarios: unmerged_all_stages and `suite/attr` changed: both-deleted |
+| tests/gix/status.rs | into_iter::core_use_nanosec | not applicable | counts gitoxide's own reads of files |
+| tests/gix/status.rs | into_iter::emoji_with_decomposed_unicode_matches_git | not applicable | precomposition happens only on macOS |
+| tests/gix/status.rs | into_iter::error_during_tree_traversal_causes_failure | not applicable | gitoxide API: invalid tree ID for error propagation |
+| tests/gix/status.rs | into_iter::filter_failure_during_similarity_scoring_only_skips_the_candidate | not applicable | gitoxide rewrite detection with filter failures; bgit status uses --no-renames |
+| tests/gix/status.rs | into_iter::gitfile_dot_dot_target_configured_worktree_matches_git | translated | `suite/submodule` git files of modules: place by the settings; bgit says `unsupported:` |
+| tests/gix/status.rs | into_iter::gitfile_dot_dot_target_empty_worktree_config_is_reported | translated | `suite/submodule` git files of modules: empty place; bgit says `unsupported:` |
 | tests/gix/status.rs | into_iter::gitlinks_below_a_junction_match_git | not applicable | Windows junctions |
-| tests/gix/status.rs | into_iter::gitlinks_without_matching_modules_configuration_match_git | translate | |
-| tests/gix/status.rs | into_iter::inaccessible_tracked_entries_leave_siblings_observable | translate | |
-| tests/gix/status.rs | into_iter::index_writes_respect_checksum_configuration_trust | translate | |
+| tests/gix/status.rs | into_iter::gitlinks_without_matching_modules_configuration_match_git | translated | `suite/status` scenarios: submodule_no_modules |
+| tests/gix/status.rs | into_iter::inaccessible_tracked_entries_leave_siblings_observable | translated | `suite/submodule` states hard to read: secret, same, attrs/.gitattributes, rules/.gitignore cannot be read |
+| tests/gix/status.rs | into_iter::index_writes_respect_checksum_configuration_trust | not applicable | gitoxide trust model for index checksum writes |
 | tests/gix/status.rs | into_iter::item_size | not applicable | Rust memory size of status iterator items |
 | tests/gix/status.rs | into_iter::pre_interrupted_status_returns_cancellation | not applicable | Rust pre-set cancellation flag |
 | tests/gix/status.rs | into_iter::serial_status_cancels_before_filtering_queued_rewrites | not applicable | Rust cancellation timing in serial status |
@@ -1092,31 +1092,31 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/status.rs | into_iter::status_completes_while_worktree_progress_is_dropping | not applicable | Rust drop ordering during parallel status computation |
 | tests/gix/status.rs | into_iter::status_does_not_write_to_the_worktree | covered | `suite/status` scenarios: repository unchanged after status |
 | tests/gix/status.rs | into_iter::status_reports_the_tracked_file_worker_panic_during_cancellation | not applicable | Rust worker panic propagation during status |
-| tests/gix/status.rs | into_iter::status_respects_deletion_mode | translate | |
+| tests/gix/status.rs | into_iter::status_respects_deletion_mode | not applicable | gitoxide API: dirwalk for_deletion option; `git clean` covers the same |
 | tests/gix/status.rs | into_iter::status_walks_junctions_for_untracked_entries | not applicable | Windows junctions |
 | tests/gix/status.rs | into_iter::stopping_status_preserves_caller_flags | not applicable | Rust AtomicBool preservation during status cancellation |
-| tests/gix/status.rs | into_iter::submodule_assume_unchanged_replaced_with_symlink_is_ignored | covered | `suite/status` scenarios: assume_and_skip |
-| tests/gix/status.rs | into_iter::submodule_discovery_skips_missing_paths_but_propagates_invalid_ones | covered | `suite/status` scenarios: submodule_missing |
+| tests/gix/status.rs | into_iter::submodule_assume_unchanged_replaced_with_symlink_is_ignored | translated | `suite/status` scenarios: submodule_assume_symlink |
+| tests/gix/status.rs | into_iter::submodule_discovery_skips_missing_paths_but_propagates_invalid_ones | covered | `suite/submodule` settings: `path`, `path =`, `/outside`, `../outside` |
 | tests/gix/status.rs | into_iter::submodule_fully_ignored_by_configuration | covered | `suite/status` scenarios: submodule_ignore |
-| tests/gix/status.rs | into_iter::submodule_fully_ignored_by_override | covered | `suite/status` scenarios: submodule_ignore |
-| tests/gix/status.rs | into_iter::submodule_status_preserves_missing_configured_worktree | translate | |
-| tests/gix/status.rs | into_iter::submodule_status_preserves_parent_namespace_without_inheriting_it_in_children | translate | |
-| tests/gix/status.rs | into_iter::submodule_status_preserves_worktree_overrides | translate | |
-| tests/gix/status.rs | into_iter::submodule_status_uses_the_git_directory_selected_by_the_gitfile | translate | |
+| tests/gix/status.rs | into_iter::submodule_fully_ignored_by_override | covered | `suite/attr` changed from submodules: --ignore-submodules=all |
+| tests/gix/status.rs | into_iter::submodule_status_preserves_missing_configured_worktree | not applicable | gitoxide API: missing configured worktree handling |
+| tests/gix/status.rs | into_iter::submodule_status_preserves_parent_namespace_without_inheriting_it_in_children | translated | `suite/submodule` states hard to read: namespace of the repository above, namespace by an option; bgit says `unsupported:` |
+| tests/gix/status.rs | into_iter::submodule_status_preserves_worktree_overrides | not applicable | gitoxide Repository.set_workdir() API |
+| tests/gix/status.rs | into_iter::submodule_status_uses_the_git_directory_selected_by_the_gitfile | translated | `suite/submodule` git files of modules: new commit, place by the file |
 | tests/gix/status.rs | into_iter::submodule_tree_index_modification | covered | `suite/status` scenarios: submodule_staged, submodule_modified |
-| tests/gix/status.rs | into_iter::tree_index_modification_worktree_modification_racy_git | covered | `suite/status` scenarios: modified_racy; `suite/attr` changed in time |
-| tests/gix/status.rs | into_iter::unavailable_clean_filters_are_reported_per_entry | translate | |
-| tests/gix/status.rs | into_iter::unconfigured_submodule_status_rejects_symlinks | translate | |
-| tests/gix/status.rs | into_iter::uninitialized_submodule_with_files_is_clean | covered | `suite/status` scenarios: submodule_clean |
-| tests/gix/status.rs | into_iter::untracked_added | covered | `suite/status` scenarios: untracked_all |
+| tests/gix/status.rs | into_iter::tree_index_modification_worktree_modification_racy_git | covered | `suite/attr` changed in time |
+| tests/gix/status.rs | into_iter::unavailable_clean_filters_are_reported_per_entry | covered | `suite/attr` changed and filtered: none, failing and missing program, required or not, rename candidates |
+| tests/gix/status.rs | into_iter::unconfigured_submodule_status_rejects_symlinks | covered | `suite/attr` changed from submodules: a link, a link above |
+| tests/gix/status.rs | into_iter::uninitialized_submodule_with_files_is_clean | translated | `suite/status` scenarios: submodule_uninit_files |
+| tests/gix/status.rs | into_iter::untracked_added | covered | `suite/status` scenarios: no_commit_staged |
 | tests/gix/status.rs | into_iter::untracked_unborn | covered | `suite/status` scenarios: no_commit_untracked |
-| tests/gix/status.rs | into_iter::writing_stat_updates_honors_shared_repository_permissions | translate | |
+| tests/gix/status.rs | into_iter::writing_stat_updates_honors_shared_repository_permissions | translated | `suite/submodule` states hard to read: index written anew; by `update-index`, as `status` of bgit does not write the index; for group and 0640 it says `unsupported:` |
 | tests/gix/status.rs | is_dirty::added_files_in_unborn_head_are_dirty | covered | `suite/status` scenarios: no_commit_staged |
-| tests/gix/status.rs | is_dirty::index_changed | covered | `suite/status` scenarios: staged |
+| tests/gix/status.rs | is_dirty::index_changed | covered | `suite/status` scenarios: staged_add_delete_mod, staged_and_unstaged |
 | tests/gix/status.rs | is_dirty::submodule_changes_are_picked_up | covered | `suite/status` scenarios: submodule_modified |
-| tests/gix/status.rs | is_dirty::unborn_head_is_not_an_error | covered | `suite/status` scenarios: empty_no_commit |
-| tests/gix/status.rs | is_dirty::untracked_files_are_excluded | covered | `suite/status` scenarios: untracked_all |
-| tests/gix/status.rs | is_dirty::various_changes_positive | covered | `suite/status` scenarios: modified, deleted, staged |
+| tests/gix/status.rs | is_dirty::unborn_head_is_not_an_error | covered | `suite/status` scenarios: no_commit_untracked |
+| tests/gix/status.rs | is_dirty::untracked_files_are_excluded | covered | `suite/options` describe: `w u u`, `describe --dirty` |
+| tests/gix/status.rs | is_dirty::various_changes_positive | covered | `suite/status` scenarios: modified_size, deleted, staged_and_unstaged |
 | tests/gix/status_monitor/delta.rs | clean_idle_refresh_has_no_delta | not applicable | integration tests for gitoxide's incremental status monitor; bgit computes status on demand |
 | tests/gix/status_monitor/delta.rs | file_directory_transitions_preserve_both_worktree_items_at_the_same_path | not applicable | integration tests for gitoxide's incremental status monitor; bgit computes status on demand |
 | tests/gix/status_monitor/delta.rs | initial_snapshot_reports_every_owned_item_as_an_addition | not applicable | integration tests for gitoxide's incremental status monitor; bgit computes status on demand |
@@ -1184,43 +1184,43 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/status_monitor/subscriptions.rs | failures_before_and_after_acquiring_a_handle_deliver_one_retry | not applicable | integration tests for gitoxide's incremental status monitor; bgit computes status on demand |
 | tests/gix/status_monitor/subscriptions.rs | subscriptions_do_not_reuse_handles_from_another_monitor | not applicable | integration tests for gitoxide's incremental status monitor; bgit computes status on demand |
 | tests/gix/submodule.rs | advisory::traversal_names_do_not_escape_the_modules_directory | covered | `suite/submodule` safety: names that lead out |
-| tests/gix/submodule.rs | advisory::update_commands_from_gitmodules_are_rejected_after_init | covered | `suite/submodule` safety: a command in the file |
-| tests/gix/submodule.rs | nul_in_submodule_name_fails_at_git_dir_lookup | translate | |
-| tests/gix/submodule.rs | open::absolute_looking_names_remain_below_the_modules_directory | covered | `suite/submodule` safety: names that lead out |
-| tests/gix/submodule.rs | open::bare_submodule_retains_inferred_checkout_without_changing_config | translate | |
-| tests/gix/submodule.rs | open::bare_superproject_does_not_inspect_the_current_directory | translate | |
-| tests/gix/submodule.rs | open::broken_gitlink_target_is_reported | translate | |
-| tests/gix/submodule.rs | open::configure_related_repository_can_modify_or_skip_submodule_opens | translate | |
+| tests/gix/submodule.rs | advisory::update_commands_from_gitmodules_are_rejected_after_init | covered | `suite/submodule` settings: "a command in the file" with submodule.module.url set already, so after init |
+| tests/gix/submodule.rs | nul_in_submodule_name_fails_at_git_dir_lookup | covered | `suite/names`: submodule names with NUL bytes |
+| tests/gix/submodule.rs | open::absolute_looking_names_remain_below_the_modules_directory | covered | `suite/names` modules: `/a` in init, update and add --name |
+| tests/gix/submodule.rs | open::bare_submodule_retains_inferred_checkout_without_changing_config | not applicable | gitoxide API: inferred checkout for bare submodule |
+| tests/gix/submodule.rs | open::bare_superproject_does_not_inspect_the_current_directory | not applicable | gitoxide API: bare superproject submodule discovery |
+| tests/gix/submodule.rs | open::broken_gitlink_target_is_reported | translated | `suite/submodule` modules in disorder: its repository is not there |
+| tests/gix/submodule.rs | open::configure_related_repository_can_modify_or_skip_submodule_opens | not applicable | gitoxide configure_related_repository callback |
 | tests/gix/submodule.rs | open::configured_paths_reject_symlinks | covered | `suite/submodule` safety: symlink in paths |
-| tests/gix/submodule.rs | open::empty_worktree_config_is_not_an_uninitialized_submodule | translate | |
-| tests/gix/submodule.rs | open::gitfile_dot_dot_target_preserves_configured_worktree | translate | |
-| tests/gix/submodule.rs | open::gitfile_dot_dot_target_rejects_empty_worktree_config | translate | |
-| tests/gix/submodule.rs | open::gitlink_target_takes_precedence_over_name_in_git_dir_resolution | translate | |
-| tests/gix/submodule.rs | open::in_unborn | translate | |
-| tests/gix/submodule.rs | open::keeps_callers_path_namespace_when_opened_through_symlinked_ancestor | translate | |
-| tests/gix/submodule.rs | open::linked_superproject_submodule_repositories_are_private | translate | |
-| tests/gix/submodule.rs | open::list_submodule_worktrees | translate | |
+| tests/gix/submodule.rs | open::empty_worktree_config_is_not_an_uninitialized_submodule | not applicable | gitoxide API: empty core.worktree interpretation |
+| tests/gix/submodule.rs | open::gitfile_dot_dot_target_preserves_configured_worktree | translated | `suite/submodule` git files of modules: place by the settings; bgit says `unsupported:` |
+| tests/gix/submodule.rs | open::gitfile_dot_dot_target_rejects_empty_worktree_config | translated | `suite/submodule` git files of modules: empty place; bgit says `unsupported:` |
+| tests/gix/submodule.rs | open::gitlink_target_takes_precedence_over_name_in_git_dir_resolution | translated | `suite/submodule` modules in disorder: its repository is elsewhere |
+| tests/gix/submodule.rs | open::in_unborn | translated | `suite/submodule` remotes: before the first commit |
+| tests/gix/submodule.rs | open::keeps_callers_path_namespace_when_opened_through_symlinked_ancestor | not applicable | gitoxide API: caller path namespace preservation |
+| tests/gix/submodule.rs | open::linked_superproject_submodule_repositories_are_private | translated | `suite/submodule` modules in disorder: linked, as added, with its module, without it again |
+| tests/gix/submodule.rs | open::list_submodule_worktrees | translated | `suite/submodule` modules in disorder: worktrees of a submodule |
 | tests/gix/submodule.rs | open::long_gitdir_paths_support_open_discovery_and_status | not applicable | Windows-only |
-| tests/gix/submodule.rs | open::malformed_gitlink_target_is_ignored_by_ignore_all_status | translate | |
-| tests/gix/submodule.rs | open::non_directory_path_prefix_allows_repository_fallback | translate | |
-| tests/gix/submodule.rs | open::not_a_submodule | translate | |
-| tests/gix/submodule.rs | open::old_form | translate | |
+| tests/gix/submodule.rs | open::malformed_gitlink_target_is_ignored_by_ignore_all_status | translated | `suite/status` scenarios: submodule_bad_gitlink |
+| tests/gix/submodule.rs | open::non_directory_path_prefix_allows_repository_fallback | not applicable | gitoxide API: submodule open fallback for non-directory prefix |
+| tests/gix/submodule.rs | open::not_a_submodule | covered | `suite/submodule` settings: "a file in its place": a tracked plain file where .gitmodules names a submodule |
+| tests/gix/submodule.rs | open::old_form | covered | `suite/submodule` add: clone then add then absorbgitdirs |
 | tests/gix/submodule.rs | open::status::changed_head_compared_to_superproject_index | covered | `suite/submodule` diff: moved |
-| tests/gix/submodule.rs | open::status::changed_head_empty_worktree | translate | |
-| tests/gix/submodule.rs | open::status::is_dirty_skips_expensive_checks | translate | |
+| tests/gix/submodule.rs | open::status::changed_head_empty_worktree | translated | `suite/submodule` modules in disorder: empty worktree after another commit |
+| tests/gix/submodule.rs | open::status::is_dirty_skips_expensive_checks | not applicable | gitoxide API: is_dirty() fast path |
 | tests/gix/submodule.rs | open::status::modified_and_untracked | covered | `suite/submodule` diff: changed and untracked |
-| tests/gix/submodule.rs | open::status::modified_in_index_only | translate | |
-| tests/gix/submodule.rs | open::status_uses_detached_worktree_from_symlinked_git_dir | translate | |
-| tests/gix/submodule.rs | open::submodule_worktrees | translate | |
-| tests/gix/submodule.rs | open::trust_is_recomputed_for_opened_submodules | translate | |
-| tests/gix/submodule.rs | open::various | translate | |
-| tests/gix/submodule.rs | resolved_branch_matches_git_submodule_update_remote | covered | `suite/submodule` update: remote and set-branch |
-| tests/gix/submodule.rs | url::local_urls_preserve_non_utf8_paths | translate | |
+| tests/gix/submodule.rs | open::status::modified_in_index_only | translated | `suite/status` scenarios: submodule_index_only |
+| tests/gix/submodule.rs | open::status_uses_detached_worktree_from_symlinked_git_dir | translated | `suite/submodule` modules in disorder: git folder behind a link |
+| tests/gix/submodule.rs | open::submodule_worktrees | translated | `suite/submodule` modules in disorder: worktrees of a submodule |
+| tests/gix/submodule.rs | open::trust_is_recomputed_for_opened_submodules | not applicable | gitoxide trust model recomputation |
+| tests/gix/submodule.rs | open::various | covered | `suite/submodule` add and update: submodule status in various states |
+| tests/gix/submodule.rs | resolved_branch_matches_git_submodule_update_remote | translated | `suite/submodule` remotes: branch of the same name |
+| tests/gix/submodule.rs | url::local_urls_preserve_non_utf8_paths | translated | `suite/submodule` modules in disorder: address that is no UTF-8 |
 | tests/gix/submodule.rs | url::native_relative_urls_match_git | not applicable | Windows-only |
 | tests/gix/submodule.rs | url::own_upstream_accepts_verbatim_repository_paths | not applicable | Windows-only |
-| tests/gix/submodule.rs | url::remote_selection_and_overrides_match_git | translate | |
-| tests/gix/submodule.rs | url::resolved_urls_match_git_submodule_init | covered | `suite/submodule` update: init |
-| tests/gix/submodule.rs | url::unborn_and_bare_superprojects_resolve_urls | translate | |
+| tests/gix/submodule.rs | url::remote_selection_and_overrides_match_git | translated | `suite/submodule` remotes: remote of the branch, one remote of another name, two remotes |
+| tests/gix/submodule.rs | url::resolved_urls_match_git_submodule_init | translated | `suite/submodule` relative urls |
+| tests/gix/submodule.rs | url::unborn_and_bare_superprojects_resolve_urls | translated | `suite/submodule` modules in disorder: before the first commit, with a remote, without a remote; not the bare one, where git has no `submodule` |
 | tests/interrupt.rs | iterator_errors_accept_exceptions_and_preserve_retry_classification | not applicable | Rust signal handling and interrupt registration |
 | tests/interrupt.rs | iterator_errors_use_the_crate_result | not applicable | Rust signal handling and interrupt registration |
 | tests/interrupt.rs | needs_feature::default_handler_triggers_shared_interrupt | not applicable | Rust signal handling and interrupt registration |

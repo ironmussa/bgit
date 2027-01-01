@@ -61,6 +61,8 @@ submodule's own status (run recursively) is not empty. Linked worktrees and alte
 ## Submodules that are something else now
 - With a link at its place git gives up (exit 128), unless what is in the submodule does not count (`dirty`, `all`). `status_of` only gives these in `linked`, as it knows no pathspecs; who shows the result fails with
   `in_place_of_module` if one of them is asked for.
+- A submodule without a commit is looked into as well: its staged files make it ` M`. One whose `.git` is no repository is a fault (`bgit.worktree.check_module`), unless what is in it does not count.
+- Where `status` of a submodule fails, the fault has the line of git behind it (`failed_in`).
 - What is to be ignored as a whole (`all` in the settings) is not told when it is gone or a file either. Staged changes and conflicts are.
 
 ## Paths in the index that no folder holds

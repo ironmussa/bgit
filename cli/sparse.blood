@@ -18,16 +18,17 @@ priv fn set_modes(p: Place, on: bool, cone: bool) needs { std.os.Libc, std.sys.E
     bgit.config.set(file, b"core.sparseCheckoutCone", std.bytes.of_str(if on && cone { "true" } else { "false" }))?
     if !on { bgit.config.set(file, b"index.sparse", b"false")? }
 }
+priv fn folder_at(p: [u8]) -> bool needs { std.os.Libc } { if bgit.stat(p) is .Some(m) { m.mode & bgit.FMT == bgit.DIR } else { false } }
 /// Applies patterns to index and files, then keeps them as the ones of the worktree if `keep`.
 priv fn settle(mut c: Cx, mut b: Bench, f: bgit.Files, d: [u8], cone: bool, keep: bool) needs { std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     c.say()?
     let file = bgit.join(b.p.repo.git_dir, "info/sparse-checkout")
-    let l = bgit.Lock.take(file)?
+    let l = bgit.Lock.take(bgit.config.behind_links(file)?)?
     let now = bgit.worktree.Sparse.parse(d, cone)
     b.t.w.notes.append_move(now.notes.clone())
     let r = try { if keep { l.write(d)? }; b.t.sparsify(mut b.s, f, .Some(now.clone()))?; if cone && now.notes.len() == 0 { b.t.drop_outside(mut b.s, f, bgit.write.read_index(b.p.repo.git_dir, b.p.repo.hash, 2)?, now)? } }
-    if r.is_ok() && keep { bgit.Lock.commit(move l)? } else { bgit.Lock.rollback(move l) }
     c.tell(mut b.t.w.notes)
+    if r.is_ok() && keep { bgit.Lock.commit(move l) catch { e => if folder_at(file) { fail bgit.fault("unable to write ${t(bare_path(file))}: Is a directory") } else { fail e.clone() } } } else { bgit.Lock.rollback(move l) }
     if r is .Err(e) { fail e.clone() }
 }
 /// Checks and completes what the user wrote as folders or patterns.
@@ -54,41 +55,101 @@ priv fn tidy(mut c: Cx, b: Bench, words: Vec<Vec<u8>>, cone: bool, unchecked: bo
     v
 }
 
-/// sparse-checkout list | init [--[no-]cone] | set|add [--[no-]cone] [--skip-checks] (--stdin | WORD...) | reapply | disable | check-rules [-z]
-fn sparse_checkout(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
-    let a = c.args.clone()
+/// The patterns of the worktree as they are in its file. `bad` if that cannot be read; a folder in its place counts as no file.
+priv struct Patterns { text: Option<Vec<u8>>, bad: bool }
+priv fn kept_patterns(mut c: Cx, file: [u8]) -> Patterns needs { std.os.Libc } {
+    if folder_at(file) { return Patterns { text: .None, bad: true } }
+    match try bgit.read_file(file) {
+        .Ok(d) => Patterns { text: .Some(d), bad: false },
+        .Err(e) => if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { Patterns { text: .None, bad: false } } else { bgit.put_text(mut c.err, "warning: unable to access '${t(bare_path(file))}': ${bgit.reason(e.code)}\n"); Patterns { text: .None, bad: true } },
+    }
+}
+/// What `sparse-checkout list` tells of the patterns `d`: in cone mode the folders, if the patterns are of that kind.
+priv fn list_patterns(mut c: Cx, d: [u8], cone: bool) fails { bgit.Fault } {
+    if cone {
+        if bgit.worktree.Cone.parse(d) is .Some(k) { for x in k.whole { bgit.diff.quote(mut c.out, b"", x); c.out.push_byte('\n') }; return }
+        c.tell_patterns(d)
+    }
+    for l in lines_of(d, '\n') { if l.len() > 0 && l[0] != '#' { c.out.push_bytes(l); c.out.push_byte('\n') } }
+}
+/// Says what is wrong with patterns that should be those of folders.
+priv fn Cx.tell_patterns(mut c: Cx, d: [u8]) { let s = bgit.worktree.Sparse.parse(d, true); c.tell(mut s.notes) }
+/// Of the paths that come in, those that the patterns take.
+priv fn check_rules(mut c: Cx, d: [u8], cone: bool, stop: u8) needs { std.sys.Stdio } fails { bgit.Fault } {
+    let m = bgit.worktree.Sparse.parse(d, cone)
+    c.tell(mut m.notes)
+    for l in lines_of(stdin()?, stop) { if m.covers(l) { c.out.push_bytes(l); c.out.push_byte(stop) } }
+}
+/// The folders or patterns that `set` and `add` get, from the command line or line by line.
+priv fn sparse_words(o: Opts, cmd: str, cone: bool) -> Vec<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Fault } {
+    if !o.has("--stdin") { return if o.words.len() == 0 && cmd == "set" && !cone { [b"/*".to_vec(), b"!/*/".to_vec()] } else { o.words.clone() } }
+    let words: Vec<Vec<u8>> = []
+    for l in lines_of(stdin()?, '\n') {
+        if l.len() == 0 { continue }
+        if l[0] != '"' { words.push(l.clone()); continue }
+        let v: Vec<u8> = []
+        if bgit.attr.unquote(l, 0, mut v).is_none() { fail bgit.fault("unable to unquote C-style string '${t(l)}'") }
+        words.push(v)
+    }
+    words
+}
+/// The patterns for `words`, behind those of `old` if there are some to add to.
+priv fn new_patterns(mut c: Cx, words: Vec<Vec<u8>>, cone: bool, old: Option<Vec<u8>>) -> Vec<u8> fails { bgit.Fault } {
+    if cone {
+        let all = words.clone()
+        if old is .Some(d) {
+            let have = bgit.worktree.Cone.parse(d)
+            let .Some(k) = have else { c.tell_patterns(d); fail bgit.fault("existing sparse-checkout patterns do not use cone mode") }
+            for x in k.whole { all.push(x.clone()) }
+        }
+        return bgit.worktree.Cone.of(all).patterns()
+    }
+    let d: Vec<u8> = if old is .Some(x) { x.clone() } else { [] }
+    if d.len() > 0 && d[d.len() - 1] != '\n' { d.push('\n') }
+    for w in words { d.push_bytes(w); d.push('\n') }
+    d
+}
+/// Reads the subcommand and its options.
+priv fn sparse_options(a: Vec<Vec<u8>>) -> (str, Opts) fails { bgit.Fault } {
     if a.len() == 0 || (a[0].len() > 0 && a[0][0] == '-') { fail bad_usage("need a subcommand") }
     let cmd = t(a[0])
-    let _ = a.remove(0) catch { _ => [] }
     if !["list", "init", "set", "add", "reapply", "disable", "check-rules"].any({ x => x == cmd }) { fail bad_usage("unknown subcommand: `$cmd'") }
-    let spec = "--cone --no-cone --sparse-index --no-sparse-index"
-    if cmd == "set" || cmd == "add" { spec = "$spec --skip-checks --no-skip-checks --stdin" }
-    if cmd == "check-rules" { spec = "-z --cone --no-cone --rules-file:" }
-    let o = Opts.parse(a, spec)?
+    let spec = match cmd {
+        "set" | "add" => "--cone --no-cone --sparse-index --no-sparse-index --skip-checks --no-skip-checks --stdin",
+        "check-rules" => "-z --cone --no-cone --rules-file:",
+        _ => "--cone --no-cone --sparse-index --no-sparse-index",
+    }
+    let o = Opts.parse(a[1..a.len()].to_vec(), spec)?
     refuse(o, ["--sparse-index", "--rules-file"])?
+    (cmd, o)
+}
+/// What each subcommand needs to be there before.
+priv fn must_be_sparse(cmd: str, on: bool, k: Patterns) fails { bgit.Fault } {
+    if !on {
+        if cmd == "list" || cmd == "check-rules" { fail bgit.fault("this worktree is not sparse") }
+        if cmd == "add" { fail bgit.fault("no sparse-checkout to add to") }
+        if cmd == "reapply" { fail bgit.fault("must be in a sparse-checkout to reapply sparsity patterns") }
+    } else if (cmd == "add" || cmd == "check-rules") && k.text.is_none() { fail bgit.fault("unable to load existing sparse-checkout patterns") }
+}
+
+/// sparse-checkout list | init [--[no-]cone] | set|add [--[no-]cone] [--skip-checks] (--stdin | WORD...) | reapply | disable | check-rules [-z]
+fn sparse_checkout(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (cmd, o) = sparse_options(c.args.clone())?
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let b = Bench.open(c, mut f)?
     let _ = b.p.top()?
-    let file = bgit.join(b.p.repo.git_dir, "info/sparse-checkout")
     let on = b.p.cfg.bool(b"core.sparsecheckout")? ?? false
     let was_cone = b.p.cfg.bool(b"core.sparsecheckoutcone")? ?? true
-    let old = bgit.read_optional(file)?
+    // What is there is of no account to these.
+    let old = if cmd == "set" || cmd == "disable" || (!on && cmd != "init") { Patterns { text: .None, bad: false } } else { kept_patterns(mut c, bgit.join(b.p.repo.git_dir, "info/sparse-checkout")) }
+    must_be_sparse(cmd, on, old)?
     if cmd == "list" {
-        if !on { fail bgit.fault("this worktree is not sparse") }
-        let .Some(d) = old else { c.err.push_str("warning: this worktree is not sparse (sparse-checkout file may not exist)\n"); return 0 }
-        if was_cone { if bgit.worktree.Cone.parse(d) is .Some(k) { for x in k.whole { bgit.diff.quote(mut c.out, b"", x); c.out.push_byte('\n') }; return 0 } }
-        for l in lines_of(d, '\n') { if l.len() > 0 && l[0] != '#' { c.out.push_bytes(l); c.out.push_byte('\n') } }
+        let .Some(d) = old.text else { c.err.push_str("warning: this worktree is not sparse (sparse-checkout file may not exist)\n"); return 0 }
+        list_patterns(mut c, d, was_cone)?
         return 0
     }
-    if cmd == "check-rules" {
-        let .Some(m) = bgit.worktree.Sparse.load(b.p.repo.git_dir, b.p.cfg)? else { fail bgit.fault("this worktree is not sparse") }
-        let stop: u8 = if o.has("-z") { 0 } else { '\n' }
-        for l in lines_of(stdin()?, stop) { if m.covers(l) { c.out.push_bytes(l); c.out.push_byte(stop) } }
-        return 0
-    }
-    if cmd == "add" && !on { fail bgit.fault("no sparse-checkout to add to") }
-    if cmd == "reapply" && !on { fail bgit.fault("must be in a sparse-checkout to reapply sparsity patterns") }
+    if cmd == "check-rules" { check_rules(mut c, old.text ?? [], was_cone, if o.has("-z") { 0 } else { '\n' })?; return 0 }
     if cmd == "disable" {
         settle(mut c, mut b, f, b"/*\n", false, false)?
         set_modes(b.p, false, false)?
@@ -98,27 +159,14 @@ fn sparse_checkout(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Cl
     for g in o.got { if g.0 == "--cone" { cone = true } else if g.0 == "--no-cone" { cone = false } }
     if cmd != "add" && (!on || cone != was_cone || cmd == "init" || !b.p.cfg.has(b"core.sparsecheckoutcone")) { set_modes(b.p, true, cone)? }
     if cmd == "init" || cmd == "reapply" {
-        let d = old ?? b"/*\n!/*/\n".to_vec()
-        settle(mut c, mut b, f, d, cone, old.is_none())?
+        // Without patterns `reapply` takes nothing, in cone mode all but the files at the top, and leaves it at that.
+        let d = old.text ?? (if cmd == "init" || cone { b"/*\n!/*/\n".to_vec() } else { [] })
+        settle(mut c, mut b, f, d, cone, cmd == "init" && old.text.is_none())?
         return 0
     }
     if cmd == "add" { cone = was_cone }
-    let words = o.words.clone()
-    if o.has("--stdin") { words = []; for l in lines_of(stdin()?, '\n') { if l.len() == 0 { continue }; words.push(if l[0] == '"' { let v: Vec<u8> = []; if bgit.attr.unquote(l, 0, mut v).is_none() { fail bgit.fault("unable to unquote C-style string '${t(l)}'") }; v } else { l.clone() }) } }
-    if words.len() == 0 && cmd == "set" && !cone && !o.has("--stdin") { words = [b"/*".to_vec(), b"!/*/".to_vec()] }
-    words = tidy(mut c, b, words, cone, o.has("--skip-checks"))?
-    let d: Vec<u8> = []
-    if cone {
-        if cmd == "add" {
-            let have = bgit.worktree.Cone.parse(old ?? [])
-            let .Some(k) = have else { fail bgit.fault("existing sparse-checkout patterns do not use cone mode") }
-            for x in k.whole { words.push(x.clone()) }
-        }
-        d = bgit.worktree.Cone.of(words).patterns()
-    } else {
-        if cmd == "add" { d = old ?? []; if d.len() > 0 && d[d.len() - 1] != '\n' { d.push('\n') } }
-        for w in words { d.push_bytes(w); d.push('\n') }
-    }
+    let words = tidy(mut c, b, sparse_words(o, cmd, cone)?, cone, o.has("--skip-checks"))?
+    let d = new_patterns(mut c, words, cone, old.text)?
     settle(mut c, mut b, f, d, cone, true)?
     0
 }

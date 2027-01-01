@@ -46,6 +46,7 @@ Values that git refuses. `Config.check_values` has those that stop every command
 - `checkout.workers=bad` stops a `checkout` that is refused for changed files with 128 in bgit; git tells of the files, with 1.
 - `merge.conflictStyle=bad`: git refuses it in every `checkout`, bgit only where it merges; `stash` refuses it in bgit alone.
 - `core.packedRefsTimeout` and `core.filesRefLockTimeout`: bgit refuses a bad one also where it only reads refs.
+- A version of the format below 0 with `extensions.objectFormat = sha256`: git takes the ids for SHA-1 and finds HEAD broken, bgit goes by the extension.
 - `core.bare` together with `core.worktree`: git tells that they make no sense once more in programs that it starts (`fetch`, `ls-remote`), bgit does so in `diff`.
 - `ls-remote` inside `.git` of a repository with `core.worktree` takes a relative path from that folder; git takes it from the worktree.
 - A bad `pack.indexVersion` or `core.bigFileThreshold` gives 1 in git's `push` and `bundle create`; bgit's `bundle create` gives 128, and its `push` looks at neither.
