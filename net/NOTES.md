@@ -174,6 +174,8 @@ ref, and the changes, each for itself or all or nothing with `atomic`.
 - Refused: signed pushes (not advertised), `receive.procReceiveRefs`, core.sharedRepository. `receive.autogc` starts nothing: run `gc --auto` in `post-receive`.
 - Memory: a pack that is completed is held in memory, and objects that are being hashed are, eight at a time.
 
+A program at the other end that is gone before it said anything (`no_contact` in `proto.blood`) is told as git does: its own complaint, when that begins with `fatal: `, `error: ` or `warning: `, then the words about access rights. Other complaints go in one line behind "the server hung up unexpectedly", which git does not say. `as_told` puts the path of the user for the one that the server was started with. What a server says on its error output is not shown when all goes well; git shows it.
+
 `--upload-pack` and `--receive-pack` may be lines for the shell, so `--upload-pack "bgit upload-pack"` works for local folders.
 
 ## The http package
