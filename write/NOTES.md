@@ -38,7 +38,6 @@ the rest of the code asks for it through `Worktree.asks` and gets the result in 
 - A folder that can be listed but not entered is told by `clean` as "failed to remove", where git says "could not lstat"; what is done and the exit code are the same.
 - `walk`: `ls-files -o -i --directory` with a pathspec into an excluded folder ends in git with "internal error"; bgit tells the folder. With `-X` or `-i` and a pattern such as `*/`, git takes a folder that is not excluded whole
   for one if a part of it is, and `clean -X` removes the rest too; bgit only the part.
-- `status` ends in git with an error where a symbolic link stands in place of a submodule, though `diff` tells it as a change of kind; bgit's `status` tells the same.
 - `walk`: `ls-files -o` below a missing folder warns also where the folder above holds an empty `.git`; `add -A -- dir/ ':!x'` finds files in a folder with an empty `.git`, git does not.
 - `update-index --refresh` and `status` write the index only if an entry changed; git also writes it when entries were as young as the index, which saves it a look at their content next time.
 

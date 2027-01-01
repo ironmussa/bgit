@@ -5,7 +5,7 @@ The tests of the crate `gix-dir` of gitoxide, commit 5fde445, and where bgit has
 Where git and gitoxide differ, git is right:
 - Precious files (`$name`) are not in git: the dollar is a letter of the name.
 - git takes a folder for another repository also where a rule excludes it, and tells and removes such a one only for a pathspec that means the folder itself.
-- `status` of git stops at a submodule that is a link now; see `write/NOTES.md`.
+- `status` stops at a submodule that is a link now, as in git; see `status/NOTES.md`.
 
 `bin/suite attr "walked" "walked by pathspec" "walked in conflicts" "walked and refused"` has the cases, in `suite/walks.blood`. Each room there is one of the fixtures; `status`, `clean`, `ls-files` and `add` are asked in it with many options and pathspecs, and `clean` also removes for real.
 
@@ -84,7 +84,7 @@ Where git and gitoxide differ, git is right:
 | tests/dir/walk.rs | should_interrupt_works_even_in_empty_directories | not applicable | a walk that is broken off by the caller, in Rust |
 | tests/dir/walk.rs | subdir_slash_with_negations | translated | `suite/attr` walked: slash-in-sub, star-in-sub |
 | tests/dir/walk.rs | subdir_untracked | translated | `suite/attr` walked: subdir-untracked |
-| tests/dir/walk.rs | submodule_replaced_with_symlink_without_assume_unchanged_stays_tracked | translated | `suite/attr` walked: linked submodule; `status` of git stops there, that of bgit tells the change of kind |
+| tests/dir/walk.rs | submodule_replaced_with_symlink_without_assume_unchanged_stays_tracked | translated | `suite/attr` walked: linked submodule; `status` stops there, as in git |
 | tests/dir/walk.rs | submodules | translated | `suite/attr` walked: submodules |
 | tests/dir/walk.rs | symlink_to_dir_can_be_excluded | translated | `suite/attr` walked: excluded-links |
 | tests/dir/walk.rs | top_level_root_that_is_a_file | not applicable | a file in place of the worktree, in Rust |

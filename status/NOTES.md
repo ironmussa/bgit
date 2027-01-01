@@ -58,6 +58,11 @@ submodule's own status (run recursively) is not empty. Linked worktrees and alte
 - Blood only: a symbolic link whose own name is not UTF-8, when its target must be read. `std` takes link names as `str`.
   Other non-UTF-8 names work, and so does such a link while its stat data settles the question.
 
+## Submodules that are something else now
+- With a link at its place git gives up (exit 128), unless what is in the submodule does not count (`dirty`, `all`). `status_of` only gives these in `linked`, as it knows no pathspecs; who shows the result fails with
+  `in_place_of_module` if one of them is asked for.
+- What is to be ignored as a whole (`all` in the settings) is not told when it is gone or a file either. Staged changes and conflicts are.
+
 ## Not handled, without a warning
 - `GIT_*` variables and the owner of the repository, which `bgit.cli` checks before (`Cx.repo`); fsmonitor and the untracked cache are ignored (same output, no speedup)
 - Blood gets the worktree path and HOME as text, so these two must be UTF-8
