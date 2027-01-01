@@ -64,6 +64,11 @@ Autostash (autostash.blood): the id of the stash is in `MERGE_AUTOSTASH` or `reb
 `rebase` with `merges` writes its list by script.blood (labels, branch points, cousins as in git) and replay.blood has the steps `label`, `reset` and `merge`; `update_refs` keeps
 the refs that go along in `rebase-merge/update-refs`.
 
+Similarity: the attribute `diff` says whether a file is binary, as in `diff/NOTES.md`; `TreeOptions.judge` is made anew for each merge, since a pick can bring other attributes. Those of the worktree count, else (`TreeOptions.indexed`) those in the index.
+`merge-tree` and `--remerge-diff` leave out the index, and `merge-tree` leaves out `diff.<name>.binary` too, but not a plain `diff` or `-diff`.
+The `git am` inside `rebase --apply` keeps the attributes that it read first, also when a later patch brings others; bgit reads them anew.
+`GIT_ATTR_SOURCE` counts for `merge-tree` and `--remerge-diff` only; git also heeds it where the worktree changes.
+
 Content (driver.blood): `merge.<name>.driver` and `merge.default`; the programs come from the configuration only, an attribute can just name one. `renormalize` and the options for white space
 (`TreeOptions.renormalize`, `ignore`). submodule.blood: submodules whose repository is there are fast-forwarded, or git's advice names the merges that exist.
 In sparse checkouts files with conflicts are written even where the patterns leave them out.

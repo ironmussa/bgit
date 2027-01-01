@@ -52,7 +52,7 @@ Patience and histogram follow git too (gix's histogram is another algorithm). A 
 - `core.whitespace` with both `tab-in-indent` and `indent-with-non-tab` is an error in git; here both count.
 - Trees deeper than 2048 folders are an error, as in git with its default `core.maxTreeDepth`.
 
-- Attributes say whether a file is binary when similarity is measured, too (`RenameOptions.judge`): a text is compared without the carriage returns before its line ends. The renames of a merge do not ask for attributes yet: there only a NUL makes a file binary.
+- Attributes say whether a file is binary when similarity is measured, too (`RenameOptions.judge`): a text is compared without the carriage returns before its line ends. For the renames of a merge see `merge/NOTES.md`.
 - `core.bigFileThreshold` makes a file binary unless its driver says something else. Git forgets that size for a file whose content it has read before (in `git diff` with the worktree where both sides have as many bytes, or where it looked for renames), bgit never. Similarity does not follow it.
 - When a text conversion fails, git has already written what came before; bgit writes nothing. The end is the same.
 
