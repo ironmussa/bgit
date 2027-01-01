@@ -18,6 +18,11 @@ No checks: git refuses a wrong value of some settings that bgit does not read, a
 
 `Config.of_text` reads a text with its includes, `of_repo` and `of_user` can leave them out.
 
+`safe.blood` decides whether a repository may be used, and has to run before its configuration is read: `check_found` for one that the search (`bgit.Found.search`) met, `check_git_dir` for one that was named to a server or is copied.
+Git 2.98.0, by trying it, wants these to belong to the user (for root also to `SUDO_UID`): the folder of the worktree, its `.git` (a link by its own owner) and the git dir that a `.git` file names; for a git dir that was met itself, that alone.
+The main repository of a linked worktree, alternates, submodules and what is around a submodule are not asked. Only a stranger costs more than one or two looks at a file: then the settings of the system, the user and the command line are read;
+for a git dir that was met itself always, because of `safe.bareRepository`. `%(prefix)/` in `safe.directory` is unsupported, and then nothing of a stranger is opened. Where git warns twice of a value that is no whole path, bgit may do it once.
+
 A relative `includeIf "gitdir:./"` that comes from the environment holds, as in git, which also prints an error; bgit prints none.
 
 The cases in `values_tests.blood`, `include_tests.blood`, `pretty/color_tests.blood` and `suite/configfile.blood` follow the tests of gitoxide (commit 5fde445, MIT or Apache-2.0),

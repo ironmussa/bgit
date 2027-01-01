@@ -81,25 +81,6 @@ fn put_band(mut out: Vec<u8>, most: u64, which: u8, d: [u8]) fails { bgit.Fault 
 const BAND: u64 = 65515
 const OLD_BAND: u64 = 995
 
-/// Whom a repository belongs to matters, because its configuration can name programs. `safe.directory` allows others, but not from the repository itself.
-priv fn owned(repo: bgit.Repo, named: [u8], cfg: bgit.config.Config) -> bool needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let .Some(me) = std.os.current_euid() else { return true }
-    let other: Option<u32> = .None
-    if me == 0 { if std.sys.Env.var("SUDO_UID") is .Some(s) { let n = std.num.parse_u64(s) catch { _ => 0 }; other = .Some(std.num.min<u64>(n, 0xffffffff).to_u32()) } }
-    let mine = true
-    for p in [repo.git_dir.clone(), repo.workdir.clone() ?? repo.git_dir.clone()] { if bgit.stat(p) is .Some(m) { if m.uid != me && other != .Some(m.uid) { mine = false } } }
-    if mine { return true }
-    let good = false
-    let real = bgit.config.real_path(repo.workdir.clone() ?? repo.git_dir.clone())?
-    for v in cfg.vars {
-        if !v.name.eq(b"safe.directory") || cfg.origin(v).scope is .Local | .Worktree { continue }
-        let d: Vec<u8> = v.value ?? []
-        if d.len() == 0 { good = false; continue }
-        if d.eq(b"*") || std.bytes.eq(d, named) || std.bytes.eq(d, real) || std.bytes.eq(d, repo.git_dir) { good = true }
-    }
-    good
-}
-
 /// `~` or `~/PATH` below the home folder.
 fn at_home(p: [u8]) -> Vec<u8> needs { std.sys.Env } fails { bgit.Fault } {
     let home = std.sys.Env.var_bytes("HOME")
@@ -107,42 +88,59 @@ fn at_home(p: [u8]) -> Vec<u8> needs { std.sys.Env } fails { bgit.Fault } {
     fail bgit.fault("unsupported: the home folder of another user in '${quoted(p)}'")
 }
 /// The repository that a client named, never one around it.
-pub struct Served { pub repo: bgit.Repo, pub cfg: bgit.config.Config }
-/// `anyone`: the owner does not matter, as git has it for `upload-pack`, which runs no program that the repository names.
-pub fn Served.open(dir: [u8], strict: bool, anyone: bool) -> Served needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
-    let shown = quoted(dir)
-    let at = dir.to_vec()
-    if !strict && bgit.starts(at, 0, b"~") { at = at_home(at)? }
-    while at.len() > 1 && at[at.len() - 1] == '/' { at.truncate(at.len() - 1) }
-    let found: Option<bgit.Repo> = .None
+pub struct Served { pub repo: bgit.Repo, pub cfg: bgit.config.Config, pub said: Vec<str> = [] }
+/// The git dir for the word `dir` of a client, the name that git has for it in messages, and the worktree around it. Nothing of its configuration is read.
+priv fn seek(dir: [u8], strict: bool) -> Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
     for end in (if strict { ["", "", "", ""] } else { ["/.git", "", ".git/.git", ".git"] }) {
-        let p = at.clone()
+        let p = dir.to_vec()
         p.push_bytes(std.bytes.of_str(end))
         if p.len() == 0 { continue }
         if end.ends_with("/.git") {
             // `.git` can also be a file that names the folder.
             let top = p[0..p.len() - 5].to_vec()
             if top.len() == 0 { continue }
-            if bgit.git_dir_of(top) is .Some(g) { found = .Some(bgit.Repo.at(g, .Some(top))?); break }
+            if bgit.git_dir_of(top) is .Some(g) {
+                let shown = if g.eq(bgit.join(top, ".git")) { p } else { bgit.config.real_path(g)? }
+                return .Some((g, shown, .Some(top)))
+            }
         } else if bgit.is_git_dir(p) {
             let real = bgit.config.real_path(p)?
-            found = .Some(bgit.Repo.at(real, if std.bytes.ends_with(real, "/.git") { .Some(real[0..std.num.max<u64>(real.len() - 5, 1)].to_vec()) } else { .None })?)
-            break
+            return .Some((real, p, if std.bytes.ends_with(real, "/.git") { .Some(real[0..std.num.max<u64>(real.len() - 5, 1)].to_vec()) } else { .None }))
         }
     }
-    let .Some(r) = found else { fail bgit.fault("'$shown' does not appear to be a git repository") }
-    let repo = r.clone()
+    .None
+}
+/// What is to be told about a check goes before the fault that it ended with.
+priv fn with_words(said: [str], e: bgit.Fault) -> bgit.Fault { 
+    if said.len() == 0 { return e.clone() }
+    let s = ""
+    for x in said { s.push("$x\n") }
+    bgit.fault("${s}fatal: ${e.msg}")
+}
+/// The check of the owner for a repository at the path `dir` that is copied and not asked. Gives what is to be told. That there is none is for others to tell.
+pub fn check_source(dir: [u8]) -> Vec<str> needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let said: Vec<str> = []
+    if seek(dir, false)? is .Some(x) { bgit.config.check_git_dir(x.0, x.1, mut said) catch { e => fail with_words(said, e) } }
+    said
+}
+/// `anyone`: the owner does not matter, as git has it for `upload-pack`, which runs no program that the repository names.
+pub fn Served.open(dir: [u8], strict: bool, anyone: bool) -> Served needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let at = if !strict && bgit.starts(dir, 0, b"~") { at_home(dir)? } else { dir.to_vec() }
+    while at.len() > 1 && at[at.len() - 1] == '/' { at.truncate(at.len() - 1) }
+    let .Some((g, shown, top)) = seek(at, strict)? else { fail bgit.fault("'${quoted(dir)}' does not appear to be a git repository") }
+    let said: Vec<str> = []
+    if !anyone { bgit.config.check_git_dir(g, shown, mut said) catch { e => fail with_words(said, e) } }
+    let repo = bgit.Repo.at(g, top)?
     repo.git_dir = bgit.config.real_path(repo.git_dir)?
     repo.common = bgit.config.real_path(bgit.common_dir(repo.git_dir))?
     repo.objects = bgit.join(repo.common, "objects")
     if repo.workdir is .Some(w) { repo.workdir = .Some(bgit.config.real_path(w)?) }
     let cfg = bgit.config.Config.load(repo)?
-    if !anyone && !owned(repo, dir, cfg)? { fail bgit.fault("detected dubious ownership in repository at '$shown'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory $shown") }
     cfg.check_format()?
 
     if cfg.bool(b"core.bare")? ?? false { repo.workdir = .None }
     if bgit.exists(bgit.join(repo.common, "info/grafts")) { fail bgit.fault("unsupported: info/grafts") }
-    Served { repo, cfg }
+    Served { repo, cfg, said }
 }
 
 /// Which refs a client must not get to know: `transfer.hideRefs` and `<which>.hideRefs`.

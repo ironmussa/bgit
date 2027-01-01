@@ -59,7 +59,7 @@ submodule's own status (run recursively) is not empty. Linked worktrees and alte
   Other non-UTF-8 names work, and so does such a link while its stat data settles the question.
 
 ## Not handled, without a warning
-- `GIT_*` variables; the owner check (`safe.directory`); fsmonitor and the untracked cache are ignored (same output, no speedup)
+- `GIT_*` variables and the owner of the repository, which `bgit.cli` checks before (`Cx.repo`); fsmonitor and the untracked cache are ignored (same output, no speedup)
 - Blood gets the worktree path and HOME as text, so these two must be UTF-8
 - untracked directories nested deeper than the open-file limit are refused
 
