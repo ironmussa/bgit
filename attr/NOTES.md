@@ -41,7 +41,9 @@ A path gets into a command only through `%f`, quoted for the shell.
 - `:(prefix:N)`, which git uses between its own programs, is refused. The variables GIT_*_PATHSPECS are read by `cli/place.blood`; `Specs` does not know them.
 - Attributes in `submodule.active` and in the pathspecs of `submodule` are "unsupported:".
 - Many stars: git tries every way to spread them, so that `**/a/` 48 times on a deep path does not end. bgit gives the same answer at once.
-- Warnings about negative patterns and bad attribute names in `.gitattributes` are not shown. A line that sets a name beginning with `builtin_` is left out as a whole, as in git.
+- Warnings about files of rules (`Rules.notes`, `Attributes.notes`: a file that cannot be read, a link, `[attr]` below the top, negative patterns, bad names, long lines) are told once by each reader; git repeats them each
+  time it reads a file again. Commands that read such files only to show or merge contents are silent: `log -p`, `show`, `blame`, `grep`, `archive`, `merge-file`, `worktree add`, as are those that read `info/exclude` for no use, such as `commit` and `checkout`.
+  `add` of a file in a folder also tells what is wrong with the ignore file of that folder when the file is tracked. Files of 100 MiB and more are left out as in git, without a word. A line that sets a name beginning with `builtin_` is left out as a whole, as in git.
 - `builtin_objectmode` is known to `check-attr`; in a pathspec it is "unsupported:".
 - A bare repository has attributes only from `info/attributes`, the files of user and system, and the tree that `attr.tree` or `GIT_ATTR_SOURCE` names; not from HEAD. Writing a worktree with `attr.tree` set is "unsupported:".
 - A filter in a worktree whose path is not UTF-8 is "unsupported:" (std starts programs only in folders named in UTF-8).

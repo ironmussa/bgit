@@ -500,21 +500,25 @@ priv fn large(mut w: Work, hash: bgit.Hash, size: u64, fd: std.os.Fd, id: [u8]) 
 
 // ---- attributes ----
 
-priv fn attr_file(mut w: Work, p: [u8]) -> Option<u64> needs { std.os.Libc } {
-    let d = bgit.read_file(p) catch { _ => return .None }
-    w.at.files.push(bgit.attr.AttrFile.parse(move d, true))
-    .Some(w.at.files.len() - 1)
+priv fn attr_file(mut w: Work, p: [u8], name: [u8]) -> Option<u64> needs { std.os.Libc } {
+    let d = bgit.attr.rules_file(p, name, true, mut w.out.notes) ?? (return .None)
+    .Some(w.hold_attrs(move d, name, true))
+}
+priv fn Work.hold_attrs(mut w: Work, move d: Vec<u8>, name: [u8], allow_macros: bool) -> u64 {
+    let x = bgit.attr.AttrFile.parse(move d, name, allow_macros)
+    w.out.notes.append_move(std.mem.take(mut x.notes))
+    w.at.files.push(move x)
+    w.at.files.len() - 1
 }
 
 priv fn conv(mut w: Work, c: Ctx, e: Ent, path: [u8]) -> bgit.attr.Conv needs { std.os.Libc } fails { bgit.Fault } {
     if !w.at.ready {
         w.at.ready = true
         w.at.dirs = Vec.filled<u32>(c.ix.dirs.len(), 0)
-        if attr_file(mut w, bgit.join(c.common, "info/attributes")) is .Some(k) { w.at.info.push(k) }
-        if c.cfg.attributes is .Some(p) { if attr_file(mut w, p) is .Some(k) { w.at.global.push(k) } }
-        if attr_file(mut w, "/etc/gitattributes") is .Some(k) { w.at.global.push(k) }
-        w.at.files.push(bgit.attr.AttrFile.parse(std.bytes.of_str(bgit.attr.BUILTIN), true))
-        w.at.global.push(w.at.files.len() - 1)
+        if attr_file(mut w, bgit.join(c.common, "info/attributes"), bgit.attr.shown_name(c.common, "info/attributes")) is .Some(k) { w.at.info.push(k) }
+        if c.cfg.attributes is .Some(p) { if attr_file(mut w, p, p) is .Some(k) { w.at.global.push(k) } }
+        if attr_file(mut w, "/etc/gitattributes", "/etc/gitattributes") is .Some(k) { w.at.global.push(k) }
+        w.at.global.push(w.hold_attrs(std.bytes.of_str(bgit.attr.BUILTIN), [], true))
     }
     let layers: Vec<bgit.attr.Layer> = []
     for k in 0..w.at.info.len() { layers.push(bgit.attr.Layer { file: w.at.info[k], base: 0 }) }
@@ -523,12 +527,12 @@ priv fn conv(mut w: Work, c: Ctx, e: Ent, path: [u8]) -> bgit.attr.Conv needs { 
         let d = c.ix.dirs[di.to_u64()]
         if w.at.dirs[di.to_u64()] == 0 {
             let p = bgit.join(c.ix.dir_path(c.data, d), ".gitattributes")
-            let t: Option<Vec<u8>> = try { .Some(bgit.read_file_at(c.root, p)?) } catch { std.os.Errno { .. } => .None }
+            let t = rules_below(c.root, p, p, mut w.out.notes)
             if t.is_none() {
                 let k = c.ix.lookup(c.data, p)
                 if k != NONE && c.ix.ents[k.to_u64()].flags & STAGES == 0 { t = .Some(blob(mut w, id_of(c.ix.hash, c.data, c.ix.ents[k.to_u64()]))?) }
             }
-            w.at.dirs[di.to_u64()] = match move t { .None => 1, .Some(t) => { w.at.files.push(bgit.attr.AttrFile.parse(move t, di == 0)); w.at.files.len().to_u32() + 1 } }
+            w.at.dirs[di.to_u64()] = match move t { .None => 1, .Some(t) => w.hold_attrs(move t, p, di == 0).to_u32() + 2 }
         }
         let s = w.at.dirs[di.to_u64()]
         if s > 1 { layers.push(bgit.attr.Layer { file: s.to_u64() - 2, base: d.len.to_u64() }) }
@@ -540,6 +544,19 @@ priv fn conv(mut w: Work, c: Ctx, e: Ent, path: [u8]) -> bgit.attr.Conv needs { 
 
 // ---- untracked files ----
 
+/// The file of rules `p` below `dir`, called `name`; not through a link.
+priv fn rules_below(dir: std.os.BorrowedDirFd, p: [u8], name: [u8], mut notes: Vec<str>) -> Option<Vec<u8>> needs { std.os.Libc } {
+    try { .Some(bgit.read_file_at(dir, p)?) } catch { e => bgit.attr.unread_rules(name, e.code, mut notes) }
+}
+/// A file of ignore rules that counts everywhere. git refuses to work with a folder in its place.
+priv fn outer_rules(mut w: Work, p: [u8], name: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    let d = bgit.read_file(p) catch { e => {
+        if e.code == std.os.EISDIR { fail bgit.fault("cannot use ${bgit.text(name)} as an exclude file") }
+        if bgit.attr.unread(name, e.code) is .Some(x) { w.out.notes.push(x) }
+        return
+    } }
+    if ignore_file(mut w.ig, move d) is .Some(k) { w.ig.global.push(k) }
+}
 priv fn ignore_file(mut ig: Ignores, move d: Vec<u8>) -> Option<u64> {
     let v = bgit.attr.lines(d)
     if v.len() == 0 { return .None }
@@ -587,12 +604,8 @@ priv fn ignore_state(mut w: Work, c: Ctx, di: u32) -> u32 needs { std.os.Libc } 
     if !w.ig.ready {
         w.ig.ready = true
         w.ig.dirs = Vec.filled<u32>(c.ix.dirs.len(), 0)
-        let a: Vec<u8> = bgit.read_file(bgit.join(c.common, "info/exclude")) catch { _ => [] }
-        if ignore_file(mut w.ig, move a) is .Some(k) { w.ig.global.push(k) }
-        if c.cfg.excludes is .Some(p) {
-            let b: Vec<u8> = bgit.read_file(p) catch { _ => [] }
-            if ignore_file(mut w.ig, move b) is .Some(k) { w.ig.global.push(k) }
-        }
+        outer_rules(mut w, bgit.join(c.common, "info/exclude"), bgit.attr.shown_name(c.common, "info/exclude"))?
+        if c.cfg.excludes is .Some(p) { outer_rules(mut w, p, p)? }
     }
     if w.ig.dirs[di.to_u64()] != 0 { return w.ig.dirs[di.to_u64()] }
     let d = c.ix.dirs[di.to_u64()]
@@ -602,7 +615,7 @@ priv fn ignore_state(mut w: Work, c: Ctx, di: u32) -> u32 needs { std.os.Libc } 
         let p = bgit.join(path, ".gitignore")
         // A folder at its place hides the one of the index too.
         let folder = false
-        let t: Option<Vec<u8>> = try { .Some(bgit.read_file_at(c.root, p)?) } catch { e => { folder = e.code == std.os.EISDIR; .None } }
+        let t: Option<Vec<u8>> = try { .Some(bgit.read_file_at(c.root, p)?) } catch { e => { folder = e.code == std.os.EISDIR; if bgit.attr.unread(p, e.code) is .Some(x) { w.out.notes.push(x) }; .None } }
         if t.is_none() && !folder {
             let k = c.ix.lookup(c.data, p)
             if k != NONE && c.ix.ents[k.to_u64()].flags & SKIP != 0 { t = .Some(blob(mut w, id_of(c.ix.hash, c.data, c.ix.ents[k.to_u64()]))?) }
@@ -649,7 +662,7 @@ priv fn inside(mut w: Work, c: Ctx, di: u32, mut path: Vec<u8>, mut frames: Vec<
     let dir = std.os.DirFd.open_dir_nofollow_bytes(bgit.join(c.path, path)) catch { _ => return }
     defer std.os.DirFd.close_quiet(move dir)
     let mark = frames.len()
-    if (try bgit.read_file_at(dir.borrow_dir(), ".gitignore")) is .Ok(t) { if ignore_file(mut w.ig, t.clone()) is .Some(k) { frames.push(bgit.attr.Layer { file: k, base: path.len() }) } }
+    if rules_below(dir.borrow_dir(), ".gitignore", bgit.join(path, ".gitignore"), mut w.out.notes) is .Some(t) { if ignore_file(mut w.ig, t) is .Some(k) { frames.push(bgit.attr.Layer { file: k, base: path.len() }) } }
     let names = bgit.list_names(bgit.join(c.path, path)) catch { e => fail bgit.fault_io("cannot list", path, e) }
     let keep = path.len()
     for n in names {
@@ -709,7 +722,7 @@ priv fn descend(mut w: Work, c: Ctx, di: u32, parent: std.os.BorrowedDirFd, pn: 
     if dot && other_repository(c, path) { return true }
     let depth = frames.len()
     if ign {
-        let t: Vec<u8> = bgit.read_file_at(fd.borrow_dir(), ".gitignore") catch { _ => [] }
+        let t = rules_below(fd.borrow_dir(), ".gitignore", bgit.join(path, ".gitignore"), mut w.out.notes) ?? []
         if ignore_file(mut w.ig, move t) is .Some(k) { frames.push(bgit.attr.Layer { file: k, base: path.len() }) }
     }
     let keep = path.len()
