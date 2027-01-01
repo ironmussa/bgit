@@ -55,6 +55,7 @@ The files translate it, or were written anew after a file of it:
 | `suite/archive_filters`, whose inputs follow their tests | gix-worktree-stream (`tests/stream.rs`), gix-archive (`tests/archive.rs`), with their fixtures |
 | `suite/index_shapes`, `suite/index_kept`, whose inputs follow its tests | gix-index (`tests/index/`, `tests/fixtures/`, and the tests in `src/`) |
 | `write/write_tests`, from "numbers of paths at the edges of a byte" on | gix-index (the tests in `src/`, `tests/index/entry/`) |
+| `net/net_tests` credential tests, `suite/credential` protocol section, whose inputs follow their tests | gix-credentials (`tests/`) |
 
 The `NOTES.md` of a package says which file follows which. Who writes another one adds it here.
 

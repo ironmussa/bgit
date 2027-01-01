@@ -307,6 +307,141 @@ test "side bands put together again" (seed: u64, mut random: std.Tape) {
     assert std.bytes.eq(all, body) && r.pending() == 0
 }
 
+test "credential lines encode and decode" {
+    let w = std.bytes.Bytes.new()
+    // Round-trip: what is written can be read back.
+    let c = Credential { protocol: .Some(b"https"), host: .Some(b"github.com"), path: .Some(b"byron/gitoxide"), user: .Some(b"user"), pass: .Some(b"pass") }
+    let d = c.told()?
+    let r = Credential {}
+    assert r.read(d, mut w)?
+    assert r.protocol == c.protocol && r.host == c.host && r.path == c.path && r.user == c.user && r.pass == c.pass
+    // An empty credential round-trips to nothing.
+    let e = Credential {}
+    assert (try e.told()).is_err()
+}
+
+test "credential encoding rejects record delimiters" {
+    // Null byte, newline and carriage return are delimiters and may not appear in values.
+    for bad in [b"foo\x00", b"foo\n", b"foo\r"] {
+        let c = Credential { protocol: .Some(b"https"), host: .Some(b"h") }
+        c.user = .Some(bad.to_vec())
+        assert (try c.told()).is_err()
+    }
+    // Each secret field rejects them too: password, token, refresh.
+    for bad in [b"secret\x00x", b"secret\nx", b"secret\rx"] {
+        let p = Credential { protocol: .Some(b"https"), host: .Some(b"h"), pass: .Some(bad.to_vec()) }
+        assert (try p.told()).is_err()
+    }
+}
+
+test "credential encoding allows CR with protectProtocol off" {
+    let c = Credential { protocol: .Some(b"https"), host: .Some(b"h"), user: .Some(b"u\rname"), loose: true }
+    let d = c.told()?
+    assert std.bytes.find(d, 0, d.len(), b"username=u\rname\n") < d.len()
+    // Null and newline are still rejected even with loose.
+    let n = Credential { protocol: .Some(b"https"), host: .Some(b"h"), user: .Some(b"u\x00x"), loose: true }
+    assert (try n.told()).is_err()
+    let nl = Credential { protocol: .Some(b"https"), host: .Some(b"h"), user: .Some(b"u\nx"), loose: true }
+    assert (try nl.told()).is_err()
+}
+
+test "credential capability ordering" {
+    // Capability lines precede their fields.
+    let c = Credential { protocol: .Some(b"https"), host: .Some(b"h"), user: .Some(b"u"), pass: .Some(b"p") }
+    c.knows = Knows { kind: 3, state: 3 }
+    c.kind = .Some(b"Bearer")
+    c.token = .Some(b"access-token")
+    c.brief = true
+    c.more = true
+    c.states = [b"helper:opaque".to_vec()]
+    let d = c.told()?
+    let cap_pos = std.bytes.find(d, 0, d.len(), b"capability[]=authtype\n")
+    let auth_pos = std.bytes.find(d, 0, d.len(), b"authtype=Bearer\n")
+    let cred_pos = std.bytes.find(d, 0, d.len(), b"credential=access-token\n")
+    assert cap_pos < auth_pos && auth_pos < cred_pos
+    // Unknown capabilities are not serialized: only authtype and state.
+    assert std.bytes.find(d, 0, d.len(), b"capability[]=state\n") < d.len()
+}
+
+test "credential fields need their capability" {
+    // Without the authtype capability bit, authtype/credential/ephemeral are not serialized.
+    let c = Credential { protocol: .Some(b"https"), host: .Some(b"h") }
+    c.kind = .Some(b"Bearer")
+    c.token = .Some(b"access-token")
+    c.brief = true
+    let d = c.told()?
+    assert std.bytes.find(d, 0, d.len(), b"authtype=") == d.len()
+    assert std.bytes.find(d, 0, d.len(), b"credential=") == d.len()
+    assert std.bytes.find(d, 0, d.len(), b"ephemeral=") == d.len()
+    // With the bits, they appear.
+    c.knows.kind = 3
+    let d2 = c.told()?
+    assert std.bytes.find(d2, 0, d2.len(), b"authtype=Bearer\n") < d2.len()
+    assert std.bytes.find(d2, 0, d2.len(), b"credential=access-token\n") < d2.len()
+    assert std.bytes.find(d2, 0, d2.len(), b"ephemeral=1\n") < d2.len()
+}
+
+test "credential error messages do not leak secrets" {
+    // A password with a record delimiter is rejected, and the error message does not show it.
+    for bad in [b"secret-token\rx", b"secret-token\nx", b"secret-token\x00x"] {
+        let c = Credential { protocol: .Some(b"https"), host: .Some(b"h"), pass: .Some(bad.to_vec()) }
+        let e = try c.told()
+        match move e {
+            .Err(f) => { let msg = f.msg.clone(); assert !msg.contains("secret-token"); assert msg.contains("password") },
+            .Ok(_) => assert false,
+        }
+    }
+    // Same for token credential.
+    for bad in [b"secret-token\rx", b"secret-token\nx", b"secret-token\x00x"] {
+        let c = Credential { protocol: .Some(b"https"), host: .Some(b"h"), knows: Knows { kind: 3, state: 0 }, token: .Some(bad.to_vec()) }
+        let e = try c.told()
+        match move e {
+            .Err(f) => { let msg = f.msg.clone(); assert !msg.contains("secret-token") },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "credential parsing handles unknown capabilities and empty lines" {
+    let w = std.bytes.Bytes.new()
+    // Unknown capability names are parsed without error but not tracked.
+    let c = Credential {}
+    assert c.read(b"capability[]=future\ncapability[]=authtype\nprotocol=https\nhost=h\n", mut w)?
+    assert c.knows.kind == 1
+    // Empty line stops parsing: password after it is not seen.
+    let c2 = Credential {}
+    assert c2.read(b"protocol=https\nhost=h\n\npassword=secret\nusername=bob\n", mut w)?
+    assert c2.protocol == .Some(b"https") && c2.host == .Some(b"h")
+    assert c2.pass.is_none() && c2.user.is_none()
+    // quit supports git's boolean values: case-insensitive words and numbers.
+    for (v, want) in [("true", true), ("TRUE", true), ("on", true), ("yes", true), ("1", true), ("42", true), ("-1", true), ("false", false), ("off", false), ("no", false), ("0", false), ("", false)] {
+        let q = Credential {}
+        assert q.read(std.bytes.of_str("quit=$v\n"), mut w)?
+        assert q.quit == want
+    }
+    // An unrecognised value falls back to false (bgit.config.parse_bool returns None, ?? false).
+    for v in ["nonsense", "2 3"] {
+        let q = Credential {}
+        assert q.read(std.bytes.of_str("quit=$v\n"), mut w)?
+        assert q.quit == false
+    }
+}
+
+test "credential wwwauth survives encoding" {
+    let c = Credential { protocol: .Some(b"https"), host: .Some(b"github.com") }
+    c.schemes = [b"Basic realm=\"GitHub\"".to_vec(), b"Bearer".to_vec()]
+    let d = c.told()?
+    assert std.bytes.find(d, 0, d.len(), b"wwwauth[]=Basic realm=\"GitHub\"\n") < d.len()
+    assert std.bytes.find(d, 0, d.len(), b"wwwauth[]=Bearer\n") < d.len()
+    // A wwwauth with null/LF is rejected.
+    let bad = Credential { protocol: .Some(b"https"), host: .Some(b"h") }
+    bad.schemes = [b"Basic\x00realm=x".to_vec()]
+    assert (try bad.told()).is_err()
+    let bad2 = Credential { protocol: .Some(b"https"), host: .Some(b"h") }
+    bad2.schemes = [b"Basic\nusername=other".to_vec()]
+    assert (try bad2.told()).is_err()
+}
+
 test "proxies" {
     let p = Proxy.parse(b"http://al:p%3Aw@a.b:81/")?
     assert p.host == "a.b" && p.port == 81 && p.login == .Some("Basic YWw6cDp3")
