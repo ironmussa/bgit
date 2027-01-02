@@ -66,7 +66,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - Pathspecs with all of git's magic work in `add`, `rm`, `ls-files`, `clean` and `check-ignore`; those with attributes are refused in history and in `checkout`, `restore`, `reset` and `diff`. `status` takes none yet.
 - `core.quotePath=false` counts in `status`, `diff` and the commands of `files`, not in `log`, which refuses such paths, nor in `--summary`.
 - A name of nothing but blanks and marks is refused for a reflog too, where git writes a line without a name.
-- Paths are checked as with `core.protectNTFS=true`, the default. Where git takes a name because it is `false`, bgit says `unsupported:`. `core.protectHFS=true` is `unsupported:` in every command with a worktree.
+- Paths are checked as with `core.protectNTFS=true`, the default. Where git takes a name because it is `false`, bgit says `unsupported:`. `core.protectHFS=true` is `unsupported:` in every command with a worktree, but on macOS, where paths are always checked so.
 - A number of digits (`--abbrev`, `--short`) has to be a number. git reads any other word as far as it is one, and then shows four digits.
 - Settings without a value (`[log] decorate`) are taken as "true", or refused with the words of git (`Config.word`, `Config.string`). Git looks at some settings in every command (`user.name`, `push.default`, `i18n.*`) and fails there; bgit only where it uses them.
 - `log --format=email` and `mboxrd`, `format-patch --raw` and `diff-index -m` are refused.
