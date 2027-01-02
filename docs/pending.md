@@ -14,6 +14,9 @@ Limits that stay are in the `NOTES.md` of each package. Take a line out when its
 - A clone or fetch that is ended by a signal in the middle of a pack leaves the half-made folder, or `objects/tmp_objdir-bgit-*`; git takes them away. Blood has no signal handlers without FFI, so this waits for Blood.
 - `init` in a repository that is there, with a GIT_DEFAULT_HASH of the other format, is `unsupported:`; git leaves the format as it is.
 - `config` with a new key in a section that ends in an empty line, in a file with CR LF: git writes the key behind that empty line, bgit in front of it. What is read is the same.
+- `status` does not write into the index the new time of a file that was touched but not changed, so `diff-files` names it afterwards and each `status` reads it again; git writes it.
+- `checkout-index` without `-u` takes the lock of the index, and fails when it is held or `.git` can't be written; git does not need it.
+- `stash push`, `diff` and `merge` do not warn that the line ends of a file will change ("LF will be replaced by CRLF the next time Git touches it").
 - `@{push}` is `unsupported:`.
 - `bundle create FILE main -- PATH`, which keeps only the commits that change these paths, is `unsupported:`; without the `--`, the path is taken for a revision that is not there.
 - Small ones that `bin/suite known opposites` tells in lines with `~`: `diff-tree` without `-r` but with `-w`, `-b` or `-I` still names folders; `blame --show-stats` counts commits otherwise; `repack --write-midx` and `--unpack-unreachable` where `repack.writeBitmaps` is set; `pull --depth=1` with a rebase that stops leaves another `rebase-merge/patch`.
