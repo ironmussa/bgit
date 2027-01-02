@@ -53,4 +53,4 @@
 
 ## 7. Whole
 
-- [ ] 7.1 Run the inventory check for all crates in scope and `sh test-all.sh`, also with `SHA256=1` for the suites that `bin/suite format` names; verify that all pass and no entry says `translate`
+- [x] 7.1 Run the inventory check for all crates in scope and `sh test-all.sh`, also with `SHA256=1` for the suites that `bin/suite format` names; verify that all pass and no entry says `translate`
