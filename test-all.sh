@@ -31,7 +31,7 @@ history attributes,walks|changes
 remote pull|pushsubs,subs
 write young_entries
 known options@4|opposites@4
-options three-trees|perl|found,conflicts|trees,digits|paths,carry
+options three-trees|perl|found,conflicts|trees,digits|paths,carry|config reads|config writes@2|config files
 END
 }
 ALL="apply tools report push lists live diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format names refstore objects packs stores odd urls"

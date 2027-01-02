@@ -14,6 +14,7 @@ Limits that stay are in the `NOTES.md` of each package. Take a line out when its
 - A clone or fetch that is ended by a signal in the middle of a pack leaves the half-made folder, or `objects/tmp_objdir-bgit-*`; git takes them away. Blood has no signal handlers without FFI, so this waits for Blood.
 - `init` in a repository that is there, with a GIT_DEFAULT_HASH of the other format, is `unsupported:`; git leaves the format as it is.
 - `checkout -- FILE` and `restore FILE` write the file but not its new time into the index, so that `diff-files` right after them names it; git writes both. When the clock goes to the next second in the middle of `worktree/restored` ("edits as old as the index"), that test fails for this.
+- `config` with a new key in a section that ends in an empty line, in a file with CR LF: git writes the key behind that empty line, bgit in front of it. What is read is the same.
 - `@{push}` is `unsupported:`.
 - `bundle create FILE main -- PATH`, which keeps only the commits that change these paths, is `unsupported:`; without the `--`, the path is taken for a revision that is not there.
 - Small ones that `bin/suite known opposites` tells in lines with `~`: `diff-tree` without `-r` but with `-w`, `-b` or `-I` still names folders; `blame --show-stats` counts commits otherwise; `repack --write-midx` and `--unpack-unreachable` where `repack.writeBitmaps` is set; `pull --depth=1` with a rebase that stops leaves another `rebase-merge/patch`.
@@ -23,7 +24,7 @@ Limits that stay are in the `NOTES.md` of each package. Take a line out when its
 - `cli`, `net`, `worktree` and `merge` have about 195 different texts of `unsupported("...")`. To be put in order by how much they are used: the natural next plan.
 
 ## Options that are left refused
-Of the 574 names that `bin/suite known` still counts as `unsupported:` (2027-01-01), groups 2 to 6 of `openspec/changes/everyday-options` do those of daily use. The rest stays refused until somebody needs it, as `cli/NOTES.md` says. The whole list is `LACKED` in `cli/lacking.blood`.
+Of the 572 names (of 4,237) that `bin/suite known` still counts as `unsupported:` (2027-01-02), groups 3 to 6 of `openspec/changes/everyday-options` do those of daily use. The rest stays refused until somebody needs it, as `cli/NOTES.md` says. The whole list is `LACKED` in `cli/lacking.blood`.
 
 ## To measure
 - `BENCHMARKS.md` is from before group 6 of the tests of gitoxide. To be measured again, with nothing else running.

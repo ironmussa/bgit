@@ -21,9 +21,9 @@ About 640 of the 1,234 names that bgit refuses after group 1 are opposites `--no
 
 ## 2. config
 
-- [ ] 2.1 Do `config list` and `config get` with their options (`--all`, `--regexp`, `--value`, `--fixed-value`, `--url`, `--default`, `--type`, `--show-origin`, `--show-scope`, `--show-names`, `-z`, the files); verify with cases for values that are missing, repeated and wrong
-- [ ] 2.2 Do `config set` and `config unset` (`--all`, `--value`, `--fixed-value`, `--append`, `--comment`, `--type`); verify that the file is the same byte for byte
-- [ ] 2.3 Do `rename-section`, `remove-section` and `edit`; verify with cases, and that the older options give what they gave before
+- [x] 2.1 Do `config list` and `config get` with their options (`--all`, `--regexp`, `--value`, `--fixed-value`, `--url`, `--default`, `--type`, `--show-origin`, `--show-scope`, `--show-names`, `-z`, the files); verify with cases for values that are missing, repeated and wrong
+- [x] 2.2 Do `config set` and `config unset` (`--all`, `--value`, `--fixed-value`, `--append`, `--comment`, `--type`); verify that the file is the same byte for byte
+- [x] 2.3 Do `rename-section`, `remove-section` and `edit`; verify with cases, and that the older options give what they gave before
 
 ## 3. clone and init
 

@@ -41,6 +41,9 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `maintenance run`: gc, pack-refs, commit-graph; nothing is scheduled. `version` tells our own version. `column`: ambiguous widths as in `log`.
 - `for-each-ref` and the lists of `branch` and `tag` (listing.blood): complete; see listing/NOTES.md. `branch`: no `--recurse-submodules`.
 - `config` (settings.blood, reading.blood): complete but for includes in a blob or in standard input, which are refused where git reads up to them; `--edit --global` leaves the name and the address in a new file empty.
+  The subcommands (`config get`) and the older options (`config --get`) both become a `Setting` (`by_command`, `by_option`), and all behind it is the same. A word is a subcommand only if it stands first. Git differs between the two, and so does `Setting`: `sub` for the messages, `last` for `get --regexp` without `--all`, names with `--show-names` only, and 128 in place of 129 for most options that do not go together.
+  What differs from git: of a damaged file that is listed, or read as a blob, git also shows what stands before the damage, and a value there counts; bgit refuses the whole. A section is not renamed or removed in a damaged file (see config/NOTES.md), nor is an empty file made where there is none.
+  After an option that there is not, git shows the usage of the subcommand; bgit only the first line, as everywhere. Where a shortened name fits several options, git may name two others of them than bgit.
 - `describe` (describe.blood): no `--debug`. `pack-refs` needs `--all`. `reflog`: show, list and exists.
 - `log -g` and `reflog show` (reflogs.blood) take several refs, `--all`, paths and dates. Not with `--boundary`, `--left-only`, `--right-only`, `--ancestry-path`, `--simplify-by-decoration`, `--no-walk`, `--source`; `--grep-reflog` not with `--all-match` or `--invert-grep`.
 - `ref@{yesterday}` (`Cx.date_words`): before a command of the list `DATED` begins, dates in its words become dates that need no clock. `Cx.as_typed` gives back what the user wrote, for messages and reflogs. A new command that takes revisions has to go on the list; a new option with a text into `takes_text`, or its text would be changed.
@@ -60,7 +63,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - Other names for the same: `ls-remote` and `show-ref` take `--branches` for `--heads`, `branch` and `tag` take `--with` and `--without` for `--contains` and `--no-contains`.
 - Before the command: no `--namespace`, no `--attr-source`; the `--*-pathspecs` work in all commands but `bisect`.
 
-- Not there of what came after git 2.43: the commands `backfill`, `diff-pairs`, `history`, `last-modified`, `replay`, `repo` and `maintenance is-needed`, `config set`, `get`, `list` and the like as subcommands, which are refused (hints name them, as git's do), `refs`, `update-ref --batch-updates`, `rebase --trailer`, `--remerge-diff` in `range-diff` and `diff-tree`, `core.commentString` beyond what `core.commentChar` takes in `merge` and its like.
+- Not there of what came after git 2.43: the commands `backfill`, `diff-pairs`, `history`, `last-modified`, `replay`, `repo` and `maintenance is-needed`, `refs`, `update-ref --batch-updates`, `rebase --trailer`, `--remerge-diff` in `range-diff` and `diff-tree`, `core.commentString` beyond what `core.commentChar` takes in `merge` and its like.
 
 ## Differences
 - Objects whose header does not fit what follows (`docs/gitoxide-tests/gix-object.md`): `cat-file -t` and `-s` refuse a loose object of another size than its header says, `--batch-check` calls it missing; git
