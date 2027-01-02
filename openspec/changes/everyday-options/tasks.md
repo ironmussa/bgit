@@ -50,6 +50,16 @@ About 640 of the 1,234 names that bgit refuses after group 1 are opposites `--no
 - [ ] 5.4 Do `clean -i`, `interactive.singleKey`, `difftool --dir-diff` and `--no-index`
 - [ ] 5.5 Do `log --format=email`, `range-diff` with colours, `cat-file --textconv` and `--follow-symlinks`, `--attr-source`, and `help -g` and `-c`
 
+## 5b. Small ones that no group named (after the decision)
+
+What `known` found in 1.x and 1b.x and is of use by hand or in scripts. Each task takes its options out of `LACKED`.
+
+- [ ] 5b.1 Do `notes add`, `append` and `edit` with `-e`, and `notes merge`; `add --resolved`; `am --retry`; `rebase --allow-empty-message`; `stash apply` with `--label-ours`, `--label-theirs` and `--label-base`; `pull --compact-summary` together with that of `merge` in 5.3; verify with cases that stop in a conflict and go on
+- [ ] 5b.2 Do `stash export` and `stash import`; verify that git reads what bgit exports and the other way round
+- [ ] 5b.3 Do `branch` with `--dry-run`, `--delete-merged`, `--forked` and `--recurse-submodules`; `sparse-checkout clean`; verify that the dry run changes nothing and names what the real one takes away
+- [ ] 5b.4 Do what scripts ask: `for-each-ref --start-after`, `update-ref` with `-0` and `--batch-updates`, `check-mailmap` with `--mailmap-file` and `--mailmap-blob`, `check-ignore --index`, `hash-object --filters`, `reflog write`, `git --no-advice`, `--no-lazy-fetch`, `--exec-path`, `--html-path`, `--man-path` and `--info-path`
+- [ ] 5b.5 Do `index-pack` with `-v`, `--verify`, `--strict` and `--fsck-objects`, and `fsck -v`; verify with damaged packs that both refuse the same
+
 ## 6. Large repositories (after the decision)
 
 - [ ] 6.1 Do `commit-graph write --changed-paths`, `--split`, `--append` and `--stdin-commits`; verify that git reads what bgit wrote and the other way round

@@ -14,6 +14,7 @@ That trial also showed what no list had: all of `git config list/get/set/unset`,
 - **`config`** gets its subcommands: `list`, `get`, `set`, `unset`, `rename-section`, `remove-section`, `edit`.
 - **`clone` and `init`**: `-c`, `clone.*`, templates, `--shared`, `--reference`, `--dissociate`, `--sparse`, `--revision`, `--jobs`, `--local`, `--no-hardlinks`, `-v`, `--progress`, `-4`, `-6`, `--server-option` and the options about submodules.
 - **Then, after a decision of the owner**: remotes (`fetch`, `push`, `pull`, `ls-remote`), daily work (`worktree repair`, `clean -i`, `difftool --dir-diff` and others), and upkeep of large repositories (`commit-graph --split` and `--changed-paths`, `maintenance`, `repack`).
+- **Small ones that no group named** (5b, after the same decision): what `known` found and is of use by hand or in scripts. What is hardly ever used stays refused, and `cli/NOTES.md` names it.
 - The other differences from git in `docs/pending.md` are mended in the group that they belong to.
 
 ### Out of scope
