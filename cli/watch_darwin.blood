@@ -1,0 +1,289 @@
+/// macOS `FSEvents` watcher backend for `bgit serve` (`watchRepo` and `watchFiles`).
+///
+/// Uses `std.sys.pal_watch_darwin_*` (zero C files, zero FFI symbols, O(1) attach per root).
+namespace bgit.cli
+
+/// Strips canonical `root` (and one following `/`) from `path` into `rel`; returns false if `path` is outside `root`.
+fn darwin_strip_root(path: [u8], root: [u8], mut rel: std.bytes.Bytes) -> bool {
+    rel.clear()
+    if root.len() == 0u64 || root.len() > path.len() { return false }
+    if !std.bytes.eq(path[0u64..root.len()], root) { return false }
+    let at = root.len()
+    if at < path.len() && root[root.len() - 1u64] != '/' {
+        if path[at] != '/' { return false }
+        at += 1u64
+    }
+    rel.push_bytes(path[at..path.len()])
+    true
+}
+
+priv struct DarwinStream {
+    watch_id: u64,
+    is_common: bool,
+    root: Vec<u8>,
+    ctx: std.sys.DarwinWatchCtx,
+}
+priv struct DarwinRepoEntry { pending: RepoChange, flush_at: u64, errors: Vec<str> }
+priv linear struct DarwinRepoState {
+    h: Option<std.Box<std.sys.DarwinWatchHandles>>,
+    streams: Vec<DarwinStream>,
+    repos: Map<u64, DarwinRepoEntry>,
+    out: std.sync.Sink<std.bytes.Bytes>,
+    count: std.sync.Shared<std.sync.Atomic<u64>>,
+    path_buf: std.bytes.Bytes,
+    rel_buf: std.bytes.Bytes,
+}
+
+fn darwin_repo_hub_run(move cmds: std.sync.Channel<RepoCmd>, move out: std.sync.Sink<std.bytes.Bytes>, move count: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let st = DarwinRepoState {
+        h: .None, streams: [], repos: Map.new(),
+        out: move out, count: move count,
+        path_buf: std.bytes.Bytes.with_capacity(256u64),
+        rel_buf: std.bytes.Bytes.with_capacity(256u64),
+    }
+    let stop = false
+    while !stop {
+        if st.repos.len() == 0u64 {
+            match try cmds.recv() {
+                .Ok(cmd) => { if darwin_handle_repo_cmd(mut st, move cmd) { stop = true } },
+                .Err(_) => { stop = true },
+            }
+            continue
+        }
+        loop {
+            match cmds.try_recv() {
+                .Ok(cmd) => { if darwin_handle_repo_cmd(mut st, move cmd) { stop = true; break } },
+                .Err(.Empty) => break,
+                .Err(.Closed) => { stop = true; break },
+            }
+        }
+        if stop || st.repos.len() == 0u64 { continue }
+        let wait_ms = darwin_next_repo_wait(st)
+        let woken = if st.h is .Some(v) {
+            match try std.sys.pal_watch_darwin_wait(std.Box.view(v), wait_ms) { .Ok(b) => b, .Err(_) => false }
+        } else { false }
+        if woken { darwin_pump_repo(mut st) }
+        darwin_flush_repo(mut st)
+    }
+    darwin_repo_close_all(mut st)
+    let DarwinRepoState { out: o, count: n, .. } = move st
+    n.with { a => a.store(0u64, .Release) }
+    std.sync.Sink.release(move o)
+    std.sync.Shared.release_atomic(move n)
+    close_repo_cmds(move cmds)
+}
+
+priv fn darwin_handle_repo_cmd(mut st: DarwinRepoState, move cmd: RepoCmd) -> bool needs { std.sys.Fs } {
+    match move cmd {
+        .Add { watch_id, git_dir, common, reply } => {
+            let res = darwin_repo_add(mut st, watch_id, git_dir, common)
+            let _ = reply.send(res)
+            std.sync.Sink.release(move reply)
+            false
+        },
+        .Remove { watch_id, reply } => {
+            let removed = darwin_repo_remove(mut st, watch_id)
+            let _ = reply.send(removed)
+            std.sync.Sink.release(move reply)
+            false
+        },
+        .Shutdown => true,
+    }
+}
+
+priv fn darwin_ensure_open(mut st: DarwinRepoState) -> Result<(), str> needs { std.sys.Fs } {
+    if st.h.is_some() { return .Ok(()) }
+    let opened = std.sys.pal_watch_darwin_open() catch { e => return .Err("cannot open FSEvents watcher: ${std.text.show(e.kind)}") }
+    st.h = .Some(std.Box.new(move opened))
+    .Ok(())
+}
+
+priv fn darwin_open_stream(st: DarwinRepoState, watch_id: u64, is_common: bool, dir: [u8]) -> Result<DarwinStream, str> needs { std.sys.Fs } {
+    let raw = t(dir)
+    let .Some(canon) = std.sys.pal_watch_darwin_canonical(raw) else { return .Err("cannot canonicalize $raw") }
+    let opened: Option<std.sys.DarwinWatchCtx> = if st.h is .Some(v) { std.sys.pal_watch_darwin_stream_open(std.Box.view(v), canon) } else { .None }
+    let .Some(ctx) = opened else { return .Err("cannot watch $canon") }
+    .Ok(DarwinStream { watch_id, is_common, root: bgit.raw(canon), ctx: move ctx })
+}
+
+priv fn darwin_repo_add(mut st: DarwinRepoState, watch_id: u64, git_dir: [u8], common: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    if darwin_ensure_open(mut st) is .Err(m) { return .Err(m) }
+    let s1 = match darwin_open_stream(st, watch_id, false, git_dir) { .Ok(s) => s, .Err(m) => return .Err(m) }
+    st.streams.push(move s1)
+    if !std.bytes.eq(git_dir, common) {
+        if darwin_open_stream(st, watch_id, true, common) is .Ok(s2) { st.streams.push(move s2) }
+    }
+    st.repos.insert(watch_id, DarwinRepoEntry { pending: RepoChange {}, flush_at: 0u64, errors: [] })
+    let total = st.repos.len()
+    st.count.with { a => a.store(total, .Release) }
+    .Ok(())
+}
+
+priv fn darwin_repo_remove(mut st: DarwinRepoState, watch_id: u64) -> bool needs { std.sys.Fs } {
+    if st.repos.remove(watch_id).is_none() { return false }
+    let dropped: Vec<std.sys.DarwinWatchCtx> = []
+    let kept: Vec<DarwinStream> = []
+    let old = std.mem.take(mut st.streams)
+    for item in move old {
+        if item.watch_id == watch_id {
+            if st.h is .Some(v) { std.sys.pal_watch_darwin_stream_stop(std.Box.view(v), item.ctx) }
+            dropped.push(move item.ctx)
+        } else {
+            kept.push(move item)
+        }
+    }
+    st.streams = move kept
+    if dropped.len() > 0u64 {
+        if st.h is .Some(v) { std.sys.pal_watch_darwin_queue_barrier(std.Box.view(v)) }
+        for ctx in move dropped { std.sys.pal_watch_darwin_ctx_free(move ctx) }
+    }
+    let total = st.repos.len()
+    st.count.with { a => a.store(total, .Release) }
+    true
+}
+
+priv fn darwin_repo_close_all(mut st: DarwinRepoState) needs { std.sys.Fs } {
+    let .Some(h) = watch_box_take(mut st.h) else { return }
+    let old = std.mem.take(mut st.streams)
+    for i in 0..old.len() { std.sys.pal_watch_darwin_stream_stop(h, old[i].ctx) }
+    std.sys.pal_watch_darwin_queue_barrier(h)
+    for item in move old { std.sys.pal_watch_darwin_ctx_free(move item.ctx) }
+    std.sys.pal_watch_darwin_close(move h)
+}
+
+priv fn darwin_next_repo_wait(st: DarwinRepoState) -> i32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wait = WATCH_POLL_MS
+    for id in st.repos.keys_view() {
+        let .Some(r) = st.repos.lookup(id) else { continue }
+        if !r.pending.any() && r.errors.len() == 0u64 { continue }
+        if now >= r.flush_at { return 0i32 }
+        let rem_ms = ((r.flush_at - now) / 1_000_000u64 + 1u64).to_i32()
+        if rem_ms < wait { wait = rem_ms }
+    }
+    wait
+}
+
+priv fn darwin_mark_repo(mut st: DarwinRepoState, watch_id: u64, change: RepoChange, now: u64) {
+    if !change.any() { return }
+    let .Some(r) = st.repos.lookup(watch_id) else { return }
+    let was = r.pending.any()
+    r.pending.merge(change)
+    if !was { r.flush_at = now.saturating_add(REPO_COALESCE_NS) }
+    st.repos.insert(watch_id, r)
+}
+
+priv fn darwin_pump_repo(mut st: DarwinRepoState) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 0..st.streams.len() {
+        let s: view DarwinStream = st.streams[i]
+        let wid = s.watch_id
+        let is_common = s.is_common
+        let change = RepoChange {}
+        loop {
+            let .Some(rec) = std.sys.pal_watch_darwin_next(s.ctx, mut st.path_buf) else { break }
+            if (rec.flags & (std.sys.PAL_WATCH_DARWIN_LOST | std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED)) != 0u32 {
+                change = RepoChange.all()
+                continue
+            }
+            if darwin_strip_root(st.path_buf.view_of(), s.root, mut st.rel_buf) {
+                change.merge(classify_rel_git_path(is_common, st.rel_buf.view_of()))
+            }
+        }
+        if std.sys.pal_watch_darwin_take_overrun(s.ctx) > 0u64 { change = RepoChange.all() }
+        darwin_mark_repo(mut st, wid, change, now)
+    }
+}
+
+priv fn darwin_flush_repo(mut st: DarwinRepoState) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ids = st.repos.keys_view().to_vec()
+    for id in ids {
+        let .Some(r) = st.repos.lookup(id) else { continue }
+        if (!r.pending.any() && r.errors.len() == 0u64) || now < r.flush_at { continue }
+        let msg = put_repo_event(id, r.pending, r.errors, false)
+        r.pending = RepoChange {}
+        r.errors.clear()
+        r.flush_at = 0u64
+        st.repos.insert(id, r)
+        let _ = st.out.send(move msg)
+    }
+}
+
+/// macOS `watchFiles` worker body: one FSEvents stream on canonical `top` filtered by Git ignore rules.
+fn darwin_watch_files_body(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, stop: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<std.bytes.Bytes>, move ready: std.sync.Sink<()>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let h = std.sys.pal_watch_darwin_open() catch { e => { signal_ready(move ready); return .Some("cannot open FSEvents watcher: ${std.text.show(e.kind)}") } }
+    let .Some(canon) = std.sys.pal_watch_darwin_canonical(t(top)) else {
+        std.sys.pal_watch_darwin_close(move h)
+        signal_ready(move ready)
+        return .Some("cannot canonicalize ${t(top)}")
+    }
+    let .Some(ctx) = std.sys.pal_watch_darwin_stream_open(h, canon) else {
+        std.sys.pal_watch_darwin_close(move h)
+        signal_ready(move ready)
+        return .Some("cannot watch $canon")
+    }
+    let stopped = darwin_files_loop(watch_id, top, bgit.raw(canon), repo, settings, h, ctx, stop, out, move ready)
+    std.sys.pal_watch_darwin_stream_stop(h, ctx)
+    std.sys.pal_watch_darwin_queue_barrier(h)
+    std.sys.pal_watch_darwin_ctx_free(move ctx)
+    std.sys.pal_watch_darwin_close(move h)
+    stopped
+}
+
+priv fn darwin_files_loop(watch_id: u64, top: [u8], root: [u8], repo: bgit.Repo, settings: bgit.write.Settings, h: std.sys.DarwinWatchHandles, ctx: std.sys.DarwinWatchCtx, stop: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<std.bytes.Bytes>, move ready: std.sync.Sink<()>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let ix = bgit.write.read_index_paths(repo.git_dir, repo.hash, 2) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
+    let s = bgit.write.Store.open(repo.objects, repo.hash, mut f, 0) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
+    let w = bgit.write.Worktree.new(top, repo, settings.clone())
+    let rules = bgit.write.rules_with(w, ix, mut s, f) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
+    signal_ready(move ready)
+
+    let path_buf = std.bytes.Bytes.with_capacity(256u64)
+    let rel_buf = std.bytes.Bytes.with_capacity(256u64)
+    let dirty = false
+    let flush_at: u64 = 0u64
+    while !is_stopped(stop) {
+        let wait_ms = files_wait_ms(dirty, flush_at)
+        let woken = std.sys.pal_watch_darwin_wait(h, wait_ms) catch { e => return .Some("watcher failed: ${std.text.show(e.kind)}") }
+        if woken {
+            let now = std.sys.Clock.now()
+            let ended = darwin_pump_files(ctx, root, top, repo, settings, ix, mut s, f, mut rules, mut path_buf, mut rel_buf, now, mut dirty, mut flush_at)
+            if ended is .Some(msg) { return .Some(msg) }
+        }
+        if dirty && std.sys.Clock.now() >= flush_at {
+            dirty = false
+            flush_at = 0u64
+            if !is_stopped(stop) { let _ = out.send(put_files_event(watch_id, true, .None)) }
+        }
+    }
+    .None
+}
+
+priv fn darwin_pump_files(ctx: std.sys.DarwinWatchCtx, root: [u8], top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut rules: bgit.attr.Rules, mut path_buf: std.bytes.Bytes, mut rel_buf: std.bytes.Bytes, now: u64, mut dirty: bool, mut flush_at: u64) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    loop {
+        let .Some(rec) = std.sys.pal_watch_darwin_next(ctx, mut path_buf) else { break }
+        if (rec.flags & std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED) != 0u32 { return .Some("watched folder moved or removed") }
+        if (rec.flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
+            if !dirty { dirty = true; flush_at = now.saturating_add(FILES_COALESCE_NS) }
+            continue
+        }
+        if !darwin_strip_root(path_buf.view_of(), root, mut rel_buf) { continue }
+        let rel = rel_buf.view_of()
+        let is_dir = (rec.flags & std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) != 0u32
+        if leaf_name(rel).eq(b".gitignore") {
+            let w = bgit.write.Worktree.new(top, repo, settings.clone())
+            if (try bgit.write.rules_with(w, ix, mut s, f)) is .Ok(r) { rules = r }
+            if !dirty { dirty = true; flush_at = now.saturating_add(FILES_COALESCE_NS) }
+            continue
+        }
+        if !is_ignored_with_ancestors(mut rules, ix, rel, is_dir) {
+            if !dirty { dirty = true; flush_at = now.saturating_add(FILES_COALESCE_NS) }
+        }
+    }
+    if std.sys.pal_watch_darwin_take_overrun(ctx) > 0u64 {
+        if !dirty { dirty = true; flush_at = now.saturating_add(FILES_COALESCE_NS) }
+    }
+    .None
+}

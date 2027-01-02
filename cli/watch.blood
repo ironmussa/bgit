@@ -1,8 +1,62 @@
 /// Native filesystem watchers for `bgit serve` (`watchRepo` and `watchFiles`).
 ///
-/// Uses Linux `inotify` + `epoll` through `std.sys.pal_watch_linux_*` (zero C, zero FFI symbols).
-/// Non-Linux hosts fail cleanly with `unsupported:`.
+/// Uses Linux `inotify`+`epoll`, macOS `FSEvents` (`watch_darwin.blood`), and Windows
+/// `ReadDirectoryChangesExW`/`W`+IOCP (`watch_win.blood`) through `std.sys.pal_watch_*` (zero C, zero FFI symbols).
+/// Other operating systems fail cleanly with `unsupported:`.
 namespace bgit.cli
+
+fn supported_watch_os() -> bool { let os = std.os.target_os(); os == 0u8 || os == 1u8 || os == 2u8 }
+
+/// Whether `cwd` is an absolute POSIX (`/…`) or Windows (`C:\…`, `C:/…`, `\\…`) path.
+fn is_abs_path(cwd: str) -> bool {
+    if cwd.starts_with("/") || cwd.starts_with("\\") { return true }
+    if cwd.len() >= 3u64 {
+        let b0 = cwd.byte(0u64)
+        let letter = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+        let sep = cwd.byte(2u64) == '/' || cwd.byte(2u64) == '\\'
+        if letter && cwd.byte(1u64) == ':' && sep { return true }
+    }
+    false
+}
+
+/// Moves an owned boxed handle out of `slot`, leaving `.None` behind.
+fn watch_box_take<T: std.Storable>(mut slot: Option<std.Box<T>>) -> Option<T> {
+    let old: Option<std.Box<T>> = std.mem.replace<Option<std.Box<T>>>(mut slot, .None)
+    match move old {
+        .Some(inner) => .Some(std.Box.take(mut inner)),
+        .None => .None,
+    }
+}
+
+/// Final path component of `/`-separated `rel`.
+fn leaf_name(rel: [u8]) -> [u8] from { rel } {
+    match std.bytes.rfind_byte(rel, '/') { .Some(i) => rel[i + 1u64..rel.len()], .None => rel }
+}
+
+/// Whether `rel` is `.git` or inside `.git/`.
+fn is_under_git_dir(rel: [u8]) -> bool { rel.eq(b".git") || bgit.starts(rel, 0, b".git/") }
+
+/// Whether `rel` should be ignored by `watchFiles`, checking `.git/`, tracked entries, every ancestor directory, and `rel` itself.
+fn is_ignored_with_ancestors(mut rules: bgit.attr.Rules, ix: bgit.write.Index, rel: [u8], is_dir: bool) -> bool needs { std.os.Libc } {
+    if rel.len() == 0u64 || is_under_git_dir(rel) { return true }
+    if ix.any_stage(rel).is_some() { return false }
+    let i: u64 = 0u64
+    while i < rel.len() {
+        if rel[i] == '/' && i > 0u64 {
+            if rules.excluded(rel[0u64..i], true) { return true }
+        }
+        i += 1u64
+    }
+    rules.excluded(rel, is_dir)
+}
+
+fn files_wait_ms(dirty: bool, flush_at: u64) -> i32 needs { std.sys.Clock } {
+    if !dirty { return WATCH_POLL_MS }
+    let now = std.sys.Clock.now()
+    if now >= flush_at { return 0i32 }
+    let rem = ((flush_at - now) / 1_000_000u64 + 1u64).to_i32()
+    if rem < WATCH_POLL_MS { rem } else { WATCH_POLL_MS }
+}
 
 priv const IN_MODIFY: u32 = 0x00000002u32
 priv const IN_ATTRIB: u32 = 0x00000004u32
@@ -22,9 +76,9 @@ priv const IN_EXCL_UNLINK: u32 = 0x04000000u32
 
 priv const WATCH_MASK: u32 = IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MODIFY | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO | IN_DONT_FOLLOW | IN_ONLYDIR | IN_EXCL_UNLINK
 priv const INOTIFY_HDR: u64 = 16u64
-priv const REPO_COALESCE_NS: u64 = 50_000_000u64
-priv const FILES_COALESCE_NS: u64 = 100_000_000u64
-priv const WATCH_POLL_MS: i32 = 50i32
+const REPO_COALESCE_NS: u64 = 50_000_000u64
+const FILES_COALESCE_NS: u64 = 100_000_000u64
+const WATCH_POLL_MS: i32 = 50i32
 
 @derive(Copy)
 priv struct InEvent { wd: i32, mask: u32, name_off: u32, name_len: u32, total: u32 }
@@ -90,6 +144,24 @@ fn classify_git_event(role: DirRole, name: [u8], mask: u32) -> RepoChange {
     }
 }
 
+/// Maps a `/`-separated relative path inside `git_dir` (`is_common == false`) or `common` (`is_common == true`)
+/// to the categories of `RepoChange` (shared by macOS FSEvents and Windows ReadDirectoryChangesW).
+fn classify_rel_git_path(is_common: bool, given: [u8]) -> RepoChange {
+    let rel = if given.len() > 0u64 && given[0u64] == '/' { given[1u64..given.len()] } else { given }
+    if rel.len() == 0u64 || is_lock_file(leaf_name(rel)) { return RepoChange {} }
+    if rel.eq(b"refs") || bgit.starts(rel, 0, b"refs/") { return RepoChange { references: true } }
+    if rel.eq(b"worktrees") || bgit.starts(rel, 0, b"worktrees/") { return RepoChange { layout: true } }
+    if bgit.starts(rel, 0, b"rebase-merge/") || bgit.starts(rel, 0, b"rebase-apply/") || bgit.starts(rel, 0, b"sequencer/") {
+        return RepoChange { operations: true }
+    }
+    if bgit.starts(rel, 0, b"info/") {
+        let leaf = leaf_name(rel)
+        return if leaf.eq(b"exclude") || leaf.eq(b"attributes") { RepoChange { configuration: true } } else { RepoChange {} }
+    }
+    if std.bytes.find_byte(rel, 0, rel.len(), '/') < rel.len() { return RepoChange {} }
+    if is_common { classify_common_dir(rel) } else { classify_git_dir(rel) }
+}
+
 /// Formats a `repoChanged` notification line.
 fn put_repo_event(watch_id: u64, c: RepoChange, errors: [str], recovery_pending: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -144,7 +216,7 @@ priv fn tracked_dir_set(ix: bgit.write.Index) -> Set<Vec<u8>> {
 }
 
 /// Shared metadata monitor (`watchRepo`): one thread services every watched checkout.
-priv linear enum RepoCmd {
+linear enum RepoCmd {
     Add { watch_id: u64, git_dir: Vec<u8>, common: Vec<u8>, reply: std.sync.Sink<Result<(), str>> },
     Remove { watch_id: u64, reply: std.sync.Sink<bool> },
     Shutdown,
@@ -164,7 +236,15 @@ fn RepoHub.start(move out: std.sync.Sink<std.bytes.Bytes>, move count: std.sync.
     let arg = RepoHubArg { cmds: move cmds, out: move out, count: move count }
     match std.sys.Thread.spawn(move arg, { move a =>
         let RepoHubArg { cmds: c, out: o, count: n } = move a
-        repo_hub_run(move c, move o, move n)
+        let os = std.os.target_os()
+        if os == 0u8 { repo_hub_run(move c, move o, move n) }
+        else if os == 1u8 { darwin_repo_hub_run(move c, move o, move n) }
+        else if os == 2u8 { win_repo_hub_run(move c, move o, move n) }
+        else {
+            std.sync.Sink.release(move o)
+            std.sync.Shared.release_atomic(move n)
+            close_repo_cmds(move c)
+        }
     }) {
         .Ok(thread) => RepoHub { sink: move sink, thread: move thread },
         .Err(e) => {
@@ -178,7 +258,7 @@ fn RepoHub.start(move out: std.sync.Sink<std.bytes.Bytes>, move count: std.sync.
         },
     }
 }
-priv fn close_repo_cmds(move ch: std.sync.Channel<RepoCmd>) {
+fn close_repo_cmds(move ch: std.sync.Channel<RepoCmd>) {
     std.sync.Channel.close_drain(move ch) { move cmd => drop_repo_cmd(move cmd) }
 }
 priv fn drop_repo_cmd(move cmd: RepoCmd) {
@@ -604,11 +684,21 @@ priv fn too_many_dirs(n: u64, max: u64) -> str { "$n folders to watch, more than
 priv fn rel_join(parent: [u8], name: [u8]) -> Vec<u8> { if parent.len() == 0u64 { name.to_vec() } else { bgit.join(parent, name) } }
 priv fn full_path(top: [u8], rel: [u8]) -> Vec<u8> { if rel.len() == 0u64 { top.to_vec() } else { bgit.join(top, rel) } }
 
-priv fn is_stopped(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { stop.with { a => a.load(.Acquire) } }
+fn is_stopped(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { stop.with { a => a.load(.Acquire) } }
 
 priv fn watch_files_run(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, max_dirs: u64, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move out: std.sync.Sink<std.bytes.Bytes>, move count: std.sync.Shared<std.sync.Atomic<u64>>, move ready: std.sync.Sink<()>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     count.with { a => let _ = a.fetch_add(1u64, .AcqRel) }
-    let stopped = watch_files_body(watch_id, top, repo, settings, max_dirs, stop, out, move ready)
+    let os = std.os.target_os()
+    let stopped: Option<str> = if os == 0u8 {
+        watch_files_body(watch_id, top, repo, settings, max_dirs, stop, out, move ready)
+    } else if os == 1u8 {
+        darwin_watch_files_body(watch_id, top, repo, settings, stop, out, move ready)
+    } else if os == 2u8 {
+        win_watch_files_body(watch_id, top, repo, settings, stop, out, move ready)
+    } else {
+        signal_ready(move ready)
+        .Some("unsupported: watchFiles on this operating system")
+    }
     if stopped is .Some(reason) && !is_stopped(stop) {
         let _ = out.send(put_files_event(watch_id, false, .Some(reason)))
     }
@@ -618,7 +708,7 @@ priv fn watch_files_run(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgi
     std.sync.Shared.release_atomic(move count)
 }
 
-priv fn signal_ready(move ready: std.sync.Sink<()>) {
+fn signal_ready(move ready: std.sync.Sink<()>) {
     let _ = ready.send(())
     std.sync.Sink.release(move ready)
 }

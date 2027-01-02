@@ -1,0 +1,544 @@
+/// Windows `ReadDirectoryChangesExW`/`W` + IOCP watcher backend for `bgit serve` (`watchRepo` and `watchFiles`).
+///
+/// Uses `std.sys.pal_watch_win_*` (zero C files, zero FFI symbols, O(1) attach per root, zero-UAF teardown).
+namespace bgit.cli
+
+priv const WIN_ACT_MODIFIED: u32 = 3u32
+priv const WIN_ATTR_DIR: u32 = 0x0000_0010u32
+priv const WIN_EXT_HDR: u64 = 84u64
+priv const WIN_BASIC_HDR: u64 = 12u64
+
+priv const WIN_ST_NOTIFY_ENUM_DIR: u32 = 0x0000_010Cu32
+priv const WIN_ST_DELETE_PENDING: u32 = 0xC000_0056u32
+priv const WIN_ST_ACCESS_DENIED: u32 = 0xC000_0022u32
+priv const WIN_ST_INVALID_HANDLE: u32 = 0xC000_0008u32
+priv const WIN_ST_CANCELLED: u32 = 0xC000_0120u32
+
+priv const WIN_GLE_INVALID_FN: u32 = 1u32
+priv const WIN_GLE_ACCESS_DENIED: u32 = 5u32
+priv const WIN_GLE_INVALID_HANDLE: u32 = 6u32
+priv const WIN_GLE_NOT_SUPPORTED: u32 = 50u32
+priv const WIN_GLE_BAD_NETPATH: u32 = 53u32
+priv const WIN_GLE_UNEXP_NET_ERR: u32 = 59u32
+priv const WIN_GLE_NETNAME_DELETED: u32 = 64u32
+priv const WIN_GLE_INVALID_PARAM: u32 = 87u32
+priv const WIN_GLE_ABORTED: u32 = 995u32
+priv const WIN_GLE_NOTIFY_ENUM_DIR: u32 = 1022u32
+
+/// One parsed `FILE_NOTIFY_EXTENDED_INFORMATION` or `FILE_NOTIFY_INFORMATION` record.
+@derive(Copy, Eq)
+struct WinNotifyRec { action: u32, attrs: u32, has_attrs: bool, name_off: u32, name_bytes: u32 }
+
+@derive(Copy, Eq)
+enum WinPacketKind { Data, Overflow, RootDeleted, Cancelled, Error }
+
+/// Parses `FILE_NOTIFY_EXTENDED_INFORMATION` records from `filled` into `out`.
+fn parse_win_extended(filled: [u8], mut out: Vec<WinNotifyRec>) -> u64 {
+    out.clear()
+    let total = filled.len()
+    let off: u64 = 0u64
+    while off + WIN_EXT_HDR <= total {
+        let next_off = std.bytes.load_u32_le(filled, off).to_u64()
+        let action = std.bytes.load_u32_le(filled, off + 4u64)
+        let attrs = std.bytes.load_u32_le(filled, off + 56u64)
+        let name_bytes = std.bytes.load_u32_le(filled, off + 80u64).to_u64()
+        let name_start = off + WIN_EXT_HDR
+        if (name_bytes & 1u64) != 0u64 || name_bytes > total - name_start { break }
+        out.push(WinNotifyRec { action, attrs, has_attrs: true, name_off: name_start.to_u32(), name_bytes: name_bytes.to_u32() })
+        if next_off == 0u64 { break }
+        if (next_off & 3u64) != 0u64 || next_off < WIN_EXT_HDR || next_off > total - off { break }
+        off += next_off
+    }
+    out.len()
+}
+
+/// Parses basic `FILE_NOTIFY_INFORMATION` records from `filled` into `out`.
+fn parse_win_basic(filled: [u8], mut out: Vec<WinNotifyRec>) -> u64 {
+    out.clear()
+    let total = filled.len()
+    let off: u64 = 0u64
+    while off + WIN_BASIC_HDR <= total {
+        let next_off = std.bytes.load_u32_le(filled, off).to_u64()
+        let action = std.bytes.load_u32_le(filled, off + 4u64)
+        let name_bytes = std.bytes.load_u32_le(filled, off + 8u64).to_u64()
+        let name_start = off + WIN_BASIC_HDR
+        if (name_bytes & 1u64) != 0u64 || name_bytes > total - name_start { break }
+        out.push(WinNotifyRec { action, attrs: 0u32, has_attrs: false, name_off: name_start.to_u32(), name_bytes: name_bytes.to_u32() })
+        if next_off == 0u64 { break }
+        if (next_off & 3u64) != 0u64 || next_off < WIN_BASIC_HDR || next_off > total - off { break }
+        off += next_off
+    }
+    out.len()
+}
+
+/// Decodes UTF-16LE bytes from `filled[name_off..]` into UTF-8 with `\` folded to `/`.
+fn decode_win_utf16_slash(filled: [u8], name_off: u64, name_bytes: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let units = name_bytes >> 1
+    let i: u64 = 0u64
+    while i < units {
+        let u = std.bytes.load_u16_le(filled, name_off + i * 2u64)
+        if u < 0x80u16 {
+            let b = u.to_u8()
+            out.push_byte(if b == '\\' { '/' } else { b })
+            i += 1u64
+        } else if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 < units {
+                let lo = std.bytes.load_u16_le(filled, name_off + (i + 1u64) * 2u64)
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10) + (lo.to_u32() - 0xDC00u32)
+                    let _ = out.push_scalar(cp)
+                    i += 2u64
+                    continue
+                }
+            }
+            let _ = out.push_scalar(0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            let _ = out.push_scalar(0xFFFDu32)
+            i += 1u64
+        } else {
+            let _ = out.push_scalar(u.to_u32())
+            i += 1u64
+        }
+    }
+}
+
+/// True when the final component of `/`-separated `rel` holds an NTFS Alternate Data Stream `:`.
+fn win_leaf_has_ads_colon(rel: [u8]) -> bool {
+    let i = rel.len()
+    while i > 0u64 {
+        i -= 1u64
+        if rel[i] == '/' { return false }
+        if rel[i] == ':' { return true }
+    }
+    false
+}
+
+priv fn win_dead_gle(gle: u32) -> bool {
+    gle == WIN_GLE_ACCESS_DENIED || gle == WIN_GLE_INVALID_HANDLE || gle == WIN_GLE_BAD_NETPATH || gle == WIN_GLE_UNEXP_NET_ERR || gle == WIN_GLE_NETNAME_DELETED
+}
+priv fn win_fallback_gle(gle: u32) -> bool {
+    gle == WIN_GLE_INVALID_FN || gle == WIN_GLE_NOT_SUPPORTED || gle == WIN_GLE_INVALID_PARAM
+}
+
+fn classify_win_packet(entry_internal: u64, entry_transferred: u32, ov: std.sys.WinWatchOverlapped) -> WinPacketKind {
+    let st = (entry_internal & 0xFFFF_FFFFu64).to_u32()
+    if st == WIN_ST_DELETE_PENDING || st == WIN_ST_ACCESS_DENIED || st == WIN_ST_INVALID_HANDLE || (!ov.ok && win_dead_gle(ov.gle)) { return .RootDeleted }
+    let bytes = if ov.ok { ov.transferred } else { entry_transferred }
+    if (ov.ok && bytes == 0u32) || (!ov.ok && ov.gle == WIN_GLE_NOTIFY_ENUM_DIR) || st == WIN_ST_NOTIFY_ENUM_DIR { return .Overflow }
+    if st == WIN_ST_CANCELLED || (!ov.ok && ov.gle == WIN_GLE_ABORTED) { return .Cancelled }
+    if ov.ok && bytes > 0u32 { return .Data }
+    .Error
+}
+
+priv struct WinSlot {
+    slot_id: u64,
+    watch_id: u64,
+    is_common: bool,
+    dir: Option<std.Box<std.sys.WinWatchDir>>,
+    cell: Option<std.Box<std.sys.WinWatchCell>>,
+    info_class: std.sys.WinWatchInfoClass,
+    in_flight: bool,
+    stopping: bool,
+    live: bool,
+}
+
+priv fn win_slot_release(mut slot: WinSlot, free_cell: bool) needs { std.sys.Fs } {
+    if watch_box_take(mut slot.dir) is .Some(d) { std.sys.pal_watch_win_close_dir(move d) }
+    if watch_box_take(mut slot.cell) is .Some(c) { if free_cell { std.sys.pal_watch_win_cell_free(move c) } }
+    slot.live = false
+    slot.in_flight = false
+    slot.stopping = true
+}
+
+priv fn win_slot_arm(mut slot: WinSlot) -> bool needs { std.sys.Fs } {
+    if !slot.live || slot.stopping { return false }
+    let res = if slot.dir is .Some(d) && slot.cell is .Some(c) {
+        std.sys.pal_watch_win_arm(std.Box.view(d), std.Box.view(c), std.sys.PAL_WATCH_WIN_BUF_CAP, slot.info_class)
+    } else { return false }
+    if res.armed { slot.in_flight = true; return true }
+    if slot.info_class is std.sys.WinWatchInfoClass.Extended && win_fallback_gle(res.gle) {
+        slot.info_class = std.sys.WinWatchInfoClass.Basic
+        let retry = if slot.dir is .Some(d) && slot.cell is .Some(c) {
+            std.sys.pal_watch_win_arm(std.Box.view(d), std.Box.view(c), std.sys.PAL_WATCH_WIN_BUF_CAP, std.sys.WinWatchInfoClass.Basic)
+        } else { return false }
+        if retry.armed { slot.in_flight = true; return true }
+    }
+    false
+}
+
+priv fn win_slot_cancel(slot: WinSlot) needs { std.sys.Fs } {
+    if slot.dir is .Some(d) && slot.cell is .Some(c) {
+        let _ = std.sys.pal_watch_win_cancel(std.Box.view(d), std.Box.view(c))
+    }
+}
+
+priv fn win_open_slot(port: std.sys.WinWatchPort, slot_id: u64, watch_id: u64, is_common: bool, path: [u8]) -> Result<WinSlot, str> needs { std.sys.Fs } {
+    let raw = std.path.trim_dir_in(std.path.PathFlavor.Windows, t(path))
+    if raw.len() == 0u64 { return .Err("empty watch path") }
+    let .Some(dir) = std.sys.pal_watch_win_open_dir(raw) else { return .Err("cannot watch $raw") }
+    let .Some(cell) = std.sys.pal_watch_win_cell_alloc() else {
+        std.sys.pal_watch_win_close_dir(move dir)
+        return .Err("cannot allocate watcher buffer")
+    }
+    if !std.sys.pal_watch_win_iocp_associate(dir, port, slot_id) {
+        std.sys.pal_watch_win_close_dir(move dir)
+        std.sys.pal_watch_win_cell_free(move cell)
+        return .Err("cannot associate IOCP for $raw")
+    }
+    let slot = WinSlot {
+        slot_id, watch_id, is_common,
+        dir: .Some(std.Box.new(move dir)), cell: .Some(std.Box.new(move cell)),
+        info_class: std.sys.WinWatchInfoClass.Extended, in_flight: false, stopping: false, live: true,
+    }
+    if !win_slot_arm(mut slot) {
+        win_slot_release(mut slot, true)
+        return .Err("cannot arm watcher on $raw")
+    }
+    .Ok(move slot)
+}
+
+priv fn win_any_in_flight(slots: [WinSlot]) -> bool {
+    for i in 0..slots.len() { if slots[i].in_flight { return true } }
+    false
+}
+
+priv fn win_find_slot(slots: [WinSlot], key: u64, ov_ptr: u64) -> Option<u64> {
+    for i in 0..slots.len() {
+        if slots[i].slot_id == key {
+            if slots[i].cell is .Some(c) && std.Box.view(c).owns(ov_ptr) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Zero-UAF teardown: cancels every in-flight overlapped request, drains IOCP until all clear, then releases dirs, cells, and port.
+priv fn win_close_all(move port: std.sys.WinWatchPort, mut slots: Vec<WinSlot>) needs { std.sys.Fs } {
+    for i in 0..slots.len() {
+        slots[i].stopping = true
+        slots[i].live = false
+        if slots[i].in_flight { win_slot_cancel(slots[i]) }
+    }
+    let drain: Vec<std.sys.WinWatchCompletion> = Vec.with_capacity(32u64)
+    let iocp_failed = false
+    while win_any_in_flight(slots) {
+        let pr = std.sys.pal_watch_win_poll(port, std.sys.PAL_WATCH_WIN_INFINITE, mut drain)
+        if !pr.ok { iocp_failed = true; break }
+        for k in 0..drain.len() {
+            if win_find_slot(slots, drain[k].key, drain[k].ov_ptr) is .Some(idx) { slots[idx].in_flight = false }
+        }
+    }
+    for i in 0..slots.len() {
+        let safe = !slots[i].in_flight && !iocp_failed
+        win_slot_release(mut slots[i], safe)
+    }
+    slots.clear()
+    std.sys.pal_watch_win_close_port(move port)
+}
+
+priv struct WinRepoEntry { pending: RepoChange, flush_at: u64, errors: Vec<str> }
+priv linear struct WinRepoState {
+    port: Option<std.Box<std.sys.WinWatchPort>>,
+    slots: Vec<WinSlot>,
+    next_slot: u64,
+    repos: Map<u64, WinRepoEntry>,
+    out: std.sync.Sink<std.bytes.Bytes>,
+    count: std.sync.Shared<std.sync.Atomic<u64>>,
+    comps: Vec<std.sys.WinWatchCompletion>,
+    copy_buf: std.bytes.Bytes,
+    recs: Vec<WinNotifyRec>,
+    rel_buf: std.bytes.Bytes,
+}
+
+fn win_repo_hub_run(move cmds: std.sync.Channel<RepoCmd>, move out: std.sync.Sink<std.bytes.Bytes>, move count: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let st = WinRepoState {
+        port: .None, slots: [], next_slot: 1u64, repos: Map.new(),
+        out: move out, count: move count,
+        comps: Vec.with_capacity(32u64), copy_buf: std.bytes.Bytes.with_capacity(4096u64),
+        recs: Vec.with_capacity(64u64), rel_buf: std.bytes.Bytes.with_capacity(256u64),
+    }
+    let stop = false
+    while !stop {
+        if st.repos.len() == 0u64 && !win_any_in_flight(st.slots) {
+            match try cmds.recv() {
+                .Ok(cmd) => { if win_handle_repo_cmd(mut st, move cmd) { stop = true } },
+                .Err(_) => { stop = true },
+            }
+            continue
+        }
+        loop {
+            match cmds.try_recv() {
+                .Ok(cmd) => { if win_handle_repo_cmd(mut st, move cmd) { stop = true; break } },
+                .Err(.Empty) => break,
+                .Err(.Closed) => { stop = true; break },
+            }
+        }
+        if stop || (st.repos.len() == 0u64 && !win_any_in_flight(st.slots)) { continue }
+        let wait_ms = win_next_repo_wait(st)
+        win_poll_repo(mut st, wait_ms)
+        win_flush_repo(mut st)
+    }
+    if watch_box_take(mut st.port) is .Some(p) { win_close_all(move p, mut st.slots) }
+    let WinRepoState { out: o, count: n, .. } = move st
+    n.with { a => a.store(0u64, .Release) }
+    std.sync.Sink.release(move o)
+    std.sync.Shared.release_atomic(move n)
+    close_repo_cmds(move cmds)
+}
+
+priv fn win_handle_repo_cmd(mut st: WinRepoState, move cmd: RepoCmd) -> bool needs { std.sys.Fs } {
+    match move cmd {
+        .Add { watch_id, git_dir, common, reply } => {
+            let res = win_repo_add(mut st, watch_id, git_dir, common)
+            let _ = reply.send(res)
+            std.sync.Sink.release(move reply)
+            false
+        },
+        .Remove { watch_id, reply } => {
+            let removed = win_repo_remove(mut st, watch_id)
+            let _ = reply.send(removed)
+            std.sync.Sink.release(move reply)
+            false
+        },
+        .Shutdown => true,
+    }
+}
+
+priv fn win_ensure_port(mut st: WinRepoState) -> Result<(), str> needs { std.sys.Fs } {
+    if st.port.is_some() { return .Ok(()) }
+    let p = std.sys.pal_watch_win_iocp_create() catch { e => return .Err("cannot open IOCP watcher: ${std.text.show(e.kind)}") }
+    st.port = .Some(std.Box.new(move p))
+    .Ok(())
+}
+
+priv fn win_repo_add(mut st: WinRepoState, watch_id: u64, git_dir: [u8], common: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    if win_ensure_port(mut st) is .Err(m) { return .Err(m) }
+    let id1 = st.next_slot
+    st.next_slot += 1u64
+    let r1: Result<WinSlot, str> = if st.port is .Some(v) { win_open_slot(std.Box.view(v), id1, watch_id, false, git_dir) } else { .Err("no IOCP") }
+    let s1 = match move r1 { .Ok(x) => x, .Err(m) => return .Err(m) }
+    st.slots.push(move s1)
+    if !std.bytes.eq(git_dir, common) {
+        let id2 = st.next_slot
+        st.next_slot += 1u64
+        let r2: Result<WinSlot, str> = if st.port is .Some(v) { win_open_slot(std.Box.view(v), id2, watch_id, true, common) } else { .Err("no IOCP") }
+        if move r2 is .Ok(s2) { st.slots.push(move s2) }
+    }
+    st.repos.insert(watch_id, WinRepoEntry { pending: RepoChange {}, flush_at: 0u64, errors: [] })
+    let total = st.repos.len()
+    st.count.with { a => a.store(total, .Release) }
+    .Ok(())
+}
+
+priv fn win_repo_remove(mut st: WinRepoState, watch_id: u64) -> bool needs { std.sys.Fs } {
+    if st.repos.remove(watch_id).is_none() { return false }
+    for i in 0..st.slots.len() {
+        if st.slots[i].watch_id != watch_id { continue }
+        st.slots[i].stopping = true
+        st.slots[i].live = false
+        if st.slots[i].in_flight { win_slot_cancel(st.slots[i]) } else { win_slot_release(mut st.slots[i], true) }
+    }
+    let total = st.repos.len()
+    st.count.with { a => a.store(total, .Release) }
+    true
+}
+
+priv fn win_next_repo_wait(st: WinRepoState) -> u32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wait: u32 = WATCH_POLL_MS.to_u32()
+    for id in st.repos.keys_view() {
+        let .Some(r) = st.repos.lookup(id) else { continue }
+        if !r.pending.any() && r.errors.len() == 0u64 { continue }
+        if now >= r.flush_at { return 0u32 }
+        let rem = ((r.flush_at - now) / 1_000_000u64 + 1u64).to_u32()
+        if rem < wait { wait = rem }
+    }
+    wait
+}
+
+priv fn win_mark_repo(mut st: WinRepoState, watch_id: u64, change: RepoChange, now: u64) {
+    if !change.any() { return }
+    let .Some(r) = st.repos.lookup(watch_id) else { return }
+    let was = r.pending.any()
+    r.pending.merge(change)
+    if !was { r.flush_at = now.saturating_add(REPO_COALESCE_NS) }
+    st.repos.insert(watch_id, r)
+}
+
+priv fn win_poll_repo(mut st: WinRepoState, wait_ms: u32) needs { std.sys.Fs, std.sys.Clock } {
+    let pr = if st.port is .Some(v) { std.sys.pal_watch_win_poll(std.Box.view(v), wait_ms, mut st.comps) } else { return }
+    if !pr.ok || pr.timed_out || st.comps.len() == 0u64 { return }
+    let now = std.sys.Clock.now()
+    let n = st.comps.len()
+    for k in 0..n {
+        let comp = st.comps[k]
+        let .Some(idx) = win_find_slot(st.slots, comp.key, comp.ov_ptr) else { continue }
+        win_handle_repo_comp(mut st, idx, comp, now)
+    }
+    win_compact_slots(mut st.slots)
+}
+
+priv fn win_slot_overlapped(slot: WinSlot) -> std.sys.WinWatchOverlapped needs { std.sys.Fs } {
+    if slot.dir is .Some(d) && slot.cell is .Some(c) {
+        std.sys.pal_watch_win_overlapped_result(std.Box.view(d), std.Box.view(c))
+    } else {
+        std.sys.WinWatchOverlapped { ok: false, transferred: 0u32, gle: WIN_GLE_INVALID_HANDLE }
+    }
+}
+
+priv fn win_handle_repo_comp(mut st: WinRepoState, idx: u64, comp: std.sys.WinWatchCompletion, now: u64) needs { std.sys.Fs } {
+    st.slots[idx].in_flight = false
+    if st.slots[idx].stopping || !st.slots[idx].live {
+        win_slot_release(mut st.slots[idx], true)
+        return
+    }
+    let ov = win_slot_overlapped(st.slots[idx])
+    let wid = st.slots[idx].watch_id
+    let is_common = st.slots[idx].is_common
+    match classify_win_packet(comp.internal, comp.transferred, ov) {
+        .Data => {
+            if st.slots[idx].cell is .Some(c) { std.sys.pal_watch_win_cell_copy(std.Box.view(c), ov.transferred.to_u64(), mut st.copy_buf) }
+            let _ = match st.slots[idx].info_class {
+                .Extended => parse_win_extended(st.copy_buf.view_of(), mut st.recs),
+                .Basic => parse_win_basic(st.copy_buf.view_of(), mut st.recs),
+            }
+            let change = RepoChange {}
+            for rec in st.recs {
+                decode_win_utf16_slash(st.copy_buf.view_of(), rec.name_off.to_u64(), rec.name_bytes.to_u64(), mut st.rel_buf)
+                let rel = st.rel_buf.view_of()
+                if !win_leaf_has_ads_colon(rel) { change.merge(classify_rel_git_path(is_common, rel)) }
+            }
+            win_mark_repo(mut st, wid, change, now)
+            if !win_slot_arm(mut st.slots[idx]) { win_slot_release(mut st.slots[idx], true) }
+        },
+        .Overflow => {
+            win_mark_repo(mut st, wid, RepoChange.all(), now)
+            if !win_slot_arm(mut st.slots[idx]) { win_slot_release(mut st.slots[idx], true) }
+        },
+        .RootDeleted => {
+            win_mark_repo(mut st, wid, RepoChange.all(), now)
+            win_slot_release(mut st.slots[idx], true)
+        },
+        .Cancelled => win_slot_release(mut st.slots[idx], true),
+        .Error => { if !win_slot_arm(mut st.slots[idx]) { win_slot_release(mut st.slots[idx], true) } },
+    }
+}
+
+priv fn win_compact_slots(mut slots: Vec<WinSlot>) {
+    let old = std.mem.take(mut slots)
+    for item in move old {
+        if item.live || item.in_flight || item.dir.is_some() || item.cell.is_some() { slots.push(move item) }
+    }
+}
+
+priv fn win_flush_repo(mut st: WinRepoState) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ids = st.repos.keys_view().to_vec()
+    for id in ids {
+        let .Some(r) = st.repos.lookup(id) else { continue }
+        if (!r.pending.any() && r.errors.len() == 0u64) || now < r.flush_at { continue }
+        let msg = put_repo_event(id, r.pending, r.errors, false)
+        r.pending = RepoChange {}
+        r.errors.clear()
+        r.flush_at = 0u64
+        st.repos.insert(id, r)
+        let _ = st.out.send(move msg)
+    }
+}
+
+/// Windows `watchFiles` worker body: one recursive IOCP directory watch on `top`, filtered by Git ignore rules.
+fn win_watch_files_body(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, stop: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<std.bytes.Bytes>, move ready: std.sync.Sink<()>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let port = std.sys.pal_watch_win_iocp_create() catch { e => { signal_ready(move ready); return .Some("cannot open IOCP watcher: ${std.text.show(e.kind)}") } }
+    let slot = match win_open_slot(port, 1u64, watch_id, false, top) {
+        .Ok(s) => s,
+        .Err(m) => {
+            std.sys.pal_watch_win_close_port(move port)
+            signal_ready(move ready)
+            return .Some(m)
+        },
+    }
+    let slots: Vec<WinSlot> = [move slot]
+    let stopped = win_files_loop(watch_id, top, repo, settings, port, mut slots, stop, out, move ready)
+    win_close_all(move port, mut slots)
+    stopped
+}
+
+priv fn win_files_loop(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, port: std.sys.WinWatchPort, mut slots: Vec<WinSlot>, stop: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<std.bytes.Bytes>, move ready: std.sync.Sink<()>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let ix = bgit.write.read_index_paths(repo.git_dir, repo.hash, 2) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
+    let s = bgit.write.Store.open(repo.objects, repo.hash, mut f, 0) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
+    let w = bgit.write.Worktree.new(top, repo, settings.clone())
+    let rules = bgit.write.rules_with(w, ix, mut s, f) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
+    signal_ready(move ready)
+
+    let comps: Vec<std.sys.WinWatchCompletion> = Vec.with_capacity(16u64)
+    let copy_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let recs: Vec<WinNotifyRec> = Vec.with_capacity(64u64)
+    let rel_buf = std.bytes.Bytes.with_capacity(256u64)
+    let dirty = false
+    let flush_at: u64 = 0u64
+    while !is_stopped(stop) {
+        let wait_ms = files_wait_ms(dirty, flush_at).to_u32()
+        let pr = std.sys.pal_watch_win_poll(port, wait_ms, mut comps)
+        if !pr.ok { return .Some("watcher failed (code ${pr.gle})") }
+        if !pr.timed_out && comps.len() > 0u64 {
+            let now = std.sys.Clock.now()
+            for k in 0..comps.len() {
+                let err = win_files_comp(mut slots[0], comps[k], top, repo, settings, ix, mut s, f, mut rules, mut copy_buf, mut recs, mut rel_buf, now, mut dirty, mut flush_at)
+                if err is .Some(m) { return .Some(m) }
+            }
+        }
+        if dirty && std.sys.Clock.now() >= flush_at {
+            dirty = false
+            flush_at = 0u64
+            if !is_stopped(stop) { let _ = out.send(put_files_event(watch_id, true, .None)) }
+        }
+    }
+    .None
+}
+
+priv fn win_files_record(rec: WinNotifyRec, copy_buf: [u8], top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut rules: bgit.attr.Rules, mut rel_buf: std.bytes.Bytes, now: u64, mut dirty: bool, mut flush_at: u64) needs { std.os.Libc } {
+    if rec.action == WIN_ACT_MODIFIED && rec.has_attrs && (rec.attrs & WIN_ATTR_DIR) != 0u32 { return }
+    decode_win_utf16_slash(copy_buf, rec.name_off.to_u64(), rec.name_bytes.to_u64(), mut rel_buf)
+    let rel = rel_buf.view_of()
+    if win_leaf_has_ads_colon(rel) { return }
+    if leaf_name(rel).eq(b".gitignore") {
+        let w = bgit.write.Worktree.new(top, repo, settings.clone())
+        if (try bgit.write.rules_with(w, ix, mut s, f)) is .Ok(r) { rules = r }
+        if !dirty { dirty = true; flush_at = now.saturating_add(FILES_COALESCE_NS) }
+        return
+    }
+    let is_dir = rec.has_attrs && (rec.attrs & WIN_ATTR_DIR) != 0u32
+    if !is_ignored_with_ancestors(mut rules, ix, rel, is_dir) {
+        if !dirty { dirty = true; flush_at = now.saturating_add(FILES_COALESCE_NS) }
+    }
+}
+
+priv fn win_files_comp(mut slot: WinSlot, comp: std.sys.WinWatchCompletion, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, ix: bgit.write.Index, mut s: bgit.write.Store, f: bgit.Files, mut rules: bgit.attr.Rules, mut copy_buf: std.bytes.Bytes, mut recs: Vec<WinNotifyRec>, mut rel_buf: std.bytes.Bytes, now: u64, mut dirty: bool, mut flush_at: u64) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    slot.in_flight = false
+    let ov = win_slot_overlapped(slot)
+    match classify_win_packet(comp.internal, comp.transferred, ov) {
+        .Data => {
+            if slot.cell is .Some(c) { std.sys.pal_watch_win_cell_copy(std.Box.view(c), ov.transferred.to_u64(), mut copy_buf) }
+            let _ = match slot.info_class {
+                .Extended => parse_win_extended(copy_buf.view_of(), mut recs),
+                .Basic => parse_win_basic(copy_buf.view_of(), mut recs),
+            }
+            for rec in recs {
+                win_files_record(rec, copy_buf.view_of(), top, repo, settings, ix, mut s, f, mut rules, mut rel_buf, now, mut dirty, mut flush_at)
+            }
+            if !win_slot_arm(mut slot) { return .Some("cannot re-arm watcher") }
+            .None
+        },
+        .Overflow => {
+            if !dirty { dirty = true; flush_at = now.saturating_add(FILES_COALESCE_NS) }
+            if !win_slot_arm(mut slot) { return .Some("cannot re-arm watcher") }
+            .None
+        },
+        .RootDeleted => .Some("watched folder removed"),
+        .Cancelled => .None,
+        .Error => if !win_slot_arm(mut slot) { .Some("watcher failed") } else { .None },
+    }
+}

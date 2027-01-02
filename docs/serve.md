@@ -73,8 +73,8 @@ Committed-only summary between `baseBranch` and `branch` without touching the wo
   ```
   Line counts diff `merge-base..branch`, skipping known binary extensions and blobs larger than `8 MiB`.
 
-### `watchRepo` (Linux)
-Watches Git metadata for a checkout or linked worktree (`HEAD`, `index`, recursive `refs/`, `packed-refs`, merge/rebase/cherry-pick/revert/bisect state, `worktrees/`, `config`) on one shared `inotify`+`epoll` thread. Watch descriptors are refcounted across linked worktrees sharing `common/refs`. Fails with `unsupported:` on non-Linux hosts.
+### `watchRepo` (Linux, macOS, Windows)
+Watches Git metadata for a checkout or linked worktree (`HEAD`, `index`, recursive `refs/`, `packed-refs`, merge/rebase/cherry-pick/revert/bisect state, `worktrees/`, `config`) on one shared native watcher thread (Linux `inotify`+`epoll` with refcounted watch descriptors across linked worktrees, macOS `FSEvents`, Windows `ReadDirectoryChangesExW`/`W`+IOCP). Fails with `unsupported:` on other hosts.
 - Request: `{"id": 6, "method": "watchRepo", "cwd": "/abs/path"}`
 - Result: `{"watchId": 1}`
 - Events (`repoChanged`, coalesced over ~50 ms; an initial all-`true` snapshot is emitted immediately after the response):
@@ -94,8 +94,8 @@ Watches Git metadata for a checkout or linked worktree (`HEAD`, `index`, recursi
   }
   ```
 
-### `watchFiles` (Linux)
-Watches non-ignored worktree directories of one checkout on a dedicated bounded thread, respecting `.gitignore` and `.git/info/exclude`, ignoring `.git`, and attaching newly created subdirectories dynamically. Waits until initial watches are armed before returning `watchId`. Fails immediately if tracked directories already exceed `maxDirectories`, or fails with `unsupported:` on non-Linux hosts.
+### `watchFiles` (Linux, macOS, Windows)
+Watches non-ignored worktree directories of one checkout on a dedicated bounded thread, respecting `.gitignore` and `.git/info/exclude` (including ignored ancestor directories) and ignoring `.git`. Uses per-directory `inotify`+`epoll` on Linux (dynamically attaching new subdirectories and stopping if `maxDirectories` is exceeded), and O(1) recursive `FSEvents` on macOS or `ReadDirectoryChangesExW`/`W`+IOCP on Windows. Waits until initial watches are armed before returning `watchId`. Fails immediately if tracked directories already exceed `maxDirectories`, or fails with `unsupported:` on other hosts.
 - Request: `{"id": 7, "method": "watchFiles", "cwd": "/abs/path", "maxDirectories": 4096}` (`maxDirectories` defaults to `4096`).
 - Result: `{"watchId": 2}`
 - Events (`filesChanged`, coalesced over ~100 ms):

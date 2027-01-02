@@ -125,10 +125,10 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - init and clone make `description`, `info/exclude` and an empty `hooks` (`bgit.net.common_files`), without the samples of git; another folder of templates is refused. Refused too: --shared, the format `reftable` (`--ref-format`, `init.defaultRefFormat`, GIT_DEFAULT_REF_FORMAT), --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
 
 ## `serve`
-Not a command of git: a line-delimited JSON server for programs that ask often (`live.blood`, `serve_ops.blood`, `watch.blood`). Requests run concurrently on a bounded worker pool and write replies and push notifications through a single writer thread; `ping` and `stats` are answered directly without waiting for busy workers.
+Not a command of git: a line-delimited JSON server for programs that ask often (`live.blood`, `serve_ops.blood`, `watch.blood`, `watch_darwin.blood`, `watch_win.blood`). Requests run concurrently on a bounded worker pool and write replies and push notifications through a single writer thread; `ping` and `stats` are answered directly without waiting for busy workers.
 `diffSummary` counts as `git diff --numstat` does, with `diff.algorithm`, attributes and conversions; submodules and conflicts have no lines, moves are a deletion and a new file, and an untracked repository ends in a slash.
 `refFingerprint` fingerprints HEAD, origin/upstream tracking refs, requested `extraRefs` and index stat; `branchSummary` computes committed line counts against merge-base (skipping binary extensions and blobs above 8 MiB), ahead/behind, remote presence and merged state.
-`watchRepo` (one shared Linux `inotify`+`epoll` thread for metadata of all watched checkouts) and `watchFiles` (one bounded ignore-aware thread per checkout) emit `repoChanged` and `filesChanged` notifications; non-Linux hosts fail with `unsupported:`.
+`watchRepo` (one shared native watcher thread: Linux `inotify`+`epoll`, macOS `FSEvents`, Windows `ReadDirectoryChangesExW`/`W`+IOCP) and `watchFiles` (one bounded ignore-aware thread per checkout) emit `repoChanged` and `filesChanged` notifications; other hosts fail with `unsupported:`.
 Test: `bin/suite live` (`suite/live.blood`).
 
 ## Repositories with SHA-256
