@@ -70,6 +70,31 @@ same "log of the clone" copy log --oneline
 # What is asked from the system, and not from files of Linux.
 same "var GIT_COMMITTER_IDENT" ours var GIT_COMMITTER_IDENT
 same "rev-parse --show-toplevel" ours/folder rev-parse --show-toplevel
+# Folders that are not in the index, ignored files and names in other letters.
+mkdir -p ours/new/deep && : >ours/new/deep/x && : >ours/new/y.o && printf '*.o\n' >ours/.gitignore && cp ours/a.txt ours/Z.txt
+same "status with new folders" ours status --porcelain
+same "status -uall --ignored" ours status --porcelain -uall --ignored
+same "ls-files --others" ours ls-files --others --exclude-standard
+same "clean -n" ours clean -nd
+# Branches, a merge, a hook and a push.
+run "switch -c" "$bgit" -C ours switch -q -c side
+run "add and commit on a branch" sh -c '"$1" -C ours add . && "$1" -C ours commit -q -m Side' sh "$bgit"
+run "switch back" "$bgit" -C ours switch -q main
+same "status after the switch" ours status --porcelain
+if [ -e ours/new/deep ]; then echo "ours/new/deep is still there" >said; fail "the switch removes files"; else pass "the switch removes files"; fi
+run "merge" "$bgit" -C ours merge -q --no-ff -m Merge side
+same "log --graph" ours log --graph --oneline
+run "stash" sh -c 'echo more >>ours/a.txt && "$1" -C ours stash && "$1" -C ours stash pop' sh "$bgit"
+same "diff after the stash" ours diff
+mkdir -p ours/.git/hooks && printf '#!/bin/sh\necho ran >hooked\n' >ours/.git/hooks/pre-commit && chmod +x ours/.git/hooks/pre-commit
+run "commit with a hook" "$bgit" -C ours commit -q -a -m Hooked
+if [ -f ours/hooked ]; then pass "the hook ran"; else echo "no file of it" >said; fail "the hook ran"; fi
+git init -q --bare bare.git
+run "push" "$bgit" -C ours push -q --receive-pack "'$bgit' receive-pack" ../bare.git main side
+run "fetch" "$bgit" -C copy fetch -q --upload-pack "'$bgit' upload-pack" origin
+run "git fsck of what was pushed" git -C bare.git fsck --strict
+a=$(git -C ours rev-parse main side 2>&1); b=$(git -C bare.git rev-parse main side 2>&1); c=$(git -C copy rev-parse origin/main origin/side 2>&1); echo "$a; $b; $c" >said
+if [ "$a" = "$b" ] && [ "$a" = "$c" ]; then pass "push and fetch bring the commits"; else fail "push and fetch bring the commits"; fi
 run "gc" "$bgit" -C ours gc
 run "git fsck after gc" git -C ours fsck --strict
 echo "$good passed, $bad failed"
