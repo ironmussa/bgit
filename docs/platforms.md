@@ -1,6 +1,6 @@
 # macOS and Windows
 
-Linux x64 is where everything is compared with git. `.github/workflows/platforms.yml` builds `bgit.cli.main` on macOS arm64 and Windows x64 and runs `scripts/smoke.sh`, a few commands next to the git of that machine.
+Linux x64 is where everything is compared with git. `.github/workflows/platforms.yml` builds `bgit.cli.main` on macOS arm64 and Windows x64 and runs `scripts/smoke.sh`, some commands next to the git of that machine.
 What bgit refuses is listed there as `LACKS` and is no failure. On macOS the test blocks run too. It is no judge of details: that is git 2.98.0, in the suites, and those run on Linux only.
 
 What differs between systems is in `core/host.blood`: the path of the program, the current folder, the name of the machine, waiting for a descriptor. Nothing else may read `/proc`.
@@ -17,22 +17,23 @@ Builds from the same source. Done differently there:
 - `gc.pid` of a process that is gone counts for twelve hours, as without `/proc` nobody can tell.
 
 ## Windows
-It builds and starts (2027-01-02, Windows Server 2025, Blood 0.0.24). Of the 49 checks of `scripts/smoke.sh` 10 pass. 29 stop at absolute paths (point 1), and most of the other 10 need what those did not make: `C:\Users\x` becomes `/C:\Users\x`, "no such folder".
-What lies behind that is not known yet. From Linux, `--target windows-x64` gets to the linker. Sizes are of the change, in lines.
+It builds, and all 53 checks of `scripts/smoke.sh` pass there (2027-01-02, Windows Server 2025, Blood 0.0.24, in the shell of git for Windows). Nothing else has run: neither the test blocks nor the suites. From Linux, `--target windows-x64` gets to the linker.
 
-`upload-pack --timeout` is `unsupported:` there, as nothing waits for a pipe with a limit.
+Done differently there:
+- Blood cannot tell whose a folder is, so every repository counts as that of someone else: `safe.directory` has to name it, or be `*`. The message says so.
+- Paths are kept with `/` and the drive as a capital (`bgit.native`); `bgit.root_len` and `bgit.is_absolute` know `C:/` and `//server/share/`. Lists of paths are divided by `;`.
+- New repositories and clones say `core.fileMode=false` and `core.symlinks=false`. A file can be run if it is there, as for git.
+- `receive-pack` sees the end of a pack by the sum that closes it, as nothing tells whether a pipe has more (`Ending` in net/intake.blood). `upload-pack --timeout` is `unsupported:` for the same reason.
+- Nothing sets the time of a file: an object that is there already is written once more, and what `gc` takes out of a pack counts as new and stays longer.
 
-To work, by reading std and our source; only the first was seen so far:
-1. Absolute paths. 72 tests for a first `/` in 43 files; `C:/x`, `C:\x` and `//server/x` are relative for them, and `real_path` starts at `/`. One `is_absolute` in core and a root in `real_path`, `join` and `parent`. About 250 lines.
-2. Hooks. std says that no file can be run (`access_bytes`), so `exec_ok` is false and a hook would be left out without a word. Until there is an answer it has to be `unsupported:`. 8 files, about 50 lines.
-3. Programs. 17 places in 13 files start `sh`, and `net/wire.blood` starts every local server through `env`. git for Windows brings both, but not in `PATH`. Find its `sh`, and give the environment to std instead of `env`. About 120 lines.
-4. Links. `readlinkat` and `symlinkat` always fail. Checkout has to honour `core.symlinks=false`, which `init` has to set, with `core.fileMode=false`. 11 files, about 100 lines.
-5. `futimens` fails: `core/odb.blood` takes that as "not renewed" and `gc/repack.blood` stops. About 30 lines.
-6. Unix sockets do not exist: `credential-cache` and partial clones (`cli/asker.blood`, `core/odb.blood`) are to say `unsupported:`. About 20 lines.
-7. Where things are: `/etc/gitconfig` and `/etc/gitattributes` (12 files), `/tmp` (9 files), `HOME`. About 80 lines.
-8. Files that are open or mapped cannot be replaced or removed: `gc`, `repack`, `fetch` and the index have to close first. Only running it will tell; the largest risk.
-
-Each needs its cases, so all of it is rather a project of several changes than one.
+Known to be missing, by reading the source. Sizes are of the change, in lines:
+1. `HOME` is mostly not set outside of the shell of git for Windows; git then takes the folder of the user's profile. Until then the settings of the user are not read. About 20 lines.
+2. Programs. Hooks, filters, editors and aliases start `sh`, and `net/wire.blood` starts a local server through `env`. git for Windows brings both, but they are not in `PATH` outside of its shell. Find its `sh`, and give the environment to std instead of `env`. About 100 lines.
+3. Programs in `PATH` are looked for without `.exe`.
+4. Unix sockets do not exist: `credential-cache` and partial clones (`cli/asker.blood`, `core/odb.blood`) are to say `unsupported:`. About 20 lines.
+5. Where things are: `/etc/gitconfig` and `/etc/gitattributes` (12 files), `/tmp` (9 files). About 60 lines.
+6. Pathspecs with `\` are not turned to `/`.
+7. Files that are open or mapped cannot be replaced or removed. `gc`, `fetch` and `push` of a small repository work; large ones and several processes at once were not tried.
 
 ## The suites there
 - git 2.98.0 as judge: `scripts/judge-git.sh` uses `sha256sum` and `nproc`, and the packages that it builds with are named for Ubuntu. macOS needs those of Homebrew; on Windows git is built with the SDK of Git for Windows, or its release of that version serves, which is not the same program.
