@@ -3,9 +3,6 @@
 What bgit lacks or does otherwise, and is meant to be mended. Found while the tests of gitoxide were gone through, and tried again with git 2.98.0 on 2027-01-01.
 Limits that stay are in the `NOTES.md` of each package. Take a line out when its work is on `main`.
 
-## First: a wrong result without a word
-- In a repository with `extensions.compatObjectFormat`, `add` and `commit` work with code 0 but do not write `objects/loose-object-idx`, so that git no longer knows the SHA-256 name of these objects. They have to say `unsupported:`, as `config/NOTES.md` claims.
-
 ## Options of `clone` that are not there
 - `-c KEY=VALUE`: refused with `unsupported:`. The most useful of them.
 - `--revision=REF`: refused with `unsupported:`.

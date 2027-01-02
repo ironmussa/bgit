@@ -33,7 +33,7 @@ comes from git, which does not always do what gitoxide does.
 - `extra.blood`: `wildmatch` (`bgit.wildmatch` with `PATHNAME`, and `FOLD` if wanted), `link_target`, `absolute`, `real_path`.
 - `Lock`: a way to keep the mode of the replaced file (config does `fchmod` on `l.fd`).
 - `is_git_dir` does not look into HEAD: git takes a folder with a damaged HEAD for no repository. `Repo.discover` ignores GIT_DIR and GIT_CEILING_DIRECTORIES.
-- `format_of` in `core/repo.blood`: mended (was a substring match of "objectformat" inside "compatobjectformat"). Git accepts `compatObjectFormat` on v1; bgit says `unsupported: compatObjectFormat` because it cannot keep the two kinds of ids.
+- `format_of` in `core/repo.blood`: mended (was a substring match of "objectformat" inside "compatobjectformat"). `compatObjectFormat` counts on v1 only, as in git (`Format.second_kind`).
 
 Values that git refuses. `Config.check_values` has those that stop every command that opens a repository. `index.threads`, `core.bigFileThreshold` and `checkout.workers` stop only some commands;
 `cli/reads.blood` has the list, found by running each command of git with a bad value. What differs (suite `where`, section "refused values", has the rest):
@@ -54,4 +54,4 @@ Values that git refuses. `Config.check_values` has those that stop every command
 Differences from git in format version validation:
 - `repositoryformatversion = x`, `objectFormat = zz`: both refuse (128), also in commands that need no repository; git names the file and the line, bgit does not, and calls the latter `unsupported:`.
 - `help` and an unknown command look at the repository in git, and say something about its format; in bgit they do not.
-- `compatObjectFormat` on v1: git accepts, bgit says `unsupported:` (bgit cannot keep two object formats).
+- `compatObjectFormat` on v1: bgit reads such a repository, moves refs and packs what is there, but refuses to write objects, as it cannot write both names of each. `bgit.config.takes_objects` is asked by `bgit.write.Store` before the first new object, by `net` before a pack comes in, and by `cli/reads.blood` (`stores_objects`) before the command does anything; a new command that writes objects goes on that list. Names of the other format are not resolved. The suite is `bin/suite format "two kinds"`.
