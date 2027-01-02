@@ -125,8 +125,9 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, the format `reftable` (`--ref-format`, `init.defaultRefFormat`, GIT_DEFAULT_REF_FORMAT), --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
 
 ## `serve`
-Not a command of git: a prototype for programs that ask often (`live.blood`, whose head has the form of requests). It answers one request after the other and opens the repository anew for each, so nothing in it can get old.
+Not a command of git: a line-delimited JSON server for programs that ask often (`live.blood`, `watch.blood`). Requests run concurrently on a bounded worker pool and write replies and push notifications through a single writer thread; `ping` is answered directly without waiting for busy workers.
 `diffSummary` counts as `git diff --numstat` does, with `diff.algorithm`, attributes and conversions; submodules and conflicts have no lines, moves are a deletion and a new file, and an untracked repository ends in a slash.
+`watchRepo` (one shared Linux `inotify`+`epoll` thread for metadata of all watched checkouts) and `watchFiles` (one bounded ignore-aware thread per checkout) emit `repoChanged` and `filesChanged` notifications; non-Linux hosts fail with `unsupported:`.
 No suite compares it with git yet.
 
 ## Repositories with SHA-256

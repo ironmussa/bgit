@@ -1,28 +1,181 @@
 /// `serve`: answers the questions of another program until that closes our standard input.
 ///
 /// Each line of the input is a request in JSON, `{"id": 1, "method": "ping"}`, and gets one line: `{"id": 1, "result": ...}` or `{"id": 1, "error": {"message": "..."}}`.
+/// Requests run concurrently on a bounded worker pool and may complete out of order; watchers emit push notifications without `"id"`:
+/// `{"event": "repoChanged"|"filesChanged", "watchId": 1, "data": ...}`.
 /// - `ping`: gives `"pong"`.
 /// - `diffSummary` with `cwd`, and perhaps `excludePatterns` and `maxFiles`: the files that changed since HEAD, and the lines.
+/// - `watchRepo` with `cwd`: watches Git metadata (refs, HEAD, index, operations, layout, config) and returns `{"watchId": N}`.
+/// - `watchFiles` with `cwd` and optional `maxDirectories`: watches non-ignored worktree files and returns `{"watchId": N}`.
+/// - `unwatch` with `watchId`: stops a watcher and returns `true` or `false`.
+/// - `stats`: returns `{"repoWatches": N, "fileWatches": M, "inFlight": K}`.
 /// In what it writes, `bgit.text` stands for the bytes of a path that are not UTF-8.
 namespace bgit.cli
 
 /// The longest line of a request.
 priv const LONGEST: u64 = 1048576
+/// Default folder cap for `watchFiles` when `maxDirectories` is omitted.
+priv const DEFAULT_MAX_DIRS: u64 = 4096
+
+priv struct Job { line: Vec<u8> }
+
+priv linear struct Server {
+    out: std.sync.Sink<std.bytes.Bytes>,
+    repo_sink: std.sync.Sink<RepoCmd>,
+    files: FilesHub,
+    next_watch: std.sync.Shared<std.sync.Atomic<u64>>,
+    repo_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    file_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    in_flight: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+priv fn Server.share(s: Server) -> Server {
+    Server {
+        out: s.out.share(), repo_sink: s.repo_sink.share(), files: s.files.share(),
+        next_watch: s.next_watch.share(), repo_count: s.repo_count.share(),
+        file_count: s.file_count.share(), in_flight: s.in_flight.share(),
+    }
+}
+priv fn Server.release(move s: Server) {
+    let Server { out, repo_sink, files, next_watch, repo_count, file_count, in_flight } = move s
+    std.sync.Sink.release(move out)
+    std.sync.Sink.release(move repo_sink)
+    FilesHub.release(move files)
+    std.sync.Shared.release_atomic(move next_watch)
+    std.sync.Shared.release_atomic(move repo_count)
+    std.sync.Shared.release_atomic(move file_count)
+    std.sync.Shared.release_atomic(move in_flight)
+}
+
+priv linear struct WorkerArg { rx: std.sync.Receiver<Job>, srv: Server, env: std.sys.EnvMap }
+priv linear struct WriterArg { ch: std.sync.Channel<std.bytes.Bytes> }
 
 /// serve
-fn live(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+fn live(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
     let o = Opts.parse(c.args, "")?
     o.count(0, 0)?
     if c.told_where() { fail unsupported("serve with GIT_DIR or GIT_WORK_TREE") }
+    let env_map = std.sys.Env.snapshot()
+    let out_ch = std.sync.Channel.unbounded<std.bytes.Bytes>()
+    let out_sink = out_ch.sink()
+    let writer = match try spawn_writer(move out_ch) {
+        .Ok(w) => w,
+        .Err(e) => { std.sync.Sink.release(move out_sink); fail e },
+    }
+    let repo_count = std.sync.Shared.new_atomic<u64>(0u64)
+    let file_count = std.sync.Shared.new_atomic<u64>(0u64)
+    let repo_hub = match try RepoHub.start(out_sink.share(), repo_count.share()) {
+        .Ok(h) => h,
+        .Err(e) => {
+            std.sync.Shared.release_atomic(move repo_count)
+            std.sync.Shared.release_atomic(move file_count)
+            std.sync.Sink.release(move out_sink)
+            let _ = std.sys.Thread.join(move writer)
+            fail e
+        },
+    }
+    let files_hub = FilesHub.new(file_count.share())
+    let srv = Server {
+        out: out_sink.share(), repo_sink: repo_hub.sink.share(), files: files_hub.share(),
+        next_watch: std.sync.Shared.new_atomic<u64>(1u64),
+        repo_count: move repo_count, file_count: move file_count,
+        in_flight: std.sync.Shared.new_atomic<u64>(0u64),
+    }
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let workers = spawn_workers(jobs, srv, env_map, std.num.min<u64>(std.num.max<u64>(threads(), 2u64), 4u64))
+    let read_res = try read_loop(jobs, srv)
+    std.sync.Channel.close(jobs)
+    Vec.drain_with(move workers) { move h => std.sys.Thread.join(move h) }
+    std.sync.Channel.release(move jobs)
+    Server.release(move srv)
+    FilesHub.shutdown(move files_hub)
+    RepoHub.shutdown(move repo_hub)
+    std.sync.Sink.release(move out_sink)
+    let write_res = std.sys.Thread.join(move writer)
+    read_res?
+    write_res?
+    0
+}
+
+priv fn spawn_writer(move ch: std.sync.Channel<std.bytes.Bytes>) -> std.sys.Thread<Result<(), bgit.Fault>> needs { std.sys.Threads, std.sys.Stdio } fails { bgit.Fault } {
+    match std.sys.Thread.spawn(WriterArg { ch: move ch }, { move a =>
+        let WriterArg { ch: q } = move a
+        let res: Result<(), bgit.Fault> = .Ok(())
+        loop {
+            match try q.recv() {
+                .Ok(msg) => {
+                    if (try std.sys.Stdio.write_out(msg)) is .Err(_) {
+                        res = .Err(bgit.fault("cannot write the answer"))
+                        std.sync.Channel.close(q)
+                        break
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        std.sync.Channel.release(move q)
+        res
+    }) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: a, .. } = move e
+            let WriterArg { ch: q } = move a
+            std.sync.Channel.release(move q)
+            fail bgit.fault("cannot start the output writer thread")
+        },
+    }
+}
+
+priv fn run_worker(move a: WorkerArg) needs { std.os.Libc, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    let WorkerArg { rx, srv: s, env: em } = move a
+    provide { std.sys.Env.Fixed(move em) } { worker_loop(rx, s) }
+    std.sync.Receiver.release(move rx)
+    Server.release(move s)
+}
+
+priv fn spawn_workers(jobs: std.sync.Channel<Job>, srv: Server, env_map: std.sys.EnvMap, n: u64) -> Vec<std.sys.Thread<()>> needs { std.os.Libc, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    let hs = Vec.new_linear<std.sys.Thread<()>>()
+    jobs.with_receiver { r =>
+        for _ in 0..n {
+            let arg = WorkerArg { rx: r.share(), srv: srv.share(), env: env_map.clone() }
+            match std.sys.Thread.spawn(move arg, { move a => run_worker(move a) }) {
+                .Ok(h) => Vec.push_linear(mut hs, move h),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg: a, .. } = move e
+                    let WorkerArg { rx, srv: s } = move a
+                    std.sync.Receiver.release(move rx)
+                    Server.release(move s)
+                },
+            }
+        }
+    }
+    hs
+}
+
+priv fn worker_loop(rx: std.sync.Receiver<Job>, srv: Server) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    loop {
+        match try rx.recv() {
+            .Ok(job) => {
+                srv.in_flight.with { a => let _ = a.fetch_add(1u64, .AcqRel) }
+                handle_line(srv, job.line)
+                srv.in_flight.with { a => let _ = a.fetch_sub(1u64, .AcqRel) }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn read_loop(jobs: std.sync.Channel<Job>, srv: Server) needs { std.sys.Stdio } fails { bgit.Fault } {
     let buf = std.bytes.Bytes.new()
     loop {
         let seen = buf.len()
-        if (std.sys.Stdio.read_in(mut buf) catch { _ => fail bgit.fault("cannot read standard input") }) == 0 { return 0 }
+        if (std.sys.Stdio.read_in(mut buf) catch { _ => fail bgit.fault("cannot read standard input") }) == 0 { return }
         let at: u64 = 0
         let e = std.bytes.find_byte(buf, seen, buf.len(), '\n')
         while e < buf.len() {
-            let out = answer(c, buf.view_of()[at..e])
-            std.sys.Stdio.write_out(out) catch { _ => fail bgit.fault("cannot write the answer") }
+            let line = buf.view_of()[at..e]
+            if !fast_local(srv, line) {
+                let _ = jobs.send(Job { line: line.to_vec() })
+            }
             at = e + 1
             e = std.bytes.find_byte(buf, at, buf.len(), '\n')
         }
@@ -32,44 +185,145 @@ fn live(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.
         buf.push_bytes(rest)
     }
 }
-/// The line for one request; what goes wrong is told in it.
-priv fn answer(c: Cx, line: [u8]) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
-    let out = std.bytes.Bytes.new()
+
+/// Answers `ping` and `stats` directly on the reader thread so they never wait behind busy workers.
+priv fn fast_local(srv: Server, line: [u8]) -> bool {
+    let m: Option<str> = (try { std.json.Cursor.new(line).field("method")?.as_str()? }).ok()
+    if m != .Some("ping") && m != .Some("stats") { return false }
     let id: Option<u64> = (try { std.json.Cursor.new(line).field("id")?.as_u64()? }).ok()
-    let r = try asked(c, line)
+    let out = std.bytes.Bytes.new()
+    if m == .Some("ping") {
+        write_ok(mut out, id, b"\"pong\"")
+    } else {
+        let rc = srv.repo_count.with { x => x.load(.Acquire) }
+        let fc = srv.file_count.with { x => x.load(.Acquire) }
+        let inf = srv.in_flight.with { x => x.load(.Acquire) }
+        let body = std.bytes.Bytes.new()
+        body.push_str("{\"repoWatches\":$rc,\"fileWatches\":$fc,\"inFlight\":$inf}")
+        write_ok(mut out, id, body.view_of())
+    }
+    let _ = srv.out.send(move out)
+    true
+}
+
+priv fn write_head(mut out: std.bytes.Bytes, id: Option<u64>) {
     out.push_str("{\"id\":")
     if id is .Some(n) { out.push_u64(n) } else { out.push_str("null") }
-    match r {
-        .Ok(d) => { out.push_str(",\"result\":"); out.push_bytes(d) },
-        .Err(e) => { out.push_str(",\"error\":{\"message\":"); put_json(mut out, e.msg); out.push_byte('}') },
-    }
-    out.push_str("}\n")
-    out
 }
-priv fn put_json(mut out: std.bytes.Bytes, s: str) { std.json.push_str_with(mut out, s, std.json.PutStrOptions {}) }
+priv fn write_ok(mut out: std.bytes.Bytes, id: Option<u64>, payload: [u8]) {
+    write_head(mut out, id)
+    out.push_str(",\"result\":")
+    out.push_bytes(payload)
+    out.push_str("}\n")
+}
+priv fn write_err(mut out: std.bytes.Bytes, id: Option<u64>, msg: str) {
+    write_head(mut out, id)
+    out.push_str(",\"error\":{\"message\":")
+    put_json(mut out, msg)
+    out.push_str("}}\n")
+}
+
+/// Handles one request line and sends its response (plus any initial watcher event) to `srv.out`.
+priv fn handle_line(srv: Server, line: [u8]) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    let id: Option<u64> = (try { std.json.Cursor.new(line).field("id")?.as_u64()? }).ok()
+    let out = std.bytes.Bytes.new()
+    match try asked(srv, line) {
+        .Ok(reply) => {
+            write_ok(mut out, id, reply.body.view_of())
+            let _ = srv.out.send(move out)
+            if reply.initial is .Some(ev) { let _ = srv.out.send(move ev) }
+        },
+        .Err(e) => {
+            write_err(mut out, id, e.msg)
+            let _ = srv.out.send(move out)
+        },
+    }
+}
+
+fn put_json(mut out: std.bytes.Bytes, s: str) { std.json.push_str_with(mut out, s, std.json.PutStrOptions {}) }
+
 /// The words of a request.
-struct Query { method: str, cwd: str = "", how: bgit.report.SummaryOptions = bgit.report.SummaryOptions {} }
+struct Query {
+    method: str,
+    cwd: str = "",
+    how: bgit.report.SummaryOptions = bgit.report.SummaryOptions {},
+    watch_id: Option<u64> = .None,
+    max_dirs: u64 = DEFAULT_MAX_DIRS,
+}
 fn Query.read(line: [u8]) -> Query fails { std.json.Bad } {
     let q = std.json.Cursor.new(line)
     let a = Query { method: q.field("method")?.as_str()? }
     if q.get_field("cwd")? is .Some(x) { a.cwd = x.as_str()? }
     if q.get_field("maxFiles")? is .Some(x) { a.how.most = x.as_u64()? }
     if q.get_field("excludePatterns")? is .Some(x) { a.how.without = [bgit.raw(y) for y in x.decode<Vec<str>>()?] }
+    if q.get_field("watchId")? is .Some(x) { a.watch_id = .Some(x.as_u64()?) }
+    if q.get_field("maxDirectories")? is .Some(x) { a.max_dirs = x.as_u64()? }
     a
 }
-priv fn asked(c: Cx, line: [u8]) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+
+priv struct Reply { body: std.bytes.Bytes, initial: Option<std.bytes.Bytes> = .None }
+
+priv fn need_abs_cwd(cwd: str) fails { bgit.Fault } {
+    if !cwd.starts_with("/") { fail bgit.fault("bad request: 'cwd' is no absolute path") }
+}
+priv fn make_cx(cwd: str) -> Cx { Cx { dir: bgit.raw(cwd), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() } }
+
+priv fn asked(srv: Server, line: [u8]) -> Reply needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
     let a = Query.read(line) catch { e => fail bgit.fault("bad request: ${e.format()}") }
     let out = std.bytes.Bytes.new()
     match a.method {
-        "ping" => out.push_str("\"pong\""),
+        "ping" => { out.push_str("\"pong\""); Reply { body: out } },
         "diffSummary" => {
-            if !a.cwd.starts_with("/") { fail bgit.fault("bad request: 'cwd' is no absolute path") }
-            put_summary(mut out, summary_at(Cx { dir: bgit.raw(a.cwd), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), reads: c.reads }, a.how)?)
+            need_abs_cwd(a.cwd)?
+            put_summary(mut out, summary_at(make_cx(a.cwd), a.how)?)
+            Reply { body: out }
+        },
+        "watchRepo" => watch_repo_req(srv, a.cwd)?,
+        "watchFiles" => watch_files_req(srv, a.cwd, a.max_dirs)?,
+        "unwatch" => {
+            let .Some(wid) = a.watch_id else { fail bgit.fault("bad request: missing 'watchId'") }
+            let removed = srv.files.stop(wid) || RepoHub.remove(srv.repo_sink, wid)
+            out.push_str("$removed")
+            Reply { body: out }
+        },
+        "stats" => {
+            let rc = srv.repo_count.with { x => x.load(.Acquire) }
+            let fc = srv.file_count.with { x => x.load(.Acquire) }
+            let inf = srv.in_flight.with { x => x.load(.Acquire) }
+            out.push_str("{\"repoWatches\":$rc,\"fileWatches\":$fc,\"inFlight\":$inf}")
+            Reply { body: out }
         },
         _ => fail unsupported("the method '${a.method}'"),
     }
-    out
 }
+
+priv fn watch_repo_req(srv: Server, cwd: str) -> Reply needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    if std.os.target_os() != 0u8 { fail unsupported("watchRepo on this operating system") }
+    need_abs_cwd(cwd)?
+    let p = Place.open(make_cx(cwd))?
+    let wid = srv.next_watch.with { x => x.fetch_add(1u64, .AcqRel) }
+    RepoHub.add(srv.repo_sink, wid, p.repo.git_dir, p.repo.common)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"watchId\":$wid}")
+    // Initial snapshot event right after the response, matching repository-monitor semantics.
+    Reply { body: out, initial: .Some(put_repo_event(wid, RepoChange.all(), [], false)) }
+}
+
+priv fn watch_files_req(srv: Server, cwd: str, max_dirs: u64) -> Reply needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { bgit.Fault } {
+    if std.os.target_os() != 0u8 { fail unsupported("watchFiles on this operating system") }
+    need_abs_cwd(cwd)?
+    let p = Place.open(make_cx(cwd))?
+    let top = p.top()?
+    let ix = bgit.write.read_index_paths(p.repo.git_dir, p.repo.hash, 2)?
+    let tracked = tracked_directories(ix)
+    if max_dirs > 0u64 && tracked > max_dirs { fail bgit.fault(too_many_dirs(tracked, max_dirs)) }
+    let wid = srv.next_watch.with { x => x.fetch_add(1u64, .AcqRel) }
+    srv.files.start(wid, top, p.repo, p.settings()?, max_dirs, std.sys.Env.snapshot(), srv.out.share())?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"watchId\":$wid}")
+    Reply { body: out }
+}
+
 priv fn summary_at(c: Cx, how: bgit.report.SummaryOptions) -> bgit.report.Summary needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
     let p = Place.open(c)?
     let top = p.top()?
