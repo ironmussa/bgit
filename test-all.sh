@@ -34,7 +34,7 @@ known options@4
 options three-trees|perl|found,conflicts|trees,digits|paths,carry
 END
 }
-ALL="apply tools report push lists diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format names refstore objects packs stores odd urls"
+ALL="apply tools report push lists live diff small status refs fsck hooks config where cli pack notes http pretty init archive lang graph format names refstore objects packs stores odd urls"
 
 # The names of all parts, as in ONLY; with --shares those of ONLY, each as many times as it has shares.
 if [ "$1" = --parts ]; then

@@ -1,0 +1,211 @@
+/// Read-only repository summaries for `bgit serve`: `refFingerprint` and `branchSummary`.
+namespace bgit.cli
+
+/// Blobs larger than this are skipped when counting branch lines, avoiding multi-gigabyte pack reads on large assets.
+priv const MAX_BRANCH_BLOB_BYTES: u64 = 8_388_608u64
+
+priv const BINARY_EXTS: [str; 48] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "psd", "avif", "heic",
+    "mp3", "ogg", "wav", "flac", "aac", "m4a", "mp4", "mov", "avi", "webm", "mkv",
+    "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "jar", "pdf",
+    "woff", "woff2", "ttf", "otf", "eot",
+    "exe", "dll", "so", "dylib", "bin", "wasm", "glb", "fbx", "blend", "icns", "sqlite",
+]
+
+fn has_binary_ext(path: [u8]) -> bool {
+    let .Some(dot) = std.bytes.rfind_byte(path, '.') else { return false }
+    if dot + 1u64 >= path.len() { return false }
+    let ext = bgit.config.lower(path[dot + 1u64..path.len()])
+    for k in BINARY_EXTS { if ext.eq(std.bytes.of_str(k)) { return true } }
+    false
+}
+
+/// Resolves a ref by full or short name, returning its object id if present.
+priv fn find_ref_id(mut refs: bgit.refs.Refs, name: [u8]) -> Option<bgit.Id> needs { std.os.Libc } fails { bgit.Fault } {
+    if refs.resolve(name)?.id is .Some(id) { return .Some(id) }
+    if bgit.starts(name, 0, b"refs/") { return .None }
+    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        let full = std.bytes.of_str(prefix)
+        full.push_bytes(name)
+        if refs.resolve(full)?.id is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// Resolves `name` to a commit/object hex string, peeling tags lazily when needed, or `"-"` when absent.
+priv fn ref_hex(p: Place, mut refs: bgit.refs.Refs, name: [u8], mut store: Option<bgit.rev.Store>, mut f: bgit.Files) -> str needs { std.os.Libc } fails { bgit.Fault } {
+    let .Some(id) = find_ref_id(mut refs, name)? else { return "-" }
+    // Branch and remote tracking refs already point directly to commits; only peel other refs (e.g. tags).
+    if bgit.starts(name, 0, b"refs/heads/") || bgit.starts(name, 0, b"refs/remotes/") { return id.hex() }
+    let g_res = match std.mem.replace(mut store, .None) {
+        .Some(g) => Result<bgit.rev.Store, bgit.Fault>.Ok(g),
+        .None => try bgit.rev.Store.of(p.repo.clone(), mut f, true),
+    }
+    match move g_res {
+        .Ok(g) => {
+            let peeled = try g.peel(f, id, bgit.COMMIT)
+            let out = match peeled { .Ok(.Some(cid)) => cid.hex(), _ => id.hex() }
+            store = .Some(g)
+            out
+        },
+        .Err(_) => id.hex(),
+    }
+}
+
+/// Cheap fingerprint of HEAD, origin/upstream tracking refs, requested `extra_refs`, and index mtime/size.
+fn ref_fingerprint_at(c: Cx, extra_refs: [Vec<u8>]) -> str needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    let refs = bgit.refs.Refs.open(p.repo, p.cfg)?
+    let head = refs.resolve(b"HEAD")?
+    let head_name: Vec<u8> = if head.symbolic { head.name.clone() } else { [] }
+    let head_hex = match head.id { .Some(id) => id.hex(), .None => "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HEAD=")
+    out.push_str(t(head_name))
+    out.push_byte('@')
+    out.push_str(head_hex)
+
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let store: Option<bgit.rev.Store> = .None
+    if bgit.starts(head_name, 0, b"refs/heads/") {
+        let short = head_name[11..head_name.len()]
+        let origin_ref = b"refs/remotes/origin/".to_vec()
+        origin_ref.push_bytes(short)
+        out.push_byte('\n')
+        out.push_str(t(origin_ref))
+        out.push_byte('=')
+        out.push_str(ref_hex(p, mut refs, origin_ref, mut store, mut f)?)
+        if bgit.worktree.upstream(p.cfg, short)? is .Some(up) {
+            if !up.eq(origin_ref) {
+                out.push_byte('\n')
+                out.push_str(t(up))
+                out.push_byte('=')
+                out.push_str(ref_hex(p, mut refs, up, mut store, mut f)?)
+            }
+        }
+    }
+    for name in extra_refs {
+        out.push_byte('\n')
+        out.push_str(t(name))
+        out.push_byte('=')
+        out.push_str(ref_hex(p, mut refs, name, mut store, mut f)?)
+    }
+    out.push_str("\nindex=")
+    match bgit.write.look(bgit.config.index_path(p.repo.git_dir))? {
+        .Some(l) => out.push_str("${l.st.mtime}:${l.st.mtime_ns}:${l.st.size}"),
+        .None => out.push_byte('-'),
+    }
+    t(out.view_of())
+}
+
+/// Summary of committed-only changes between `base` and `branch`.
+@derive(Copy, Eq)
+struct BranchSummary {
+    lines_added: u64 = 0,
+    lines_deleted: u64 = 0,
+    unpushed: u64 = 0,
+    unpulled: u64 = 0,
+    has_remote: bool = false,
+    is_merged: bool = false,
+}
+
+fn put_branch_summary(mut out: std.bytes.Bytes, s: BranchSummary) {
+    out.push_str("{\"linesAdded\":${s.lines_added},\"linesDeleted\":${s.lines_deleted},\"unpushedCommitCount\":${s.unpushed},\"unpulledCommitCount\":${s.unpulled},\"hasRemoteBranch\":${s.has_remote},\"isMergedIntoBase\":${s.is_merged}}")
+}
+
+priv fn blob_too_large(mut g: bgit.rev.Store, f: bgit.Files, side: bgit.diff.Side) -> bool needs { std.os.Libc } {
+    if side.mode == 0 || side.mode == bgit.write.GITLINK || side.id.is_null() { return false }
+    let .Ok(h) = try g.odb.need(f, side.id.raw(), 0) else { return false }
+    let .Ok(sz) = try g.odb.size(f, mut g.cache, h) else { return false }
+    sz > MAX_BRANCH_BLOB_BYTES
+}
+
+priv fn skip_branch_pair(mut g: bgit.rev.Store, f: bgit.Files, pair: bgit.diff.Pair) -> bool needs { std.os.Libc } {
+    let om = pair.old.mode
+    let nm = pair.new.mode
+    if om == bgit.write.GITLINK || nm == bgit.write.GITLINK || om == bgit.DIR || nm == bgit.DIR { return true }
+    let path = if nm != 0 { pair.new.path } else { pair.old.path }
+    if has_binary_ext(path) { return true }
+    blob_too_large(mut g, f, pair.old) || blob_too_large(mut g, f, pair.new)
+}
+
+priv fn diff_commit_lines(p: Place, mut g: bgit.rev.Store, f: bgit.Files, old_commit: bgit.Id, new_commit: bgit.Id) -> (u64, u64) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let old_tree = g.peel(f, old_commit, bgit.TREE)?
+    let new_tree = g.peel(f, new_commit, bgit.TREE)?
+    let pairs = bgit.diff.trees(mut g, f, old_tree, new_tree, bgit.diff.TreeOptions {})?
+    let d = bgit.diff.Drivers.of_repo(p.repo, p.cfg, mut g, f)?
+    let patcher = bgit.diff.Patcher.with(bgit.diff.PatchOptions { algorithm: algorithm_set(p.cfg)? ?? .Myers }, move d)
+    let (added, removed): (u64, u64) = (0u64, 0u64)
+    for pair in pairs {
+        if skip_branch_pair(mut g, f, pair) { continue }
+        let c = patcher.count_sides(mut g, f, pair.old, pair.new, .None)?
+        if !c.binary { added += c.added; removed += c.removed }
+    }
+    (added, removed)
+}
+
+priv fn count_excluding(mut g: bgit.rev.Store, f: bgit.Files, tip: bgit.Id, excludes: [bgit.Id]) -> u64 needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let specs: Vec<Vec<u8>> = [std.bytes.of_str(tip.hex())]
+    for ex in excludes {
+        let s = b"^".to_vec()
+        s.push_bytes(std.bytes.of_str(ex.hex()))
+        specs.push(s)
+    }
+    let w = g.walk_specs(f, specs, bgit.rev.WalkOptions {})?
+    let n: u64 = 0u64
+    while w.next(mut g, f)? is .Some(_) { n += 1u64 }
+    n
+}
+
+priv fn branch_upstream_counts(mut refs: bgit.refs.Refs, mut g: bgit.rev.Store, f: bgit.Files, branch: [u8], base_oid: bgit.Id, branch_oid: bgit.Id) -> (bool, u64, u64) needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let origin = b"refs/remotes/origin/".to_vec()
+    origin.push_bytes(branch)
+    let remote_oid: Option<bgit.Id> = match refs.resolve(origin)?.id {
+        .Some(id) => g.peel(f, id, bgit.COMMIT)?,
+        .None => .None,
+    }
+    match remote_oid {
+        .Some(r_oid) => {
+            if r_oid == branch_oid { return (true, 0u64, 0u64) }
+            let tips: Vec<bgit.Id> = []
+            for r in refs.list(b"refs/remotes/")? {
+                if refs.resolve(r.name)?.id is .Some(id) {
+                    if (try g.peel(f, id, bgit.COMMIT)) is .Ok(.Some(cid)) { tips.push(cid) }
+                }
+            }
+            let ahead = count_excluding(mut g, f, branch_oid, tips)?
+            let behind = count_excluding(mut g, f, r_oid, [branch_oid])?
+            (true, ahead, behind)
+        },
+        .None => {
+            if branch_oid == base_oid { return (false, 0u64, 0u64) }
+            (false, count_excluding(mut g, f, branch_oid, [base_oid])?, 0u64)
+        },
+    }
+}
+
+fn branch_summary_at(c: Cx, base_branch: [u8], branch: [u8]) -> BranchSummary needs { std.os.Libc, std.sys.Env } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let refs = bgit.refs.Refs.open(p.repo, p.cfg)?
+    let base_c = g.resolve_commit_any(f, base_branch) catch { _ => fail bgit.fault("base branch not found: ${t(base_branch)}") }
+    let branch_c = g.resolve_commit_any(f, branch) catch { _ => fail bgit.fault("branch not found: ${t(branch)}") }
+    let base_oid = g.id_of(base_c)
+    let branch_oid = g.id_of(branch_c)
+
+    let (is_merged, lines_added, lines_deleted) = if base_oid == branch_oid {
+        (true, 0u64, 0u64)
+    } else {
+        let .Some(mb_c) = g.merge_base(f, base_c, [branch_c])? else { fail bgit.fault("no common ancestor for '${t(base_branch)}' and '${t(branch)}'") }
+        let mb_oid = g.id_of(mb_c)
+        if mb_oid == branch_oid { (true, 0u64, 0u64) } else {
+            let (a, d) = diff_commit_lines(p, mut g, f, mb_oid, branch_oid)?
+            (false, a, d)
+        }
+    }
+    let (has_remote, unpushed, unpulled) = branch_upstream_counts(mut refs, mut g, f, branch, base_oid, branch_oid)?
+    BranchSummary { lines_added, lines_deleted, unpushed, unpulled, has_remote, is_merged }
+}

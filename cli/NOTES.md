@@ -125,10 +125,11 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, the format `reftable` (`--ref-format`, `init.defaultRefFormat`, GIT_DEFAULT_REF_FORMAT), --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
 
 ## `serve`
-Not a command of git: a line-delimited JSON server for programs that ask often (`live.blood`, `watch.blood`). Requests run concurrently on a bounded worker pool and write replies and push notifications through a single writer thread; `ping` is answered directly without waiting for busy workers.
+Not a command of git: a line-delimited JSON server for programs that ask often (`live.blood`, `serve_ops.blood`, `watch.blood`). Requests run concurrently on a bounded worker pool and write replies and push notifications through a single writer thread; `ping` and `stats` are answered directly without waiting for busy workers.
 `diffSummary` counts as `git diff --numstat` does, with `diff.algorithm`, attributes and conversions; submodules and conflicts have no lines, moves are a deletion and a new file, and an untracked repository ends in a slash.
+`refFingerprint` fingerprints HEAD, origin/upstream tracking refs, requested `extraRefs` and index stat; `branchSummary` computes committed line counts against merge-base (skipping binary extensions and blobs above 8 MiB), ahead/behind, remote presence and merged state.
 `watchRepo` (one shared Linux `inotify`+`epoll` thread for metadata of all watched checkouts) and `watchFiles` (one bounded ignore-aware thread per checkout) emit `repoChanged` and `filesChanged` notifications; non-Linux hosts fail with `unsupported:`.
-No suite compares it with git yet.
+Test: `bin/suite live` (`suite/live.blood`).
 
 ## Repositories with SHA-256
 - Work: objects, trees, index, refs, reflogs, history, diff, merge, stash, notes, signatures (`gpgsig-sha256`), archive, worktrees, packs with what stands beside them (`gc`, `repack`, `pack-objects`, `multi-pack-index`,

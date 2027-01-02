@@ -1,0 +1,335 @@
+/// `bgit serve`: JSON-lines protocol, `diffSummary`, `refFingerprint`, `branchSummary`, concurrency, and Linux watchers, judged by git.
+namespace bgit.suite
+
+pub fn live_suite(mut s: Suite) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    s.person("Test", "test@example.com", "1700000000 +0000")
+    if s.section("protocol") { live_protocol(mut s)? }
+    if s.section("diff") { live_diff(mut s)? }
+    if s.section("fingerprint") { live_fingerprint(mut s)? }
+    if s.section("branch") { live_branch(mut s)? }
+    if s.section("watchers") { live_watchers(mut s)? }
+}
+
+/// Runs `bgit serve` with `lines` on stdin and collects stdout lines mapped by request `id`.
+priv fn live_batch(s: Suite, lines: [str]) -> (i32, Map<u64, str>) needs { std.sys.Process } fails { bgit.Fault } {
+    let input = std.bytes.Bytes.new()
+    for l in lines { input.push_str(l); input.push_byte('\n') }
+    let r = s.ours(s.work, ["serve"], [], input.view_of())?
+    let replies: Map<u64, str> = Map.new()
+    for raw in bgit.text(r.out).split("\n") {
+        if raw.len() == 0 { continue }
+        let id = (try { std.json.Cursor.new(bytes(raw)).field("id")?.as_u64()? }).ok()
+        if id is .Some(n) { replies.insert(n, raw.clone()) }
+    }
+    (r.code, replies)
+}
+
+priv fn live_json_str(line: str, field: str) -> Option<str> {
+    (try { std.json.Cursor.new(bytes(line)).field(field)?.as_str()? }).ok()
+}
+priv fn live_res_u64(line: str, field: str) -> Option<u64> {
+    (try { std.json.Cursor.new(bytes(line)).field("result")?.field(field)?.as_u64()? }).ok()
+}
+priv fn live_res_bool(line: str, field: str) -> Option<bool> {
+    (try { std.json.Cursor.new(bytes(line)).field("result")?.field(field)?.as_bool()? }).ok()
+}
+priv fn live_res_str(line: str) -> Option<str> {
+    (try { std.json.Cursor.new(bytes(line)).field("result")?.as_str()? }).ok()
+}
+priv fn live_err_msg(line: str) -> Option<str> {
+    (try { std.json.Cursor.new(bytes(line)).field("error")?.field("message")?.as_str()? }).ok()
+}
+
+priv fn live_parse_u64(text: str) -> u64 { let x: Option<u64> = try std.num.parse_u64(text.trim()); x ?? 999 }
+
+/// Sums additions and deletions from `git diff --numstat` output (ignoring binary `-` rows).
+priv fn live_sum_numstat(text: str) -> (u64, u64) {
+    let (a, d): (u64, u64) = (0, 0)
+    for line in text.split("\n") {
+        if line.len() == 0 { continue }
+        let cols = line.split("\t")
+        if cols.len() < 3 || cols[0] == "-" { continue }
+        let x: Option<u64> = try std.num.parse_u64(cols[0])
+        if x is .Some(v) { a += v }
+        let y: Option<u64> = try std.num.parse_u64(cols[1])
+        if y is .Some(v) { d += v }
+    }
+    (a, d)
+}
+
+priv fn live_protocol(mut s: Suite) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let (code, replies) = live_batch(s, [
+        "{\"id\":1,\"method\":\"ping\"}",
+        "{\"id\":2,\"method\":\"stats\"}",
+        "{\"id\":3,\"method\":\"unknownOp\"}",
+        "{\"id\":4,\"method\":\"diffSummary\",\"cwd\":\"relative\"}",
+        "{\"id\":5,\"method\":\"diffSummary\",\"cwd\":\"/no/such/path/bgit-live\"}",
+        "{\"id\":6,\"method\":\"branchSummary\",\"cwd\":\"/tmp\"}",
+        "not json",
+        "{\"id\":7,\"method\":\"ping\"}",
+    ])?
+    s.check("exit 0 on EOF", code == 0, "got $code")
+    s.check("ping 1", live_res_str(replies.lookup(1) ?? "") == .Some("pong"), replies.lookup(1) ?? "")
+    s.check("stats", live_res_u64(replies.lookup(2) ?? "", "repoWatches") == .Some(0), replies.lookup(2) ?? "")
+    let e3 = live_err_msg(replies.lookup(3) ?? "") ?? ""
+    s.check("unknown unsupported", e3.starts_with("unsupported:"), e3)
+    let e4 = live_err_msg(replies.lookup(4) ?? "") ?? ""
+    s.check("relative cwd rejected", e4.contains("absolute"), e4)
+    let e5 = live_err_msg(replies.lookup(5) ?? "") ?? ""
+    s.check("missing dir error", e5.len() > 0, e5)
+    let e6 = live_err_msg(replies.lookup(6) ?? "") ?? ""
+    s.check("branchSummary missing params", e6.contains("baseBranch"), e6)
+    s.check("alive after errors", live_res_str(replies.lookup(7) ?? "") == .Some("pong"), replies.lookup(7) ?? "")
+}
+
+priv fn live_diff(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/diff"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/keep.txt", b"a\nb\nc\n")?
+    write("$d/staged.txt", b"1\n2\n")?
+    write("$d/both.txt", b"x\ny\n")?
+    write("$d/rm.txt", b"gone1\ngone2\n")?
+    write("$d/bin.dat", b"abc\x00def")?
+    link("keep.txt", "$d/sym")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "base"])?
+
+    // Staged modify, staged delete, staged+unstaged modify, unstaged modify, binary modify, symlink change, untracked.
+    write("$d/staged.txt", b"1\n2\n3\n4\n")?
+    let _ = s.git(d, ["add", "staged.txt"])?
+    let _ = s.git(d, ["rm", "-q", "rm.txt"])?
+    write("$d/both.txt", b"x\ny\nz\n")?
+    let _ = s.git(d, ["add", "both.txt"])?
+    write("$d/both.txt", b"x\ny\nz\nw\n")?
+    write("$d/keep.txt", b"a\nb2\nc\n")?
+    write("$d/bin.dat", b"abc\x00defghi")?
+    remove("$d/sym")?
+    link("staged.txt", "$d/sym")?
+    write("$d/new.txt", b"u1\nu2\nu3\n")?
+    write("$d/skip.lock", b"l1\nl2\n")?
+
+    // Ground truth from git 2.98.0.
+    let (ha, hd) = live_sum_numstat(s.git(d, ["diff", "HEAD", "--numstat"])?)
+    let want_added = ha + 3 + 2
+    let want_deleted = hd
+
+    let (code, replies) = live_batch(s, [
+        "{\"id\":1,\"method\":\"diffSummary\",\"cwd\":\"$d\"}",
+        "{\"id\":2,\"method\":\"diffSummary\",\"cwd\":\"$d\",\"excludePatterns\":[\".lock\"],\"maxFiles\":3}",
+    ])?
+    s.check("diff exit 0", code == 0, "got $code")
+    let r1 = replies.lookup(1) ?? ""
+    s.check("diff total", live_res_u64(r1, "total") == .Some(8), r1)
+    s.check("diff truncated false", live_res_bool(r1, "truncated") == .Some(false), r1)
+    s.check("diff linesAdded vs git", live_res_u64(r1, "linesAdded") == .Some(want_added), "want $want_added got $r1")
+    s.check("diff linesDeleted vs git", live_res_u64(r1, "linesDeleted") == .Some(want_deleted), "want $want_deleted got $r1")
+
+    let r2 = replies.lookup(2) ?? ""
+    s.check("filtered total", live_res_u64(r2, "total") == .Some(7), r2)
+    s.check("filtered truncated true", live_res_bool(r2, "truncated") == .Some(true), r2)
+    s.check("filtered linesAdded", live_res_u64(r2, "linesAdded") == .Some(ha + 3), r2)
+}
+
+priv fn live_fingerprint(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/fp"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/a.txt", b"one\n")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "init"])?
+    let c1 = s.git(d, ["rev-parse", "HEAD"])?.trim()
+
+    let (_, m1) = live_batch(s, ["{\"id\":1,\"method\":\"refFingerprint\",\"cwd\":\"$d\",\"extraRefs\":[\"refs/heads/main\"]}"])?
+    let fp1 = live_res_str(m1.lookup(1) ?? "") ?? ""
+    s.check("fp has HEAD", fp1.contains("HEAD=refs/heads/main@$c1"), fp1)
+    s.check("fp has extraRef", fp1.contains("refs/heads/main=$c1"), fp1)
+
+    // Unstaged file edit keeps fingerprint identical.
+    write("$d/a.txt", b"one\ntwo\n")?
+    let (_, m2) = live_batch(s, ["{\"id\":1,\"method\":\"refFingerprint\",\"cwd\":\"$d\",\"extraRefs\":[\"refs/heads/main\"]}"])?
+    let fp2 = live_res_str(m2.lookup(1) ?? "") ?? ""
+    s.check("unstaged keeps fp", fp2 == fp1, "before: $fp1\nafter: $fp2")
+
+    // git add updates index -> changes fingerprint.
+    let _ = s.git(d, ["add", "a.txt"])?
+    let (_, m3) = live_batch(s, ["{\"id\":1,\"method\":\"refFingerprint\",\"cwd\":\"$d\",\"extraRefs\":[\"refs/heads/main\"]}"])?
+    let fp3 = live_res_str(m3.lookup(1) ?? "") ?? ""
+    s.check("stage changes fp", fp3 != fp1, fp3)
+
+    // git commit updates HEAD -> changes fingerprint and carries new commit id.
+    let _ = s.git(d, ["commit", "-q", "-m", "second"])?
+    let c2 = s.git(d, ["rev-parse", "HEAD"])?.trim()
+    let (_, m4) = live_batch(s, ["{\"id\":1,\"method\":\"refFingerprint\",\"cwd\":\"$d\",\"extraRefs\":[\"refs/heads/main\"]}"])?
+    let fp4 = live_res_str(m4.lookup(1) ?? "") ?? ""
+    s.check("commit updates HEAD in fp", fp4.contains("HEAD=refs/heads/main@$c2") && fp4 != fp3, fp4)
+}
+
+priv fn live_branch(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/branch"
+    folder(d)?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/base.txt", b"a\nb\nc\n")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "base"])?
+
+    // 1. Same commit -> merged, 0/0.
+    let (_, m1) = live_batch(s, ["{\"id\":1,\"method\":\"branchSummary\",\"cwd\":\"$d\",\"baseBranch\":\"main\",\"branch\":\"main\"}"])?
+    let r1 = m1.lookup(1) ?? ""
+    s.check("same branch merged", live_res_bool(r1, "isMergedIntoBase") == .Some(true) && live_res_u64(r1, "linesAdded") == .Some(0) && live_res_u64(r1, "unpushedCommitCount") == .Some(0), r1)
+
+    // 2. Feature branch with 2 commits ahead of main (text + binary).
+    let _ = s.git(d, ["checkout", "-q", "-b", "feat"])?
+    write("$d/base.txt", b"a\nb2\nc\nd\n")?
+    write("$d/pic.png", b"\x89PNG\r\n\x1a\n\x00binary")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "f1"])?
+    write("$d/extra.txt", b"e1\ne2\ne3\n")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "f2"])?
+
+    // Advance main independently so merge-base != main.
+    let _ = s.git(d, ["checkout", "-q", "main"])?
+    write("$d/main_only.txt", b"m1\nm2\nm3\nm4\nm5\n")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "m1"])?
+
+    let (ga, gd) = live_sum_numstat(s.git(d, ["diff", "--numstat", "main...feat"])?)
+    let want_ahead = live_parse_u64(s.git(d, ["rev-list", "--count", "main..feat"])?)
+    let (_, m2) = live_batch(s, ["{\"id\":1,\"method\":\"branchSummary\",\"cwd\":\"$d\",\"baseBranch\":\"main\",\"branch\":\"feat\"}"])?
+    let r2 = m2.lookup(1) ?? ""
+    s.check("feat lines vs git", live_res_u64(r2, "linesAdded") == .Some(ga) && live_res_u64(r2, "linesDeleted") == .Some(gd), "want +$ga -$gd got $r2")
+    s.check("feat unpushed no remote", live_res_u64(r2, "unpushedCommitCount") == .Some(want_ahead) && live_res_bool(r2, "hasRemoteBranch") == .Some(false) && live_res_bool(r2, "isMergedIntoBase") == .Some(false), r2)
+
+    // 3. Diverged remote tracking ref refs/remotes/origin/feat.
+    let _ = s.git(d, ["checkout", "-q", "feat~1"])?
+    write("$d/remote_only.txt", b"r1\n")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "r1"])?
+    let remote_tip = s.git(d, ["rev-parse", "HEAD"])?.trim()
+    let _ = s.git(d, ["update-ref", "refs/remotes/origin/feat", remote_tip])?
+    let _ = s.git(d, ["checkout", "-q", "feat"])?
+    let want_unpushed = live_parse_u64(s.git(d, ["rev-list", "--count", "feat", "--not", "--remotes"])?)
+    let want_unpulled = live_parse_u64(s.git(d, ["rev-list", "--count", "refs/remotes/origin/feat", "--not", "feat"])?)
+    let (_, m3) = live_batch(s, ["{\"id\":1,\"method\":\"branchSummary\",\"cwd\":\"$d\",\"baseBranch\":\"main\",\"branch\":\"feat\"}"])?
+    let r3 = m3.lookup(1) ?? ""
+    s.check("diverged remote counts", live_res_bool(r3, "hasRemoteBranch") == .Some(true) && live_res_u64(r3, "unpushedCommitCount") == .Some(want_unpushed) && live_res_u64(r3, "unpulledCommitCount") == .Some(want_unpulled), "want $want_unpushed/$want_unpulled got $r3")
+
+    // 4. Merged branch -> isMergedIntoBase: true, 0/0 lines.
+    let _ = s.git(d, ["checkout", "-q", "main"])?
+    let _ = s.git(d, ["merge", "-q", "--no-edit", "feat"])?
+    let (_, m4) = live_batch(s, ["{\"id\":1,\"method\":\"branchSummary\",\"cwd\":\"$d\",\"baseBranch\":\"main\",\"branch\":\"feat\"}"])?
+    let r4 = m4.lookup(1) ?? ""
+    s.check("merged branch", live_res_bool(r4, "isMergedIntoBase") == .Some(true) && live_res_u64(r4, "linesAdded") == .Some(0) && live_res_u64(r4, "linesDeleted") == .Some(0), r4)
+}
+
+/// Drains complete JSON lines from `child` until `pred` matches or `deadline_ns` passes.
+priv fn live_wait_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut seen: Vec<str>, deadline_ns: u64, pred: (str) -> bool) -> Option<str> needs { std.sys.Clock } {
+    loop {
+        for i in 0..seen.len() {
+            if pred(seen[i]) {
+                let hit = seen[i].clone()
+                if (try seen.remove(i)) is .Ok(_) {}
+                return .Some(hit)
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return .None }
+        let rem = std.num.min<u64>(deadline_ns - now, 100_000_000u64)
+        match try child.read_stdout_within(mut buf, rem) {
+            .Ok(_) => (),
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { return .None },
+        }
+        let at: u64 = 0u64
+        let e = std.bytes.find_byte(buf, 0, buf.len(), '\n')
+        while e < buf.len() {
+            let line = bgit.text(buf.view_of()[at..e])
+            if line.len() > 0 { seen.push(line) }
+            at = e + 1u64
+            e = std.bytes.find_byte(buf, at, buf.len(), '\n')
+        }
+        if at > 0u64 {
+            let rest = buf.view_of()[at..buf.len()].to_vec()
+            buf.clear()
+            buf.push_bytes(rest)
+        }
+    }
+}
+
+priv fn live_send(mut child: std.sys.IoChild, line: str) fails { bgit.Fault } {
+    child.write_all(bytes("$line\n")) catch { e => fail bgit.fault("write to serve failed: ${e.kind}") }
+}
+
+priv fn live_deadline(secs: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + secs * 1_000_000_000u64 }
+
+priv fn live_watchers(mut s: Suite) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let d = "${s.work}/watch"
+    folder("$d/src")?
+    let _ = s.git(d, ["init", "-q", "-b", "main"])?
+    write("$d/.gitignore", b"ignored.txt\n")?
+    write("$d/src/a.txt", b"hello\n")?
+    let _ = s.git(d, ["add", "."])?
+    let _ = s.git(d, ["commit", "-q", "-m", "init"])?
+
+    if std.os.target_os() != 0u8 {
+        let (_, m) = live_batch(s, ["{\"id\":1,\"method\":\"watchRepo\",\"cwd\":\"$d\"}", "{\"id\":2,\"method\":\"watchFiles\",\"cwd\":\"$d\"}"])?
+        s.check("watchRepo unsupported", (live_err_msg(m.lookup(1) ?? "") ?? "").starts_with("unsupported:"), m.lookup(1) ?? "")
+        s.check("watchFiles unsupported", (live_err_msg(m.lookup(2) ?? "") ?? "").starts_with("unsupported:"), m.lookup(2) ?? "")
+        return
+    }
+
+    let child = serve_open(s, ["serve"], 30)?
+    let res = try live_watchers_run(mut s, d, mut child)
+    match res {
+        .Ok(()) => {
+            child.close_stdin()
+            let ex = child.wait() catch { e => fail bgit.fault("wait failed: ${e.kind}") }
+            s.check("watchers exit 0", serve_code(.Some(ex)) == 0, "exit ${serve_code(.Some(ex))}")
+        },
+        .Err(e) => {
+            child.abort()
+            fail e
+        },
+    }
+}
+
+priv fn live_watchers_run(mut s: Suite, d: str, mut child: std.sys.IoChild) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
+    let buf = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+
+    // 1. watchRepo: initial event, git add (index), git commit (references), unwatch.
+    live_send(mut child, "{\"id\":1,\"method\":\"watchRepo\",\"cwd\":\"$d\"}")?
+    let wr = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => (try { std.json.Cursor.new(bytes(l)).field("id")?.as_u64()? }).ok() == .Some(1) }
+    let rwid = live_res_u64(wr ?? "", "watchId") ?? 0
+    s.check("watchRepo id", rwid > 0, wr ?? "timeout")
+    let init = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => live_json_str(l, "event") == .Some("repoChanged") && l.contains("\"references\":true") }
+    s.check("watchRepo initial snapshot", init.is_some(), "missing initial repoChanged")
+
+    write("$d/src/a.txt", b"hello\nworld\n")?
+    let _ = s.git(d, ["add", "src/a.txt"])?
+    let idx = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => live_json_str(l, "event") == .Some("repoChanged") && l.contains("\"index\":true") }
+    s.check("watchRepo sees index", idx.is_some(), "missing index event")
+
+    let _ = s.git(d, ["commit", "-q", "-m", "two"])?
+    let ref_ev = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => live_json_str(l, "event") == .Some("repoChanged") && l.contains("\"references\":true") }
+    s.check("watchRepo sees commit", ref_ev.is_some(), "missing references event")
+
+    live_send(mut child, "{\"id\":2,\"method\":\"unwatch\",\"watchId\":$rwid}")?
+    let uw = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => (try { std.json.Cursor.new(bytes(l)).field("id")?.as_u64()? }).ok() == .Some(2) }
+    s.check("unwatch repo true", (uw ?? "").contains("\"result\":true"), uw ?? "timeout")
+
+    // 2. watchFiles: edit triggers filesChanged, exceeding maxDirectories stops it.
+    live_send(mut child, "{\"id\":3,\"method\":\"watchFiles\",\"cwd\":\"$d\",\"maxDirectories\":3}")?
+    let wf = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => (try { std.json.Cursor.new(bytes(l)).field("id")?.as_u64()? }).ok() == .Some(3) }
+    let fwid = live_res_u64(wf ?? "", "watchId") ?? 0
+    s.check("watchFiles id", fwid > 0, wf ?? "timeout")
+    write("$d/src/a.txt", b"hello\nworld\nthree\n")?
+    let fev = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => live_json_str(l, "event") == .Some("filesChanged") && l.contains("\"changed\":true") }
+    s.check("watchFiles sees edit", fev.is_some(), "missing filesChanged")
+
+    folder("$d/d1")?
+    folder("$d/d2")?
+    folder("$d/d3")?
+    let stop_ev = live_wait_line(mut child, mut buf, mut seen, live_deadline(3)) { l => live_json_str(l, "event") == .Some("filesChanged") && l.contains("more than 3") }
+    s.check("watchFiles stops on cap", stop_ev.is_some(), "missing stopped event")
+}

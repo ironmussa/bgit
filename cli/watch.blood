@@ -497,6 +497,7 @@ priv linear struct FileWatchArg {
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     out: std.sync.Sink<std.bytes.Bytes>,
     count: std.sync.Shared<std.sync.Atomic<u64>>,
+    ready: std.sync.Sink<()>,
 }
 linear struct FilesHub {
     live: std.sync.Shared<std.sync.Mutex<Vec<ActiveFileWatch>>>,
@@ -533,22 +534,28 @@ priv fn reap_finished(mut v: Vec<ActiveFileWatch>) {
     }
 }
 priv fn run_files_watch(move a: FileWatchArg) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
-    let FileWatchArg { watch_id: wid, top: tp, repo: rp, settings: st, max_dirs: mx, env: em, stop: sp, out: o, count: n } = move a
-    provide { std.sys.Env.Fixed(move em) } { watch_files_run(wid, tp, rp, st, mx, move sp, move o, move n) }
+    let FileWatchArg { watch_id: wid, top: tp, repo: rp, settings: st, max_dirs: mx, env: em, stop: sp, out: o, count: n, ready: rd } = move a
+    provide { std.sys.Env.Fixed(move em) } { watch_files_run(wid, tp, rp, st, mx, move sp, move o, move n, move rd) }
 }
 fn FilesHub.start(h: FilesHub, watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, max_dirs: u64, move env: std.sys.EnvMap, move out: std.sync.Sink<std.bytes.Bytes>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { bgit.Fault } {
     let stop = std.sync.Shared.new_atomic<bool>(false)
-    let arg = FileWatchArg { watch_id, top: top.to_vec(), repo: repo.clone(), settings: settings.clone(), max_dirs, env: move env, stop: stop.share(), out: move out, count: h.count.share() }
+    let rch = std.sync.Channel.new<()>(1u64)
+    let rsink = rch.sink()
+    let arg = FileWatchArg { watch_id, top: top.to_vec(), repo: repo.clone(), settings: settings.clone(), max_dirs, env: move env, stop: stop.share(), out: move out, count: h.count.share(), ready: move rsink }
     match std.sys.Thread.spawn(move arg, { move a => run_files_watch(move a) }) {
         .Ok(thread) => {
             std.sync.Shared.with_mutex(h.live) { mut v =>
                 reap_finished(mut v)
                 Vec.push_linear(mut v, ActiveFileWatch { id: watch_id, stop: move stop, thread: move thread })
             }
+            if (try rch.recv()) is .Ok(()) {}
+            std.sync.Channel.release(move rch)
         },
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg: a, .. } = move e
-            let FileWatchArg { stop: sp, out: o, count: n, .. } = move a
+            let FileWatchArg { stop: sp, out: o, count: n, ready: rd, .. } = move a
+            std.sync.Sink.release(move rd)
+            std.sync.Channel.release(move rch)
             std.sync.Shared.release_atomic(move sp)
             std.sync.Sink.release(move o)
             std.sync.Shared.release_atomic(move n)
@@ -599,9 +606,9 @@ priv fn full_path(top: [u8], rel: [u8]) -> Vec<u8> { if rel.len() == 0u64 { top.
 
 priv fn is_stopped(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { stop.with { a => a.load(.Acquire) } }
 
-priv fn watch_files_run(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, max_dirs: u64, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move out: std.sync.Sink<std.bytes.Bytes>, move count: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn watch_files_run(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, max_dirs: u64, move stop: std.sync.Shared<std.sync.Atomic<bool>>, move out: std.sync.Sink<std.bytes.Bytes>, move count: std.sync.Shared<std.sync.Atomic<u64>>, move ready: std.sync.Sink<()>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     count.with { a => let _ = a.fetch_add(1u64, .AcqRel) }
-    let stopped = watch_files_body(watch_id, top, repo, settings, max_dirs, stop, out)
+    let stopped = watch_files_body(watch_id, top, repo, settings, max_dirs, stop, out, move ready)
     if stopped is .Some(reason) && !is_stopped(stop) {
         let _ = out.send(put_files_event(watch_id, false, .Some(reason)))
     }
@@ -611,21 +618,28 @@ priv fn watch_files_run(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgi
     std.sync.Shared.release_atomic(move count)
 }
 
-priv fn watch_files_body(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, max_dirs: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<std.bytes.Bytes>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    let handles = std.sys.pal_watch_linux_open() catch { e => return .Some("cannot open watcher: ${std.text.show(e.kind)}") }
+priv fn signal_ready(move ready: std.sync.Sink<()>) {
+    let _ = ready.send(())
+    std.sync.Sink.release(move ready)
+}
+
+priv fn watch_files_body(watch_id: u64, top: [u8], repo: bgit.Repo, settings: bgit.write.Settings, max_dirs: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<std.bytes.Bytes>, move ready: std.sync.Sink<()>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let handles = std.sys.pal_watch_linux_open() catch { e => { signal_ready(move ready); return .Some("cannot open watcher: ${std.text.show(e.kind)}") } }
     defer std.sys.pal_watch_linux_close(handles.ifd, handles.ep)
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
-    let ix = bgit.write.read_index_paths(repo.git_dir, repo.hash, 2) catch { e => return .Some(e.msg) }
-    let s = bgit.write.Store.open(repo.objects, repo.hash, mut f, 0) catch { e => return .Some(e.msg) }
+    let ix = bgit.write.read_index_paths(repo.git_dir, repo.hash, 2) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
+    let s = bgit.write.Store.open(repo.objects, repo.hash, mut f, 0) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
     let w = bgit.write.Worktree.new(top, repo, settings.clone())
-    let rules = bgit.write.rules_with(w, ix, mut s, f) catch { e => return .Some(e.msg) }
+    let rules = bgit.write.rules_with(w, ix, mut s, f) catch { e => { signal_ready(move ready); return .Some(e.msg) } }
     let st = FilesState { ifd: handles.ifd, top: top.to_vec(), max_dirs, ix, tracked_dirs: tracked_dir_set(ix), rules, wd_rel: Map.new(), dir_count: 0u64, dirty: false, flush_at: 0u64, buf: Vec.filled<u8>(16384u64, 0u8) }
-    if files_attach_tree(mut st, b"", stop) is .Some(err) { return .Some(err) }
+    let init_err = files_attach_tree(mut st, b"", stop)
+    signal_ready(move ready)
+    if init_err is .Some(err) { return .Some(err) }
     while !is_stopped(stop) {
         let wait_ms = next_files_wait(st)
-        let ready = std.sys.pal_watch_linux_wait(handles.ep, wait_ms) catch { e => return .Some("watcher failed: ${std.text.show(e.kind)}") }
-        if ready {
+        let woken = std.sys.pal_watch_linux_wait(handles.ep, wait_ms) catch { e => return .Some("watcher failed: ${std.text.show(e.kind)}") }
+        if woken {
             if pump_files_events(mut st, stop, repo, settings, mut s, f) is .Some(err) { return .Some(err) }
         }
         if st.dirty && std.sys.Clock.now() >= st.flush_at {
