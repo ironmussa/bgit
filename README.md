@@ -36,7 +36,7 @@ It needs [Blood](https://github.com/anomalyco/blood) 0.0.24, with Clang 16 or la
     blood build bgit.bench.main --release -o bin/bench && ./bin/bench DIR "$PWD/bin/bgit"  # pure-Blood benchmark vs git
     REPOS=DIR bin/bench guard                               # speed against git and gix; fails when bgit gets slower
 
-What is not supported fails with a message that starts with `unsupported:`. Each package lists its limits in `NOTES.md`; the rules for contributors are in
+What is not supported fails with a message that starts with `unsupported:`. Each package lists its limits in `NOTES.md`, and `docs/pending.md` says what is still to do; the rules for contributors are in
 `CONVENTIONS.md`. Status: experimental, on a pre-alpha language (Blood 0.0.24).
 
 ## Speed

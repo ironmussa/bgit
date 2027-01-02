@@ -1,0 +1,17 @@
+# Still to do
+
+What bgit lacks or does otherwise, and is meant to be mended. Found while the tests of gitoxide were gone through, and tried again with git 2.98.0 on 2027-01-01.
+Limits that stay are in the `NOTES.md` of each package. Take a line out when its work is on `main`.
+
+## Options of `clone` that are not there
+- `-c KEY=VALUE`: refused with `unsupported:`. The most useful of them.
+- `--revision=REF`: refused with `unsupported:`.
+- `-s` (`--shared`) and `--reference`: refused as unknown options, with code 129; until they exist they should say `unsupported:`.
+- With `core.sharedRepository`, `clone.*`, GIT_WORK_TREE, GIT_DIR or GIT_INDEX_FILE: refused with `unsupported:`.
+
+## Other results than git
+- `remote add origin/sub URL` is taken although there is a remote `origin`; git refuses a name that is below another one (128).
+- `update-ref`, `stash` with nothing to save, and `merge` that is up to date fail without an identity; git does without.
+- A local `clone` of a repository with a damaged object fails; git copies it as it is.
+- A clone or fetch that is ended by a signal in the middle of a pack leaves the half-made folder, or `objects/tmp_objdir-bgit-*`; git takes them away. Blood has no signal handlers without FFI, so this waits for Blood.
+- `@{push}` is `unsupported:`.

@@ -46,10 +46,10 @@
 
 ## 6. Network and the whole library
 
-- [ ] 6.1 Do `gix-packetline` (16), `gix-transport` (138), `gix-protocol` (30) and `gix-negotiate` (6)
-- [ ] 6.2 Do `gix-credentials` (91)
-- [ ] 6.3 Classify the tests of `gix` (1229) in `docs/gitoxide-tests/gix.md`; verify that the inventory check passes
-- [ ] 6.4 Split what `gix` leaves to translate into tasks by area, added below this one; verify that every entry that says `translate` belongs to one of them
+- [x] 6.1 Do `gix-packetline` (16), `gix-transport` (138), `gix-protocol` (30) and `gix-negotiate` (6)
+- [x] 6.2 Do `gix-credentials` (91)
+- [x] 6.3 Classify the tests of `gix` (1229) in `docs/gitoxide-tests/gix.md`; verify that the inventory check passes
+- [x] 6.4 Split what `gix` leaves to translate into tasks by area, added below this one; verify that every entry that says `translate` belongs to one of them
 
 ## 7. Whole
 
