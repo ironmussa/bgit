@@ -138,7 +138,8 @@ The server says its format (`Advert.hash`, from the capability `object-format`, 
 In a bare mirror it is `HEAD` itself that follows the server. A clone from a server that says nothing of its HEAD takes the default branch if that is there.
 
 ## Differences from git
-- Packs are always kept; git unpacks those with less than 100 objects. No `.rev` files, no hooks, `description` or `info/exclude` in a clone.
+- No `.rev` files and no sample hooks.
+- `clone --progress` shows what the server says and `Receiving objects`, but not `Resolving deltas` or `Updating files`; `fetch` and `pull` take `--progress` and show nothing. A clone of a local path shows nothing, as in git.
 - Refs change in one transaction per reflog text (`storing head`, `fast-forward`, ...), not one per ref: a name conflict refuses the whole fetch, where git
   skips that ref. If a later one of these transactions fails, the earlier ones stay, with their objects.
 - `fetch` here empties FETCH_HEAD just before it changes refs, and bgit.cli after an earlier failure; git empties it before it starts. The changes of refs, and of remote-tracking refs after a push, go through the reference-transaction hook. With `--dry-run` it hears of a change of nothing, as from git.

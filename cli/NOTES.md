@@ -122,7 +122,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 ## For others
 - bgit.rev: `describe --long` on a commit whose nearest tag is a tag of a tag: git shows the id of the inner tag, this that of the commit.
 - bgit.refs: `committer` should take author or committer; `date_of` and the author in `place.blood` repeat it.
-- init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, the format `reftable` (`--ref-format`, `init.defaultRefFormat`, GIT_DEFAULT_REF_FORMAT), --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
+- init and clone make `description`, `info/exclude` and an empty `hooks` (`bgit.net.common_files`), without the samples of git; another folder of templates is refused. Refused too: --shared, the format `reftable` (`--ref-format`, `init.defaultRefFormat`, GIT_DEFAULT_REF_FORMAT), --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
 
 ## `serve`
 Not a command of git: a line-delimited JSON server for programs that ask often (`live.blood`, `serve_ops.blood`, `watch.blood`). Requests run concurrently on a bounded worker pool and write replies and push notifications through a single writer thread; `ping` and `stats` are answered directly without waiting for busy workers.

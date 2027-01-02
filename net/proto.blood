@@ -180,7 +180,7 @@ pub fn Listing.check(l: Listing) fails { bgit.Fault } {
 }
 
 /// A connection with its reader.
-pub linear struct Talk { pub conn: Conn, priv r: Reader, priv tmp: std.bytes.Bytes, pub advert: Advert, pub url: Url, pub messages: Vec<u8>, pub border: Border, pub unfiltered: bool = false }
+pub linear struct Talk { pub conn: Conn, priv r: Reader, priv tmp: std.bytes.Bytes, pub advert: Advert, pub url: Url, pub messages: Vec<u8>, pub border: Border, pub unfiltered: bool = false, priv tell: Tell = .Nothing, priv half: Vec<u8> = [] }
 
 pub fn Talk.close(move t: Talk) needs { Wire } {
     let Talk { conn, .. } = move t
@@ -254,7 +254,7 @@ pub fn Talk.open(u: Url, how: Connect) -> Talk from {} needs { Wire } fails { bg
     }
     a.check()?
     to_the_end(mut conn, mut tmp)?
-    Talk { conn, r, tmp, url: u.clone(), messages: [], border: Border { shallow: a.shallow.clone(), whole: [] }, advert: a }
+    Talk { conn, r, tmp, url: u.clone(), messages: [], border: Border { shallow: a.shallow.clone(), whole: [] }, advert: a, tell: how.tell }
 }
 
 /// The next packet, or `None` when the other side has hung up.
@@ -312,26 +312,63 @@ priv fn section(mut t: Talk) -> Section needs { Wire } fails { bgit.Fault } {
     fail bgit.fault("protocol error: unexpected section '${quoted(d)}'")
 }
 
+/// Shows what the server says, a line at a time.
+priv fn Talk.pass_on(mut t: Talk, d: [u8]) needs { std.os.Libc } {
+    t.half.push_bytes(d)
+    let e = t.half.len()
+    while e > 0 && t.half[e - 1] != '\n' && t.half[e - 1] != '\r' { e -= 1 }
+    // A line without an end must not fill the memory.
+    if e == 0 { if t.half.len() < 65536 { return }; e = t.half.len() }
+    std.os.write_stderr(bgit.raw(remote_lines(t.half[0..e])))
+    t.half = t.half[e..t.half.len()].to_vec()
+}
+/// Tells how many objects of a pack are here. `first` is the start of the pack, which has their number; `done` what was told last, in hundredths, and `at` when.
+priv struct Meter { on: bool, first: Vec<u8> = [], all: u64 = 0, done: u64 = 0, at: u64 = 0 }
+priv fn Meter.head(mut m: Meter, d: [u8]) {
+    if !m.on || m.first.len() >= 12 { return }
+    m.first.push_bytes(d[0..std.num.min<u64>(d.len(), 12 - m.first.len())])
+    if m.first.len() == 12 { m.all = bgit.be32(m.first, 8) }
+}
+/// As git: at each hundredth, and each second while bytes come.
+priv fn Meter.now(mut m: Meter, seen: u64, bytes: u64) needs { std.os.Libc } {
+    if m.all == 0 || seen >= m.all { return }
+    let (part, t) = (seen * 100 / m.all, std.perf.now_ns())
+    if part == m.done && t - m.at < 1000000000 { return }
+    m.done = part
+    m.at = t
+    let tenths = bytes * 10 / 1048576
+    std.os.write_stderr(bgit.raw("Receiving objects: ${if part < 10 { "  " } else { " " }}$part% ($seen/${m.all}), ${tenths / 10}.${tenths % 10} MiB\r"))
+}
+priv fn Meter.end(m: Meter) needs { std.os.Libc } { if m.all > 0 { std.os.write_stderr(bgit.raw("Receiving objects: 100% (${m.all}/${m.all}), done.\n")) } }
+
 /// Copies the pack from the side bands to `fd` until the flush packet. `first` is a packet that was already read.
 /// The pack is the last thing asked on a connection that is kept: a stream that is cut short must end, not wait.
-priv fn copy_pack(mut t: Talk, first: Option<Pkt>, fd: std.os.Fd, limit: u64, mut a: Arrival) -> u64 needs { Wire, std.os.Libc } fails { bgit.Fault } {
+priv fn copy_pack(mut t: Talk, first: Option<Pkt>, fd: std.os.Fd, limit: u64, mut a: Arrival, seen: std.sync.Atomic<u64>) -> u64 needs { Wire, std.os.Libc } fails { bgit.Fault } {
     let n: u64 = 0
     let held = first
+    let m = Meter { on: t.tell == .All }
     Wire.last(mut t.conn)
     loop {
         let p = if held is .Some(x) { x } else { t.next()? }
         held = .None
-        if p.kind is .Flush | .End { return n }
+        if p.kind is .Flush | .End {
+            if t.half.len() > 0 { std.os.write_stderr(bgit.raw(remote_lines(t.half))); t.half = [] }
+            m.end()
+            return n
+        }
         let d = t.r.data(p)
         if !(p.kind is .Data) || d.len() == 0 { fail bgit.fault("protocol error: unexpected packet in the pack") }
         let body: [u8] = d[1..d.len()]
         if d[0] == 1 {
             n += body.len()
+            m.head(body)
             if limit > 0 && n > limit { fail bgit.fault("the pack is larger than the limit of $limit bytes") }
             bgit.write_fd(fd, body) catch { e => fail bgit.fault("cannot write the pack: errno ${e.code}") }
             a.came(fd, n)?
+            m.now(a.count(seen), n)
         } else if d[0] == 2 {
             if t.messages.len() < 65536 { t.messages.push_bytes(body) }
+            if t.tell != .Nothing { t.pass_on(body) }
         } else if d[0] == 3 { fail bgit.fault("remote error: ${quoted(body)}") } else { fail bgit.fault("protocol error: unknown side band ${d[0]}") }
     }
 }
@@ -342,20 +379,25 @@ pub struct PackOptions { pub filter: Vec<u8> = [], pub include_tag: bool = true,
 
 priv fn put_id(mut out: Vec<u8>, word: str, id: bgit.Id, tail: str) fails { bgit.Fault } { put_str(mut out, "$word ${id.hex()}$tail\n")? }
 
+/// The first lines of a `fetch` request.
+priv fn fetch_begun(t: Talk, opt: PackOptions) -> Vec<u8> fails { bgit.Fault } {
+    let q: Vec<u8> = []
+    command(mut q, t.advert, "fetch")?
+    if t.tell == .Nothing { put_str(mut q, "no-progress\n")? }
+    if opt.include_tag { put_str(mut q, "include-tag\n")? }
+    q
+}
 /// Negotiates and copies the pack to `fd`; returns its size. git's schedule: 16 ids, then twice as many each round, up to 16384,
 /// then 10% more; it gives up on common history after 256 ids in vain.
-pub fn Talk.fetch_pack(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, fd: std.os.Fd, opt: PackOptions, mut a: Arrival) -> u64 needs { Wire, std.os.Libc } fails { bgit.Fault } {
-    if t.advert.version != 2 { return t.fetch_pack_v0(wants, mut n, mut o, f, fd, opt, mut a)? }
+pub fn Talk.fetch_pack(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, fd: std.os.Fd, opt: PackOptions, mut a: Arrival, seen: std.sync.Atomic<u64>) -> u64 needs { Wire, std.os.Libc } fails { bgit.Fault } {
+    if t.advert.version != 2 { return t.fetch_pack_v0(wants, mut n, mut o, f, fd, opt, mut a, seen)? }
     if (opt.shallow.len() > 0 || opt.depth.any()) && !t.advert.feature("fetch", "shallow") { fail bgit.fault("Server does not support shallow requests") }
     let common: Vec<bgit.Id> = []
     let burst: u64 = 16
     let in_vain: u64 = 0
     let seen_ack = false
     loop {
-        let q: Vec<u8> = []
-        command(mut q, t.advert, "fetch")?
-        put_str(mut q, "no-progress\n")?
-        if opt.include_tag { put_str(mut q, "include-tag\n")? }
+        let q = fetch_begun(t, opt)?
         put_str(mut q, "ofs-delta\n")?
         for x in opt.shallow { put_id(mut q, "shallow", x, "")? }
         opt.depth.lines(mut q)?
@@ -413,17 +455,17 @@ pub fn Talk.fetch_pack(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: 
             s = section(mut t)?
         }
         if !(s is .Pack) { fail bgit.fault("protocol error: expected a pack") }
-        return copy_pack(mut t, .None, fd, opt.limit, mut a)?
+        return copy_pack(mut t, .None, fd, opt.limit, mut a, seen)?
     }
 }
 
 priv fn filter_line(d: [u8]) -> Vec<u8> { let l = b"filter ".to_vec(); l.push_bytes(d); l.push('\n'); l }
 
 /// The capabilities asked for in version 0, out of those the server has.
-priv fn Advert.wanted(a: Advert, opt: PackOptions) -> str {
+priv fn Advert.wanted(a: Advert, opt: PackOptions, quiet: bool) -> str {
     let caps = " side-band-64k"
     if a.cap("ofs-delta").is_some() { caps.push(" ofs-delta") }
-    if a.cap("no-progress").is_some() { caps.push(" no-progress") }
+    if quiet && a.cap("no-progress").is_some() { caps.push(" no-progress") }
     if opt.include_tag && a.cap("include-tag").is_some() { caps.push(" include-tag") }
     if a.cap("object-format").is_some() { caps.push(" object-format=${a.hash.name()}") }
     if a.cap("agent").is_some() { caps.push(" agent=$AGENT") }
@@ -432,13 +474,13 @@ priv fn Advert.wanted(a: Advert, opt: PackOptions) -> str {
 }
 
 /// Versions 0 and 1 without `multi_ack`: one request with up to 256 ids. The pack can be larger than with version 2, never wrong.
-priv fn Talk.fetch_pack_v0(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, fd: std.os.Fd, opt: PackOptions, mut a: Arrival) -> u64 needs { Wire, std.os.Libc } fails { bgit.Fault } {
+priv fn Talk.fetch_pack_v0(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut o: bgit.Odb, f: bgit.Files, fd: std.os.Fd, opt: PackOptions, mut a: Arrival, seen: std.sync.Atomic<u64>) -> u64 needs { Wire, std.os.Libc } fails { bgit.Fault } {
     if (opt.shallow.len() > 0 || opt.depth.any()) && t.advert.cap("shallow").is_none() { fail bgit.fault("Server does not support shallow clients") }
     if opt.depth.more.is_some() && t.advert.cap("deepen-relative").is_none() { fail bgit.fault("Server does not support --deepen") }
     if opt.depth.since.is_some() && t.advert.cap("deepen-since").is_none() { fail bgit.fault("Server does not support --shallow-since") }
     if opt.depth.exclude.len() > 0 && t.advert.cap("deepen-not").is_none() { fail bgit.fault("Server does not support --shallow-exclude") }
     if t.advert.cap("side-band-64k").is_none() { fail bgit.fault("unsupported: a server without side-band-64k") }
-    let caps = t.advert.wanted(opt)
+    let caps = t.advert.wanted(opt, t.tell == .Nothing)
     let sieve = opt.filter.len() > 0 && t.advert.cap("filter").is_some()
     if sieve { caps.push(" filter") } else if opt.filter.len() > 0 { t.unfiltered = true }
     let q: Vec<u8> = []
@@ -464,13 +506,13 @@ priv fn Talk.fetch_pack_v0(mut t: Talk, wants: [bgit.Id], mut n: Negotiator, mut
     }
     // One NAK, or an ACK for each id that told the server something new; then the pack.
     let p = t.next()?
-    if t.r.line(p).eq(b"NAK") { return copy_pack(mut t, .None, fd, opt.limit, mut a)? }
+    if t.r.line(p).eq(b"NAK") { return copy_pack(mut t, .None, fd, opt.limit, mut a, seen)? }
     let acks: u64 = 0
     loop {
         let d = t.r.line(p)
         if !bgit.starts(d, 0, b"ACK ") {
             if acks == 0 { fail bgit.fault("protocol error: bad acknowledgment '${quoted(d)}'") }
-            return copy_pack(mut t, .Some(p), fd, opt.limit, mut a)?
+            return copy_pack(mut t, .Some(p), fd, opt.limit, mut a, seen)?
         }
         if d.len() != 4 + o.hash.digits() { fail bgit.fault("protocol error: bad acknowledgment '${quoted(d)}'") }
         let id = o.hash.parse_id(d, 4)?

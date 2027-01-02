@@ -18,6 +18,10 @@ pub struct FetchOptions {
     pub action: Vec<u8> = name_fetch()
     /// The largest pack to accept in bytes; 0 for no limit.
     pub max_pack: u64 = 0
+    /// Keep what comes as a pack, however small it is.
+    pub keep: bool = false
+    /// Leave the `.keep` beside a new pack, as `git fetch-pack` does: whoever asked changes the refs.
+    pub hold: bool = false
     /// Cut the history to so many commits, or make it so much longer than now, or whole; or cut it by time or by refs of the server.
     pub depth: Option<u64> = .None
     pub deepen: Option<u64> = .None
@@ -63,7 +67,7 @@ pub struct Update { pub dst: Vec<u8>, pub src: Vec<u8>, pub old: bgit.Id, pub ne
 /// `head` is the branch that the server's HEAD names, if that is known.
 /// `wants` is all that was asked for, in git's order; those from `tags_at` on are tags that follow what is fetched, and those from `late` on were only found in what came. `fetch_head` are the lines for FETCH_HEAD.
 /// `stopped` says why nothing was written at all, where all or nothing was asked for.
-pub struct FetchReport { pub updates: Vec<Update>, pub packs: Vec<Vec<u8>>, pub messages: Vec<u8>, pub wants: Vec<Want> = [], pub late: u64 = 0, pub tags_at: u64 = 0, pub fetch_head: Vec<u8> = [], pub unfiltered: bool = false, pub head: Option<Vec<u8>> = .None, pub stopped: Option<str> = .None }
+pub struct FetchReport { pub updates: Vec<Update>, pub packs: Vec<Vec<u8>>, pub small: Vec<Vec<u8>> = [], pub messages: Vec<u8>, pub wants: Vec<Want> = [], pub late: u64 = 0, pub tags_at: u64 = 0, pub fetch_head: Vec<u8> = [], pub unfiltered: bool = false, pub head: Option<Vec<u8>> = .None, pub stopped: Option<str> = .None }
 /// True when a ref was refused.
 pub fn FetchReport.rejected(r: FetchReport) -> bool {
     for u in r.updates { if u.outcome.rejected() { return true } }
@@ -170,7 +174,7 @@ priv fn current_branches(r: bgit.Repo, bare: bool) -> Vec<(Vec<u8>, Vec<u8>)> ne
 
 /// All that a transfer needs to know about this side.
 /// `shallow` is the border of the history: before the transfer that of the repository, then the new one.
-priv struct Local { common: Vec<u8>, hash: bgit.Hash, objects: Vec<u8>, more: Vec<Vec<u8>> = [], replace: Map<bgit.Id, bgit.Id> = Map.new(), held: Vec<bgit.Id>, shallow: Vec<bgit.Id>, dry: bool = false }
+priv struct Local { common: Vec<u8>, hash: bgit.Hash, objects: Vec<u8>, more: Vec<Vec<u8>> = [], replace: Map<bgit.Id, bgit.Id> = Map.new(), held: Vec<bgit.Id>, shallow: Vec<bgit.Id>, dry: bool = false, few: u64 = 0 }
 
 priv fn Local.store(me: Local, mut f: bgit.Files) -> bgit.Odb needs { std.os.Libc } fails { bgit.Fault } {
     let dirs: Vec<Vec<u8>> = [me.objects.clone()]
@@ -355,15 +359,17 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
     let installed: Vec<Installed> = []
     if !complete {
         bgit.config.takes_objects(r.common)?
+        me.few = few_to_fetch(cfg, opt, t)?
         let q = Quarantine.open(me.objects, me.more)?
         let res = try gather(q, mut t, l, mut me, mut ws, have, gone, follow, all.left, prune_specs, rem.url, opt, mut report)
         match res {
             .Err(e) => { Quarantine.discard(move q); fail e.clone() },
             .Ok(x) => d = x.clone(),
         }
-        if opt.dry_run { report.packs = [] }
-        q.install_all(report.packs, mut installed) catch { e => { Quarantine.discard(move q); fail e } }
+        if opt.dry_run { report.packs = []; report.small = [] }
+        let put = try { q.unpack(r, cfg, report.small)?; q.install_all(report.packs, mut installed)? }
         Quarantine.discard(move q)
+        put?
     } else { t.bye() }
     if report.late == 0 { report.late = ws.len() }
     report.wants = ws.clone()
@@ -395,7 +401,7 @@ pub fn fetch(r: bgit.Repo, cfg: bgit.config.Config, remote: Remote, who: [u8], o
         fail e.clone()
     }
     // Nothing uses what came if nothing was written.
-    for p in installed { if report.stopped.is_some() { p.undo() } else { p.release() } }
+    for p in installed { if report.stopped.is_some() { p.undo() } else if !opt.hold { p.release() } }
     note(whys, remote, mut report, mut notes)
     report
 }
@@ -526,6 +532,20 @@ priv fn settle(mut me: Local, border: Border, came: Ids, asked: bool, ws: [Want]
     Ids.of(move no)
 }
 
+/// Whether something is left out that the remote keeps for us. Without a filter, what it sends counts as from any other.
+priv fn FetchOptions.sieved(o: FetchOptions) -> bool { o.promisor && o.filter.len() > 0 }
+/// Below how many objects what comes becomes single files, as `fetch.unpackLimit` and `transfer.unpackLimit` say. With 0 it always does, and a negative number does not count.
+/// A bundle stays a pack, and so does what is sent without some objects.
+priv fn few_to_fetch(cfg: bgit.config.Config, opt: FetchOptions, t: Talk) -> u64 fails { bgit.Fault } {
+    let n: i64 = 100
+    for k in ["transfer", "fetch"] { if cfg.int(bgit.raw("$k.unpacklimit"))? is .Some(x) { if x >= 0 { n = x } } }
+    if opt.keep || opt.sieved() || t.conn.pipe is .Pack { .. } { 0 } else if n == 0 { std.u64.MAX } else { n.to_u64() }
+}
+/// Notes a pack that has come: with few objects it will become single files.
+priv fn FetchReport.came(mut r: FetchReport, q: Quarantine, n: Received, me: Local, opt: FetchOptions) needs { std.os.Libc, std.sys.Fs } fails { bgit.Fault } {
+    if opt.sieved() { q.promise(n.name, [])? }
+    if n.count < me.few { r.small.push(n.name.clone()) } else { r.packs.push(n.name.clone()) }
+}
 /// Transfers, checks and decides, all inside the quarantine.
 priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Vec<Want>, have: [bgit.refs.Ref], gone: [u64], follow: bool, left: [bgit.Id], specs: [Spec], url: [u8], opt: FetchOptions, mut report: FetchReport) -> Decision needs { Wire, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bgit.Fault } {
     let also: Vec<bgit.Id> = []
@@ -567,8 +587,8 @@ priv fn gather(q: Quarantine, mut t: Talk, l: Listing, mut me: Local, mut ws: Ve
         if round == 1 && !t.conn.stateless {
             let again = Talk.open(t.url, opt.connect)?
             defer Talk.close(move again)
-            if transfer(q, mut again, l, me, wants, also, opt, Depth {}, follow, false)? is .Some(n) { if opt.promisor { q.promise(n.name, [])? }; report.packs.push(n.name.clone()) }
-        } else if transfer(q, mut t, l, me, wants, also, opt, if round == 0 { depth.clone() } else { Depth {} }, follow, false)? is .Some(n) { if opt.promisor { q.promise(n.name, [])? }; report.packs.push(n.name.clone()) }
+            if transfer(q, mut again, l, me, wants, also, opt, Depth {}, follow, false)? is .Some(n) { report.came(q, n, me, opt)? }
+        } else if transfer(q, mut t, l, me, wants, also, opt, if round == 0 { depth.clone() } else { Depth {} }, follow, false)? is .Some(n) { report.came(q, n, me, opt)? }
         if round == 0 {
             border = t.border.clone()
             let f = bgit.Files.new()

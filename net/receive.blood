@@ -47,8 +47,8 @@ priv fn index_fault(e: bgit.indexpack.IndexError) -> bgit.Fault {
     }
 }
 
-/// A pack that has come: its name (`pack-<id>`), and whether all that its objects refer to is in it, if that was asked for.
-pub struct Received { pub name: Vec<u8>, pub closed: bool }
+/// A pack that has come: its name (`pack-<id>`), how many objects it came with, and whether all that its objects refer to is in it, if that was asked for.
+pub struct Received { pub name: Vec<u8>, pub closed: bool, pub count: u64 = 0 }
 
 /// What is done with a pack while it arrives: another task that waits at `to` is told how much there is, or, if `here`, `g` looks at it at once.
 linear struct Arrival { here: bool, g: bgit.indexpack.Growing, to: std.sync.Sink<u64>, told: u64 }
@@ -59,6 +59,8 @@ fn Arrival.came(mut a: Arrival, fd: std.os.Fd, n: u64) needs { std.os.Libc } fai
         let _ = a.to.try_send(n)
     }
 }
+/// How many objects have been looked at; `seen` is what the other task says.
+fn Arrival.count(a: Arrival, seen: std.sync.Atomic<u64>) -> u64 { if a.here { a.g.w.runs[0].count } else { seen.load(std.sync.Ordering.Relaxed) } }
 /// Indexes as much of the first `n` bytes of the pack as it can, until `enough` is set.
 priv fn look(mut g: bgit.indexpack.Growing, fd: std.os.Fd, n: u64, enough: std.sync.Atomic<bool>) needs { std.os.Libc } fails { bgit.Fault } {
     if !g.wants(n) { return }
@@ -68,12 +70,13 @@ priv fn look(mut g: bgit.indexpack.Growing, fd: std.os.Fd, n: u64, enough: std.s
     if r is .Err(_) { fail bgit.fault("SHA-1 collision attack detected") }
 }
 /// Indexes behind the one who receives, until that one has all and sets `over`.
-priv fn follow(mut g: bgit.indexpack.Growing, fd: std.os.Fd, news: std.sync.Channel<u64>, over: std.sync.Atomic<bool>) needs { std.os.Libc } fails { bgit.Fault } {
+priv fn follow(mut g: bgit.indexpack.Growing, fd: std.os.Fd, news: std.sync.Channel<u64>, over: std.sync.Atomic<bool>, seen: std.sync.Atomic<u64>) needs { std.os.Libc } fails { bgit.Fault } {
     loop {
         let n = news.recv() catch { _ => return }
         while news.try_recv() is .Ok(x) { n = x }
         if over.load(std.sync.Ordering.Relaxed) { return }
         look(mut g, fd, n, over)?
+        seen.store(g.w.runs[0].count, std.sync.Ordering.Relaxed)
     }
 }
 
@@ -85,9 +88,10 @@ pub fn Quarantine.receive(q: Quarantine, mut t: Talk, wants: [bgit.Id], mut n: N
     let g = bgit.indexpack.Growing.new(o.hash, io.budget, links)
     let news = std.sync.Channel.unbounded<u64>()
     defer std.sync.Channel.release(move news)
+    let seen = std.sync.Atomic.new(0u64)
     let r = if io.threads < 2 || std.tasks.Tasks.width() < 2 {
         let a = Arrival { here: true, g: move g, to: news.sink(), told: 0 }
-        let r = try { let _ = t.fetch_pack(wants, mut n, mut o, f, fd, po, mut a)? }
+        let r = try { let _ = t.fetch_pack(wants, mut n, mut o, f, fd, po, mut a, seen)? }
         let Arrival { g: back, to, .. } = move a
         std.sync.Sink.release(move to)
         g = move back
@@ -97,8 +101,8 @@ pub fn Quarantine.receive(q: Quarantine, mut t: Talk, wants: [bgit.Id], mut n: N
         let m = std.sync.Mutex.new(move g)
         let a = Arrival { here: false, g: bgit.indexpack.Growing.new(o.hash, 0, false), to: news.sink(), told: 0 }
         let r = scope {
-            let behind = fork { m.with { mut x => follow(mut x, fd, news, over)? } }
-            let r = try t.fetch_pack(wants, mut n, mut o, f, fd, po, mut a)
+            let behind = fork { m.with { mut x => follow(mut x, fd, news, over, seen)? } }
+            let r = try t.fetch_pack(wants, mut n, mut o, f, fd, po, mut a, seen)
             over.store(true, std.sync.Ordering.Relaxed)
             news.close()
             let b = std.tasks.Task.join(move behind)
@@ -125,12 +129,13 @@ fn Quarantine.finish(q: Quarantine, tmp: [u8], move g: Option<bgit.indexpack.Gro
     let m = std.os.mmap_ro_bytes(tmp) catch { _ => fail bgit.fault("bad pack: it is empty") }
     defer { std.ReadMap.close(move m) catch { _ => {} } }
     let pack = m.view_of()
+    let count = if pack.len() < 12 { 0u64 } else { bgit.be32(pack, 8) }
     let threads: u64 = if io.threads < 2 { 1 } else { 2 }
     let done = match move g { .Some(x) => try bgit.indexpack.Growing.finish(move x, pack, threads, io.budget, 0x7fffffff), .None => try bgit.indexpack.index_closed(o.hash, pack, threads, io.budget, 0x7fffffff, false) }
     match move done {
         .Ok(x) => {
             if bgit.be32(pack, 8) == 0 { std.os.unlink_bytes_quiet(tmp); return .None }
-            .Some(q.name_it(tmp, pack, o.hash, x.idx, x.closed)?)
+            .Some(Received { count, ..q.name_it(tmp, pack, o.hash, x.idx, x.closed)? })
         },
         .Err(e) => {
             if !(e is .Unresolved { .. }) { fail index_fault(e) }
@@ -144,7 +149,7 @@ fn Quarantine.finish(q: Quarantine, tmp: [u8], move g: Option<bgit.indexpack.Gro
                 let at = with_end(tmp, "_full")
                 create_file(at, full, 0o444, true)?
                 std.os.unlink_bytes_quiet(tmp)
-                return .Some(q.name_it(at, full, o.hash, idx, false)?)
+                return .Some(Received { count, ..q.name_it(at, full, o.hash, idx, false)? })
             }
         },
     }
@@ -157,6 +162,19 @@ priv fn Quarantine.name_it(q: Quarantine, tmp: [u8], pack: [u8], hash: bgit.Hash
     Received { name, closed }
 }
 priv fn with_end(p: [u8], e: str) -> Vec<u8> { let v = p.to_vec(); v.push_bytes(std.bytes.of_str(e)); v }
+
+/// Puts the objects of these packs to the others as single files.
+fn Quarantine.unpack(q: Quarantine, r: bgit.Repo, cfg: bgit.config.Config, names: [Vec<u8>]) needs { std.os.Libc } fails { bgit.Fault } {
+    if names.len() == 0 { return }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let s = bgit.write.Store.of(r, mut f, bgit.write.loose_level(cfg.int(b"core.compression")?, cfg.int(b"core.loosecompression")?)?)?
+    for n in names {
+        let p = with_end(bgit.join(bgit.join(q.dir, "pack"), n), ".pack")
+        let d = bgit.read_file(p) catch { e => fail bgit.fault_io("cannot read", p, e) }
+        let _ = bgit.gc.unpack_objects(mut s, f, d, false, false)?
+    }
+}
 
 /// A pack that was moved into place and is protected by its `.keep` until `release`.
 pub struct Installed { pub base: Vec<u8> }
