@@ -89,6 +89,11 @@ lines, hints and exit codes. Over ssh and pipes the pack is streamed; over http 
   `status -sb` and `for-each-ref` with `%(upstream)`; there bgit leaves it out.
 - With `--atomic`, if more than one ref cannot be written, git and bgit may name another one of them. Nothing is changed in either.
 - For a held lock bgit has its own words.
+- A signal in the middle of a pack leaves what is half made: the folder of a clone, or `objects/tmp_objdir-bgit-*` after a fetch. git takes them away; without FFI there is no way to act on a signal.
+  A server that hangs up is no signal: then nothing stays, as in git. The words about it are others.
+- `clone` refuses `--revision`, `-c`, `clone.*`, core.sharedRepository, GIT_WORK_TREE, GIT_DIR and GIT_INDEX_FILE before it makes anything. With `--single-branch`, from a repository whose HEAD has no commit, it brings no tags.
+- A fetch into a repository with damaged refs fails or goes on with other codes than git now and then, and `--dry-run` may say it where git does not. `@{push}` is `unsupported:`.
+- No warning that `refs/heads/HEAD` makes HEAD ambiguous. A push URL without a path has other words.
 
 ## https
 Blood's `tls` is, in its own words, "early pre-alpha and unaudited". https is refused unless `bgit.unauditedTls=true` or BGIT_UNAUDITED_TLS=1 (the variable wins).
@@ -106,12 +111,16 @@ helper that was told `protocol=http` must have given a login for it.
   and `continue` for a login of several steps. Such items reach only those who said `capability[]=authtype` or `state`, as in git (credentials.blood, `Knows`).
 - A name without a password in the URL is sent alone first, as git does, if the server offers `Basic` and nothing of Negotiate, Digest and NTLM: it may be a token. git tries an empty login where the server offers Negotiate; bgit does not.
 - git and bgit refuse a blank or a second `@` in the login of an http URL; `%20` and `%40` are fine.
+- Which `credential.<url>` sections count is decided in one place (`Credential.helpers`), for http and for the command: as for `http.<url>.*`, and by the letter only where one of the two is not a valid URL.
+- An empty `http.userAgent`: git sends no such header, bgit an empty one (the http library writes it). A carriage return in a credential: git starts the helper before it refuses, bgit refuses first.
 
 ## Proxies
 `http.proxy`, also for a URL (empty: none), then `http_proxy`, `https_proxy`/`HTTPS_PROXY`, `all_proxy`/`ALL_PROXY`; `no_proxy`/`NO_PROXY` has hosts, domains, `*` and ranges
 of IPv4 addresses and counts for all of them. Http goes to the proxy with the whole URL; for https the proxy only connects (`CONNECT`) and TLS, with all its checks, goes up to
 the server. https itself stays off without `bgit.unauditedTls`. The name of the server is looked up by the proxy. A login in the proxy's URL is sent as `Basic` with the
-first request, only to the proxy, and never shown. Unsupported: proxies over https and SOCKS, `http.proxyAuthMethod` but `basic` and `anyauth`. Not read: `remote.<name>.proxy`.
+first request, only to the proxy, and never shown. Unsupported: proxies over https and SOCKS, `http.proxyAuthMethod` but `basic` and `anyauth`.
+`remote.<name>.proxy` and `.proxyAuthMethod` come before all of them, for a remote that is called by its name; an empty one turns the proxy off. For a name without a password in the proxy's URL the
+helpers and the askpass program are asked once, for the proxy and not for the server; a name that is not there is not asked for.
 - Understood: `http.extraHeader`, `.userAgent`, `.followRedirects`, `.sslCAInfo`, `.sslVerify`, for all or for one URL. Any other `http.*` that fits the URL is refused.
 - gzip answers are undone as they come; requests of more than 1 KiB are compressed.
 

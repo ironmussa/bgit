@@ -259,13 +259,34 @@ priv fn net_clones(mut s: Suite, w: NetWorld) needs { std.os.Libc, std.sys.Proce
     s.check("failure keeps the empty folder", r.code != 0 && has("${into}2") && names_in(bytes("${into}2"))?.len() == 0, net_tell(r))
     let r = net_mine(mut s, ["clone", w.src.clone(), "$t/p/q/r"], [])?
     s.check("folders above are made", r.code == 0, net_tell(r))
-    let r = net_mine(mut s, ["clone", "$t/nope", "$t/p2/q/r"], [])?
-    s.check("folders above are removed", r.code != 0 && !has("$t/p2"), net_tell(r))
+    let r = net_mine(mut s, ["clone", "file://$t/nope", "$t/p2/q/r"], [])?
+    s.check("folders above stay, as in git", r.code != 0 && has("$t/p2/q") && !has("$t/p2/q/r"), net_tell(r))
     // A folder whose name is no UTF-8.
     let name = "$t/by\\0377tes 'q' $$x"
     let r = spawn("sh", ["-c", "cp -a \"$$0\" \"$$(printf %b \"$$1\")\"", w.src.clone(), name.clone()], t, s.env, [])?
     if r.code != 0 { fail bgit.fault("setup: ${net_tell(r)}") }
     let _ = net_clone(mut s, "source path that is not UTF-8", name, NetHow { raw: true })?
+    // SHA-256 source.
+    let sha = net_make(mut s, "$t/sha256", ["--object-format=sha256"])?
+    net_commit(mut s, sha, 3)?
+    let _ = net_clone(mut s, "sha256", sha, NetHow {})?
+    let _ = net_clone(mut s, "sha256, bare", sha, NetHow { opts: "--bare", bare: true })?
+    // url.*.insteadOf preserves the original URL.
+    let _ = net_clone(mut s, "insteadOf", "alias:", NetHow { env: ["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=url.${w.src}/.insteadOf", "GIT_CONFIG_VALUE_0=alias:"] })?
+    let _ = net_clone(mut s, "insteadOf, a path behind it", "alias:src", NetHow { env: ["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=url.$t/.insteadOf", "GIT_CONFIG_VALUE_0=alias:"] })?
+    // init.defaultObjectFormat is ignored during clone.
+    let _ = net_clone(mut s, "defaultObjectFormat sha256", w.src, NetHow { env: ["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=init.defaultObjectFormat", "GIT_CONFIG_VALUE_0=sha256"] })?
+    let _ = net_clone(mut s, "defaultObjectFormat invalid", w.src, NetHow { env: ["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=init.defaultObjectFormat", "GIT_CONFIG_VALUE_0=invalid"] })?
+    // core.symlinks=false from global config.
+    write("$t/sym.config", bytes("[core]\n\tsymlinks = false\n"))?
+    let _ = net_clone(mut s, "symlinks=false", w.src, NetHow { env: ["GIT_CONFIG_GLOBAL=$t/sym.config"] })?
+    // Branch preferred over tag of the same name.
+    let amb = net_make(mut s, "$t/ambig", [])?
+    net_commit(mut s, amb, 1)?
+    net_do(mut s, amb, ["checkout -qb feat"])?
+    net_commit(mut s, amb, 1)?
+    net_do(mut s, amb, ["checkout -q main", "tag feat"])?
+    let _ = net_clone(mut s, "--branch ambiguous", amb, NetHow { opts: "--branch feat" })?
 }
 
 /// What a tree holds: a file or link with content, or a tree.
@@ -307,14 +328,16 @@ priv fn net_safety(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.S
         let b = net_fresh(s, "git")
         let y = net_theirs(mut s, ["clone", "-q", "--no-local", d.clone(), b.clone()], [])?
         let x = net_mine(mut s, ["clone", d.clone(), a.clone()], [])?
-        if lax.any({ w => w == n }) { s.check("$n must be refused", x.code == 128 && !has(a), net_tell(x)); continue }
+        if lax.any({ w => w == n }) { s.check("$n must be refused", x.code == 128 && net_work(a)?.len() == 0, net_tell(x)); continue }
         let ok = (x.code == 0) == (y.code == 0)
         s.check("$n verdict", ok, "${net_tell(x)}\n  git ${net_tell(y)}")
-        if ok && x.code == 0 {
+        // A clone whose checkout is refused stays, without files, as git leaves it.
+        if has(a) != has(b) { s.check("$n what stays", false, "ours ${has(a)}, git ${has(b)}"); continue }
+        if ok && has(a) {
             let p = net_state(s, a, false)?
             let q = net_state(s, b, false)?
-            net_facts(mut s, n, p, q, ["tree", "index", "stat"])
-        } else { s.check("$n left something", !has(a), "") }
+            net_facts(mut s, n, p, q, if x.code == 0 { ["tree", "index", "stat"] } else { ["tree", "HEAD", "refs"] })
+        }
     }
 }
 
@@ -330,6 +353,8 @@ priv fn net_attr(mut s: Suite, name: str, spec: [(str, str)], env: [str]) needs 
     if y.code != 0 { fail bgit.fault("setup: ${net_tell(y)}") }
     let x = net_mine(mut s, ["clone", d, a.clone()], env)?
     s.check(name, x.code == 0, net_tell(x))
+    // `status` runs without the filter. Whether it reads the file depends on the second in which the index was written, but for a time that is not the one in the index.
+    if env.len() > 0 { for (f, _) in spec { for q in [a.clone(), b.clone()] { set_time("$q/$f", 1000000000)? } } }
     if x.code == 0 { net_same(mut s, name, a, b, false)? }
 }
 priv fn net_attributes(mut s: Suite) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
@@ -493,6 +518,13 @@ priv fn net_refspecs(mut s: Suite) needs { std.sys.Process, std.sys.Stdio } fail
     }
 }
 
+priv fn last_line(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in parts(d, '\n') { if x.len() > 0 { out = x.clone() } }
+    // The program of the package says `error: ` where `bgit` and git say `fatal: `.
+    for w in [b"error: ", b"fatal: "] { if bgit.starts(out, 0, w) { return out[w.len()..out.len()].to_vec() } }
+    out
+}
 priv fn net_http(mut s: Suite, w: NetWorld, b: str) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { bgit.Fault } {
     for (n, u, how) in [("plain", "/plain/src", NetHow {}), ("slash at the end", "/plain/src/", NetHow {}), ("content length", "/sized/src", NetHow {}), ("no version 2", "/old/src", NetHow {}), ("asked for v0", "/plain/src", NetHow { v0: true }),
         ("mirror", "/plain/src/.git", NetHow { opts: "--mirror", bare: true }), ("empty", "/plain/empty.git", NetHow {}), ("5000 refs", "/plain/many", NetHow {}), ("redirect", "/redir/src", NetHow {}), ("two redirects", "/redirabs/src", NetHow {}),
@@ -509,6 +541,13 @@ priv fn net_http(mut s: Suite, w: NetWorld, b: str) needs { std.os.Libc, std.sys
         let a = net_fresh(s, "ours")
         let r = net_ours(s, s.work, ["clone", "$b/$n/src", a.clone()], [], [], 60)?
         s.check(n, r.code == 128 && net_has(r.err, bytes(word)) && !has(a), net_tell(r))
+    }
+    // The message names the address as it was given, wherever the redirect led.
+    for u in ["/plain/gone", "/redir/gone", "/redirabs/gone", "/redirrel/gone", "/redir/err500/src", "/err500/src", "/forbidden/src", "/redir/forbidden/src"] {
+        let x = net_mine(mut s, ["ls-remote", "$b$u"], [])?
+        let y = net_theirs(mut s, ["ls-remote", "$b$u"], [])?
+        let (mine, theirs) = (last_line(x.err), last_line(y.err))
+        s.check("where it is not, $u", x.code == y.code && std.bytes.eq(mine, theirs), "${brief(mine)}\n  git ${brief(theirs)}")
     }
 }
 

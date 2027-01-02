@@ -10,6 +10,8 @@ pub struct CloneOptions {
     pub mirror: bool = false
     /// Where the git dir goes if not to `<dir>/.git`. It must not exist; the caller ties the two together.
     pub git_dir: Option<Vec<u8>> = .None
+    /// The address to write down as the remote's, where `insteadOf` made another one of it to connect to.
+    pub saved: Option<Vec<u8>> = .None
     /// The folder in the words of the user, for messages.
     pub word: Option<Vec<u8>> = .None
     /// Leaves the worktree empty, without an index.
@@ -39,8 +41,8 @@ pub struct CloneOptions {
 }
 
 /// `head` is the branch HEAD names (`refs/heads/...`), empty when it is detached; `commit` is what it leads to, if it exists.
-/// `notes` are warnings and errors of the checkout.
-pub struct CloneReport { pub git_dir: Vec<u8>, pub head: Vec<u8>, pub commit: Option<bgit.Id>, pub refs: u64, pub messages: Vec<u8>, pub empty: bool, pub notes: Vec<str> }
+/// `notes` are warnings and errors of the checkout; `broken` says why it stopped. The repository is whole all the same.
+pub struct CloneReport { pub git_dir: Vec<u8>, pub head: Vec<u8>, pub commit: Option<bgit.Id>, pub refs: u64, pub messages: Vec<u8>, pub empty: bool, pub notes: Vec<str>, pub broken: Option<str> = .None }
 
 /// The format of new repositories by GIT_DEFAULT_HASH.
 pub fn usual_hash() -> bgit.Hash needs { std.sys.Env } fails { bgit.Fault } {
@@ -49,30 +51,31 @@ pub fn usual_hash() -> bgit.Hash needs { std.sys.Env } fails { bgit.Fault } {
     bgit.Hash.of_name(v.view_of()) ?? fail bgit.fault("unknown hash algorithm '${quoted(v.view_of())}'")
 }
 
-/// The topmost folder on the way to `p` that does not exist, or `None` if `p` does.
-priv fn first_missing(p: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
-    if bgit.lstat(p).is_some() { return .None }
-    let at = p.to_vec()
-    loop {
-        let up = bgit.parent(at)
-        if up.len() >= at.len() || up.eq(b".") || bgit.exists(up) { return .Some(at) }
-        at = up
-    }
+/// What git says when `-b` names a tag with a message: `id` is the tag, `x` its commit.
+priv fn tag_note(branch: Option<Vec<u8>>, id: bgit.Id, x: bgit.Id) -> Vec<str> {
+    if x == id { return [] }
+    match branch { .Some(b) => ["warning: refs/tags/${bgit.text(b)} ${id.hex()} is not a commit!"], .None => [] }
 }
 
-/// Clones `url` into `dir` (`who` signs the reflogs), which must not exist or be empty. On failure nothing stays behind.
+/// Fails if a clone cannot go to `dir`, which the user calls `word`, because something is there.
+pub fn check_destination(dir: [u8], word: [u8]) needs { std.os.Libc } fails { bgit.Fault } {
+    if bgit.lstat(dir).is_none() { return }
+    let names = bgit.list_names(dir) catch { e => fail bgit.fault_io("cannot clone into", dir, e) }
+    if names.len() > 0 { fail bgit.fault("destination path '${quoted(word)}' already exists and is not an empty directory.") }
+}
+
+/// Clones `url` into `dir` (`who` signs the reflogs), which must not exist or be empty. On failure nothing stays behind, but a checkout that fails leaves what is there (`broken`).
 /// A local path should be absolute, because it is stored as it is.
 pub fn clone(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneReport needs { Wire, std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Fault } {
-    let missing = first_missing(dir)
-    if missing is .None {
-        let names = bgit.list_names(dir) catch { e => fail bgit.fault_io("cannot clone into", dir, e) }
-        if names.len() > 0 { fail bgit.fault("destination path '${quoted(opt.word ?? dir.to_vec())}' already exists and is not an empty directory.") }
-    }
+    let there = bgit.lstat(dir).is_some()
+    check_destination(dir, opt.word ?? dir.to_vec())?
     if opt.origin.len() == 0 || !storable_ref(bgit.join(b"refs/remotes", opt.origin)) { fail bgit.fault("'${quoted(opt.origin)}' is not a valid remote name") }
     if opt.git_dir is .Some(g) { if bgit.lstat(g).is_some() { fail bgit.fault("'${quoted(g)}' already exists") } }
+    bgit.make_dirs(bgit.parent(dir))?
     clone_into(url, dir, who, opt) catch { e => {
         if opt.git_dir is .Some(g) { remove_tree(g) }
-        if missing is .Some(m) { remove_tree(m) } else {
+        // As in git, folders above it that were made stay.
+        if !there { remove_tree(dir) } else {
             for n in bgit.list_names(dir) catch { _ => [] } { remove_tree(bgit.join(dir, n)) }
         }
         fail e
@@ -176,14 +179,9 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
     let gd = opt.git_dir.clone() ?? (if bare { dir.to_vec() } else { bgit.join(dir, ".git") })
     if opt.git_dir.is_some() { bgit.make_dirs(dir)? }
     for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] { bgit.make_dirs(bgit.join(gd, std.bytes.of_str(d)))? }
-    let cfg = clone_config(url, hash, if has_spec { .Some(text) } else { .None }, opt)?
-    let promised: Vec<u8> = []
-    if opt.filter.len() > 0 && !opt.whole {
-        let names: Vec<(Vec<u8>, bgit.Id)> = []
-        if l.find(b"HEAD") is .Some(k) { names.push((b"HEAD".to_vec(), l.refs[k].id)) }
-        for w in ws { names.push((w.src.clone(), w.id)) }
-        for n in names { promised.push_bytes(std.bytes.of_str("${n.1.hex()} ")); promised.push_bytes(n.0); promised.push('\n') }
-    }
+    let known = opt.saved ?? url.to_vec()
+    let cfg = clone_config(known, hash, if has_spec { .Some(text) } else { .None }, opt)?
+    let promised: Vec<u8> = if opt.filter.len() > 0 && !opt.whole { promise_of(l, ws) } else { [] }
 
     let wants: Vec<bgit.Id> = [w.id for w in ws]
     if head_id is .Some(id) { wants.push(id) }
@@ -219,6 +217,7 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
     if head_id is .Some(id) {
         let .Some(x) = commit_of(mut o, f, mut c, id)? else { fail bgit.fault("HEAD of the server is not a commit") }
         report.commit = .Some(x)
+        if head.is_none() { report.notes.append_move(tag_note(opt.branch, id, x)) }
     }
     let edits: Vec<bgit.refs.Edit> = []
     let start = bgit.join(b"refs/heads", opt.default_branch)
@@ -254,7 +253,7 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
         let repo = bgit.Repo.at(gd, .None)?
         let store = bgit.refs.Refs.open(repo, bgit.config.Config.load(repo)?)?
         let m = b"clone: from ".to_vec()
-        m.push_bytes(anonymous(url))
+        m.push_bytes(anonymous(known))
         store.apply(edits, bgit.refs.Note { who: who.to_vec(), message: .Some(m) }, mut o, f, mut c)?
     }
     if !bare && !opt.no_checkout {
@@ -267,10 +266,20 @@ priv fn clone_into(url: [u8], dir: [u8], who: [u8], opt: CloneOptions) -> CloneR
             // `$Id$` has ids of this repository, whatever was read before it was there.
             let how = opt.checkout.clone()
             how.convert.hash = hash
-            for n in bgit.worktree.checkout(gd, dir, tree, mut o, f, how, from)? { report.notes.push(n.clone()) }
+            let said = try bgit.worktree.checkout(gd, dir, tree, mut o, f, how, from)
+            match said { .Ok(v) => for n in v { report.notes.push(n.clone()) }, .Err(e) => report.broken = .Some(e.msg.clone()) }
         }
     }
     report
+}
+/// What the file beside a pack of a partial clone says: the refs that were asked for.
+priv fn promise_of(l: Listing, ws: [Want]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let names: Vec<(Vec<u8>, bgit.Id)> = []
+    if l.find(b"HEAD") is .Some(k) { names.push((b"HEAD".to_vec(), l.refs[k].id)) }
+    for w in ws { names.push((w.src.clone(), w.id)) }
+    for n in names { out.push_bytes(std.bytes.of_str("${n.1.hex()} ")); out.push_bytes(n.0); out.push('\n') }
+    out
 }
 /// A ref cannot be a folder of another one.
 priv fn check_tree_of_names(refs: [RemoteRef]) fails { bgit.Fault } {

@@ -39,7 +39,7 @@ priv fn address(c: Cx, u: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Env } fa
 /// Who signs the reflogs. Like git, this works without a configured name.
 priv fn signer(c: bgit.config.Config) -> Vec<u8> needs { std.sys.Env, std.sys.Clock } fails { bgit.Fault } {
     bgit.refs.committer(c) catch { e => {
-        if !e.msg.starts_with("no committer identity") { fail e }
+        if !bgit.refs.is_nobody(e) { fail e }
         let user = std.sys.Env.var("USER") ?? "unknown"
         let v = std.bytes.of_str("$user <$user@localhost> ")
         v.push_bytes(date_of([])?)
@@ -74,12 +74,14 @@ fn ls_remote(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, bgit.net.Wire } 
     let here: Option<Vec<u8>> = if o.words.len() > 0 { .None } else { try { Place.open(c)?.current()? } catch { _ => .None } }
     let name = if o.words.len() > 0 { o.words[0].clone() } else { bgit.net.fetch_remote(cfg, here)? }
     let told = if here is .Some(b) { name.len() > 0 && cfg.has(bgit.config.name_of(b"branch", b, b"remote")) } else { false }
-    let known = cfg.string(bgit.config.name_of(b"remote", name, b"url"))?
+    let known = bgit.net.first_url(cfg, name)?
     if known.is_none() && o.words.len() == 0 && !told { fail bgit.fault("No remote configured to list refs from.") }
     let shown = bgit.net.rewritten(cfg, known ?? name)?
     let url = bgit.net.placed(c.far_from()?, shown)?
     if o.has("--get-url") { c.out.push_bytes(shown); c.out.push_byte('\n'); return 0 }
-    let l = bgit.net.ls_remote(url, connect_of(cfg, o, url)?) catch { e => fail bgit.net.as_told(e, url, shown) }
+    let way = connect_of(cfg, o, url)?
+    way.remote = name.clone()
+    let l = bgit.net.ls_remote(url, way) catch { e => fail bgit.net.as_told(e, url, shown) }
     if o.words.len() == 0 && !o.has("-q") { bgit.put_text(mut c.err, "From ${t(known ?? name)}\n") }
     let n: u64 = 0
     let list: Vec<(Vec<u8>, str)> = []
@@ -164,6 +166,7 @@ fn Cx.may_copy(mut c: Cx, url: [u8], near: bool) needs { std.os.Libc, std.sys.En
     let said = bgit.net.check_source(url)?
     c.tell(mut said)
 }
+const NO_CHECKOUT: str = "warning: Clone succeeded, but checkout failed.\nYou can inspect what was checked out with 'git status'\nand retry with 'git restore --source=HEAD :/'\n\n"
 /// clone [--bare|--mirror] [-n|--no-checkout] [--no-tags] [-o NAME] [-b BRANCH] [-q] [--upload-pack=PROGRAM] [--depth N] [--shallow-since=DATE]
 ///     [--shallow-exclude=REF]... [--[no-]single-branch] [--[no-]reject-shallow] [--filter=SPEC] URL [FOLDER]
 fn clone(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks, bgit.net.Wire } fails { bgit.Fault } {
@@ -179,18 +182,21 @@ fn clone(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.s
     there_to_clone(c, o.words[0])?
     let bare = o.has("--bare") || o.has("--mirror")
     let apart = git_dir_apart(c, o, true)?
-    let url = bgit.net.rewritten(cfg, address(c, o.words[0])?)?
+    let given = address(c, o.words[0])?
+    let url = bgit.net.rewritten(cfg, given)?
     let word = clone_word(o, url, bare)?
     let to = c.path(word)
     let k = bgit.worktree.CheckoutOptions.of(cfg)?
     // A name that is no format is an error, though the server tells which one it is.
     let _ = bgit.net.usual_hash()?
-    let opt = bgit.net.CloneOptions { bare: o.has("--bare"), mirror: o.has("--mirror"), no_checkout: o.has("-n"), no_tags: o.has("--no-tags"), branch: o.get("-b"), connect: connect_of(cfg, o, url)?, checkout: k, word: .Some(word) }
+    let opt = bgit.net.CloneOptions { bare: o.has("--bare"), mirror: o.has("--mirror"), no_checkout: o.has("-n"), no_tags: o.has("--no-tags"), branch: o.get("-b"), connect: connect_of(cfg, o, url)?, checkout: k, word: .Some(word.clone()), saved: .Some(given) }
     if o.get("-o") is .Some(n) { opt.origin = n }
+    opt.connect.remote = opt.origin.clone()
     let cut = depth_words(o)?
     opt.reject_shallow = last_word(o, "--reject-shallow", "--no-reject-shallow") ?? false
     // As in git, a path is copied whole; `file://` or --no-local goes through the protocol.
     let quiet = o.has("-q")
+    bgit.net.check_destination(to, word)?
     if !quiet { bgit.put_text(mut c.err, if bare { "Cloning into bare repository '${t(to)}'...\n" } else { "Cloning into '${t(to)}'...\n" }) }
     let near = bgit.net.is_local_path(url) && !o.has("--no-local") && !bgit.net.is_bundle(url)
     if near { for n in ["--depth", "--shallow-since", "--shallow-exclude"] { if o.has(n) { c.err.push_str("warning: $n is ignored in local clones; use file:// instead.\n") } } } else if !bgit.net.is_bundle(url) { opt.depth = cut.0; opt.shallow_since = cut.1; opt.shallow_exclude = cut.2 }
@@ -208,6 +214,7 @@ fn clone(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.s
     if r.empty { c.err.push_str("warning: You appear to have cloned an empty repository.\n") }
     if near && !quiet { c.err.push_str("done.\n") }
     c.tell(mut r.notes)
+    if r.broken is .Some(m) { bgit.put_text(mut c.err, "fatal: $m\n$NO_CHECKOUT"); return 128 }
     // The new repository has no hooks, but the user may have some for all of them.
     if r.commit.is_some() && !bare && !o.has("-n") {
         let repo = bgit.Repo.at(r.git_dir, .Some(to.clone()))?

@@ -93,7 +93,9 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   --no-show-forced-updates, --write-commit-graph. `-j` and fetch.parallel only change the words of an error. There is no gc and no commit-graph after a fetch.
   With --dry-run git names a tag twice that only follows; bgit once. Without any remote, `fetch` does nothing, as in git.
 - remote: complete but for remotes in `.git/remotes` and `.git/branches`, and patterns that start with `!`. A rename sets the new names first and then deletes the old ones, where git goes the other
-  way. `remote show` refuses push refspecs that fit nothing.
+  way. `remote show` refuses push refspecs that fit nothing. A bad line of the configuration is named as in `.git/config`, also with `--git-dir`.
+- Who it is (`bgit.refs.person`): nothing is guessed from the system, as if `user.useConfigOnly` were true. `update-ref`, `stash` with nothing to save and `merge` that is up to date also want a name; git does without.
+- `mv` does not look into a file whose ctime is another one; git does, which only shows with a wrong `core.bigFileThreshold`.
 - pull: fetch, then our own merge or rebase.
 - Tests: `bin/suite options` (describe, config, read-tree, the options before the command and others of the commands of every day), `mv` (mv, add, rm, sparse, submodules), `where` (GIT_DIR and the like, rev-parse), `small` (the small commands, grep, diff-tree), `lists` (for-each-ref, lists of branch and tag, verify-tag --format), `remote` (remote, fetch, pull, push with hook and submodules), `blame-cli` (blame, annotate).
 

@@ -118,33 +118,33 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | src/open/mod.rs | tests::copying_for_another_repository_clears_repository_specific_state | not applicable | gitoxide's internal Repository clone/copy semantics for Rust |
 | src/open/mod.rs | tests::retained_bare_submodule_checkout_is_used_for_safe_directory_checks | not applicable | gitoxide retain_inferred_worktree_when_bare API for safe.directory checking |
 | src/open/repository.rs | rooted_core_worktree_uses_the_current_drive | not applicable | Windows drive letter handling for core.worktree |
-| src/remote/connection/fetch/update_refs/tests.rs | update::checked_out_branches_in_worktrees_are_rejected_with_additional_information | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::corrupt_source_object_offsets_are_not_object_absence | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::fast_forwards_are_called_out_even_if_force_is_given | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::incomplete_linked_worktrees_without_a_head_are_ignored | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::local_direct_refs_are_written_with_symbolic_ones | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::local_symbolic_refs_can_be_overwritten | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::malformed_commits_cannot_force_reference_updates | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::non_commit_targets_can_still_be_updated | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::non_fast_forward_is_rejected_but_appears_to_be_fast_forward_in_dryrun_mode | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::non_fast_forward_is_rejected_if_dry_run_is_disabled | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::remote_refs_cannot_map_to_local_head | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_are_peeled_even_if_their_target_is_mapped | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_can_always_be_set_as_there_is_no_scenario_where_it_could_be_nonexisting_and_rejected | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_with_locally_unavailable_target_dont_overwrite_valid_local_branches | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_with_locally_unavailable_target_result_in_valid_peeled_branches | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::symbolic_tags_with_malformed_referents_are_not_unborn | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::symbolic_tags_with_missing_objects_are_not_unborn | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::unborn_remote_branches_can_be_created_locally_if_they_are_new | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::unborn_remote_branches_can_update_local_unborn_branches | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::unborn_remote_refs_dont_overwrite_valid_local_refs | translate | |
-| src/remote/connection/fetch/update_refs/tests.rs | update::various_valid_updates | translate | |
-| src/remote/name.rs | tests::remote_tracking_ref_preserves_bytes_and_supports_namespace_prefixes | translate | |
-| src/remote/url/scheme_permission.rs | tests::allow_protocol_overrides_all_other_policy | translate | |
-| src/remote/url/scheme_permission.rs | tests::helper_forms_use_the_transport_name_for_permissions | translate | |
-| src/remote/url/scheme_permission.rs | tests::legacy_protocol_names_are_canonical | translate | |
-| src/remote/url/scheme_permission.rs | tests::the_file_transport_defaults_to_the_user_policy | translate | |
-| src/remote/url/scheme_permission.rs | tests::unknown_helpers_default_to_user_while_ext_remains_denied | translate | |
+| src/remote/connection/fetch/update_refs/tests.rs | update::checked_out_branches_in_worktrees_are_rejected_with_additional_information | translated | `suite/remote` refs fetched: "into the branch here", "into a branch of a worktree", "into one of a worktree in another", "into one of a worktree that is gone", "into one of a locked worktree" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::corrupt_source_object_offsets_are_not_object_absence | covered | `suite/packs` damaged: "place far behind", "place above 4 GB" damage the offsets of an index; commands stop and do not take the object for missing |
+| src/remote/connection/fetch/update_refs/tests.rs | update::fast_forwards_are_called_out_even_if_force_is_given | covered | `suite/remote` fetch: new commits come through the forced default refspec `+refs/heads/*`, output and reflogs compared |
+| src/remote/connection/fetch/update_refs/tests.rs | update::incomplete_linked_worktrees_without_a_head_are_ignored | translated | `suite/remote` refs fetched: "a worktree without HEAD", "a locked one without HEAD", "a worktree without HEAD, elsewhere" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::local_direct_refs_are_written_with_symbolic_ones | translated | `suite/remote` refs fetched: "one that leads to another, over a branch", "HEAD to a new name" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::local_symbolic_refs_can_be_overwritten | translated | `suite/remote` refs fetched: "over one that leads to a branch", "back, over one that leads to a branch", "forced, over one that leads to a branch", "over one that leads to nothing" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::malformed_commits_cannot_force_reference_updates | translated | `suite/remote` damaged refs: "over a malformed commit"; git and bgit both stop and leave the ref |
+| src/remote/connection/fetch/update_refs/tests.rs | update::non_commit_targets_can_still_be_updated | translated | `suite/remote` refs fetched: "a blob over a commit", "a commit over a blob", "a blob to a branch", "a tag to a branch" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::non_fast_forward_is_rejected_but_appears_to_be_fast_forward_in_dryrun_mode | translated | `suite/remote` refs fetched: "back", "back, forced", "forward", "a tag that is another" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::non_fast_forward_is_rejected_if_dry_run_is_disabled | covered | `suite/remote` fetch: non-ff rejected, +forced accepted |
+| src/remote/connection/fetch/update_refs/tests.rs | update::remote_refs_cannot_map_to_local_head | translated | `suite/remote` refs fetched: "to HEAD"; git writes `refs/heads/HEAD`, unlike gix |
+| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_are_peeled_even_if_their_target_is_mapped | translated | `suite/remote` refs fetched: "HEAD and its branch", "one that leads to another" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_can_always_be_set_as_there_is_no_scenario_where_it_could_be_nonexisting_and_rejected | translated | `suite/remote` refs fetched: "one that leads to another", "HEAD to a new name" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_with_locally_unavailable_target_dont_overwrite_valid_local_branches | translated | `suite/remote` refs fetched: "one that leads to another, over a branch", "one that leads to nothing, over a branch" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::remote_symbolic_refs_with_locally_unavailable_target_result_in_valid_peeled_branches | translated | `suite/remote` refs fetched: "one that leads to another", "HEAD to a new name" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::symbolic_tags_with_malformed_referents_are_not_unborn | translated | `suite/remote` damaged refs: "a tag that leads to a malformed one"; git and bgit both stop and leave the ref |
+| src/remote/connection/fetch/update_refs/tests.rs | update::symbolic_tags_with_missing_objects_are_not_unborn | translated | `suite/remote` damaged refs: "a tag that leads to one whose object is gone"; git and bgit both stop and leave the ref |
+| src/remote/connection/fetch/update_refs/tests.rs | update::unborn_remote_branches_can_be_created_locally_if_they_are_new | translated | `suite/remote` refs fetched: "one that leads to nothing", "unborn on the other side"; git says that it cannot find the ref and makes nothing |
+| src/remote/connection/fetch/update_refs/tests.rs | update::unborn_remote_branches_can_update_local_unborn_branches | translated | `suite/remote` refs fetched: "unborn on the other side, HEAD:refs/heads/ls" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::unborn_remote_refs_dont_overwrite_valid_local_refs | translated | `suite/remote` refs fetched: "unborn on the other side, HEAD:refs/heads/old", "one that leads to nothing, over a branch" |
+| src/remote/connection/fetch/update_refs/tests.rs | update::various_valid_updates | covered | `suite/remote` fetch: fast-forward, forced tag, rejected non-ff, checked-out branch, all compared with git |
+| src/remote/name.rs | tests::remote_tracking_ref_preserves_bytes_and_supports_namespace_prefixes | not applicable | pure internal string assembly for refs/remotes/<remote>/<suffix>; tested end-to-end in `suite/remote` fetch and `suite/net` clone |
+| src/remote/url/scheme_permission.rs | tests::allow_protocol_overrides_all_other_policy | covered | `suite/remote` push: GIT_ALLOW_PROTOCOL as `ssh:https` and `file`, with protocol.file.allow=always |
+| src/remote/url/scheme_permission.rs | tests::helper_forms_use_the_transport_name_for_permissions | not applicable | bgit runs no remote helpers; `foo::x`, `file::x` and `ext::x` are refused whatever the settings allow, tested by `suite/remote` gates |
+| src/remote/url/scheme_permission.rs | tests::legacy_protocol_names_are_canonical | translated | `suite/remote` gates: "an old section", "an old section before another name", "another name", with the transport `file` |
+| src/remote/url/scheme_permission.rs | tests::the_file_transport_defaults_to_the_user_policy | translated | `suite/remote` gates: "nothing" and "user" with GIT_PROTOCOL_FROM_USER 0, 1, false and not set |
+| src/remote/url/scheme_permission.rs | tests::unknown_helpers_default_to_user_while_ext_remains_denied | not applicable | bgit runs no remote helpers; `foo::x`, `file::x` and `ext::x` are refused whatever the settings allow, tested by `suite/remote` gates |
 | src/status/collect/tests.rs | cancellation_returns_no_partial_snapshot_and_allows_retry | not applicable | Rust iterator collection API for the status monitor |
 | src/status/collect/tests.rs | nested_submodule_changes_are_fully_collected_synchronously | not applicable | Rust iterator collection API for the status monitor |
 | src/status/collect/tests.rs | submodule_collection_observes_its_callers_borrowed_interrupt | not applicable | Rust iterator collection API for the status monitor |
@@ -222,53 +222,53 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix-init.rs | repository_transitions_do_not_inherit_repository_environment_overrides | not applicable | gitoxide main_repo()/into_repo() API; the env non-inheritance for worktrees is inherent |
 | tests/gix-init.rs | submodule_open_propagates_missing_environment_configuration | not applicable | gitoxide submodule open API with incomplete GIT_CONFIG_COUNT; the env vars are tested in `suite/config` |
 | tests/gix-init.rs | with_overrides::order_from_api_and_cli_and_environment | not applicable | gitoxide config override precedence API; most keys are gitoxide-specific; the git-visible env vars (GIT_AUTHOR_NAME etc.) are tested in `suite/cli` |
-| tests/gix/clone.rs | blocking_io::adopting_sha256_preserves_in_memory_sharing_for_clone_writes | translate | |
+| tests/gix/clone.rs | blocking_io::adopting_sha256_preserves_in_memory_sharing_for_clone_writes | translated | `suite/net` clone: sha256, sha256 bare |
 | tests/gix/clone.rs | blocking_io::clone_preserves_the_remote_name_in_config_and_tracking_refs | covered | `suite/net` clone: --origin up/stream |
-| tests/gix/clone.rs | blocking_io::clone_rewrites_the_spelling_it_saves | translate | |
-| tests/gix/clone.rs | blocking_io::drop_after_failed_fetch_into_non_empty_directory_preserves_destination | translate | |
-| tests/gix/clone.rs | blocking_io::failed_checkout_still_cleans_up_an_initially_empty_destination | covered | `suite/net` clone: failure keeps the empty folder |
-| tests/gix/clone.rs | blocking_io::fetch_and_checkout | translate | |
+| tests/gix/clone.rs | blocking_io::clone_rewrites_the_spelling_it_saves | translated | `suite/net` clone: insteadOf (saved URL compared) |
+| tests/gix/clone.rs | blocking_io::drop_after_failed_fetch_into_non_empty_directory_preserves_destination | not applicable | gix `destination_must_be_empty: Some(false)` API option; git rejects non-empty destinations before fetch starts |
+| tests/gix/clone.rs | blocking_io::failed_checkout_still_cleans_up_an_initially_empty_destination | covered | `suite/net` checkout safety: what stays of a clone whose checkout is refused is compared; git keeps the repository without files, unlike gix |
+| tests/gix/clone.rs | blocking_io::fetch_and_checkout | covered | `suite/net` clone: plain; index entries match HEAD tree, files on disk match index |
 | tests/gix/clone.rs | blocking_io::fetch_and_checkout_does_not_follow_delayed_symlink_prefixes | covered | `suite/net` checkout safety: link then dir |
 | tests/gix/clone.rs | blocking_io::fetch_and_checkout_empty_remote_repo | covered | `suite/net` clone: empty bare source |
-| tests/gix/clone.rs | blocking_io::fetch_and_checkout_honors_shared_repository_permissions | covered | `suite/net` clone: plain (permissions compared) |
-| tests/gix/clone.rs | blocking_io::fetch_and_checkout_into_non_empty_directory | covered | `suite/net` clone: into a folder |
-| tests/gix/clone.rs | blocking_io::fetch_and_checkout_into_non_empty_directory_does_not_overwrite_pre_existing_tracked_file | translate | |
-| tests/gix/clone.rs | blocking_io::fetch_and_checkout_into_non_empty_directory_with_existing_dot_git_is_rejected | translate | |
-| tests/gix/clone.rs | blocking_io::fetch_and_checkout_specific_annotated_tag | covered | `suite/net` clone: --branch light |
+| tests/gix/clone.rs | blocking_io::fetch_and_checkout_honors_shared_repository_permissions | covered | `suite/worktree` new ones: shared: group, 0640 and true are `unsupported:` in bgit; false, umask and 0 compared with git |
+| tests/gix/clone.rs | blocking_io::fetch_and_checkout_into_non_empty_directory | not applicable | gix `destination_must_be_empty: Some(false)` API option (clone.rs:1062); git rejects non-empty destinations |
+| tests/gix/clone.rs | blocking_io::fetch_and_checkout_into_non_empty_directory_does_not_overwrite_pre_existing_tracked_file | not applicable | gix `destination_must_be_empty: Some(false)` API option; git rejects non-empty destinations |
+| tests/gix/clone.rs | blocking_io::fetch_and_checkout_into_non_empty_directory_with_existing_dot_git_is_rejected | not applicable | gix `destination_must_be_empty: Some(false)` API option; git rejects non-empty destinations |
+| tests/gix/clone.rs | blocking_io::fetch_and_checkout_specific_annotated_tag | covered | `suite/net` clone: --branch v1 (the annotated tag; `light` is the lightweight one) |
 | tests/gix/clone.rs | blocking_io::fetch_and_checkout_specific_non_existing | covered | `suite/net` clone: no such branch |
 | tests/gix/clone.rs | blocking_io::fetch_and_checkout_specific_ref | covered | `suite/net` clone: --branch |
-| tests/gix/clone.rs | blocking_io::fetch_and_checkout_specific_revision | translate | |
-| tests/gix/clone.rs | blocking_io::fetch_only_adopts_remote_sha256_object_format | translate | |
-| tests/gix/clone.rs | blocking_io::fetch_only_with_configuration | translate | |
-| tests/gix/clone.rs | blocking_io::fetch_only_with_custom_tracking_branch | translate | |
+| tests/gix/clone.rs | blocking_io::fetch_and_checkout_specific_revision | not applicable | bgit has no `clone --revision` and says `unsupported:`, leaving nothing behind; tested by `suite/remote` clones: "clone --revision=refs/heads/side" |
+| tests/gix/clone.rs | blocking_io::fetch_only_adopts_remote_sha256_object_format | translated | `suite/net` clone: sha256, sha256 bare |
+| tests/gix/clone.rs | blocking_io::fetch_only_with_configuration | not applicable | bgit has no `clone -c` and says `unsupported:`, leaving nothing behind; tested by `suite/remote` clones: "clone -c a.b=c" |
+| tests/gix/clone.rs | blocking_io::fetch_only_with_custom_tracking_branch | not applicable | bgit has no `clone -c` and says `unsupported:`, leaving nothing behind; tested by `suite/remote` clones: "clone -o team/origin -c remote.team/origin.fetch=…" |
 | tests/gix/clone.rs | blocking_io::fetch_only_without_configuration | covered | `suite/net` clone: plain |
-| tests/gix/clone.rs | blocking_io::fetch_shallow_no_checkout_then_unshallow | translate | |
-| tests/gix/clone.rs | blocking_io::fetch_specific_revision_bare_and_shallow | translate | |
-| tests/gix/clone.rs | blocking_io::from_non_shallow_by_deepen_exclude_then_deepen_to_unshallow | translate | |
-| tests/gix/clone.rs | blocking_io::from_non_shallow_then_deepen_then_deepen_since_to_unshallow | translate | |
-| tests/gix/clone.rs | blocking_io::from_shallow_allowed_by_default | translate | |
-| tests/gix/clone.rs | blocking_io::from_shallow_prohibited_with_option | translate | |
-| tests/gix/clone.rs | blocking_io::inherited_core_symlinks_false_is_respected | covered | `suite/net` clone: plain and checkout safety |
-| tests/gix/clone.rs | blocking_io::interrupted_checkout_returns_a_partial_outcome_and_keeps_the_repository | translate | |
-| tests/gix/clone.rs | blocking_io::invalid_specific_revisions_are_rejected | translate | |
-| tests/gix/clone.rs | blocking_io::pack_entry_limit_set_at_open_applies_to_initial_fetch | translate | |
-| tests/gix/clone.rs | blocking_io::remote_head_overwrites_a_branch_named_head | translate | |
-| tests/gix/clone.rs | blocking_io::remote_head_uses_the_first_peer_before_local_head_updates | translate | |
-| tests/gix/clone.rs | blocking_io::shallow_clone_uses_single_branch_refspec | translate | |
-| tests/gix/clone.rs | blocking_io::shallow_clone_with_ambiguous_branch_and_tag_name_prefers_branch | translate | |
+| tests/gix/clone.rs | blocking_io::fetch_shallow_no_checkout_then_unshallow | covered | `suite/depth` shallow: --depth=1 clone then fetch --unshallow |
+| tests/gix/clone.rs | blocking_io::fetch_specific_revision_bare_and_shallow | not applicable | bgit has no `clone --revision` and says `unsupported:`, leaving nothing behind; tested by `suite/remote` clones: "clone --revision=HEAD --depth=1 --no-local", "clone --revision=main --bare" |
+| tests/gix/clone.rs | blocking_io::from_non_shallow_by_deepen_exclude_then_deepen_to_unshallow | covered | `suite/depth` shallow: --shallow-exclude clone then --deepen to unshallow |
+| tests/gix/clone.rs | blocking_io::from_non_shallow_then_deepen_then_deepen_since_to_unshallow | covered | `suite/depth` shallow: --depth clone, then --deepen, then --shallow-since to unshallow |
+| tests/gix/clone.rs | blocking_io::from_shallow_allowed_by_default | covered | `suite/depth` shallow: clone from a shallow server succeeds by default |
+| tests/gix/clone.rs | blocking_io::from_shallow_prohibited_with_option | translated | `suite/depth` shallow: `--reject-shallow`; the setting `clone.rejectShallow` is `unsupported:`, `suite/remote` clones: "clone.rejectShallow" |
+| tests/gix/clone.rs | blocking_io::inherited_core_symlinks_false_is_respected | translated | `suite/net` clone: symlinks=false (global config, link written as plain file) |
+| tests/gix/clone.rs | blocking_io::interrupted_checkout_returns_a_partial_outcome_and_keeps_the_repository | translated | `suite/remote` stopped: "the checkout fails"; the repository stays and git says how to go on |
+| tests/gix/clone.rs | blocking_io::invalid_specific_revisions_are_rejected | not applicable | bgit has no `clone --revision` and says `unsupported:`, leaving nothing behind; tested by `suite/remote` clones: "clone --revision=nope" |
+| tests/gix/clone.rs | blocking_io::pack_entry_limit_set_at_open_applies_to_initial_fetch | not applicable | gitoxide-specific `gitoxide.objects.maxPackEntryBytes`; git has no equivalent config key |
+| tests/gix/clone.rs | blocking_io::remote_head_overwrites_a_branch_named_head | covered | `suite/net` clone: odd names (includes a branch named "HEAD", refs compared) |
+| tests/gix/clone.rs | blocking_io::remote_head_uses_the_first_peer_before_local_head_updates | not applicable | bgit has no `clone -c` and says `unsupported:`, leaving nothing behind; tested by `suite/remote` clones: "clone -c remote.origin.fetch=+refs/heads/main:refs/heads/b -b side" |
+| tests/gix/clone.rs | blocking_io::shallow_clone_uses_single_branch_refspec | covered | `suite/depth` shallow: --single-branch, --depth=1 refspecs compared |
+| tests/gix/clone.rs | blocking_io::shallow_clone_with_ambiguous_branch_and_tag_name_prefers_branch | translated | `suite/net` clone: --branch ambiguous (both branch and tag named "feat", branch preferred) |
 | tests/gix/clone.rs | clone_and_destination_must_be_empty | covered | `suite/net` clone: into a full folder |
-| tests/gix/clone.rs | clone_and_early_persist_without_receive | translate | |
-| tests/gix/clone.rs | clone_bare_into_empty_directory_and_early_drop | translate | |
+| tests/gix/clone.rs | clone_and_early_persist_without_receive | translated | `suite/remote` clones: "nothing to clone", "nothing to clone -n" |
+| tests/gix/clone.rs | clone_bare_into_empty_directory_and_early_drop | translated | `suite/remote` stopped: "the server hangs up, …, clone --bare to e"; the folder that was there stays, empty |
 | tests/gix/clone.rs | clone_destination_from_url | covered | `suite/net` clone: folder names |
-| tests/gix/clone.rs | clone_destination_from_url_preserves_http_suffixes | covered | `suite/net` clone: folder names |
-| tests/gix/clone.rs | clone_destination_from_url_rejects_empty_and_unsafe_names | translate | |
-| tests/gix/clone.rs | clone_from_a_host_only_url_requires_an_explicit_destination | translate | |
-| tests/gix/clone.rs | clone_ignores_default_object_format | translate | |
-| tests/gix/clone.rs | clone_ignores_repository_paths_and_keeps_preferences | translate | |
-| tests/gix/clone.rs | clone_into_empty_directory_and_early_drop | translate | |
-| tests/gix/clone.rs | clone_with_worktree_accepts_explicit_destination_names | translate | |
-| tests/gix/clone.rs | clone_with_worktree_and_destination_must_be_empty | translate | |
-| tests/gix/clone_refs.rs | bare_clone_persists_an_explicit_default_mapping | translate | |
+| tests/gix/clone.rs | clone_destination_from_url_preserves_http_suffixes | covered | `suite/urls` folder names: `http://host/repo.git?ref=main#topic`, `http://user@host:00443?ref=main` |
+| tests/gix/clone.rs | clone_destination_from_url_rejects_empty_and_unsafe_names | translated | `suite/urls` folder names: `.GIT.git`, `git~1.git`, `.git..git`, `..` and others; git takes some of the names that gix refuses |
+| tests/gix/clone.rs | clone_from_a_host_only_url_requires_an_explicit_destination | covered | `suite/urls` folder names: `http://host`, `http://host:443/`; git takes the name of the host, unlike gix |
+| tests/gix/clone.rs | clone_ignores_default_object_format | translated | `suite/net` clone: defaultObjectFormat sha256, defaultObjectFormat invalid |
+| tests/gix/clone.rs | clone_ignores_repository_paths_and_keeps_preferences | translated | `suite/remote` clones: "notes and an editor"; with GIT_WORK_TREE, GIT_DIR or GIT_INDEX_FILE bgit says `unsupported:`, "clone with GIT_WORK_TREE" and so on |
+| tests/gix/clone.rs | clone_into_empty_directory_and_early_drop | translated | `suite/remote` stopped: "the server hangs up, …, clone to e", "TERM, clone to e", "INT, clone to e"; `suite/remote` clones: "a folder that is empty, and a server without it" |
+| tests/gix/clone.rs | clone_with_worktree_accepts_explicit_destination_names | translated | `suite/remote` clones: "clone into .git", "clone into release." |
+| tests/gix/clone.rs | clone_with_worktree_and_destination_must_be_empty | covered | `suite/net` clone: into a full folder (code 128, destination preserved) |
+| tests/gix/clone_refs.rs | bare_clone_persists_an_explicit_default_mapping | not applicable | bgit has no `clone -c` and says `unsupported:`, leaving nothing behind; tested by `suite/remote` clones: "clone -c remote.origin.fetch=+refs/heads/*:refs/heads/* --bare" |
 | tests/gix/clone_refs.rs | reference_and_head_state_agrees_with_git_clone | covered | `suite/net` clone: refs and HEAD comparisons |
 | tests/gix/commit.rs | describe::lightweight_tags_are_sorted_lexicographically | translated | `suite/rev` gix, scene `tags`: `describe --tags` |
 | tests/gix/commit.rs | describe::malformed_nested_tags_are_skipped | translated | `suite/rev` reflog_edges: describe with malformed nested tag |
@@ -432,42 +432,42 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/reference/mod.rs | log::message | translated | `suite/rev` gix, scene `refs`: `update-ref -m 'reflog message' refs/heads/main HEAD~1` |
 | tests/gix/reference/mod.rs | remote_name | translated | `suite/rev` gix, scene `remotes`: `branch --track n with/two/slashes/main` |
 | tests/gix/reference/mod.rs | set_target_id | translated | `suite/rev` gix, scene `refs`: `update-ref -m 'reflog message' refs/heads/main HEAD~1` |
-| tests/gix/reference/remote.rs | direct_urls_resolve_to_anonymous_remotes | translate | |
-| tests/gix/reference/remote.rs | dot_remote_does_not_connect_to_the_working_directory | translate | |
-| tests/gix/reference/remote.rs | dot_remote_rewrites_match_literal_dot | translate | |
-| tests/gix/reference/remote.rs | dot_remote_uses_configured_refspecs_and_explicit_urls | translate | |
-| tests/gix/reference/remote.rs | dot_remote_without_a_section_resolves_to_the_repository_itself | translate | |
-| tests/gix/reference/remote.rs | not_configured | translate | |
+| tests/gix/reference/remote.rs | direct_urls_resolve_to_anonymous_remotes | translated | `suite/remote` odd remotes: "a path in place of a name", "a path with settings" |
+| tests/gix/reference/remote.rs | dot_remote_does_not_connect_to_the_working_directory | translated | `suite/remote` odd remotes: "dot", "from another folder" |
+| tests/gix/reference/remote.rs | dot_remote_rewrites_match_literal_dot | translated | `suite/remote` odd remotes: "dot that is rewritten" |
+| tests/gix/reference/remote.rs | dot_remote_uses_configured_refspecs_and_explicit_urls | translated | `suite/remote` odd remotes: "dot with refspecs", "dot with a URL" |
+| tests/gix/reference/remote.rs | dot_remote_without_a_section_resolves_to_the_repository_itself | translated | `suite/remote` odd remotes: "dot" |
+| tests/gix/reference/remote.rs | not_configured | translated | `suite/remote` odd remotes: "none" |
 | tests/gix/reference/remote.rs | push_defaults_to_fetch | covered | `suite/remote` config: push defaults |
 | tests/gix/reference/remote.rs | separate_push_and_fetch | covered | `suite/remote` config: separate push and fetch |
 | tests/gix/remote/connect.rs | blocking_io::protocol_allow::deny | covered | `suite/submodule` safety: protocol.file.allow=never |
-| tests/gix/remote/connect.rs | blocking_io::protocol_allow::user | translate | |
-| tests/gix/remote/connect.rs | http_authentication::authtype_credentials_are_selected_with_or_without_a_challenge | translate | |
-| tests/gix/remote/connect.rs | http_authentication::cached_credentials_are_selected_without_prompting | translate | |
-| tests/gix/remote/connect.rs | http_proxy::denied_http_environment_cannot_change_proxy_routing | translate | |
-| tests/gix/remote/default_branch.rs | an_exact_source_identifies_a_branch_even_if_a_glob_produces_the_same_mapping | translate | |
-| tests/gix/remote/default_branch.rs | fails_if_more_than_one_remote_reference_maps_to_the_remote_head_target | translate | |
-| tests/gix/remote/default_branch.rs | is_unknown_without_a_symbolic_remote_head_that_fetch_refspecs_map | translate | |
-| tests/gix/remote/default_branch.rs | maps_the_remote_head_to_the_branch_on_the_remote | translate | |
-| tests/gix/remote/default_branch.rs | preserves_fetch_sources_when_deriving_the_branch | translate | |
-| tests/gix/remote/fetch.rs | blocking_and_async_io::collate_fetch_error | translate | |
-| tests/gix/remote/fetch.rs | blocking_and_async_io::fetch_more_packs_than_can_be_handled | translate | |
-| tests/gix/remote/fetch.rs | blocking_and_async_io::fetch_uses_alternate_tips_only_for_canonical_objects_directories | translate | |
-| tests/gix/remote/fetch.rs | blocking_and_async_io::shallow_file_sharing_matches_git | translate | |
-| tests/gix/remote/fetch.rs | shallow::undo | translate | |
-| tests/gix/remote/mod.rs | name::compares_with_text_and_byte_strings | translate | |
-| tests/gix/remote/mod.rs | name::constructors_preserve_slashes_and_non_utf8_bytes | translate | |
-| tests/gix/remote/mod.rs | name::constructors_reject_invalid_tracking_names | translate | |
-| tests/gix/remote/mod.rs | name::deserialization_validates_names | translate | |
-| tests/gix/remote/save.rs | save_as_to::anonymous_remotes_cannot_be_saved_lacking_a_name | translate | |
-| tests/gix/remote/save.rs | save_as_to::inherited_urls_are_saved_with_reset_markers | translate | |
-| tests/gix/remote/save.rs | save_as_to::new_anonymous_remote_with_name | translate | |
-| tests/gix/remote/save.rs | save_as_to::new_remote_in_presence_of_global_section_writes_to_local_file | translate | |
-| tests/gix/remote/save.rs | save_as_to::renaming_preserves_a_destination_inferred_from_the_old_subsection | translate | |
-| tests/gix/remote/save.rs | save_as_to::reset_markers_follow_later_foreign_url_sections | translate | |
-| tests/gix/remote/save.rs | save_as_to::saved_names_are_exact_symbolic_names | translate | |
-| tests/gix/remote/save.rs | save_to::legacy_sections_are_cleared_before_saving | translate | |
-| tests/gix/remote/save.rs | save_to::named_remotes_save_as_is | translate | |
+| tests/gix/remote/connect.rs | blocking_io::protocol_allow::user | covered | `suite/remote` push: protocol.allow and protocol.file.allow with never/user/always/odd tested for push, fetch, ls-remote |
+| tests/gix/remote/connect.rs | http_authentication::authtype_credentials_are_selected_with_or_without_a_challenge | translated | `suite/http` helpers: "token, good" and "token, wrong" after a 401; `suite/small` credential: capab-both without one |
+| tests/gix/remote/connect.rs | http_authentication::cached_credentials_are_selected_without_prompting | covered | `suite/http` helpers: what each helper is told after a 401, with the lines `wwwauth[]`, is compared with git |
+| tests/gix/remote/connect.rs | http_proxy::denied_http_environment_cannot_change_proxy_routing | not applicable | a permission of gix that hides the environment; git always reads it, and `suite/serve` proxy compares "setting wins", "no_proxy, setting" |
+| tests/gix/remote/default_branch.rs | an_exact_source_identifies_a_branch_even_if_a_glob_produces_the_same_mapping | translated | `suite/remote` clones: "set-head with one and a pattern" |
+| tests/gix/remote/default_branch.rs | fails_if_more_than_one_remote_reference_maps_to_the_remote_head_target | translated | `suite/remote` clones: "two refspecs to one place" |
+| tests/gix/remote/default_branch.rs | is_unknown_without_a_symbolic_remote_head_that_fetch_refspecs_map | translated | `suite/remote` clones: "set-head with none that fits", "HEAD detached", "HEAD unborn" |
+| tests/gix/remote/default_branch.rs | maps_the_remote_head_to_the_branch_on_the_remote | translated | `suite/remote` clones: "HEAD on a branch", "set-head with one that renames" |
+| tests/gix/remote/default_branch.rs | preserves_fetch_sources_when_deriving_the_branch | translated | `suite/remote` clones: "set-head with a tag in its place", "set-head with elsewhere" |
+| tests/gix/remote/fetch.rs | blocking_and_async_io::collate_fetch_error | not applicable | gix ResultExt::or_error() error API; the fetch itself is covered by suite/net |
+| tests/gix/remote/fetch.rs | blocking_and_async_io::fetch_more_packs_than_can_be_handled | not applicable | gix object_store_slots(Slots::Limit(N)) API; git has no pack slot limit |
+| tests/gix/remote/fetch.rs | blocking_and_async_io::fetch_uses_alternate_tips_only_for_canonical_objects_directories | translated | `suite/remote` clones: "refs of a lender" |
+| tests/gix/remote/fetch.rs | blocking_and_async_io::shallow_file_sharing_matches_git | not applicable | bgit has no `core.sharedRepository` and says `unsupported:`, tested by `suite/remote` clones: "shared with group", "shared with 0640" |
+| tests/gix/remote/fetch.rs | shallow::undo | translated | `suite/remote` clones: "shallow, fetch --unshallow", "shallow, fetch --depth=2147483647" |
+| tests/gix/remote/mod.rs | name::compares_with_text_and_byte_strings | not applicable | Rust PartialEq trait implementations for Name type |
+| tests/gix/remote/mod.rs | name::constructors_preserve_slashes_and_non_utf8_bytes | not applicable | Rust Name type constructor; remote names with slashes tested in suite/remote config |
+| tests/gix/remote/mod.rs | name::constructors_reject_invalid_tracking_names | translated | `suite/remote` odd remotes: "remote a..b", "remote x.lock", "remote a//b" and the other names, for add and rename |
+| tests/gix/remote/mod.rs | name::deserialization_validates_names | not applicable | Rust serde trait implementation |
+| tests/gix/remote/save.rs | save_as_to::anonymous_remotes_cannot_be_saved_lacking_a_name | not applicable | gix Remote::save_to() API; no git command saves a remote without a name |
+| tests/gix/remote/save.rs | save_as_to::inherited_urls_are_saved_with_reset_markers | translated | `suite/remote` odd remotes: "in the global file", "in both files" with `remote set-url`; the whole configuration is compared. git writes no markers |
+| tests/gix/remote/save.rs | save_as_to::new_anonymous_remote_with_name | not applicable | gix Remote::save_as_to() API config serialization |
+| tests/gix/remote/save.rs | save_as_to::new_remote_in_presence_of_global_section_writes_to_local_file | translated | `suite/remote` odd remotes: "in the global file: remote add up ../third" |
+| tests/gix/remote/save.rs | save_as_to::renaming_preserves_a_destination_inferred_from_the_old_subsection | not applicable | gix Remote::save_as_to() API for URL-shaped remote names |
+| tests/gix/remote/save.rs | save_as_to::reset_markers_follow_later_foreign_url_sections | translated | `suite/remote` odd remotes: "two sections", "in both files" with `remote set-url`; the whole configuration is compared. git writes no markers |
+| tests/gix/remote/save.rs | save_as_to::saved_names_are_exact_symbolic_names | translated | `suite/remote` odd remotes: "remote a..b" and the other names |
+| tests/gix/remote/save.rs | save_to::legacy_sections_are_cleared_before_saving | translated | `suite/remote` odd remotes: "old section" with `remote set-url` and `remote rename` |
+| tests/gix/remote/save.rs | save_to::named_remotes_save_as_is | not applicable | gix Remote::save_to() API |
 | tests/gix/repository/attributes.rs | global_paths_include_missing_files_without_loading_them | covered | `suite/configfile` places: core.attributesFile=/none |
 | tests/gix/repository/attributes.rs | global_paths_preserve_strict_and_lenient_configuration_handling | not applicable | gitoxide strict/lenient configuration mode |
 | tests/gix/repository/attributes.rs | relative_core_attributes_file_resolves_against_the_worktree_root | covered | `suite/configfile` own ways: relative core.attributesFile `at`, asked from the top and from sub |
@@ -513,31 +513,31 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/clean.rs | repository_cleanup_respects_ignored_descendants | not applicable | gitoxide parsePrecious option for repository cleanup |
 | tests/gix/repository/clean.rs | special_files_prevent_directory_cleanup | translated | `suite/attr` cleaned: pipes; git removes them |
 | tests/gix/repository/clean.rs | whole_ignored_directories_is_opt_in_and_respects_candidate_boundaries | covered | `suite/attr` walked: rooms nested-in-ignored, ignored-repository, worktree-hidden with clean -ffdx and -ffdX |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | any_url_calls_global | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | baseline::ext_credential_matching_distinguishes_url_and_helper_spelling | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | baseline::partial_credential_patterns_use_original_url_spelling | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | case_sensitive_host_matching | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | configured_username_preserves_whitespace_and_empty | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | core_askpass_interpolation_errors_are_not_ignored | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | empty_core_askpass_is_ignored | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | empty_helper_clears_helper_list | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | host_globs_match_as_well | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | http_port_defaulting | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | http_urls_match_the_host_without_path_as_well | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | https_urls_match_the_host_without_path_as_well | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | invalid_urls_are_rejected_early | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | legacy_credential_paths_are_canonical | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | protect_protocol_defaults_to_true_and_can_be_overridden_per_url | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | rejects_invalid_normalized_http_credential_urls | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | scp_like_locations_keep_ssh_credential_matching | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_host_matching | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_paths_are_case_sensitive | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_scheme_matching_is_case_insensitive | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_wildcards_match_whole_host_labels | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_host_and_port_with_path_via_url_match | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_host_with_path_via_url_match | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | subdomain_globs_match_on_their_level | translate | |
-| tests/gix/repository/config/config_snapshot/credential_helpers.rs | user_rules_only_match_urls_with_user | translate | |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | any_url_calls_global | translated | `suite/small` credential: chosen, "https://hit-global.helper" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | baseline::ext_credential_matching_distinguishes_url_and_helper_spelling | translated | `suite/small` credential: chosen, "ext://host/repo", "ext::ext://host/repo" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | baseline::partial_credential_patterns_use_original_url_spelling | translated | `suite/small` credential: chosen, "https://Spelling.INVALID:443/repo" and the other spellings; random patterns and URLs |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | case_sensitive_host_matching | translated | `suite/small` credential: chosen, "https://EXAMPLE.com", "https://example.COM", "HTTPS://example.com" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | configured_username_preserves_whitespace_and_empty | translated | `suite/small` credential: chosen, "https://space.invalid", "https://nbsp.invalid", "https://@empty.invalid", "https://url-user@empty.invalid", also with "a name for all" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | core_askpass_interpolation_errors_are_not_ignored | translated | `suite/small` credential: chosen, "askpass with no home" with `core.askpass=~/askpass` |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | empty_core_askpass_is_ignored | translated | `suite/small` credential: chosen, "askpass with a home" with an empty `core.askpass` |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | empty_helper_clears_helper_list | translated | `suite/small` credential: chosen, "https://example.com:8080/clear", "https://blank.invalid" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | host_globs_match_as_well | translated | `suite/small` credential: chosen, "http://host" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | http_port_defaulting | translated | `suite/small` credential: chosen, "https://example.com", "https://example.com:443", both with a slash |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | http_urls_match_the_host_without_path_as_well | translated | `suite/small` credential: chosen, "http://example.com:8080/other/path", "http://example.com:80/" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | https_urls_match_the_host_without_path_as_well | translated | `suite/small` credential: chosen, "https://example.com:8080/other/path", "…/path", "…/PATH", "…/path/" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | invalid_urls_are_rejected_early | translated | `suite/small` credential: chosen, "ssh://host", "ssh://host:21", "git://host.org"; `credential fill` takes them in git and in bgit |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | legacy_credential_paths_are_canonical | translated | `suite/small` credential: chosen, "https://legacy", "https://LEGACY" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | protect_protocol_defaults_to_true_and_can_be_overridden_per_url | translated | `suite/small` credential: chosen, "protected" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | rejects_invalid_normalized_http_credential_urls | translated | `suite/small` credential: chosen, "HTTPS://host.xz/a%zz", "HtTp://host.xz/a%zz"; git takes them and so does bgit |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | scp_like_locations_keep_ssh_credential_matching | translated | `suite/small` credential: chosen, "user@host:/with-user"; for git it is no URL, and the two fail alike |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_host_matching | translated | `suite/small` credential: chosen, "ssh://Mixed-Pattern.invalid/repo", "ssh://prod+blue.invalid/repo", "ssh://ProdBlue.encoded.invalid/repo" and the others |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_paths_are_case_sensitive | translated | `suite/small` credential: chosen, "ssh://case-pattern.invalid/path" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_scheme_matching_is_case_insensitive | translated | `suite/small` credential: chosen, "ssh://host/scheme" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_credential_url_wildcards_match_whole_host_labels | translated | `suite/small` credential: chosen, "ssh://builder.wildcard.invalid/repo" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_host_and_port_with_path_via_url_match | translated | `suite/small` credential: chosen, "ssh://host:21/path" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | ssh_host_with_path_via_url_match | translated | `suite/small` credential: chosen, "ssh://host/path", "…/PATH", "…/repo", "…/repo/sub", "…/repository" |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | subdomain_globs_match_on_their_level | translated | `suite/small` credential: chosen, "http://a.example.com", "http://a.a.example.com:80/path", "http://a.b.example.com/path" and the others |
+| tests/gix/repository/config/config_snapshot/credential_helpers.rs | user_rules_only_match_urls_with_user | translated | `suite/small` credential: chosen, "https://user@example.com/with-user", "ssh://user@host/with-user", and both without a name |
 | tests/gix/repository/config/config_snapshot/mod.rs | apply_cli_overrides | not applicable | gitoxide append_config(Source::Cli) API; -c overrides tested in `suite/configfile` and `suite/where` |
 | tests/gix/repository/config/config_snapshot/mod.rs | changing_decode_limits_requires_reloading | not applicable | gitoxide reload_with() and gitoxide.objects.maxDecodeWorkspaceBytes |
 | tests/gix/repository/config/config_snapshot/mod.rs | commit_auto_rollback | not applicable | gitoxide config_snapshot_mut().commit_auto_rollback() API |
@@ -582,45 +582,45 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/config/path_protection.rs | repository_sources_respect_the_section_filter | not applicable | gitoxide filter_config_section() API for path protection keys |
 | tests/gix/repository/config/path_protection.rs | safe_directory_promotion_updates_reference_protection_and_sharing | not applicable | gitoxide opens a repository of someone else with less trust and then promotes it; git refuses it, or takes it whole by `safe.directory`, which `suite/where` owner has |
 | tests/gix/repository/config/path_protection.rs | symlink_fallback_uses_the_effective_checkout | not applicable | gitoxide filesystem_options() API probing symlink capability |
-| tests/gix/repository/config/remote.rs | branch_remote::fetch | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::name::push | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::push_default | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::push_default_current | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::push_mapped | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::push_missing | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::push_tracking_does_not_require_a_usable_remote_url | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::remote_urls_respect_config_trust | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::upstream_and_push_policy_respect_config_trust | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::upstream_branch_and_remote_name_for_tracking_branch | translate | |
-| tests/gix/repository/config/remote.rs | branch_remote::upstream_reverse_mapping_preserves_sources_and_matches_destinations_literally | translate | |
-| tests/gix/repository/config/remote.rs | legacy_names_can_be_used_for_lookup | translate | |
-| tests/gix/repository/config/remote.rs | remote_and_branch_names | translate | |
-| tests/gix/repository/config/remote.rs | remote_default_name | translate | |
-| tests/gix/repository/config/transport_options.rs | http::all_proxy_is_fallback | translate | |
-| tests/gix/repository/config/transport_options.rs | http::all_proxy_only | translate | |
-| tests/gix/repository/config/transport_options.rs | http::empty_proxy_string_turns_it_off | translate | |
-| tests/gix/repository/config/transport_options.rs | http::env_http_proxy_is_fallback | translate | |
-| tests/gix/repository/config/transport_options.rs | http::env_http_proxy_only | translate | |
-| tests/gix/repository/config/transport_options.rs | http::environment_and_remote_overrides_keep_precedence_over_url_matches | translate | |
-| tests/gix/repository/config/transport_options.rs | http::environment_proxies_keep_credential_helpers | translate | |
-| tests/gix/repository/config/transport_options.rs | http::environment_proxy_selection_is_left_to_the_backend | translate | |
-| tests/gix/repository/config/transport_options.rs | http::http_no_proxy | translate | |
-| tests/gix/repository/config/transport_options.rs | http::http_proxy_with_username | translate | |
-| tests/gix/repository/config/transport_options.rs | http::http_ssl_cainfo_suppressed_by_ | translate | |
-| tests/gix/repository/config/transport_options.rs | http::http_ssl_version_default | translate | |
-| tests/gix/repository/config/transport_options.rs | http::http_ssl_version_empty_resets_prior_values | translate | |
-| tests/gix/repository/config/transport_options.rs | http::http_ssl_version_min_max_overrides_ssl_version | translate | |
-| tests/gix/repository/config/transport_options.rs | http::http_verbose | translate | |
-| tests/gix/repository/config/transport_options.rs | http::https_specific_proxy_empty | translate | |
-| tests/gix/repository/config/transport_options.rs | http::https_specific_proxy_is_only_a_fallback | translate | |
-| tests/gix/repository/config/transport_options.rs | http::https_specific_proxy_only | translate | |
-| tests/gix/repository/config/transport_options.rs | http::proxy_without_protocol_is_defaulted_to_http | translate | |
-| tests/gix/repository/config/transport_options.rs | http::remote_overrides | translate | |
-| tests/gix/repository/config/transport_options.rs | http::remote_overrides_match_exact_subsection_bytes | translate | |
-| tests/gix/repository/config/transport_options.rs | http::simple_configuration | translate | |
-| tests/gix/repository/config/transport_options.rs | http::ssl_no_verify_takes_precedence | translate | |
-| tests/gix/repository/config/transport_options.rs | http::ssl_verify_disabled | translate | |
-| tests/gix/repository/config/transport_options.rs | http::url_scoped_configuration_is_ranked_per_key | translate | |
+| tests/gix/repository/config/remote.rs | branch_remote::fetch | translated | `suite/remote` followed: "plain", "a merge that is no ref" |
+| tests/gix/repository/config/remote.rs | branch_remote::name::push | translated | `suite/remote` followed: "pushRemote", "remote.pushDefault", "both of them", "a URL to fetch and another to push" |
+| tests/gix/repository/config/remote.rs | branch_remote::push_default | translated | `suite/remote` followed: "push.default simple, merge main", "push.default upstream, merge other" |
+| tests/gix/repository/config/remote.rs | branch_remote::push_default_current | translated | `suite/remote` followed: "push.default current, merge main", "push.default current, merge other", "a push refspec that names one side" |
+| tests/gix/repository/config/remote.rs | branch_remote::push_mapped | translated | `suite/remote` followed: "push refspecs" |
+| tests/gix/repository/config/remote.rs | branch_remote::push_missing | translated | `suite/remote` followed: "a push refspec of another branch", "no remote at all" |
+| tests/gix/repository/config/remote.rs | branch_remote::push_tracking_does_not_require_a_usable_remote_url | translated | `suite/remote` followed: "a push URL that makes no sense" |
+| tests/gix/repository/config/remote.rs | branch_remote::remote_urls_respect_config_trust | not applicable | gix trusts single files of configuration; git refuses the whole repository of another owner (`safe.directory`) |
+| tests/gix/repository/config/remote.rs | branch_remote::upstream_and_push_policy_respect_config_trust | not applicable | gix trusts single files of configuration; git refuses the whole repository of another owner (`safe.directory`) |
+| tests/gix/repository/config/remote.rs | branch_remote::upstream_branch_and_remote_name_for_tracking_branch | translated | `suite/remote` followed: "a branch from with/two/main" and the other ones |
+| tests/gix/repository/config/remote.rs | branch_remote::upstream_reverse_mapping_preserves_sources_and_matches_destinations_literally | translated | `suite/remote` followed: "a branch from heads/main to refs/remotes/origin/main" and the other ones |
+| tests/gix/repository/config/remote.rs | legacy_names_can_be_used_for_lookup | translated | `suite/remote` odd remotes: "old section" |
+| tests/gix/repository/config/remote.rs | remote_and_branch_names | translated | `suite/remote` odd remotes: "two sections", "with a slash", "bytes" |
+| tests/gix/repository/config/remote.rs | remote_default_name | translated | `suite/remote` odd remotes: "one alone", "two, none is origin", "one that is not there" |
+| tests/gix/repository/config/transport_options.rs | http::all_proxy_is_fallback | translated | `suite/serve` proxy: "setting before all" |
+| tests/gix/repository/config/transport_options.rs | http::all_proxy_only | covered | `suite/serve` proxy: "all", "ALL, https" |
+| tests/gix/repository/config/transport_options.rs | http::empty_proxy_string_turns_it_off | translated | `suite/serve` proxy: "an empty setting after one" |
+| tests/gix/repository/config/transport_options.rs | http::env_http_proxy_is_fallback | covered | `suite/serve` proxy: "setting wins" |
+| tests/gix/repository/config/transport_options.rs | http::env_http_proxy_only | translated | `suite/serve` proxy: "http", "http_proxy, https"; git does not take `http_proxy` for https |
+| tests/gix/repository/config/transport_options.rs | http::environment_and_remote_overrides_keep_precedence_over_url_matches | translated | `suite/http` settings: "headers, the environment" (GIT_HTTP_USER_AGENT); `suite/serve` proxy: "of the remote, before the URL" |
+| tests/gix/repository/config/transport_options.rs | http::environment_proxies_keep_credential_helpers | translated | `suite/serve` proxy: "a name alone, environment", "a name alone, https", "a name alone, a bad helper" |
+| tests/gix/repository/config/transport_options.rs | http::environment_proxy_selection_is_left_to_the_backend | covered | `suite/serve` proxy: "http", "https", "other kind", "no_proxy" |
+| tests/gix/repository/config/transport_options.rs | http::http_no_proxy | covered | `suite/serve` proxy: "no_proxy", "NO_PROXY", "no_proxy, setting"; the setting of gix stands for these variables |
+| tests/gix/repository/config/transport_options.rs | http::http_proxy_with_username | translated | `suite/serve` proxy: "a name alone", "a name alone, no helper", "a helper for another proxy" |
+| tests/gix/repository/config/transport_options.rs | http::http_ssl_cainfo_suppressed_by_ | not applicable | bgit does not choose the TLS version, turn off checks or read settings of Windows; it says `unsupported:`, tested by `suite/http` settings: "refused, schannelUseSSLCAInfo = false" |
+| tests/gix/repository/config/transport_options.rs | http::http_ssl_version_default | not applicable | bgit does not choose the TLS version, turn off checks or read settings of Windows; it says `unsupported:`, tested by `suite/http` settings: "refused, sslVersion = default" |
+| tests/gix/repository/config/transport_options.rs | http::http_ssl_version_empty_resets_prior_values | not applicable | bgit does not choose the TLS version, turn off checks or read settings of Windows; it says `unsupported:`, tested by `suite/http` settings: "refused, sslVersion = tlsv1.3" |
+| tests/gix/repository/config/transport_options.rs | http::http_ssl_version_min_max_overrides_ssl_version | not applicable | bgit does not choose the TLS version, turn off checks or read settings of Windows; it says `unsupported:`, tested by `suite/http` settings: "refused, sslVersion = tlsv1.3" |
+| tests/gix/repository/config/transport_options.rs | http::http_verbose | not applicable | a setting of gix for the messages of curl; git has GIT_CURL_VERBOSE, and bgit does not use curl |
+| tests/gix/repository/config/transport_options.rs | http::https_specific_proxy_empty | translated | `suite/serve` proxy: "empty before all" |
+| tests/gix/repository/config/transport_options.rs | http::https_specific_proxy_is_only_a_fallback | translated | `suite/serve` proxy: "setting, https", "setting before all" |
+| tests/gix/repository/config/transport_options.rs | http::https_specific_proxy_only | covered | `suite/serve` proxy: "https", "HTTPS_PROXY", "other kind" |
+| tests/gix/repository/config/transport_options.rs | http::proxy_without_protocol_is_defaulted_to_http | translated | `suite/serve` proxy: "setting without scheme" |
+| tests/gix/repository/config/transport_options.rs | http::remote_overrides | translated | `suite/serve` proxy: "of the remote", "of the remote, empty", "of the remote, a way" |
+| tests/gix/repository/config/transport_options.rs | http::remote_overrides_match_exact_subsection_bytes | translated | `suite/serve` proxy: "of another remote" |
+| tests/gix/repository/config/transport_options.rs | http::simple_configuration | translated | `suite/http` settings: "headers, headers taken back", "user agent", "no redirects"; `lowSpeedLimit`, `version`, `sslVersion` and `schannelCheckRevoke` are `unsupported:`, "refused, …" there |
+| tests/gix/repository/config/transport_options.rs | http::ssl_no_verify_takes_precedence | not applicable | bgit always checks certificates; GIT_SSL_NO_VERIFY is `unsupported:`, tested by `suite/http` https |
+| tests/gix/repository/config/transport_options.rs | http::ssl_verify_disabled | not applicable | bgit always checks certificates; `http.sslVerify=false` is `unsupported:`, tested by `suite/http` https |
+| tests/gix/repository/config/transport_options.rs | http::url_scoped_configuration_is_ranked_per_key | translated | `suite/http` settings: "headers, best for each" |
 | tests/gix/repository/discard.rs | discard_removes_an_index_entry_below_a_non_directory_parent | translated | `suite/worktree` restored: file in place of the folder |
 | tests/gix/repository/discard.rs | discard_uses_attributes_that_survive_untracked_cleanup | covered | `suite/attr` line_ends_out: .gitattributes only in the worktree |
 | tests/gix/repository/discard.rs | discard_uses_the_lock_and_target_of_a_symlinked_index | not applicable | gitoxide.core.indexFile: symlinked alternate index |
@@ -847,30 +847,30 @@ The rest, about 900 tests, cover git behaviour that bgit should handle: opening 
 | tests/gix/repository/reference.rs | reference_snapshot_comparison_matches_plumbing | not applicable | Rust snapshot equality and hashing |
 | tests/gix/repository/reference.rs | set_namespace::affects_edits_and_iteration | not applicable | namespaces of refs are `unsupported:` in bgit (`--namespace` and GIT_NAMESPACE); without them git lists such refs by their whole names |
 | tests/gix/repository/reference.rs | try_find_reference_with_existing_ref_as_path_prefix_returns_none | translated | `suite/rev` gix, scene `refs`: `rev-parse refs/heads/A/new` |
-| tests/gix/repository/remote.rs | find_default_remote::works_on_detached_heads | translate | |
-| tests/gix/repository/remote.rs | find_fetch_remote::symbol_name | translate | |
-| tests/gix/repository/remote.rs | find_fetch_remote::urls | translate | |
-| tests/gix/repository/remote.rs | find_remote::bad_explicit_push_url_rewriting_is_reported_as_push_url | translate | |
-| tests/gix/repository/remote.rs | find_remote::bad_push_fallback_rewriting_does_not_break_fetch_remote | translate | |
-| tests/gix/repository/remote.rs | find_remote::bad_url_rewriting_can_be_handled_much_like_git | translate | |
-| tests/gix/repository/remote.rs | find_remote::empty_url_values_reset_earlier_url_lists | translate | |
-| tests/gix/repository/remote.rs | find_remote::instead_of_url_rewriting | translate | |
-| tests/gix/repository/remote.rs | find_remote::lookup_preserves_the_bytes_of_slash_separated_names | translate | |
-| tests/gix/repository/remote.rs | find_remote::many_fetchspecs | translate | |
-| tests/gix/repository/remote.rs | find_remote::missing_fetch_urls_only_fall_back_to_url_shaped_remote_names | translate | |
-| tests/gix/repository/remote.rs | find_remote::multiple_url_rewriting_preserves_successful_rewrites_when_another_url_fails | translate | |
-| tests/gix/repository/remote.rs | find_remote::multiple_urls_are_preserved_in_order_and_single_url_matches_git_first_url | translate | |
-| tests/gix/repository/remote.rs | find_remote::push_url_and_push_specs | translate | |
-| tests/gix/repository/remote.rs | find_remote::tags_option | covered | `suite/net` clone: --no-tags |
+| tests/gix/repository/remote.rs | find_default_remote::works_on_detached_heads | translated | `suite/remote` odd remotes: "one alone, detached" |
+| tests/gix/repository/remote.rs | find_fetch_remote::symbol_name | covered | `suite/remote` config: remote get-url origin |
+| tests/gix/repository/remote.rs | find_fetch_remote::urls | covered | `suite/remote` fetch: `fetch ../up`, `fetch ../up side:got`, a URL in place of a name |
+| tests/gix/repository/remote.rs | find_remote::bad_explicit_push_url_rewriting_is_reported_as_push_url | translated | `suite/remote` rewritten: "bad for the push URL" |
+| tests/gix/repository/remote.rs | find_remote::bad_push_fallback_rewriting_does_not_break_fetch_remote | translated | `suite/remote` rewritten: "bad, and pushes follow" |
+| tests/gix/repository/remote.rs | find_remote::bad_url_rewriting_can_be_handled_much_like_git | translated | `suite/remote` rewritten: "bad for pushes" |
+| tests/gix/repository/remote.rs | find_remote::empty_url_values_reset_earlier_url_lists | translated | `suite/remote` rewritten: "emptied", "emptied at the end" |
+| tests/gix/repository/remote.rs | find_remote::instead_of_url_rewriting | covered | `suite/remote` config: url.*.insteadOf, url.*.pushInsteadOf, remote -v compared |
+| tests/gix/repository/remote.rs | find_remote::lookup_preserves_the_bytes_of_slash_separated_names | translated | `suite/remote` odd remotes: "bytes" |
+| tests/gix/repository/remote.rs | find_remote::many_fetchspecs | covered | `suite/remote` config: set-branches --add, multiple fetch specs preserved |
+| tests/gix/repository/remote.rs | find_remote::missing_fetch_urls_only_fall_back_to_url_shaped_remote_names | translated | `suite/remote` rewritten: "no URL", "a push URL alone", "names that are addresses" |
+| tests/gix/repository/remote.rs | find_remote::multiple_url_rewriting_preserves_successful_rewrites_when_another_url_fails | translated | `suite/remote` rewritten: "bad for one of two" |
+| tests/gix/repository/remote.rs | find_remote::multiple_urls_are_preserved_in_order_and_single_url_matches_git_first_url | translated | `suite/remote` rewritten: "several", "pushes of some" |
+| tests/gix/repository/remote.rs | find_remote::push_url_and_push_specs | translated | `suite/remote` rewritten: "refspecs of a push" |
+| tests/gix/repository/remote.rs | find_remote::tags_option | covered | `suite/remote` config: `remote add --tags tg`, `--no-tags ntg`, settings compared |
 | tests/gix/repository/remote.rs | find_remote::typical | covered | `suite/remote` config: remote url and refspecs |
-| tests/gix/repository/remote.rs | find_remote::url_rewrites_match_git_on_original_spelling_and_rule_order | translate | |
-| tests/gix/repository/remote.rs | find_remote::url_shaped_subsection_supports_lookup_tracking_and_round_trip | translate | |
-| tests/gix/repository/remote.rs | remote_at::anonymous_rewrites_and_saving_use_original_url_bytes | translate | |
-| tests/gix/repository/remote.rs | remote_at::legacy_url_rewrite_bases_are_canonical | translate | |
-| tests/gix/repository/remote.rs | remote_at::url_and_push_url | covered | `suite/remote` config: remote url and push-url |
-| tests/gix/repository/remote.rs | remote_at::url_rewrites_are_respected | translate | |
-| tests/gix/repository/remote.rs | remote_at::url_rewrites_can_be_skipped | translate | |
-| tests/gix/repository/remote.rs | remote_at::with_url_ignores_bad_push_fallback_rewrites | translate | |
+| tests/gix/repository/remote.rs | find_remote::url_rewrites_match_git_on_original_spelling_and_rule_order | translated | `suite/remote` rewritten: "by the letter", "as long as another" |
+| tests/gix/repository/remote.rs | find_remote::url_shaped_subsection_supports_lookup_tracking_and_round_trip | translated | `suite/remote` rewritten: "names that are addresses" |
+| tests/gix/repository/remote.rs | remote_at::anonymous_rewrites_and_saving_use_original_url_bytes | translated | `suite/remote` rewritten: "by the letter"; `suite/remote` addresses: what a clone writes down |
+| tests/gix/repository/remote.rs | remote_at::legacy_url_rewrite_bases_are_canonical | translated | `suite/remote` rewritten: "old section of url", "old section of url, plain" |
+| tests/gix/repository/remote.rs | remote_at::url_and_push_url | not applicable | an unnamed remote with a push URL of its own, made by calls in Rust; a URL on the command line of git has one address |
+| tests/gix/repository/remote.rs | remote_at::url_rewrites_are_respected | translated | `suite/remote` rewritten: "plain" |
+| tests/gix/repository/remote.rs | remote_at::url_rewrites_can_be_skipped | translated | `suite/remote` addresses: "a name", "all of it"; the configuration keeps the address as it was given |
+| tests/gix/repository/remote.rs | remote_at::with_url_ignores_bad_push_fallback_rewrites | translated | `suite/remote` rewritten: "bad, and pushes follow" |
 | tests/gix/repository/revision.rs | ahead_behind_counts_match_git | translated | `suite/rev` gix, scene `apart`: `rev-list --left-right --count HEAD...divergent` |
 | tests/gix/repository/revision.rs | contains_matches_git_for_each_ref | translated | `suite/rev` gix, scene `apart`: `for-each-ref --contains=HEAD` |
 | tests/gix/repository/revision.rs | corrupt_commit_graph_parents_retry_the_current_commit | translated | `suite/rev` gix, scene `graph-torn`: `rev-list HEAD` |
