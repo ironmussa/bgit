@@ -18,8 +18,10 @@ fail() {
   if grep -q 'unsupported: ' "$tmp/said"; then lacks=$((lacks + 1)); echo "LACKS $1: $(grep -m 1 'unsupported: ' "$tmp/said")"; return; fi
   bad=$((bad + 1)); echo "FAIL  $1"; sed 's/^/      /' "$tmp/said" | head -n 20
 }
+# What does not end is a failure too. macOS has no `timeout`.
+limit=; ! command -v timeout >/dev/null || limit="timeout 120"
 # run NAME COMMAND...: it has to end with 0
-run() { name=$1; shift; if "$@" >"$tmp/out" 2>"$tmp/said"; then pass "$name"; else echo "exit $?" >>"$tmp/said"; fail "$name"; fi; }
+run() { name=$1; shift; if $limit "$@" >"$tmp/out" 2>"$tmp/said"; then pass "$name"; else echo "exit $?" >>"$tmp/said"; fail "$name"; fi; }
 # change NAME DIR ARGUMENTS...: the same with bgit in DIR, and git does it where bgit says that it cannot
 change() {
   name=$1; dir=$2; shift 2
@@ -29,7 +31,7 @@ change() {
 # same NAME DIR ARGUMENTS...: bgit and git say the same in DIR
 same() {
   name=$1; dir=$2; shift 2
-  (cd "$dir" && "$bgit" "$@") >"$tmp/a" 2>"$tmp/said"; a=$?
+  (cd "$dir" && $limit "$bgit" "$@") >"$tmp/a" 2>"$tmp/said"; a=$?
   (cd "$dir" && git "$@") >"$tmp/b" 2>/dev/null; b=$?
   if [ $a = $b ] && cmp -s "$tmp/a" "$tmp/b"; then pass "$name"; else { echo "exit $a, git $b"; diff "$tmp/b" "$tmp/a"; } >>"$tmp/said"; fail "$name"; fi
 }
@@ -104,9 +106,12 @@ mkdir -p ours/.git/hooks && printf '#!/bin/sh\necho ran >hooked\n' >ours/.git/ho
 run "commit with a hook" "$bgit" -C ours commit -q -a -m Hooked
 if [ -f ours/hooked ]; then pass "the hook ran"; else echo "no file of it" >said; fail "the hook ran"; fi
 git init -q --bare bare.git
+git init -q --bare bare2.git; git init -q --bare bare3.git
+run "push to git" "$bgit" -C ours push -q ../bare2.git main side
+run "git pushes to bgit" git -C ours push -q --receive-pack "'$bgit' receive-pack" ../bare3.git main side
 run "push" "$bgit" -C ours push -q --receive-pack "'$bgit' receive-pack" ../bare.git main side
 run "fetch" "$bgit" -C copy fetch -q --upload-pack "'$bgit' upload-pack" origin
-run "git fsck of what was pushed" git -C bare.git fsck --strict
+for d in bare bare2 bare3; do run "git fsck of what was pushed to $d" git -C $d.git fsck --strict; done
 a=$(git -C ours rev-parse main side 2>&1); b=$(git -C bare.git rev-parse main side 2>&1); c=$(git -C copy rev-parse origin/main origin/side 2>&1); echo "$a; $b; $c" >said
 if [ "$a" = "$b" ] && [ "$a" = "$c" ]; then pass "push and fetch bring the commits"; else fail "push and fetch bring the commits"; fi
 run "gc" "$bgit" -C ours gc
