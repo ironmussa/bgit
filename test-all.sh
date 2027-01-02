@@ -30,6 +30,7 @@ net fetch|random fetches,broken servers
 history attributes,walks|changes
 remote pull|pushsubs,subs
 write young_entries
+known options@4
 options three-trees|perl|found,conflicts|trees,digits|paths,carry
 END
 }
