@@ -17,7 +17,7 @@ The tests of the crate `gix-worktree-state` of gitoxide, commit 5fde445, and whe
 | tests/worktree-state/checkout.rs | allow_or_disallow_symlinks | translated | `suite/worktree` obstacles: links beside what they name, without links |
 | tests/worktree-state/checkout.rs | checkout_does_not_follow_terminal_symlinks | translated | `suite/worktree` obstacles: a link to a file, a link to a folder, a link to nothing, each with and without `-f` |
 | tests/worktree-state/checkout.rs | checkout_truncates_existing_longer_files | translated | `suite/worktree` obstacles: a longer file |
-| tests/worktree-state/checkout.rs | collisions_are_detected_on_a_case_insensitive_filesystem_even_with_delayed_filters | not applicable | a disk that does not tell upper from lower case; `core.ignoreCase` is refused as `unsupported:` |
+| tests/worktree-state/checkout.rs | collisions_are_detected_on_a_case_insensitive_filesystem_even_with_delayed_filters | translated | `suite/worktree` case: `clone` of `twins` |
 | tests/worktree-state/checkout.rs | dangling_symlinks_can_be_created | translated | `suite/worktree` obstacles: links beside what they name, chains of links |
 | tests/worktree-state/checkout.rs | deferred_symlink_overwrites_preserve_existing_links_until_ready | not applicable | the order in which gitoxide writes links that lead to links, for Windows. The result: `suite/worktree` obstacles: chains of links |
 | tests/worktree-state/checkout.rs | delayed_driver_process | covered | `suite/worktree` content: `restore`, `checkout` and `reset` with a filter that runs on. bgit does not offer `capability=delay`, so that a filter answers at once; the files are the same (`worktree/NOTES.md`) |

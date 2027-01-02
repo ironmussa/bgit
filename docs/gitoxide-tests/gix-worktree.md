@@ -56,7 +56,7 @@ An ignore file that is only in the index (its entry has skip-worktree, as in a s
 | tests/worktree/remove.rs | unreadable_directories_match_git | translated | `suite/worktree` removes: an unreadable empty folder, an unreadable full folder |
 | tests/worktree/sparse.rs | apply_patterns::cone_cache_resets_at_directory_boundaries_and_on_out_of_order_paths | translated | `suite/worktree` cones: out of order |
 | tests/worktree/sparse.rs | apply_patterns::explicit_non_cone_file_matches_do_not_poison_cached_ancestors | translated | `suite/worktree` cones: in and out again |
-| tests/worktree/sparse.rs | apply_patterns::folded_cone_cache_handles_byte_sorted_paths_with_different_folded_order | not applicable | `core.ignoreCase` is refused as `unsupported:`. Without it: `suite/worktree` cones: other case |
+| tests/worktree/sparse.rs | apply_patterns::folded_cone_cache_handles_byte_sorted_paths_with_different_folded_order | translated | `suite/worktree` case: `sparse-checkout`; without `core.ignoreCase`, cones: other case |
 | tests/worktree/sparse.rs | apply_patterns::full_cone_fast_path_requires_valid_cone_patterns_and_preserves_flags | translated | `suite/worktree` cones: all of a cone, one folder less, with marks |
 | tests/worktree/sparse.rs | apply_patterns::non_cone_directory_patterns_include_gitlinks_on_every_host | translated | `suite/worktree` cones: submodules are folders, all but a submodule |
 | tests/worktree/sparse.rs | apply_patterns::non_cone_nearest_ancestor_wins_even_if_its_pattern_is_earlier | translated | `suite/worktree` cones: the nearest folder |
@@ -77,7 +77,7 @@ An ignore file that is only in the index (its entry has skip-worktree, as in a s
 | tests/worktree/stack/create_directory.rs | validation_to_each_component | translated | `suite/worktree` obstacles: x/.git/y, .GIT/hooks/pre-commit and the other paths that no command puts into an index |
 | tests/worktree/stack/ignore.rs | check_against_baseline | translated | `suite/worktree` rules: ignored. Only in the index: `suite/attr` ignored from the index |
 | tests/worktree/stack/ignore.rs | exclude_by_dir_is_handled_just_like_git | translated | `suite/worktree` rules: ignored folder |
-| tests/worktree/stack/ignore.rs | index_backed_ignore_paths_and_patterns_match_git_case_rules | not applicable | `core.ignoreCase` is refused as `unsupported:` where a worktree is read. Without it: `suite/attr` ignored from the index |
+| tests/worktree/stack/ignore.rs | index_backed_ignore_paths_and_patterns_match_git_case_rules | translated | `suite/worktree` case: `.gitignore` with skip-worktree; without `core.ignoreCase`: `suite/attr` ignored from the index |
 | tests/worktree/stack/ignore.rs | symlinked_ignore_files_are_skipped_with_index_fallback | translated | `suite/worktree` rules: ignore file is a link. The version in the index in its place: `suite/attr` ignored from the index: left out, a link there |
 | tests/worktree/stack/recovery.rs | combined_stack_recovers_from_either_pattern_read_failure | not applicable | that a stack of gitoxide can be used again after a failure; in git an unreadable file is told and the next question goes on: `suite/worktree` rules: ignore file is a folder |
 | tests/worktree/stack/recovery.rs | failed_ignore_load_does_not_leave_an_excluded_ancestor | not applicable | as above |

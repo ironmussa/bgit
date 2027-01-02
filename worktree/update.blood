@@ -60,8 +60,26 @@ priv fn How.forced(h: How) -> bool { h is .Force | .Back }
 /// `left` are paths that go against the patterns of a sparse checkout, `empty` folders that may have nothing left.
 pub struct Plan { pub ix: bgit.write.Index, pub write: Vec<Vec<u8>>, pub remove: Vec<(Vec<u8>, u32)>, pub left: Left, priv empty: Vec<Vec<u8>>, priv forced: bool = false }
 
-/// The state before, and what was found so far. `gone` are the paths that the new index no longer has.
-struct Look { old: bgit.write.Index, refused: Refused, how: How, gone: Set<Vec<u8>> }
+/// The state before, and what was found so far. `gone` are the paths that the new index no longer has. `names` has the entries of `old` by the small letters of their paths,
+/// once they are asked for (`core.ignoreCase`).
+struct Look { old: bgit.write.Index, refused: Refused, how: How, gone: Set<Vec<u8>>, names: Option<Map<Vec<u8>, u64>> = .None }
+
+/// With `core.ignoreCase`: whether the file at `path` is the one that the index has under a name that differs only in case, as it was when it was last compared.
+priv fn by_other_name(mut l: Look, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, mut v: bgit.attr.Converter, path: [u8]) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Process } fails { bgit.Fault } {
+    if !w.set.fold { return false }
+    let known = std.mem.take(mut l.names) ?? small_names(l.old)
+    let hit = known.get_cloned(bgit.write.small(path))
+    l.names = .Some(known)
+    let .Some(i) = hit else { return false }
+    let e = l.old.entries[i]
+    let .Some(m) = bgit.write.look(full(w, path))? else { return true }
+    match bgit.write.by_stat(w, l.old, e, path, m) { .Same => true, .Young => has_content(mut w, l.old, mut s, f, mut v, e, path, m.mode), _ => false }
+}
+priv fn small_names(ix: bgit.write.Index) -> Map<Vec<u8>, u64> {
+    let m: Map<Vec<u8>, u64> = Map.new()
+    for i in 0..ix.entries.len() { if ix.entries[i].stage == 0 { m.insert(bgit.write.small(ix.path(ix.entries[i])), i) } }
+    m
+}
 
 priv fn same(a: Option<bgit.write.Entry>, b: Option<bgit.write.Entry>) -> bool {
     match (a, b) {
@@ -86,6 +104,18 @@ priv fn up_to_date(mut l: Look, mut w: bgit.write.Worktree, mut s: bgit.write.St
     false
 }
 
+/// The entries of `ix` in the folder `dir`, with `fold` in any case.
+priv fn entries_below(ix: bgit.write.Index, dir: [u8], fold: bool) -> Vec<u64> {
+    if fold {
+        let low = bgit.write.small(dir)
+        low.push('/')
+        return [i for i in 0..ix.entries.len() if bgit.starts(bgit.write.small(ix.path(ix.entries[i])), 0, low)]
+    }
+    let out: Vec<u64> = []
+    let i = ix.first_below(dir)
+    while ix.below(i, dir) { out.push(i); i += 1 }
+    out
+}
 /// Whether the folder `dir` has files that neither the index nor the ignore rules know.
 priv fn has_untracked(l: Look, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, dir: [u8]) -> bool needs { std.os.Libc } fails { bgit.Fault } { try_untracked(l, mut w, mut s, f, dir, false)? }
 /// With `pass` a folder that cannot be read is told and passed over.
@@ -100,8 +130,8 @@ priv fn try_untracked(l: Look, mut w: bgit.write.Worktree, mut s: bgit.write.Sto
         let p = if dir.len() == 0 { n.clone() } else { bgit.join(dir, n) }
         let .Some(m) = bgit.lstat(full(w, p)) else { continue }
         let is_dir = m.mode & bgit.FMT == bgit.DIR
-        if l.old.any_stage(p).is_some() { continue }
-        if is_dir && l.old.below(l.old.first_below(p), p) { if try_untracked(l, mut w, mut s, f, p, pass)? { return true }; continue }
+        if l.old.any_stage(p).is_some() || (w.set.fold && l.old.entries.any({ e => bgit.write.small(l.old.path(e)).eq(bgit.write.small(p)) })) { continue }
+        if is_dir && entries_below(l.old, p, w.set.fold).len() > 0 { if try_untracked(l, mut w, mut s, f, p, pass)? { return true }; continue }
         if bgit.write.is_ignored(mut w, l.old, mut s, f, p, is_dir)? { continue }
         if !is_dir || bgit.exists(bgit.join(full(w, p), ".git")) { return true }
         if try_untracked(l, mut w, mut s, f, p, pass)? { return true }
@@ -126,17 +156,15 @@ fn is_free(mut l: Look, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: 
     if bgit.write.is_ignored(mut w, l.old, mut s, f, at, is_dir)? { return true }
     if is_dir {
         if w.stay.len() > 0 && w.stay.eq(at) { l.refused.here.push(at); return false }
-        let i = l.old.first_below(at)
-        while l.old.below(i, at) {
+        for i in entries_below(l.old, at, w.set.fold) {
             let e = l.old.entries[i]
             let p = l.old.path(e).to_vec()
             if !up_to_date(mut l, mut w, mut s, f, mut v, e, p)? { return false }
-            i += 1
         }
         if has_untracked(l, mut w, mut s, f, at)? { l.refused.folders.push(at); return false }
         return true
     }
-    if l.gone.contains(at) { return true }
+    if l.gone.contains(at) || by_other_name(mut l, mut w, mut s, f, mut v, at)? { return true }
     // Already in the list for its own sake.
     if l.refused.local.any({ x => std.bytes.eq(x, at) }) { return false }
     if removing { l.refused.removed.push(at) } else { l.refused.untracked.push(at) }

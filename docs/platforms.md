@@ -12,8 +12,7 @@ Builds from the same source. Done differently there:
 - With `core.precomposeUnicode=true`, as git sets it, a name on disk whose accent stands after its letter is `unsupported:` in what walks the worktree. Names in arguments are taken as they are.
 - Paths that HFS+ takes for `.git` are refused, as `core.protectHFS` is on there.
 - `unsupported:` without `user.name` and `user.email`: std cannot ask the system for its users, and `/etc/passwd` has only those of services. Also `~name/` in a setting, which fails.
-- With `core.ignoreCase=true`, which git and bgit set on most disks there, what opens a `Bench` (`cli/worktree.blood`) is `unsupported:`: `diff`, `checkout`, `switch`, `restore`, `reset`, `branch`, `worktree`. This is what bgit lacks most on macOS,
-  and Windows will need it as well; it is task 5.2 of `openspec/changes/everyday-options`. `merge` and `stash` do not refuse it, and nobody has tried them there with names that differ only in case.
+- `core.ignoreCase=true`, which git and bgit set on most disks there, is compared with git on Linux, on a disk of the same kind (`bin/suite worktree case`). That disk folds ASCII and Unicode; bgit compares names by the letters of ASCII only.
 - `credential-cache` with a path of its socket over 90 bytes fails.
 - `gc.pid` of a process that is gone counts for twelve hours, as without `/proc` nobody can tell.
 

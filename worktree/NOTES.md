@@ -61,8 +61,13 @@ worktree), `cli/changes.blood` (diff with index or worktree, diff-index, diff-fi
 - No warnings about a `.gitattributes` that cannot be read. No `capability=delay` for filters: they answer at once, with the same files.
 - With `core.logAllRefUpdates=always` the logs of ORIG_HEAD and AUTO_MERGE after merge, rebase and am have other texts.
 
+- `core.ignoreCase`, on a disk that does not tell `A` from `a` (`suite/case.blood` has one where Linux can make it: a tmpfs with `casefold`):
+  - `restore --source=X` and `checkout --no-overlay X`, where X has the file under other letters: git writes it and then removes it under its old name, so that there is none. bgit removes first, and the file is there.
+  - Two names of the index that are one file (a branch made on another system): `add`, `commit -a` and the like are `unsupported:` when it has changed, as nobody can tell whose content it is. git says "will not add file alias", or nothing.
+    After a merge that is refused the one file can be spelled as the other name.
+
 ## Refused with "unsupported:"
-core.ignoreCase (but for `mv`, `add`, `rm`); core.sharedRepository and `repair` for linked worktrees; targets of links to a git dir that are not UTF-8; sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
+core.sharedRepository and `repair` for linked worktrees; targets of links to a git dir that are not UTF-8; sparse index (`--sparse-index`), `check-rules --rules-file`; checkout/switch/restore `-m`, `--conflict`, `-p`, `--recurse-submodules` with paths,
 `--no-overwrite-ignore`; pathspecs with attributes; `checkout -m` that makes conflicts of links or submodules anew; `branch --sort/--format/--column`;
 `worktree prune --expire` with a date; diff `-R` and `--relative` with conflicts, `-R` with changes inside of submodules,
 `--find-copies-harder` with files.

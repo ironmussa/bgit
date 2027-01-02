@@ -45,7 +45,7 @@ About 640 of the 1,234 names that bgit refuses after group 1 are opposites `--no
 ## 5. Daily work (after the decision)
 
 - [ ] 5.1 Do `worktree repair` and `worktree prune --expire` with any date
-- [ ] 5.2 Do `core.ignoreCase=true` in `checkout` and the commands that refuse it
+- [x] 5.2 Do `core.ignoreCase=true` in `checkout` and the commands that refuse it
 - [ ] 5.3 Do `cherry-pick --empty`, `rebase --empty` and `--trailer`, `reflog drop`, `apply --ours`, `--theirs` and `--union`, and `merge --compact-summary`
 - [ ] 5.4 Do `clean -i`, `interactive.singleKey`, `difftool --dir-diff` and `--no-index`
 - [ ] 5.5 Do `log --format=email`, `range-diff` with colours, `cat-file --textconv` and `--follow-symlinks`, `--attr-source`, and `help -g` and `-c`
