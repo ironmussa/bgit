@@ -10,6 +10,7 @@ That trial also showed what no list had: all of `git config list/get/set/unset`,
 
 - **First, no silent harm.** In a repository with `extensions.compatObjectFormat`, `add` and `commit` end with code 0 but leave out the second name of each object. They refuse instead.
 - **No option of git is "unknown".** What bgit lacks says `unsupported:`. A suite asks git for its options and fails when bgit does not know one, so the list cannot grow unseen with a new git.
+- **Opposites and shortened names** (proposed after group 1): `--no-X` and names such as `--am` work in all commands that share the reader of options, instead of being refused one by one.
 - **`config`** gets its subcommands: `list`, `get`, `set`, `unset`, `rename-section`, `remove-section`, `edit`.
 - **`clone` and `init`**: `-c`, `clone.*`, templates, `--shared`, `--reference`, `--dissociate`, `--sparse`, `--revision`, `--jobs`, `--local`, `--no-hardlinks`, `-v`, `--progress`, `-4`, `-6`, `--server-option` and the options about submodules.
 - **Then, after a decision of the owner**: remotes (`fetch`, `push`, `pull`, `ls-remote`), daily work (`worktree repair`, `clean -i`, `difftool --dir-diff` and others), and upkeep of large repositories (`commit-graph --split` and `--changed-paths`, `maintenance`, `repack`).
@@ -22,7 +23,7 @@ They stay refused, and stay in `docs/pending.md` or `FUNCIONES.md`:
 - GIT_NAMESPACE and GIT_SHALLOW_FILE, which only servers use. `core.sharedRepository`, which touches every file that bgit writes.
 - Commands that bgit does not have: `refs`, `repo`, `replay`, `history`, `last-modified`, `backfill`, `bugreport`, `diagnose`, `filter-branch`, `send-email`, `http-backend`, and `stash export` and `import`.
 - Cleaning up after a signal: Blood has no handlers for it without FFI.
-- Options of diff for `rev-list` and `range-diff`: refused with `unsupported:`, not built.
+- Options of diff for `rev-list` and `range-diff`: not built. Those that git takes are refused with `unsupported:`. 21 that git names for `rev-list` (`--stat`, `--patch`, `--name-only` and others) it refuses itself with 129, and so does bgit.
 
 ## Capabilities
 

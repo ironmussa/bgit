@@ -32,6 +32,9 @@ There is no count of how often each option is used. The order goes by: what git'
 ### 3. Refusals first
 Group 1 is small, and after it nothing in bgit claims that git lacks an option. Later groups then only turn a refusal into a result.
 
+### 3b. Opposites and shortened names in `Opts`, before the other groups
+Groups 2 to 6 add options. If `Opts` knows opposites and shortened names first, each new option has them from the start; done later, every list would be gone through twice. Which options have an opposite stands in the list of each command, because git does not give one to all; `known` checks it against git. An opposite is not the same as leaving the option out: it also counts against a setting, so each kind needs a case, not only the reader.
+
 ### 4. Settings of `clone -c` count from the start
 They are added to the configuration that the clone itself reads, and written in the new repository before anything is fetched, so that `core.autocrlf`, `http.*` or `remote.origin.fetch` already count. Writing them at the end would give wrong files without a word.
 
@@ -42,7 +45,7 @@ bgit already reads them. `--shared` and `--reference` only write that file, and 
 Hooks of a template come from a folder that the user names. They are copied as git does, and run only when git would run them; cases check both. Without a named template bgit goes on without one, as `cli/NOTES.md` says.
 
 ### 7. One thread for each group, one landing for each topic
-Groups 1 to 3 touch different files but for the lists of options, so 2 and 3 can run side by side after 1 has landed. Each topic lands alone, with its cases, and takes its line out of `docs/pending.md`.
+Groups 1 to 3 touch different files but for the lists of options, so 2 and 3 can run side by side after 1 and 1b have landed. Each topic lands alone, with its cases, and takes its line out of `docs/pending.md`.
 
 ### 8. A decision after group 3
 Groups 4 to 6 are described but do not start before the owner has seen what 1 to 3 cost.

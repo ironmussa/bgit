@@ -28,6 +28,17 @@ An option that bgit takes SHALL give the output, the code and the repository tha
 - **WHEN** an option that was refused begins to work
 - **THEN** a case in the suites compares it with git, alone and with the options it is often used with
 
+### Requirement: Opposites and shortened names
+Where git has an opposite `--no-X` of an option that bgit takes, or takes a shortened name for it, bgit SHALL do so too, or refuse with `unsupported:`.
+
+#### Scenario: An opposite after the option
+- **WHEN** a command gets `--X` and then `--no-X`
+- **THEN** the result is git's, also where a setting asks for X
+
+#### Scenario: A shortened name that fits several options
+- **WHEN** a shortened name fits more than one option of git
+- **THEN** bgit refuses it, and does not choose one without a word, even if it has only one of them itself
+
 ### Requirement: No write that leaves a repository incomplete
 bgit SHALL refuse to write objects in a repository with `extensions.compatObjectFormat`, as long as it does not write both names of each object.
 
