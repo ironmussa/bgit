@@ -1,9 +1,10 @@
 # macOS and Windows
 
 Linux x64 is where everything is compared with git. `.github/workflows/platforms.yml` builds `bgit.cli.main` on macOS arm64 and Windows x64 and runs `scripts/smoke.sh`, a few commands next to the git of that machine.
-It is no judge of details: that is git 2.98.0, in the suites, and those run on Linux only.
+What bgit refuses is listed there as `LACKS` and is no failure. On macOS the test blocks run too. It is no judge of details: that is git 2.98.0, in the suites, and those run on Linux only.
 
 What differs between systems is in `core/host.blood`: the path of the program, the current folder, the name of the machine, waiting for a descriptor. Nothing else may read `/proc`.
+`status/work.blood` reads the records of a folder itself, and has where their fields are on each system.
 
 ## macOS
 Builds from the same source. Done differently there:
@@ -11,7 +12,8 @@ Builds from the same source. Done differently there:
 - With `core.precomposeUnicode=true`, as git sets it, a name on disk whose accent stands after its letter is `unsupported:` in what walks the worktree. Names in arguments are taken as they are.
 - Paths that HFS+ takes for `.git` are refused, as `core.protectHFS` is on there.
 - `unsupported:` without `user.name` and `user.email`: std cannot ask the system for its users, and `/etc/passwd` has only those of services. Also `~name/` in a setting, which fails.
-- `worktree` is `unsupported:` with `core.ignoreCase=true`, which is what most disks there need.
+- With `core.ignoreCase=true`, which git and bgit set on most disks there, what opens a `Bench` (`cli/worktree.blood`) is `unsupported:`: `diff`, `checkout`, `switch`, `restore`, `reset`, `branch`, `worktree`. This is what bgit lacks most on macOS,
+  and Windows will need it as well; it is task 5.2 of `openspec/changes/everyday-options`. `merge` and `stash` do not refuse it, and nobody has tried them there with names that differ only in case.
 - `credential-cache` with a path of its socket over 90 bytes fails.
 - `gc.pid` of a process that is gone counts for twelve hours, as without `/proc` nobody can tell.
 

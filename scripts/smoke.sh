@@ -1,6 +1,7 @@
 #!/bin/sh
 # Whether a bgit works at all on this system: a new repository, a commit, log, status and a clone. It is for macOS and Windows, where the suites do not run yet.
 # usage: sh scripts/smoke.sh BGIT
+# What bgit refuses with "unsupported:" is listed and counted apart, and is no failure: git then does it, so that the rest can be tried.
 # Ids, files and short answers are compared with the git of this machine, whatever its version: it is no judge of details. Exit 0 if all pass; the rest still runs after a failure.
 bgit=${1:?usage: sh scripts/smoke.sh BGIT}
 case $bgit in /*|?:*) ;; *) bgit=$(pwd)/$bgit;; esac
@@ -11,11 +12,20 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/settings" LC_ALL=C TZ=UTC
 export GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=C GIT_COMMITTER_EMAIL=c@example.com
 export GIT_AUTHOR_DATE='1700000000 +0100' GIT_COMMITTER_DATE='1700000100 +0100'
 printf '[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n' >settings
-good=0; bad=0
+good=0; bad=0; lacks=0
 pass() { good=$((good + 1)); echo "ok    $1"; }
-fail() { bad=$((bad + 1)); echo "FAIL  $1"; sed 's/^/      /' "$tmp/said" | head -n 20; }
+fail() {
+  if grep -q 'unsupported: ' "$tmp/said"; then lacks=$((lacks + 1)); echo "LACKS $1: $(grep -m 1 'unsupported: ' "$tmp/said")"; return; fi
+  bad=$((bad + 1)); echo "FAIL  $1"; sed 's/^/      /' "$tmp/said" | head -n 20
+}
 # run NAME COMMAND...: it has to end with 0
 run() { name=$1; shift; if "$@" >"$tmp/out" 2>"$tmp/said"; then pass "$name"; else echo "exit $?" >>"$tmp/said"; fail "$name"; fi; }
+# change NAME DIR ARGUMENTS...: the same with bgit in DIR, and git does it where bgit says that it cannot
+change() {
+  name=$1; dir=$2; shift 2
+  run "$name" "$bgit" -C "$dir" "$@"
+  ! grep -q 'unsupported: ' said || git -C "$dir" "$@" >/dev/null 2>&1
+}
 # same NAME DIR ARGUMENTS...: bgit and git say the same in DIR
 same() {
   name=$1; dir=$2; shift 2
@@ -77,14 +87,16 @@ same "status -uall --ignored" ours status --porcelain -uall --ignored
 same "ls-files --others" ours ls-files --others --exclude-standard
 same "clean -n" ours clean -nd
 # Branches, a merge, a hook and a push.
-run "switch -c" "$bgit" -C ours switch -q -c side
+change "switch -c" ours switch -q -c side
 run "add and commit on a branch" sh -c '"$1" -C ours add . && "$1" -C ours commit -q -m Side' sh "$bgit"
-run "switch back" "$bgit" -C ours switch -q main
+change "switch back" ours switch -q main
 same "status after the switch" ours status --porcelain
 if [ -e ours/new/deep ]; then echo "ours/new/deep is still there" >said; fail "the switch removes files"; else pass "the switch removes files"; fi
-run "merge" "$bgit" -C ours merge -q --no-ff -m Merge side
+change "merge" ours merge -q --no-ff -m Merge side
 same "log --graph" ours log --graph --oneline
-run "stash" sh -c 'echo more >>ours/a.txt && "$1" -C ours stash && "$1" -C ours stash pop' sh "$bgit"
+echo more >>ours/a.txt
+change "stash" ours stash
+change "stash pop" ours stash pop
 same "diff after the stash" ours diff
 mkdir -p ours/.git/hooks && printf '#!/bin/sh\necho ran >hooked\n' >ours/.git/hooks/pre-commit && chmod +x ours/.git/hooks/pre-commit
 run "commit with a hook" "$bgit" -C ours commit -q -a -m Hooked
@@ -97,5 +109,5 @@ a=$(git -C ours rev-parse main side 2>&1); b=$(git -C bare.git rev-parse main si
 if [ "$a" = "$b" ] && [ "$a" = "$c" ]; then pass "push and fetch bring the commits"; else fail "push and fetch bring the commits"; fi
 run "gc" "$bgit" -C ours gc
 run "git fsck after gc" git -C ours fsck --strict
-echo "$good passed, $bad failed"
+echo "$good passed, $bad failed, $lacks not supported here"
 [ $bad = 0 ]
