@@ -17,22 +17,19 @@ Builds from the same source. Done differently there:
 - `gc.pid` of a process that is gone counts for twelve hours, as without `/proc` nobody can tell.
 
 ## Windows
-It does not build. Sizes are of the change, in lines.
+From Linux, `--target windows-x64` gets to the linker. Whether it links and what runs there has not been tried. Sizes are of the change, in lines.
 
-To build (found with `--target windows-x64` from Linux; with these two out of the way it gets to the linker):
-1. Five layers are provided outside of `main`: `CaFile` and `Wire.Live` (`cli/main.blood`, `remote`), `Gate.Plain` (`cli/net.blood`), `PushGate` (`cli/push.blood`), `YardHere` (`cli/serve.blood`). Blood 0.0.24 refuses it for Windows only: what std calls there
-   needs the capability `Ffi`, and `std.os.Libc`, which gives it elsewhere, has no call on Windows and gives nothing. They have to move to `main`, below the layers over the environment, or become functions that are handed on. About 150 lines; or a fix in Blood.
-2. `std.os.Libc.poll` does not exist there: `readable` in `core/host.blood`. About 20 lines.
+`upload-pack --timeout` is `unsupported:` there, as nothing waits for a pipe with a limit.
 
 To work, by reading std and our source; nothing of it has run:
-3. Absolute paths. 72 tests for a first `/` in 43 files; `C:/x`, `C:\x` and `//server/x` are relative for them, and `real_path` starts at `/`. One `is_absolute` in core and a root in `real_path`, `join` and `parent`. About 250 lines.
-4. Hooks. std says that no file can be run (`access_bytes`), so `exec_ok` is false and a hook would be left out without a word. Until there is an answer it has to be `unsupported:`. 8 files, about 50 lines.
-5. Programs. 17 places in 13 files start `sh`, and `net/wire.blood` starts every local server through `env`. git for Windows brings both, but not in `PATH`. Find its `sh`, and give the environment to std instead of `env`. About 120 lines.
-6. Links. `readlinkat` and `symlinkat` always fail. Checkout has to honour `core.symlinks=false`, which `init` has to set, with `core.fileMode=false`. 11 files, about 100 lines.
-7. `futimens` fails: `core/odb.blood` takes that as "not renewed" and `gc/repack.blood` stops. About 30 lines.
-8. Unix sockets do not exist: `credential-cache` and partial clones (`cli/asker.blood`, `core/odb.blood`) are to say `unsupported:`. About 20 lines.
-9. Where things are: `/etc/gitconfig` and `/etc/gitattributes` (12 files), `/tmp` (9 files), `HOME`. About 80 lines.
-10. Files that are open or mapped cannot be replaced or removed: `gc`, `repack`, `fetch` and the index have to close first. Only running it will tell; the largest risk.
+1. Absolute paths. 72 tests for a first `/` in 43 files; `C:/x`, `C:\x` and `//server/x` are relative for them, and `real_path` starts at `/`. One `is_absolute` in core and a root in `real_path`, `join` and `parent`. About 250 lines.
+2. Hooks. std says that no file can be run (`access_bytes`), so `exec_ok` is false and a hook would be left out without a word. Until there is an answer it has to be `unsupported:`. 8 files, about 50 lines.
+3. Programs. 17 places in 13 files start `sh`, and `net/wire.blood` starts every local server through `env`. git for Windows brings both, but not in `PATH`. Find its `sh`, and give the environment to std instead of `env`. About 120 lines.
+4. Links. `readlinkat` and `symlinkat` always fail. Checkout has to honour `core.symlinks=false`, which `init` has to set, with `core.fileMode=false`. 11 files, about 100 lines.
+5. `futimens` fails: `core/odb.blood` takes that as "not renewed" and `gc/repack.blood` stops. About 30 lines.
+6. Unix sockets do not exist: `credential-cache` and partial clones (`cli/asker.blood`, `core/odb.blood`) are to say `unsupported:`. About 20 lines.
+7. Where things are: `/etc/gitconfig` and `/etc/gitattributes` (12 files), `/tmp` (9 files), `HOME`. About 80 lines.
+8. Files that are open or mapped cannot be replaced or removed: `gc`, `repack`, `fetch` and the index have to close first. Only running it will tell; the largest risk.
 
 Each needs its cases, so all of it is rather a project of several changes than one.
 

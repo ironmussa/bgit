@@ -5,6 +5,8 @@
 changes), `push`, `pushing` (the command and its words); `depth` (shallow repositories), `bundle`, `thin` (completing thin packs); `http` (requests, redirects, gzip, settings by URL), `credential` (logins), `proxy`.
 The server: `serve` (what both sides share), `upload` with `pick` (which objects), `take` with `intake` (a pack from a stranger).
 The caller provides `Wire.Live` (or `Wire.Scripted` in tests), `CaFile` and `http.tls.Live` for https, `http.HostLookup` and `std.tasks.Tasks`.
+A layer does not read files with `std.os.Libc`, and asks for no service that does: Blood 0.0.24 refuses that on Windows, in `main` too. It reads through `std.sys.Fs`, or the caller hands on a function instead
+(the `gate` of a push, the `yard` of a `receive_pack`). A function with `needs { std.tasks.Tasks }` takes none that needs `std.sys.Env`, so `receive_pack` provides its threads itself.
 
 ## Commands
 `push_command` in pushing.blood, and `ls_remote_command`, `clone_command` and `fetch_command` in main.blood take the words behind the command's name, append to `out` and give the exit code; the
@@ -60,8 +62,8 @@ A pack with deltas on objects that are not in it is completed by `thin`, which h
 `push` asks for the server's refs, matches refspecs, judges each ref by git's rules, sends commands and a (thin) pack from bgit.pack, reads the report
 (`report-status-v2` with its options), and moves the remote-tracking refs. `PushReport` has the fate of every ref; the command prints git's table, `remote:`
 lines, hints and exit codes. Over ssh and pipes the pack is streamed; over http it is one request that is held in memory.
-- Before anything is sent, `push` asks the service `Gate` (gate.blood) with all refs. bgit.cli's gate runs the `pre-push` hook and looks after submodules
-  (`PushOptions.recurse`); `Gate.Plain`, that of `bin/net`, refuses both. `check_protocol` has the rules of `protocol.*.allow` and GIT_ALLOW_PROTOCOL.
+- Before anything is sent, `push` asks the function `gate` that it was given, with all refs. bgit.cli's gate runs the `pre-push` hook and looks after submodules
+  (`PushOptions.recurse`); `plain_gate` (gate.blood), that of `bin/net` and of `send_pack`, refuses both. `check_protocol` has the rules of `protocol.*.allow` and GIT_ALLOW_PROTOCOL.
 - `--signed` (and `push.gpgSign`) sends a push certificate, made by `bgit.sign`, if the server advertises `push-cert`. Our own server doesn't: checking nonces and signatures is not there, so it takes no signed push.
 - `send_pack` is `git send-pack`: the same push without what the configuration says about remotes. `git fetch-pack` is in cli/net.blood; it lists the refs over a connection of its own first, keeps the pack as a pack, and prints only names that the server has.
 - A name of a group (`remotes.<group>`) pushes to each remote in it. A push to a URL that only one remote pushes to moves the refs that follow that remote.
@@ -153,11 +155,11 @@ In a bare mirror it is `HEAD` itself that follows the server. A clone from a ser
 
 ## The server
     provide { Peer.Live(timeout) } { upload_pack(Served.open(dir, strict, true)?, ServeOptions { .. })? }
-    provide { Peer.Live(timeout), Yard.None } { receive_pack(served, options, who)? }
+    provide { Peer.Live(timeout) } { receive_pack(served, options, who, { repo, cfg, old, new => try follow(repo, cfg, old, new) })? }
 
 `Served.open` takes the folder that was named, or `.git` in it, never one around it. Either can be a file that begins with `gitdir: `, as in a linked worktree. It checks the owner of its git dir (`bgit.config.check_git_dir`), not of its worktree, unless `anyone` may own it: git 2.98.0 checks it for `receive-pack` and not for `upload-pack`.
 `check_source` does the same for a path that `clone` copies; what it gets through the protocol is not asked. `Peer` is the client: standard input and output, or
-another layer. `Yard` moves a worktree for `updateInstead`; bgit.cli has one. A fault means exit code 128; what is wrong with single refs of a push is told to the client.
+another layer. The function that `receive_pack` gets last moves a worktree for `updateInstead`; bgit.cli has one. A fault means exit code 128; what is wrong with single refs of a push is told to the client.
 
 `upload_pack`: versions 0, 1 and 2, `multi_ack`, `multi_ack_detailed`, `no-done`, both side bands, thin packs, `include-tag`, `ref-in-want`, `wait-for-done`, and all kinds of depth. Not
 advertised: `object-info`, `packfile-uris`, `bundle-uri`. For a client that has nothing, `bgit.pack.whole_pack` may know from a bitmap that it gets a whole pack (`pack.useBitmaps` and

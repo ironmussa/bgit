@@ -1,13 +1,6 @@
 /// `git receive-pack`: takes what others push. Objects wait in a quarantine until all is checked, so that a push that is refused leaves no trace.
 namespace bgit.net
 
-/// Brings a worktree to a commit that is pushed to its branch (`receive.denyCurrentBranch=updateInstead`).
-pub service Yard {
-    /// `repo` is that worktree's, `old` its commit. Gives the reason if it does not do it, and then nothing has changed.
-    fn follow(repo: bgit.Repo, cfg: bgit.config.Config, old: Option<bgit.Id>, new: bgit.Id) -> str fails { bgit.Fault }
-}
-pub layer Yard.None: Yard { fn follow(_repo: bgit.Repo, _cfg: bgit.config.Config, _old: Option<bgit.Id>, _new: bgit.Id) -> str fails { bgit.Fault } { fail bgit.fault("unsupported: receive.denyCurrentBranch=updateInstead") } }
-
 /// One change that the client wants. `why` tells why it is not made, and empty that it may be; `cut` are commits that would end the history here.
 pub struct PushOrder { pub old: bgit.Id, pub new: bgit.Id, pub name: Vec<u8>, pub why: str = "", skip: bool = false, any: bool = false, done: bool = false, tree: Option<u64> = .None }
 
@@ -55,7 +48,9 @@ priv struct Taker {
 const LINES: u64 = 268435456
 
 /// Takes one push into the repository. `who` signs the reflogs. What goes wrong with single refs is told to the client and no fault.
-pub fn receive_pack(sv: Served, o: ServeOptions, who: [u8]) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { bgit.Fault } {
+/// `yard` brings a worktree to a commit that is pushed to its branch (`receive.denyCurrentBranch=updateInstead`): it gets the repository of that worktree, the configuration, the old
+/// commit and the new one, and gives the reason if it does not do it; then nothing has changed.
+pub fn receive_pack(sv: Served, o: ServeOptions, who: [u8], yard: (bgit.Repo, bgit.config.Config, Option<bgit.Id>, bgit.Id) -> Result<str, bgit.Fault>) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
     let t = Taker { sv: sv.clone(), terms: Terms.of(sv.cfg)?, hide: Hiding.of(sv.cfg, "receive")?, who: who.to_vec(), band: 0, report: false, atomic: false, trust: o.trust, orders: [], words: [], ends: [], border: read_shallow(sv.repo.common, sv.repo.hash)?, trees: [], head: [] }
     if o.advertise || !o.stateless {
         let f = bgit.Files.new()
@@ -79,7 +74,7 @@ pub fn receive_pack(sv: Served, o: ServeOptions, who: [u8]) needs { Peer, Yard, 
     if t.orders.len() == 0 { return }
     if t.orders.any({ x => !x.new.is_null() }) { sv.cfg.format.takes_objects()? }
     let q = Quarantine.open(sv.repo.objects, [])?
-    let r = try t.work(mut e, q)
+    let r = try t.work(mut e, q, yard)
     Quarantine.discard(move q)
     r?
     t.after()?
@@ -177,11 +172,11 @@ priv fn Taker.lines(t: Taker, done: bool) -> Vec<u8> {
 priv fn Taker.refuse_all(mut t: Taker, why: str) { for x in mut t.orders { if x.why.len() == 0 && !x.done { x.why = why.clone() } } }
 
 /// Everything up to the report.
-priv fn Taker.work(mut t: Taker, mut e: Ear, q: Quarantine) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { bgit.Fault } {
+priv fn Taker.work(mut t: Taker, mut e: Ear, q: Quarantine, yard: (bgit.Repo, bgit.config.Config, Option<bgit.Id>, bgit.Id) -> Result<str, bgit.Fault>) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { bgit.Fault } {
     let packs: Vec<Vec<u8>> = []
     let few = false
     if !t.orders.any({ x => !x.new.is_null() }) { t.ends = [] } else {
-        let bad = t.take(mut e, q, mut packs, mut few)?
+        let bad = provide { std.tasks.PoolTasks } { t.take(mut e, q, mut packs, mut few)? }
         if bad.len() > 0 { t.refuse_all("unpacker error"); t.answer(bad)?; return }
     }
     let real = bgit.config.real_path(q.dir)?
@@ -198,7 +193,7 @@ priv fn Taker.work(mut t: Taker, mut e: Ear, q: Quarantine) needs { Peer, Yard, 
     }
     let said = t.judge(q)?
     if t.orders.any({ x => x.why.len() == 0 }) { t.install(q, packs, few)? }
-    t.change(said)?
+    t.change(said, yard)?
     t.answer("ok")?
 }
 
@@ -458,7 +453,7 @@ priv fn Taker.unpack(t: Taker, q: Quarantine) needs { std.os.Libc } fails { bgit
 }
 
 /// Changes the refs, each for itself or all together. Those to delete come first, unless it is all or nothing.
-priv fn Taker.change(mut t: Taker, said: [str]) needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+priv fn Taker.change(mut t: Taker, said: [str], yard: (bgit.Repo, bgit.config.Config, Option<bgit.Id>, bgit.Id) -> Result<str, bgit.Fault>) needs { Peer, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     let f = bgit.Files.new()
     defer bgit.Files.close(move f)
     let o = bgit.Odb.of(t.sv.repo, mut f)?
@@ -471,16 +466,16 @@ priv fn Taker.change(mut t: Taker, said: [str]) needs { Peer, Yard, std.os.Libc,
         let mine: Vec<u64> = []
         for i in 0..t.orders.len() {
             if t.orders[i].why.len() > 0 || (!t.atomic && t.orders[i].new.is_null() != (round == 0)) { continue }
-            let edit = t.permit(i, mut refs, mut o, f, mut c)?
+            let edit = t.permit(i, mut refs, mut o, f, mut c, yard)?
             if t.orders[i].why.len() > 0 { if t.atomic { t.refuse_all("atomic push failure"); return }; continue }
             if edit is .Some(e) { edits.push(e); mine.push(i) }
         }
         if edits.len() == 0 { continue }
-        if !t.commit(edits, mine, note, mut refs, mut o, f, mut c)? { return }
+        if !t.commit(edits, mine, note, mut refs, mut o, f, mut c, yard)? { return }
     }
 }
 /// What is still asked before a ref changes, and the change. With no change and no reason it is one that is made with another.
-priv fn Taker.permit(mut t: Taker, i: u64, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> Option<bgit.refs.Edit> needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+priv fn Taker.permit(mut t: Taker, i: u64, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, yard: (bgit.Repo, bgit.config.Config, Option<bgit.Id>, bgit.Id) -> Result<str, bgit.Fault>) -> Option<bgit.refs.Edit> needs { Peer, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     let x = t.orders[i].clone()
     if x.skip { t.orders[i].done = true; return .None }
     if !t.hook("update", [x.name.clone(), std.bytes.of_str(x.old.hex()), std.bytes.of_str(x.new.hex())], [], [])? {
@@ -492,7 +487,7 @@ priv fn Taker.permit(mut t: Taker, i: u64, mut refs: bgit.refs.Refs, mut o: bgit
         // The ref can be known to have moved before the files do.
         let now = refs.id(x.name) catch { _ => .None }
         if (now ?? t.sv.repo.hash.null()) == x.old {
-            t.orders[i].why = t.follow(k, x)?
+            t.orders[i].why = t.follow(k, x, yard)?
             if t.orders[i].why.len() > 0 { return .None }
         }
     }
@@ -505,19 +500,19 @@ priv fn Taker.permit(mut t: Taker, i: u64, mut refs: bgit.refs.Refs, mut o: bgit
     if (try edit.fits(mut o, f, mut c)) is .Err(e) {
         t.tell_text("error: ${e.msg}\n")?
         t.orders[i].why = "invalid new value provided"
-        t.go_back(x)?
+        t.go_back(x, yard)?
         return .None
     }
     .Some(edit)
 }
 /// Undoes `follow`, for a ref that did not change after all.
-priv fn Taker.go_back(t: Taker, x: PushOrder) needs { Yard } fails { bgit.Fault } {
+priv fn Taker.go_back(t: Taker, x: PushOrder, yard: (bgit.Repo, bgit.config.Config, Option<bgit.Id>, bgit.Id) -> Result<str, bgit.Fault>) fails { bgit.Fault } {
     let .Some(k) = x.tree else { return }
     let w = t.trees[k].clone()
-    if w.commit is .Some(old) { let _ = Yard.follow(bgit.Repo { git_dir: w.git_dir.clone(), common: t.sv.repo.common.clone(), objects: t.sv.repo.objects.clone(), workdir: .Some(w.path.clone()), hash: t.sv.repo.hash }, t.sv.cfg, .Some(x.new), old)? }
+    if w.commit is .Some(old) { let _ = yard(bgit.Repo { git_dir: w.git_dir.clone(), common: t.sv.repo.common.clone(), objects: t.sv.repo.objects.clone(), workdir: .Some(w.path.clone()), hash: t.sv.repo.hash }, t.sv.cfg, .Some(x.new), old)? }
 }
 /// Makes the changes `edits`, of the orders `mine`. False if none was made, and none is to be made any more.
-priv fn Taker.commit(mut t: Taker, edits: Vec<bgit.refs.Edit>, mine: [u64], note: bgit.refs.Note, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache) -> bool needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
+priv fn Taker.commit(mut t: Taker, edits: Vec<bgit.refs.Edit>, mine: [u64], note: bgit.refs.Note, mut refs: bgit.refs.Refs, mut o: bgit.Odb, f: bgit.Files, mut c: bgit.Cache, yard: (bgit.Repo, bgit.config.Config, Option<bgit.Id>, bgit.Id) -> Result<str, bgit.Fault>) -> bool needs { Peer, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bgit.Fault } {
     let h = t.hooks()?
     let gone = [e.change is .Delete && e.expect is .Any && (refs.id(e.name) catch { _ => .Some(t.sv.repo.hash.null()) }).is_none() for e in edits]
     let r: Result<Vec<str>, bgit.Fault> = if t.atomic { match try bgit.hooks.apply(mut refs, mut h, edits, note, mut o, f, mut c) { .Ok(_) => .Ok(["" for _ in edits]), .Err(x) => .Err(x) } } else { try bgit.hooks.apply_each(mut refs, mut h, edits, note, mut o, f, mut c) }
@@ -531,7 +526,7 @@ priv fn Taker.commit(mut t: Taker, edits: Vec<bgit.refs.Edit>, mine: [u64], note
                 let why = refusal(whys[k])
                 // The answer is one for each name.
                 for x in mut t.orders { if std.bytes.eq(x.name, edits[k].name) { x.why = why.clone(); x.done = false } }
-                t.go_back(t.orders[i])?
+                t.go_back(t.orders[i], yard)?
             }
             true
         },
@@ -541,7 +536,7 @@ priv fn Taker.commit(mut t: Taker, edits: Vec<bgit.refs.Edit>, mine: [u64], note
             let line = "error: ${x.msg}\n"
             for e in edits { let m = t.masked(e, mut refs, x.msg); if m != line { line = m; break } }
             t.tell_text(line)?
-            for i in mine { t.go_back(t.orders[i])? }
+            for i in mine { t.go_back(t.orders[i], yard)? }
             t.refuse_all(if t.atomic { "atomic transaction failed" } else { "failed to update refs" })
             false
         },
@@ -563,7 +558,7 @@ priv fn refusal(why: str) -> str {
     "failed to update refs"
 }
 /// Brings the worktree `k` to the new commit; the reason if that was not done.
-priv fn Taker.follow(t: Taker, k: u64, x: PushOrder) -> str needs { Peer, Yard, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+priv fn Taker.follow(t: Taker, k: u64, x: PushOrder, yard: (bgit.Repo, bgit.config.Config, Option<bgit.Id>, bgit.Id) -> Result<str, bgit.Fault>) -> str needs { Peer, std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
     let w = t.trees[k].clone()
     let h = t.hooks()?
     if h.ready("push-to-checkout") {
@@ -572,7 +567,7 @@ priv fn Taker.follow(t: Taker, k: u64, x: PushOrder) -> str needs { Peer, Yard, 
         say_notes(h.notes)
         return if code == 0 { "" } else { "push-to-checkout hook declined" }
     }
-    Yard.follow(bgit.Repo { git_dir: w.git_dir.clone(), common: t.sv.repo.common.clone(), objects: t.sv.repo.objects.clone(), workdir: .Some(w.path.clone()), hash: t.sv.repo.hash }, t.sv.cfg, w.commit, x.new)?
+    yard(bgit.Repo { git_dir: w.git_dir.clone(), common: t.sv.repo.common.clone(), objects: t.sv.repo.objects.clone(), workdir: .Some(w.path.clone()), hash: t.sv.repo.hash }, t.sv.cfg, w.commit, x.new)?
 }
 
 /// The report.
