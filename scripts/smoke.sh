@@ -40,6 +40,8 @@ fill() {
   [ -n "$windows" ] || ln -s a.txt "$1/link"
 }
 case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1;; *) windows=;; esac
+# bgit cannot ask Windows whose a folder is, and uses there only what safe.directory names.
+[ -z "$windows" ] || printf '[safe]\n\tdirectory = *\n' >>settings
 
 git --version
 run "--version" "$bgit" --version; cat out
