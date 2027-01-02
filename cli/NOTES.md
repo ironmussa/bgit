@@ -65,7 +65,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - `commit` with nothing to commit prints that one line, not the status. Its summary has no "rewrite" lines (git breaks files that changed almost completely).
 - Pathspecs with all of git's magic work in `add`, `rm`, `ls-files`, `clean` and `check-ignore`; those with attributes are refused in history and in `checkout`, `restore`, `reset` and `diff`. `status` takes none yet.
 - `core.quotePath=false` counts in `status`, `diff` and the commands of `files`, not in `log`, which refuses such paths, nor in `--summary`.
-- No identity is guessed from the host name. A name of nothing but blanks and marks is refused for a reflog too, where git writes a line without a name.
+- A name of nothing but blanks and marks is refused for a reflog too, where git writes a line without a name.
 - Paths are checked as with `core.protectNTFS=true`, the default. Where git takes a name because it is `false`, bgit says `unsupported:`. `core.protectHFS=true` is `unsupported:` in every command with a worktree.
 - A number of digits (`--abbrev`, `--short`) has to be a number. git reads any other word as far as it is one, and then shows four digits.
 - Settings without a value (`[log] decorate`) are taken as "true", or refused with the words of git (`Config.word`, `Config.string`). Git looks at some settings in every command (`user.name`, `push.default`, `i18n.*`) and fails there; bgit only where it uses them.
@@ -96,7 +96,7 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
   With --dry-run git names a tag twice that only follows; bgit once. Without any remote, `fetch` does nothing, as in git.
 - remote: complete but for remotes in `.git/remotes` and `.git/branches`, and patterns that start with `!`. A rename sets the new names first and then deletes the old ones, where git goes the other
   way. `remote show` refuses push refspecs that fit nothing. A bad line of the configuration is named as in `.git/config`, also with `--git-dir`.
-- Who it is (`bgit.refs.person`): nothing is guessed from the system, as if `user.useConfigOnly` were true. `update-ref`, `stash` with nothing to save and `merge` that is up to date also want a name; git does without.
+- Who it is (`bgit.refs.person`): nothing is guessed from the system, as if `user.useConfigOnly` were true, for what is signed in a commit or a tag. A reflog takes the rest from the system, as in git (`bgit.refs.writer`), so only commands that make a commit or a tag want a name; `stash` signs as `git stash <git@stash>`. `cherry-pick` and `revert` refuse before they begin (128), git when it comes to the commit (1). `remote rename` of git names the one of the system in the line about HEAD, whatever is set.
 - `mv` does not look into a file whose ctime is another one; git does, which only shows with a wrong `core.bigFileThreshold`.
 - pull: fetch, then our own merge or rebase.
 - Tests: `bin/suite options` (describe, config, read-tree, the options before the command and others of the commands of every day), `mv` (mv, add, rm, sparse, submodules), `where` (GIT_DIR and the like, rev-parse), `small` (the small commands, grep, diff-tree), `lists` (for-each-ref, lists of branch and tag, verify-tag --format), `remote` (remote, fetch, pull, push with hook and submodules), `blame-cli` (blame, annotate).

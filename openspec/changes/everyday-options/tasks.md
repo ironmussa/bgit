@@ -7,7 +7,7 @@ Every task ends with `sh test-changed.sh` passing, cases in `suite/` that compar
 - [x] 1.1 Refuse to write objects where `extensions.compatObjectFormat` is set; verify that `add`, `commit`, `hash-object -w` and `fetch` say `unsupported:` and that the repository is unchanged, and that `log` and `status` still work if they are right there
 - [x] 1.2 Write the suite `known`; verify that it names the options of the trial of 2027-01-01 that were unknown, and that it fails when one is taken out of a list on purpose
 - [x] 1.3 Refuse with `unsupported:` each option it names; verify that `bin/suite known` passes and that an option git does not have still ends with 129
-- [ ] 1.4 Mend `remote add` and `rename` with a name below another one, and `update-ref`, `stash` and `merge` that need no identity; verify with cases in `remote`, `refs` and `merge`
+- [x] 1.4 Mend `remote add` and `rename` with a name below another one, and `update-ref`, `stash` and `merge` that need no identity; verify with cases in `remote`, `refs` and `merge`
 
 ## 2. config
 

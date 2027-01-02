@@ -10,8 +10,6 @@ Limits that stay are in the `NOTES.md` of each package. Take a line out when its
 - With `core.sharedRepository`, `clone.*`, GIT_WORK_TREE, GIT_DIR or GIT_INDEX_FILE: refused with `unsupported:`.
 
 ## Other results than git
-- `remote add origin/sub URL` is taken although there is a remote `origin`; git refuses a name that is below another one (128).
-- `update-ref`, `stash` with nothing to save, and `merge` that is up to date fail without an identity; git does without.
 - A local `clone` of a repository with a damaged or a missing object fails and leaves nothing; git copies it as it is.
 - A clone or fetch that is ended by a signal in the middle of a pack leaves the half-made folder, or `objects/tmp_objdir-bgit-*`; git takes them away. Blood has no signal handlers without FFI, so this waits for Blood.
 - `init` in a repository that is there, with a GIT_DEFAULT_HASH of the other format, is `unsupported:`; git leaves the format as it is.
