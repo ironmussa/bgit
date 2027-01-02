@@ -6,17 +6,36 @@ namespace bgit.cli
 /// `blank` holds the places in `got` of options with a `=` and nothing behind it.
 pub struct Opts { got: Vec<(str, Vec<u8>)>, words: Vec<Vec<u8>>, order: Vec<(str, Vec<u8>)>, dash: Option<u64>, blank: Vec<u64> = [] }
 
-/// One known option: `|` between its names; then `:` if it takes a value, `?` if the value is optional and must be attached.
-struct Known { names: Vec<str>, value: u8 }
+/// What `c.opts` must know beside the list of options: the names that git has and bgit lacks, so that a shortened name is never taken for another one, and whether git knows no shortened names here.
+struct Beside { lacks: Vec<str> = [], whole: bool = true }
 
+/// One known option: `|` between its names; then `:` if it takes a value, `?` if the value is optional and must be attached, `*` if it is the next word where there is one, and else HEAD.
+/// `--[no-]x` also has the opposite `--no-x`, which takes back what came before it; that of `--[no0]x` gives it the value 0, and that of `--[no=]x` changes nothing, as in git with most names of files.
+/// Where `--no-x` does something else, as against a setting, it is an option of its own, which the command looks at.
+/// `--no-x<-a,--b` takes back what came before of the options `-a` and `--b`.
+/// Behind a lone `//` are names that git takes only whole.
+struct Known { names: Vec<str>, value: u8, back: Vec<str> = [], how: str = "no-", drops: Vec<str> = [], whole: bool = false }
+
+/// An option of a list, and what behind `<` it takes back.
+priv fn cut_drops(w: str) -> (str, Vec<str>) { let v = w.split("<"); (v[0].clone(), if v.len() > 1 { v[1].split(",") } else { [] }) }
 priv fn known(spec: str) -> Vec<Known> {
     let out: Vec<Known> = []
+    let whole = false
     for w in spec.split(" ") {
         if w.len() == 0 { continue }
+        if w == "//" { whole = true; continue }
+        let (w, drops) = cut_drops(w)
         let last = w.byte(w.len() - 1)
-        let value: u8 = if last == ':' || last == '?' { last } else { 0 }
+        let value: u8 = if last == ':' || last == '?' || last == '*' { last } else { 0 }
         let body = if value != 0 { w[0..w.len() - 1].clone() } else { w.clone() }
-        out.push(Known { names: body.split("|"), value })
+        let y = Known { names: [], value, whole, drops }
+        for n in body.split("|") {
+            if !n.starts_with("--[") { y.names.push(n.clone()); continue }
+            y.how = n[3..6].clone()
+            y.names.push("--${n[7..n.len()]}")
+            y.back.push("--no-${n[7..n.len()]}")
+        }
+        out.push(y)
     }
     out
 }
@@ -25,29 +44,82 @@ pub fn bad_usage(msg: str) -> bgit.Fault { bgit.fault("usage: $msg") }
 /// For commands that read their options themselves.
 fn not_known(x: [u8]) -> bgit.Fault { bad_usage(if bgit.starts(x, 0, b"--") { "unknown option `${bgit.text(x[2..x.len()])}'" } else { "unknown switch `${bgit.text(x[1..x.len()])}'" }) }
 
-/// Finds `name`; its place in the list.
-priv fn look_up(k: [Known], name: [u8]) -> Option<u64> {
-    for i in 0..k.len() { for n in k[i].names { if std.bytes.eq(n, name) { return .Some(i) } } }
+/// What a word of the command line names: the option at a place in the list, or the opposite of it.
+priv struct Hit { at: u64, back: bool = false }
+/// Finds `name`, whole.
+priv fn look_up(k: [Known], name: [u8]) -> Option<Hit> {
+    for i in 0..k.len() {
+        if k[i].names.any({ n => std.bytes.eq(n, name) }) { return .Some(Hit { at: i }) }
+        if k[i].back.any({ n => std.bytes.eq(n, name) }) { return .Some(Hit { at: i, back: true }) }
+    }
     .None
 }
-
-/// What to call the option `x`, which is not in the list: "shortened" when one of the names begins so, else "unknown". `not_had` makes the message of it.
-priv fn near(k: [Known], x: [u8]) -> str {
-    for y in k { for n in y.names { if x.len() > 2 && bgit.starts(std.bytes.of_str(n), 0, x) { return "shortened" } } }
-    "unknown"
+priv fn first_long(names: [str], x: [u8]) -> Option<str> { for n in names { if n.starts_with("--") && bgit.starts(std.bytes.of_str(n), 0, x) { return .Some(n.clone()) } }; .None }
+/// The whole name for `x`, which may be shortened; `word` is what was typed, for the message. Two names of one option do not stand in each other's way.
+priv fn Beside.whole_name(b: Beside, k: [Known], x: [u8], word: [u8]) -> str fails { bgit.Fault } {
+    let said = bgit.text(word[2..word.len()])
+    if b.lacks.any({ n => x.eq(std.bytes.of_str(n)) }) { fail unsupported("the option ${bgit.text(x)}") }
+    let found: Vec<str> = []
+    if !b.whole {
+        for y in k {
+            if y.whole { continue }
+            if first_long(y.names, x) is .Some(n) { found.push(n) }
+            if first_long(y.back, x) is .Some(n) { found.push(n) }
+        }
+        for n in b.lacks { if bgit.starts(std.bytes.of_str(n), 0, x) { found.push(n.clone()) } }
+    }
+    if found.len() == 0 { fail bad_usage("unknown option `$said'") }
+    // Here git goes by rules of its own, for `--no-` begins so many.
+    if found.len() > 1 && bgit.starts(b"--no-", 0, x) { fail unsupported("the option ${bgit.text(x)}") }
+    if found.len() > 1 { fail bad_usage("ambiguous option: $said (could be ${found[0]} or ${found[1]})") }
+    if b.lacks.contains(found[0]) { fail unsupported("the option ${found[0]}") }
+    found[0].clone()
+}
+/// Forgets what came before for the option `name`.
+priv fn Opts.take_back(mut o: Opts, name: str) {
+    let blank: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..o.got.len() { if o.got[i].0 != name { if o.blank.contains(i) { blank.push(n) }; n += 1 } }
+    o.blank = blank
+    o.got.retain { g => g.0 != name }
+    o.order.retain { g => g.0 != name }
 }
 
 /// The value behind the `=` at `e`, of the option that comes next.
 priv fn Opts.behind(mut o: Opts, x: [u8], e: u64) -> Vec<u8> { if e + 1 == x.len() { o.blank.push(o.got.len()) }; x[e + 1..x.len()].to_vec() }
 /// Parses `a` by `spec`, for example `-q|--quiet -m|--message: --abbrev?`. An option that is not in it is an error.
-pub fn Opts.parse(a: [Vec<u8>], spec: str) -> Opts fails { bgit.Fault } { Opts.read(a, spec, false)? }
+pub fn Opts.parse(a: [Vec<u8>], spec: str) -> Opts fails { bgit.Fault } { Opts.read(a, spec, false, Beside {})? }
 /// The same where options end at the first word: what follows are words, whatever they look like.
-pub fn Opts.parse_front(a: [Vec<u8>], spec: str) -> Opts fails { bgit.Fault } { Opts.read(a, spec, true)? }
+pub fn Opts.parse_front(a: [Vec<u8>], spec: str) -> Opts fails { bgit.Fault } { Opts.read(a, spec, true, Beside {})? }
 /// What follows `--end-of-options`: words, and at most a `--` between them.
 priv fn Opts.only_words(mut o: Opts, a: [Vec<u8>]) {
     for x in a { if o.dash.is_none() && x.eq(b"--") { o.dash = .Some(o.words.len()) } else { o.words.push(x.clone()); o.order.push(("", x.clone())) } }
 }
-priv fn Opts.read(a: [Vec<u8>], spec: str, front: bool) -> Opts fails { bgit.Fault } {
+/// One option with two dashes; gives whether the next word is its value.
+priv fn Opts.long(mut o: Opts, k: [Known], b: Beside, x: [u8], next: Option<Vec<u8>>) -> bool fails { bgit.Fault } {
+    let e = std.bytes.find_byte(x, 0, x.len(), '=')
+    let full: str = if look_up(k, x[0..e]).is_some() { bgit.text(x[0..e]) } else { b.whole_name(k, x[0..e], x)? }
+    let .Some(h) = look_up(k, std.bytes.of_str(full)) else { fail bad_usage("unknown option `${bgit.text(x[2..x.len()])}'") }
+    let said = full[2..full.len()].clone()
+    let name = k[h.at].names[0].clone()
+    if e < x.len() && (h.back || k[h.at].value == 0) { fail bad_usage("option `$said' takes no value") }
+    if k[h.at].drops.len() > 0 { for x in k[h.at].drops { o.take_back(x) }; return false }
+    if h.back {
+        if k[h.at].how != "no=" { o.take_back(name) }
+        if k[h.at].how == "no0" { o.got.push((name.clone(), b"0".to_vec())); o.order.push((name, b"0".to_vec())) }
+        return false
+    }
+    let (v, far): (Vec<u8>, bool) = ([], false)
+    if e < x.len() { v = o.behind(x, e) } else if k[h.at].value == ':' {
+        let .Some(y) = next else { fail bad_usage("option `$said' requires a value") }
+        v = y.clone()
+        far = true
+    } else if k[h.at].value == '*' { far = next.is_some(); v = match next { .Some(y) => y.clone(), .None => b"HEAD".to_vec() }; if v.len() == 0 { o.blank.push(o.got.len()) } }
+    o.got.push((name.clone(), v.clone()))
+    o.order.push((name, v))
+    far
+}
+priv fn Opts.read(a: [Vec<u8>], spec: str, front: bool, b: Beside) -> Opts fails { bgit.Fault } {
     let k = known(spec)
     let o = Opts { got: [], words: [], order: [], dash: .None, blank: [] }
     let i: u64 = 0
@@ -66,27 +138,15 @@ priv fn Opts.read(a: [Vec<u8>], spec: str, front: bool) -> Opts fails { bgit.Fau
             break
         }
         if x[1] == '-' {
-            let e = std.bytes.find_byte(x, 0, x.len(), '=')
-            let .Some(n) = look_up(k, x[0..e]) else { fail bad_usage("${near(k, x[0..e])} option `${bgit.text(x[2..x.len()])}'") }
-            let name = k[n].names[0].clone()
-            let v: Vec<u8> = []
-            if e < x.len() {
-                if k[n].value == 0 { fail bad_usage("option `${bgit.text(x[2..e])}' takes no value") }
-                v = o.behind(x, e)
-            } else if k[n].value == ':' {
-                if i == a.len() { fail bad_usage("option `${bgit.text(x[2..e])}' requires a value") }
-                v = a[i].clone()
-                i += 1
-            }
-            o.got.push((name.clone(), v.clone()))
-            o.order.push((name, v))
+            if o.long(k, b, x, if i < a.len() { .Some(a[i].clone()) } else { .None })? { i += 1 }
             continue
         }
         // Short ones can stand together; the first that takes a value takes the rest.
         let at: u64 = 1
         while at < x.len() {
             let one: [u8] = ['-', x[at]]
-            let .Some(n) = look_up(k, one) else { fail bad_usage("unknown switch `${bgit.text(x[at..at + 1])}'") }
+            let .Some(h) = look_up(k, one) else { fail bad_usage("unknown switch `${bgit.text(x[at..at + 1])}'") }
+            let n = h.at
             at += 1
             let v: Vec<u8> = []
             if k[n].value != 0 {
@@ -104,6 +164,63 @@ priv fn Opts.read(a: [Vec<u8>], spec: str, front: bool) -> Opts fails { bgit.Fau
         }
     }
     o
+}
+/// The options of the command as typed, by `spec`; here shortened names count.
+fn Cx.opts(c: Cx, spec: str) -> Opts fails { bgit.Fault } { c.opts_of(c.args, spec)? }
+/// Words that are only a part of them, with options up to the first that is none.
+fn Cx.opts_front(c: Cx, a: [Vec<u8>], spec: str) -> Opts fails { bgit.Fault } { Opts.read(a, spec, true, c.beside)? }
+/// The same for words that are only a part of them.
+fn Cx.opts_of(c: Cx, a: [Vec<u8>], spec: str) -> Opts fails { bgit.Fault } { Opts.read(a, spec, false, c.beside)? }
+/// For commands with subcommands: `top` holds the options that may stand before one, `subs` its name and its own options. The first word of the result is the subcommand.
+fn Cx.opts_by(c: Cx, top: str, subs: [(str, str)]) -> Opts fails { bgit.Fault } {
+    let o = c.opts_front(c.args, top)?
+    for (names, spec) in subs {
+        if o.words.len() == 0 || !names.split(",").any({ n => o.words[0].eq(std.bytes.of_str(n)) }) { continue }
+        let r = c.opts_of(o.words[1..o.words.len()], spec)?
+        for x in r.blank { o.blank.push(o.got.len() + x) }
+        o.got.append_move(r.got.clone())
+        o.words = [o.words[0].clone()]
+        o.words.append_move(r.words.clone())
+        o.dash = match r.dash { .Some(n) => .Some(n + 1), .None => .None }
+        break
+    }
+    o
+}
+/// The words that say the same with whole names, and without what was taken back.
+fn Cx.in_full(c: Cx, a: [Vec<u8>], spec: str, front: bool) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let (o, k) = (Opts.read(a, spec, front, c.beside)?, known(spec))
+    let out: Vec<Vec<u8>> = []
+    let (words, at): (u64, u64) = (0, 0)
+    for (name, v) in o.order {
+        if name == "" {
+            if o.dash == .Some(words) || front && words == 0 && v.len() > 0 && v[0] == '-' { out.push(b"--".to_vec()) }
+            words += 1
+            out.push(v.clone())
+            continue
+        }
+        let w = std.bytes.of_str(name)
+        let takes = match look_up(k, w) { .Some(h) => k[h.at].value == ':', .None => false }
+        if takes || v.len() > 0 || o.blank.contains(at) { w.push('='); w.push_bytes(v) }
+        at += 1
+        out.push(w)
+    }
+    out
+}
+/// A word with its whole name, if it is a shortened option of `spec`.
+fn Cx.whole_word(c: Cx, spec: str, x: [u8]) -> Vec<u8> fails { bgit.Fault } {
+    let e = std.bytes.find_byte(x, 0, x.len(), '=')
+    let k = known(spec)
+    if e < 3 || !bgit.starts(x, 0, b"--") || look_up(k, x[0..e]).is_some() { return x.to_vec() }
+    let v = std.bytes.of_str(c.beside.whole_name(k, x[0..e], x)?)
+    v.push_bytes(x[e..x.len()])
+    v
+}
+/// The words of the command line with whole names; those behind `--` are no options.
+fn Cx.whole_words(c: Cx, spec: str) -> Vec<Vec<u8>> fails { bgit.Fault } {
+    let out: Vec<Vec<u8>> = []
+    for x in c.args { if x.eq(b"--") { break }; out.push(c.whole_word(spec, x)?) }
+    for i in out.len()..c.args.len() { out.push(c.args[i].clone()) }
+    out
 }
 pub fn Opts.has(o: Opts, name: str) -> bool { for g in o.got { if g.0 == name { return true } }; false }
 /// The last value given for `name`.

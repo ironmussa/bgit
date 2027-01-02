@@ -13,11 +13,11 @@ Every task ends with `sh test-changed.sh` passing, cases in `suite/` that compar
 
 About 640 of the 1,234 names that bgit refuses after group 1 are opposites `--no-X`; shortened names such as `commit --am` come on top, as `known` tries them apart. Commands that use `Opts` can get both in one place.
 
-- [ ] 1b.1 Let the list of options of a command say which have an opposite, and do `--no-X` in `Opts`: it takes back what came before it, and a later `--X` counts again; verify with cases in which git's result differs with `--X --no-X`, `--no-X --X` and `--no-X` against a setting, and that an option without an opposite in git still ends with 129
-- [ ] 1b.2 Take a shortened name in `Opts` when only one option of git begins so, those that bgit lacks counted too; verify with `known` that names that fit several, that git takes whole only, or that stand for a lacking option are answered as git does, or with `unsupported:`
-- [ ] 1b.3 Do the same in the commands that read their options themselves (`TAKEN` in `cli/lacking.blood`: `push`, `send-pack`, `pack-objects`, `fast-import`, `reflog` and others), or leave them refused and say so in `cli/NOTES.md`
-- [ ] 1b.4 Mend what still asks for an identity and in git does not: `format-patch`, `cherry-pick -n`, and a `rebase` that only moves the branch forward; verify with cases in the section "nobody"
-- [ ] 1b.5 Take out of `LACKED` what works now, and renew `tests-map.txt`, which does not have `known` yet; verify that `bin/suite known` passes with SHA-1 and SHA-256 and say how many names are still refused
+- [x] 1b.1 Let the list of options of a command say which have an opposite, and do `--no-X` in `Opts`: it takes back what came before it, and a later `--X` counts again; verify with cases in which git's result differs with `--X --no-X`, `--no-X --X` and `--no-X` against a setting, and that an option without an opposite in git still ends with 129
+- [x] 1b.2 Take a shortened name in `Opts` when only one option of git begins so, those that bgit lacks counted too; verify with `known` that names that fit several, that git takes whole only, or that stand for a lacking option are answered as git does, or with `unsupported:`
+- [x] 1b.3 Do the same in the commands that read their options themselves (`TAKEN` in `cli/lacking.blood`: `push`, `send-pack`, `pack-objects`, `fast-import`, `reflog` and others), or leave them refused and say so in `cli/NOTES.md`
+- [x] 1b.4 Mend what still asks for an identity and in git does not: `format-patch`, `cherry-pick -n`, and a `rebase` that only moves the branch forward; verify with cases in the section "nobody"
+- [x] 1b.5 Take out of `LACKED` what works now, and renew `tests-map.txt`, which does not have `known` yet; verify that `bin/suite known` passes with SHA-1 and SHA-256 and say how many names are still refused (574 of 4,042)
 
 ## 2. config
 
