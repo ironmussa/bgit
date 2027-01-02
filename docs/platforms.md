@@ -17,11 +17,12 @@ Builds from the same source. Done differently there:
 - `gc.pid` of a process that is gone counts for twelve hours, as without `/proc` nobody can tell.
 
 ## Windows
-From Linux, `--target windows-x64` gets to the linker. Whether it links and what runs there has not been tried. Sizes are of the change, in lines.
+It builds and starts (2027-01-02, Windows Server 2025, Blood 0.0.24). Of the 49 checks of `scripts/smoke.sh` 10 pass. 29 stop at absolute paths (point 1), and most of the other 10 need what those did not make: `C:\Users\x` becomes `/C:\Users\x`, "no such folder".
+What lies behind that is not known yet. From Linux, `--target windows-x64` gets to the linker. Sizes are of the change, in lines.
 
 `upload-pack --timeout` is `unsupported:` there, as nothing waits for a pipe with a limit.
 
-To work, by reading std and our source; nothing of it has run:
+To work, by reading std and our source; only the first was seen so far:
 1. Absolute paths. 72 tests for a first `/` in 43 files; `C:/x`, `C:\x` and `//server/x` are relative for them, and `real_path` starts at `/`. One `is_absolute` in core and a root in `real_path`, `join` and `parent`. About 250 lines.
 2. Hooks. std says that no file can be run (`access_bytes`), so `exec_ok` is false and a hook would be left out without a word. Until there is an answer it has to be `unsupported:`. 8 files, about 50 lines.
 3. Programs. 17 places in 13 files start `sh`, and `net/wire.blood` starts every local server through `env`. git for Windows brings both, but not in `PATH`. Find its `sh`, and give the environment to std instead of `env`. About 120 lines.
