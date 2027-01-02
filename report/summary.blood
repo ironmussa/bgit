@@ -1,0 +1,110 @@
+/// What changed since HEAD as one list of files with their lines, for programs that show it.
+namespace bgit.report
+
+/// `Conflicted` has no lines. A file is `Added` when it is not in HEAD, or not in the index for a change that is not staged.
+@derive(Copy, Eq)
+pub enum Fate { Added, Modified, Deleted, Conflicted }
+/// A file with staged and later changes is there once, as staged and with its staged lines.
+pub struct Touched { pub path: Vec<u8>, pub fate: Fate, pub staged: bool, pub added: u64 = 0, pub removed: u64 = 0 }
+/// `added` and `removed` are the lines of everything against HEAD, as `git diff HEAD --numstat` and the untracked files have them: not always the sum of `files`, of which there may be
+/// fewer than `total`.
+pub struct Summary { pub files: Vec<Touched> = [], pub total: u64 = 0, pub added: u64 = 0, pub removed: u64 = 0 }
+/// `without` leaves out the paths that hold one of these; `most` is how many files to list, 0 for all. The lines of an untracked file beyond `largest` bytes are not counted.
+pub struct SummaryOptions { pub without: Vec<Vec<u8>> = [], pub most: u64 = 0, pub largest: u64 = 524288 }
+
+/// What `collect_base` has to gather for a summary.
+pub fn SummaryOptions.gather(cfg: bgit.status.Cfg, threads: u64) -> Options {
+    Options { untracked: bgit.status.ALL, ignore_submodules: .Some(b"none".to_vec()), details: true, threads, cfg: .Some(cfg.clone()) }
+}
+priv fn fate_of(letter: u8) -> Fate { if letter == 'A' { .Added } else if letter == 'D' { .Deleted } else { .Modified } }
+priv fn SummaryOptions.leaves_out(o: SummaryOptions, path: [u8]) -> bool { o.without.any({ x => std.bytes.find(path, 0, path.len(), x) < path.len() }) }
+priv fn side_of(path: [u8], k: Known) -> bgit.diff.Side { bgit.diff.Side { mode: k.mode, id: k.id, path: path.to_vec() } }
+
+/// The lines between two blobs in `g`; commits of submodules and binary files have none.
+priv fn count_known(mut p: bgit.diff.Patcher, mut g: bgit.rev.Store, f: bgit.Files, path: [u8], a: Known, b: Known) -> (u64, u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if a.mode == bgit.write.GITLINK || b.mode == bgit.write.GITLINK { return (0, 0) }
+    let c = p.count_sides(mut g, f, side_of(path, a), side_of(path, b), .None)?
+    if c.binary { (0, 0) } else { (c.added, c.removed) }
+}
+/// The lines between a blob in `g` and bytes read from the worktree; commits of submodules and binary files have none.
+priv fn count_raw(mut p: bgit.diff.Patcher, mut g: bgit.rev.Store, f: bgit.Files, path: [u8], a: Known, mode: u32, d: [u8]) -> (u64, u64) needs { std.os.Libc } fails { bgit.Fault } {
+    if a.mode == bgit.write.GITLINK || mode == bgit.write.GITLINK { return (0, 0) }
+    let b = bgit.diff.Side { mode, id: bgit.NO_ID, path: path.to_vec() }
+    let c = p.count_sides(mut g, f, side_of(path, a), b, .Some(d))?
+    if c.binary { (0, 0) } else { (c.added, c.removed) }
+}
+
+/// The summary of `r`, which `collect_base` and `collect_finish_with` gathered with `SummaryOptions.gather`.
+pub fn Report.summary(r: Report, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, mut p: bgit.diff.Patcher, ix: bgit.write.Index, o: SummaryOptions) -> Summary needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let v = bgit.attr.Converter.new(w.set.convert.clone())
+    let out = try r.summed(mut w, mut s, mut g, f, mut p, ix, o, mut v)
+    bgit.attr.Converter.close(move v)
+    out?
+}
+priv fn Report.summed(r: Report, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, mut p: bgit.diff.Patcher, ix: bgit.write.Index, o: SummaryOptions, mut v: bgit.attr.Converter) -> Summary needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    let out: Vec<Touched> = []
+    let staged: Set<Vec<u8>> = Set.new()
+    let (added, removed): (u64, u64) = (0, 0)
+    r.add_staged(mut g, f, mut p, o, mut staged, mut out, mut added, mut removed)?
+    r.add_worktree(mut w, mut s, mut g, f, mut p, ix, o, mut v, mut out, mut added, mut removed)?
+    r.add_untracked(w, mut g, f, mut p, o, staged, mut out, mut added, mut removed)?
+    let total = out.len()
+    if o.most > 0 && total > o.most { out.truncate(o.most) }
+    Summary { files: out, total, added, removed }
+}
+priv fn Report.add_staged(r: Report, mut g: bgit.rev.Store, f: bgit.Files, mut p: bgit.diff.Patcher, o: SummaryOptions, mut staged: Set<Vec<u8>>, mut out: Vec<Touched>, mut added: u64, mut removed: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    for i in r.items {
+        if i.x == 0 || i.stages != 0 || o.leaves_out(i.path) { continue }
+        let _ = staged.insert(i.path.clone())
+        let (a, rem) = if i.y == 0 || o.most == 0 || out.len() < o.most { count_known(mut p, mut g, f, i.path, i.head, i.index)? } else { (0u64, 0u64) }
+        if i.y == 0 { added += a; removed += rem }
+        out.push(Touched { path: i.path.clone(), fate: fate_of(i.x), staged: true, added: a, removed: rem })
+    }
+}
+priv fn Report.add_worktree(r: Report, mut w: bgit.write.Worktree, mut s: bgit.write.Store, mut g: bgit.rev.Store, f: bgit.Files, mut p: bgit.diff.Patcher, ix: bgit.write.Index, o: SummaryOptions, mut v: bgit.attr.Converter, mut out: Vec<Touched>, mut added: u64, mut removed: u64) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    for i in r.items {
+        if (i.y == 0 && i.stages == 0) || o.leaves_out(i.path) { continue }
+        if i.stages != 0 { out.push(Touched { path: i.path.clone(), fate: .Conflicted, staged: false }); continue }
+        let (mode, bytes) = in_file(i, mut w, mut s, f, ix, mut v)?
+        // What was only announced (`add -N`) has no content in the index.
+        let old = if i.x != 0 { i.head } else if i.y == 'A' { NOTHING } else { i.index }
+        let (a, rem) = count_raw(mut p, mut g, f, i.path, old, mode, bytes)?
+        added += a
+        removed += rem
+        if i.x == 0 { out.push(Touched { path: i.path.clone(), fate: fate_of(i.y), staged: false, added: a, removed: rem }) }
+    }
+}
+/// A file that left the index and is still there is one change for the list, but two for the lines.
+priv fn Report.add_untracked(r: Report, w: bgit.write.Worktree, mut g: bgit.rev.Store, f: bgit.Files, mut p: bgit.diff.Patcher, o: SummaryOptions, staged: Set<Vec<u8>>, mut out: Vec<Touched>, mut added: u64, mut removed: u64) needs { std.os.Libc } fails { bgit.Fault } {
+    for path in r.untracked {
+        if o.leaves_out(path) { continue }
+        let (a, rem): (u64, u64) = (0, 0)
+        if untracked_file(w, path, o.largest)? is .Some(u) {
+            let k = count_raw(mut p, mut g, f, path, NOTHING, u.0, u.1)?
+            a = k.0
+            rem = k.1
+            added += a
+            removed += rem
+        }
+        if !staged.contains(path) { out.push(Touched { path: path.clone(), fate: .Added, staged: false, added: a, removed: rem }) }
+    }
+}
+/// The mode and content of a changed file as it would be staged; `(0, [])` if it is gone, by now perhaps. Of a submodule only its mode.
+priv fn in_file(i: Item, mut w: bgit.write.Worktree, mut s: bgit.write.Store, f: bgit.Files, ix: bgit.write.Index, mut v: bgit.attr.Converter) -> (u32, Vec<u8>) needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { bgit.Fault } {
+    if i.y == 'D' { return (0, []) }
+    if i.work == bgit.write.GITLINK || i.index.mode == bgit.write.GITLINK { return (bgit.write.GITLINK, []) }
+    let .Some(l) = bgit.write.look(bgit.join(w.top, i.path))? else { return (0, []) }
+    if l.mode & bgit.FMT == bgit.DIR || bgit.worktree.is_special(l.mode) { return (0, []) }
+    (bgit.write.tidy_mode(l.mode), bgit.worktree.content_of(mut w, ix, mut s, f, mut v, i.path, l.mode)?)
+}
+/// The mode and content of an untracked file as it is; `None` for a folder, what is too large, and what is gone or can't be read.
+priv fn untracked_file(w: bgit.write.Worktree, path: [u8], largest: u64) -> Option<(u32, Vec<u8>)> needs { std.os.Libc } fails { bgit.Fault } {
+    let full = bgit.join(w.top, path)
+    let .Some(l) = bgit.write.look(full)? else { return .None }
+    if l.mode & bgit.FMT == bgit.DIR || bgit.worktree.is_special(l.mode) || l.st.size.to_u64() > largest { return .None }
+    let d = if l.mode & bgit.FMT == bgit.LNK { bgit.write.link_target(full)? } else {
+        let .Ok(bytes) = try bgit.read_file(full) else { return .None }
+        bytes
+    }
+    .Some((bgit.write.tidy_mode(l.mode), d))
+}

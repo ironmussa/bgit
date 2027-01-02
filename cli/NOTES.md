@@ -124,6 +124,11 @@ GIT_DIR and GIT_WORK_TREE (or `--git-dir`, `--work-tree`, `--bare`) stay in `Cx`
 - bgit.refs: `committer` should take author or committer; `date_of` and the author in `place.blood` repeat it.
 - init: no templates (so no sample hooks, description or info/exclude). Refused: --shared, the format `reftable` (`--ref-format`, `init.defaultRefFormat`, GIT_DEFAULT_REF_FORMAT), --template with a folder, --separate-git-dir where `.git` is a link. An invalid name leaves nothing behind; git leaves half a repository. Test: `bin/suite init` (`suite/init.blood`).
 
+## `serve`
+Not a command of git: a prototype for programs that ask often (`live.blood`, whose head has the form of requests). It answers one request after the other and opens the repository anew for each, so nothing in it can get old.
+`diffSummary` counts as `git diff --numstat` does, with `diff.algorithm`, attributes and conversions; submodules and conflicts have no lines, moves are a deletion and a new file, and an untracked repository ends in a slash.
+No suite compares it with git yet.
+
 ## Repositories with SHA-256
 - Work: objects, trees, index, refs, reflogs, history, diff, merge, stash, notes, signatures (`gpgsig-sha256`), archive, worktrees, packs with what stands beside them (`gc`, `repack`, `pack-objects`, `multi-pack-index`,
   `commit-graph`, `index-pack`, `verify-pack`, `show-index`, `fast-import`, `fsck`), `init --object-format=sha256`, and what goes from one repository to another: `clone`, `fetch`, `pull`, `push`, `ls-remote`, serving, bundles and submodules (`net/NOTES.md`, "Object formats").

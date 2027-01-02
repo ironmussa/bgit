@@ -13,6 +13,8 @@ The patches of `-v` are made in cli/status.blood (`verbose`), as they need the d
 `state` reads a table of files that show an operation (gitrepository-layout(5)). `Lines` in `print` writes the long form and puts the comment character. Both, the list of steps and the short names of refs are
 written from git-status(1), gitrevisions(7) and comparisons with the program on random states.
 
+- `Report.summary` (`summary.blood`) makes one list of files with their lines out of what `collect_base` and `collect_finish_with` gathered with `SummaryOptions.gather`.
+
 ## Known differences from git
 - In the text for a commit message, the hint about an upstream that is gone is missing.
 - Untracked cache and fsmonitor are not used. What `status.submoduleSummary` adds comes from the caller (`Style.links`).

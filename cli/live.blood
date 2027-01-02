@@ -1,0 +1,101 @@
+/// `serve`: answers the questions of another program until that closes our standard input.
+///
+/// Each line of the input is a request in JSON, `{"id": 1, "method": "ping"}`, and gets one line: `{"id": 1, "result": ...}` or `{"id": 1, "error": {"message": "..."}}`.
+/// - `ping`: gives `"pong"`.
+/// - `diffSummary` with `cwd`, and perhaps `excludePatterns` and `maxFiles`: the files that changed since HEAD, and the lines.
+/// In what it writes, `bgit.text` stands for the bytes of a path that are not UTF-8.
+namespace bgit.cli
+
+/// The longest line of a request.
+priv const LONGEST: u64 = 1048576
+
+/// serve
+fn live(mut c: Cx) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { bgit.Fault } {
+    let o = Opts.parse(c.args, "")?
+    o.count(0, 0)?
+    if c.told_where() { fail unsupported("serve with GIT_DIR or GIT_WORK_TREE") }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let seen = buf.len()
+        if (std.sys.Stdio.read_in(mut buf) catch { _ => fail bgit.fault("cannot read standard input") }) == 0 { return 0 }
+        let at: u64 = 0
+        let e = std.bytes.find_byte(buf, seen, buf.len(), '\n')
+        while e < buf.len() {
+            let out = answer(c, buf.view_of()[at..e])
+            std.sys.Stdio.write_out(out) catch { _ => fail bgit.fault("cannot write the answer") }
+            at = e + 1
+            e = std.bytes.find_byte(buf, at, buf.len(), '\n')
+        }
+        let rest = buf.view_of()[at..buf.len()].to_vec()
+        if rest.len() > LONGEST { fail bgit.fault("a request of more than $LONGEST bytes") }
+        buf.clear()
+        buf.push_bytes(rest)
+    }
+}
+/// The line for one request; what goes wrong is told in it.
+priv fn answer(c: Cx, line: [u8]) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let id: Option<u64> = (try { std.json.Cursor.new(line).field("id")?.as_u64()? }).ok()
+    let r = try asked(c, line)
+    out.push_str("{\"id\":")
+    if id is .Some(n) { out.push_u64(n) } else { out.push_str("null") }
+    match r {
+        .Ok(d) => { out.push_str(",\"result\":"); out.push_bytes(d) },
+        .Err(e) => { out.push_str(",\"error\":{\"message\":"); put_json(mut out, e.msg); out.push_byte('}') },
+    }
+    out.push_str("}\n")
+    out
+}
+priv fn put_json(mut out: std.bytes.Bytes, s: str) { std.json.push_str_with(mut out, s, std.json.PutStrOptions {}) }
+/// The words of a request.
+struct Query { method: str, cwd: str = "", how: bgit.report.SummaryOptions = bgit.report.SummaryOptions {} }
+fn Query.read(line: [u8]) -> Query fails { std.json.Bad } {
+    let q = std.json.Cursor.new(line)
+    let a = Query { method: q.field("method")?.as_str()? }
+    if q.get_field("cwd")? is .Some(x) { a.cwd = x.as_str()? }
+    if q.get_field("maxFiles")? is .Some(x) { a.how.most = x.as_u64()? }
+    if q.get_field("excludePatterns")? is .Some(x) { a.how.without = [bgit.raw(y) for y in x.decode<Vec<str>>()?] }
+    a
+}
+priv fn asked(c: Cx, line: [u8]) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let a = Query.read(line) catch { e => fail bgit.fault("bad request: ${e.format()}") }
+    let out = std.bytes.Bytes.new()
+    match a.method {
+        "ping" => out.push_str("\"pong\""),
+        "diffSummary" => {
+            if !a.cwd.starts_with("/") { fail bgit.fault("bad request: 'cwd' is no absolute path") }
+            put_summary(mut out, summary_at(Cx { dir: bgit.raw(a.cwd), args: [], out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), reads: c.reads }, a.how)?)
+        },
+        _ => fail unsupported("the method '${a.method}'"),
+    }
+    out
+}
+priv fn summary_at(c: Cx, how: bgit.report.SummaryOptions) -> bgit.report.Summary needs { std.os.Libc, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } fails { bgit.Fault } {
+    let p = Place.open(c)?
+    let top = p.top()?
+    let q = bgit.report.SummaryOptions.gather(bgit.status.from_config(p.cfg)?, threads())
+    let (r, more) = bgit.report.collect_base(p.repo, top, q)?
+    if r.items.len() == 0 && r.untracked.len() == 0 { return bgit.report.Summary {} }
+    let f = bgit.Files.new()
+    defer bgit.Files.close(move f)
+    let g = bgit.rev.Store.of(p.repo.clone(), mut f, true)?
+    let s = p.store(mut f)?
+    let w = bgit.write.Worktree.new(top, p.repo, p.settings()?)
+    let ix = bgit.write.read_index(p.repo.git_dir, p.repo.hash, 2)?
+    if more { bgit.report.collect_finish_with(mut w, mut s, mut g, f, q, ix, mut r)? }
+    let d = bgit.diff.Drivers.of_repo(p.repo, p.cfg, mut g, f)?
+    if d.tree.is_none() && p.repo.workdir.is_some() { d.stage(ix) }
+    let x = bgit.diff.Patcher.with(bgit.diff.PatchOptions { algorithm: algorithm_set(p.cfg)? ?? .Myers }, move d)
+    r.summary(mut w, mut s, mut g, f, mut x, ix, how)?
+}
+priv fn fate_word(x: bgit.report.Fate) -> str { match x { .Added => "added", .Modified => "modified", .Deleted => "deleted", .Conflicted => "conflicted" } }
+priv fn put_summary(mut out: std.bytes.Bytes, s: bgit.report.Summary) {
+    out.push_str("{\"files\":[")
+    for i in 0..s.files.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"path\":")
+        put_json(mut out, t(s.files[i].path))
+        out.push_str(",\"status\":\"${fate_word(s.files[i].fate)}\",\"staged\":${s.files[i].staged},\"additions\":${s.files[i].added},\"deletions\":${s.files[i].removed}}")
+    }
+    out.push_str("],\"total\":${s.total},\"truncated\":${s.total > s.files.len()},\"linesAdded\":${s.added},\"linesDeleted\":${s.removed}}")
+}
